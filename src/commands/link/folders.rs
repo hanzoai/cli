@@ -125,6 +125,58 @@ async fn this_machine(caller: &Caller) -> Result<String> {
         .ok_or_else(|| anyhow!("this machine ({host}) has no target"))
 }
 
+/// Notice printed on `hanzo link` startup when this machine has zero granted folders.
+pub const NO_FOLDER_GRANTED_NOTICE: &str =
+    "no folder granted: cloud runs cannot access your files until you run: hanzo link grant <folder>";
+
+/// Best-effort startup check for `hanzo link`: returns [`NO_FOLDER_GRANTED_NOTICE`]
+/// when the target is reachable and has zero granted folders, or `None` when at least
+/// one folder is granted or when the network query fails (never failing startup).
+pub(super) async fn startup_notice(
+    caller: &Caller,
+    root: &Root,
+    machine_id: &str,
+    host: &str,
+) -> Option<&'static str> {
+    let query = async {
+        if let Some(rec) = TargetRecord::load(root, machine_id)
+            .ok()
+            .flatten()
+            .filter(|r| r.host == host && r.api == caller.api)
+        {
+            match caller.folders(&rec.id).await {
+                Ok(grants) => return grants.is_empty().then_some(NO_FOLDER_GRANTED_NOTICE),
+                Err(e) => {
+                    let not_found = matches!(
+                        e.downcast_ref::<hanzo_client::Error>(),
+                        Some(hanzo_client::Error::Api { status: 404, .. })
+                    );
+                    if !not_found {
+                        tracing::debug!("startup folder grant check failed ({e})");
+                        return None;
+                    }
+                }
+            }
+        }
+        let sample = Sampler::new().machine().await;
+        let answer = target::sync(
+            root,
+            &caller.api,
+            &caller.token,
+            caller.selected(),
+            machine_id,
+            host,
+            target::Register::from_machine(host, &sample),
+        )
+        .await?;
+        answer.folders.is_empty().then_some(NO_FOLDER_GRANTED_NOTICE)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), query)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// `hanzo link grant FOLDER`.
 pub async fn grant(cfg: &mut Config, folder: PathBuf) -> Result<()> {
     let folder = real(&folder)?;
@@ -283,5 +335,57 @@ mod tests {
         std::fs::write(site.join("f"), "").unwrap();
         assert!(real(&site.join("f")).is_err(), "a file is not a folder");
         assert!(folders_path("../x").is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_notice_warns_only_when_zero_folders_and_ignores_network_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::at(tmp.path());
+
+        // Zero granted folders -> prints exact notice.
+        let empty = Fake::serve(200, r#"{"folders":[]}"#).await;
+        TargetRecord {
+            id: "tgt_1".into(),
+            host: "box".into(),
+            machine_id: "m1".into(),
+            api: empty.base.clone(),
+            updated_at: 1,
+        }
+        .save(&root)
+        .unwrap();
+        let notice = startup_notice(&caller(&empty.base, None), &root, "m1", "box").await;
+        assert_eq!(notice, Some(NO_FOLDER_GRANTED_NOTICE));
+
+        // At least one granted folder -> silent.
+        let granted = Fake::serve(
+            200,
+            r#"{"folders":[{"folder":"/work","grantedBy":"me","grantedAt":"t"}]}"#,
+        )
+        .await;
+        TargetRecord {
+            id: "tgt_2".into(),
+            host: "box".into(),
+            machine_id: "m2".into(),
+            api: granted.base.clone(),
+            updated_at: 1,
+        }
+        .save(&root)
+        .unwrap();
+        let notice = startup_notice(&caller(&granted.base, None), &root, "m2", "box").await;
+        assert_eq!(notice, None);
+
+        // Server error -> silent (never fails startup).
+        let down = Fake::serve(503, r#"{"error":"unavailable"}"#).await;
+        TargetRecord {
+            id: "tgt_3".into(),
+            host: "box".into(),
+            machine_id: "m3".into(),
+            api: down.base.clone(),
+            updated_at: 1,
+        }
+        .save(&root)
+        .unwrap();
+        let notice = startup_notice(&caller(&down.base, None), &root, "m3", "box").await;
+        assert_eq!(notice, None);
     }
 }

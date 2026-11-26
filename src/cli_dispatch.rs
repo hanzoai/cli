@@ -187,6 +187,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 commands::link::folders::revoke(&mut config, folder).await?
             }
             Some(LinkCommands::Folders) => commands::link::folders::list(&mut config).await?,
+            Some(LinkCommands::Instructions { command }) => {
+                commands::link::instructions::run(&mut config, command).await?
+            }
         },
 
         Commands::Beat => {

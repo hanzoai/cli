@@ -304,6 +304,24 @@ exit 1
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("could not list the tags of hanzoai/mcp", result.stderr)
 
+    def test_replaces_existing_binary_atomically_with_new_inode(self):
+        self.tags("v1.0.0")
+        self.release("v1.0.0", "linux-amd64")
+        self.prefix.mkdir(parents=True, exist_ok=True)
+        existing = self.prefix / "hanzo-mcp"
+        existing.write_bytes(b"#!/bin/sh\necho old-binary\n")
+        existing.chmod(0o755)
+        old_ino = existing.stat().st_ino
+        # Keep the old binary open while upgrading (mirrors a running launch agent on macOS).
+        with existing.open("rb") as running_fd:
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            new_stat = existing.stat()
+            self.assertNotEqual(new_stat.st_ino, old_ino, "binary must be replaced atomically via rename (new inode)")
+            self.assertEqual(new_stat.st_mode & 0o777, 0o755)
+            self.assertEqual(running_fd.read(), b"#!/bin/sh\necho old-binary\n")
+            self.assertEqual(list(self.prefix.glob("*.tmp.*")), [])
+
 
 class NpmBinLauncherTests(unittest.TestCase):
     def test_launcher_prepends_bin_dir_to_path(self):
