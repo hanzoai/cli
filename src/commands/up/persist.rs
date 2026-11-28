@@ -33,12 +33,16 @@ use crate::config::Config;
 use crate::image;
 
 /// Guest shutdown script run before checkpointing the live ext4 rootfs:
-/// 1. Cordon the node so DeploymentController does not schedule replacement pods
+/// 1. Plant `/run/hanzo-quiesce` so the guest k3s supervisor loop does not
+///    respawn `k3s` once it exits.
+/// 2. Cordon the node so DeploymentController does not schedule replacement pods
 ///    while we drain, without mutating `Deployment.spec.replicas` in k3s `state.db`.
-/// 2. Delete non-`kube-system` pods first so Cloud and user apps receive SIGTERM,
+/// 3. Delete non-`kube-system` pods first so Cloud and user apps receive SIGTERM,
 ///    checkpoint SQLite WAL, flush NATS JetStream, and unmount PVCs cleanly.
-/// 3. Delete `kube-system` pods, stop `k3s` and `containerd`, and `sync`.
+/// 4. Delete `kube-system` pods, stop `k3s` and `containerd`, remove the quiesce
+///    sentinel so the saved checkpoint starts clean, and `sync`.
 pub(crate) const QUIESCE_GUEST_SCRIPT: &str = "\
+mkdir -p /run && touch /run/hanzo-quiesce
 if k3s kubectl get nodes >/dev/null 2>&1; then
   k3s kubectl cordon --all >/dev/null 2>&1 || true
   k3s kubectl delete pods --all --field-selector=metadata.namespace!=kube-system -A --grace-period=15 --timeout=20s >/dev/null 2>&1 || true
@@ -58,6 +62,7 @@ while pgrep -f containerd >/dev/null 2>&1 && [ \"$i\" -lt 25 ]; do
   i=$((i + 1))
 done
 pkill -KILL -f containerd 2>/dev/null || true
+rm -f /run/hanzo-quiesce
 sync";
 
 /// Name of the saved runtime state checkpoint under `~/.hanzo/vm/checkpoints/`.

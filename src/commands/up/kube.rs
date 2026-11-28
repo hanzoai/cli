@@ -115,6 +115,7 @@ impl KubeClient {
         let auth = Self::parse_kubeconfig(&yaml)?;
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
+            .pool_idle_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15));
         if auth.insecure_skip_tls {
             builder = builder.danger_accept_invalid_certs(true);
@@ -144,6 +145,38 @@ impl KubeClient {
         }
     }
 
+    /// Send a Kubernetes API request with bounded retry on transient transport
+    /// drops (`tls handshake eof`, `connection reset`, `Connect`, timeout) and
+    /// apiserver warm-up `429`/`502`/`503`/`504` responses (~20s total backoff).
+    async fn send_resilient(
+        &self,
+        mut build: impl FnMut(&Self) -> reqwest::RequestBuilder,
+        what: &str,
+    ) -> Result<reqwest::Response> {
+        const DELAYS_MS: [u64; 10] = [150, 300, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000];
+        let mut last_err: Option<anyhow::Error> = None;
+        for (attempt, delay_ms) in DELAYS_MS.into_iter().enumerate() {
+            match self.auth_req(build(self)).send().await {
+                Ok(resp)
+                    if is_transient_apiserver_status(resp.status())
+                        && attempt + 1 < DELAYS_MS.len() =>
+                {
+                    last_err = Some(anyhow!(
+                        "k3s returned transient {} while {what}",
+                        resp.status()
+                    ));
+                }
+                Ok(resp) => return Ok(resp),
+                Err(e) if is_transient_kube_error(&e) && attempt + 1 < DELAYS_MS.len() => {
+                    last_err = Some(anyhow::Error::new(e).context(what.to_string()));
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context(what.to_string())),
+            }
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("failed {what}")))
+    }
+
     pub(crate) async fn deployment_replicas(
         &self,
         namespace: &str,
@@ -154,10 +187,11 @@ impl KubeClient {
             self.server
         );
         let resp = self
-            .auth_req(self.http.get(&url))
-            .send()
-            .await
-            .with_context(|| format!("reading {namespace}/{name} scale"))?;
+            .send_resilient(
+                |c| c.http.get(&url),
+                &format!("reading {namespace}/{name} scale"),
+            )
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -196,13 +230,18 @@ impl KubeClient {
             "{}/apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale",
             self.server
         );
+        let patch = serde_json::json!({ "spec": { "replicas": replicas } });
         let resp = self
-            .auth_req(self.http.patch(&url))
-            .header("Content-Type", "application/merge-patch+json")
-            .json(&serde_json::json!({ "spec": { "replicas": replicas } }))
-            .send()
-            .await
-            .with_context(|| format!("scaling {namespace}/{name} deployment"))?;
+            .send_resilient(
+                |c| {
+                    c.http
+                        .patch(&url)
+                        .header("Content-Type", "application/merge-patch+json")
+                        .json(&patch)
+                },
+                &format!("scaling {namespace}/{name} deployment"),
+            )
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -218,24 +257,26 @@ impl KubeClient {
     pub(crate) async fn ensure_namespace(&self, namespace: &str) -> Result<()> {
         let get_url = format!("{}/api/v1/namespaces/{namespace}", self.server);
         let resp = self
-            .auth_req(self.http.get(&get_url))
-            .send()
-            .await
-            .with_context(|| format!("checking namespace {namespace}"))?;
+            .send_resilient(
+                |c| c.http.get(&get_url),
+                &format!("checking namespace {namespace}"),
+            )
+            .await?;
         if resp.status().is_success() {
             return Ok(());
         }
         let create_url = format!("{}/api/v1/namespaces", self.server);
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": namespace }
+        });
         let create = self
-            .auth_req(self.http.post(&create_url))
-            .json(&serde_json::json!({
-                "apiVersion": "v1",
-                "kind": "Namespace",
-                "metadata": { "name": namespace }
-            }))
-            .send()
-            .await
-            .with_context(|| format!("creating namespace {namespace}"))?;
+            .send_resilient(
+                |c| c.http.post(&create_url).json(&body),
+                &format!("creating namespace {namespace}"),
+            )
+            .await?;
         if !create.status().is_success() && create.status() != reqwest::StatusCode::CONFLICT {
             let status = create.status();
             let body = create.text().await.unwrap_or_default();
@@ -258,12 +299,16 @@ impl KubeClient {
             self.server
         );
         let resp = self
-            .auth_req(self.http.patch(&url))
-            .header("Content-Type", "application/apply-patch+yaml")
-            .body(deploy_yaml.to_string())
-            .send()
-            .await
-            .with_context(|| format!("applying deployment {namespace}/{name}"))?;
+            .send_resilient(
+                |c| {
+                    c.http
+                        .patch(&url)
+                        .header("Content-Type", "application/apply-patch+yaml")
+                        .body(deploy_yaml.to_string())
+                },
+                &format!("applying deployment {namespace}/{name}"),
+            )
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             let create_url = format!(
                 "{}/apis/apps/v1/namespaces/{namespace}/deployments",
@@ -272,11 +317,11 @@ impl KubeClient {
             let doc: serde_json::Value = serde_norway::from_str(deploy_yaml)
                 .context("converting deployment YAML to JSON")?;
             let create = self
-                .auth_req(self.http.post(&create_url))
-                .json(&doc)
-                .send()
-                .await
-                .with_context(|| format!("creating deployment {namespace}/{name}"))?;
+                .send_resilient(
+                    |c| c.http.post(&create_url).json(&doc),
+                    &format!("creating deployment {namespace}/{name}"),
+                )
+                .await?;
             if !create.status().is_success() {
                 let status = create.status();
                 let body = create.text().await.unwrap_or_default();
@@ -303,22 +348,26 @@ impl KubeClient {
             self.server
         );
         let resp = self
-            .auth_req(self.http.patch(&url))
-            .header("Content-Type", "application/apply-patch+yaml")
-            .body(svc_yaml.to_string())
-            .send()
-            .await
-            .with_context(|| format!("applying service {namespace}/{name}"))?;
+            .send_resilient(
+                |c| {
+                    c.http
+                        .patch(&url)
+                        .header("Content-Type", "application/apply-patch+yaml")
+                        .body(svc_yaml.to_string())
+                },
+                &format!("applying service {namespace}/{name}"),
+            )
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             let create_url = format!("{}/api/v1/namespaces/{namespace}/services", self.server);
             let doc: serde_json::Value =
                 serde_norway::from_str(svc_yaml).context("converting service YAML to JSON")?;
             let create = self
-                .auth_req(self.http.post(&create_url))
-                .json(&doc)
-                .send()
-                .await
-                .with_context(|| format!("creating service {namespace}/{name}"))?;
+                .send_resilient(
+                    |c| c.http.post(&create_url).json(&doc),
+                    &format!("creating service {namespace}/{name}"),
+                )
+                .await?;
             if !create.status().is_success() {
                 let status = create.status();
                 let body = create.text().await.unwrap_or_default();
@@ -379,24 +428,24 @@ impl KubeClient {
             let url = resource_url(&self.server, api, kind, ns, name)?;
             if kind == "PersistentVolumeClaim" {
                 let have = self
-                    .auth_req(self.http.get(&url))
-                    .send()
-                    .await
-                    .with_context(|| format!("reading {kind} {ns}/{name}"))?;
+                    .send_resilient(|c| c.http.get(&url), &format!("reading {kind} {ns}/{name}"))
+                    .await?;
                 if have.status().is_success() {
                     continue;
                 }
             }
+            let patch_url = format!("{url}?fieldManager=hanzo-cli&force=true");
             let resp = self
-                .auth_req(
-                    self.http
-                        .patch(format!("{url}?fieldManager=hanzo-cli&force=true")),
+                .send_resilient(
+                    |c| {
+                        c.http
+                            .patch(&patch_url)
+                            .header("Content-Type", "application/apply-patch+yaml")
+                            .body(doc.to_string())
+                    },
+                    &format!("applying {kind} {ns}/{name}"),
                 )
-                .header("Content-Type", "application/apply-patch+yaml")
-                .body(doc.to_string())
-                .send()
-                .await
-                .with_context(|| format!("applying {kind} {ns}/{name}"))?;
+                .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -423,12 +472,17 @@ impl KubeClient {
         let one = format!("{all}/{name}");
         for attempt in 0..2 {
             let have = self
-                .auth_req(self.http.get(&one))
-                .send()
-                .await
-                .with_context(|| format!("reading deployment {namespace}/{name}"))?;
+                .send_resilient(
+                    |c| c.http.get(&one),
+                    &format!("reading deployment {namespace}/{name}"),
+                )
+                .await?;
             let resp = if have.status() == reqwest::StatusCode::NOT_FOUND {
-                self.auth_req(self.http.post(&all)).json(&doc).send().await
+                self.send_resilient(
+                    |c| c.http.post(&all).json(&doc),
+                    &format!("writing deployment {namespace}/{name}"),
+                )
+                .await?
             } else if have.status().is_success() {
                 let live: serde_json::Value =
                     have.json().await.context("decoding the live deployment")?;
@@ -437,11 +491,14 @@ impl KubeClient {
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 doc["metadata"]["resourceVersion"] = version;
-                self.auth_req(self.http.put(&one)).json(&doc).send().await
+                self.send_resilient(
+                    |c| c.http.put(&one).json(&doc),
+                    &format!("writing deployment {namespace}/{name}"),
+                )
+                .await?
             } else {
                 bail!("k3s GET deployment returned {}", have.status());
-            }
-            .with_context(|| format!("writing deployment {namespace}/{name}"))?;
+            };
             if resp.status().is_success() {
                 return Ok(());
             }
@@ -460,11 +517,10 @@ impl KubeClient {
 
     /// One object, or `None` when the cluster has none by that name.
     pub(crate) async fn get(&self, path: &str) -> Result<Option<serde_json::Value>> {
+        let url = format!("{}{path}", self.server);
         let resp = self
-            .auth_req(self.http.get(format!("{}{path}", self.server)))
-            .send()
-            .await
-            .with_context(|| format!("reading {path}"))?;
+            .send_resilient(|c| c.http.get(&url), &format!("reading {path}"))
+            .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -491,12 +547,18 @@ impl KubeClient {
         let deadline = std::time::Instant::now() + patience;
         let path = format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}");
         loop {
-            if let Some(d) = self.get(&path).await? {
-                if cloud_deployment_ready(&d) {
-                    return Ok(());
-                }
-            }
+            let last_err = match self.get(&path).await {
+                Ok(Some(d)) if cloud_deployment_ready(&d) => return Ok(()),
+                Ok(_) => None,
+                Err(e) => Some(e),
+            };
             if std::time::Instant::now() >= deadline {
+                if let Some(e) = last_err {
+                    bail!(
+                        "{namespace}/{name} is not ready after {}s — last API error: {e:#}",
+                        patience.as_secs()
+                    );
+                }
                 bail!(
                     "{namespace}/{name} is not ready after {}s — {}",
                     patience.as_secs(),
@@ -522,15 +584,14 @@ impl KubeClient {
         let secrets = format!("{}/api/v1/namespaces/hanzo/secrets", self.server);
         let one = format!("{secrets}/{}", super::PULL_SECRET);
         let have = self
-            .auth_req(self.http.get(&one))
-            .send()
-            .await
-            .context("reading registry-pull secret")?;
+            .send_resilient(|c| c.http.get(&one), "reading registry-pull secret")
+            .await?;
         let resp = if have.status() == reqwest::StatusCode::NOT_FOUND {
-            self.auth_req(self.http.post(&secrets))
-                .json(&secret)
-                .send()
-                .await
+            self.send_resilient(
+                |c| c.http.post(&secrets).json(&secret),
+                "writing registry-pull secret",
+            )
+            .await?
         } else if have.status().is_success() {
             let live: serde_json::Value =
                 have.json().await.context("decoding registry-pull secret")?;
@@ -539,14 +600,14 @@ impl KubeClient {
                 .pointer("/metadata/resourceVersion")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            self.auth_req(self.http.put(&one))
-                .json(&updated)
-                .send()
-                .await
+            self.send_resilient(
+                |c| c.http.put(&one).json(&updated),
+                "writing registry-pull secret",
+            )
+            .await?
         } else {
             bail!("k3s GET registry-pull secret returned {}", have.status());
-        }
-        .context("writing registry-pull secret")?;
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -562,12 +623,16 @@ impl KubeClient {
             "imagePullSecrets": [{ "name": super::PULL_SECRET }]
         });
         let sa = self
-            .auth_req(self.http.patch(&sa_url))
-            .header("Content-Type", "application/strategic-merge-patch+json")
-            .json(&patch)
-            .send()
-            .await
-            .context("attaching registry-pull secret to cloud serviceaccount")?;
+            .send_resilient(
+                |c| {
+                    c.http
+                        .patch(&sa_url)
+                        .header("Content-Type", "application/strategic-merge-patch+json")
+                        .json(&patch)
+                },
+                "attaching registry-pull secret to cloud serviceaccount",
+            )
+            .await?;
         if !sa.status().is_success() {
             let status = sa.status();
             let body = sa.text().await.unwrap_or_default();
@@ -657,15 +722,16 @@ impl KubeClient {
                 }
             }
         });
+        let sar_url = format!(
+            "{}/apis/authorization.k8s.io/v1/subjectaccessreviews",
+            self.server
+        );
         let resp = self
-            .auth_req(self.http.post(format!(
-                "{}/apis/authorization.k8s.io/v1/subjectaccessreviews",
-                self.server
-            )))
-            .json(&body)
-            .send()
-            .await
-            .context("asking the API server about a grant")?;
+            .send_resilient(
+                |c| c.http.post(&sar_url).json(&body),
+                "asking the API server about a grant",
+            )
+            .await?;
         if !resp.status().is_success() {
             bail!("k3s POST subjectaccessreviews returned {}", resp.status());
         }
@@ -723,10 +789,11 @@ impl KubeClient {
             self.server
         );
         let resp = self
-            .auth_req(self.http.get(&pods_url))
-            .send()
-            .await
-            .with_context(|| format!("listing pods in {namespace}"))?;
+            .send_resilient(
+                |c| c.http.get(&pods_url),
+                &format!("listing pods in {namespace}"),
+            )
+            .await?;
         if !resp.status().is_success() {
             bail!("k3s GET pods returned {}", resp.status());
         }
@@ -742,10 +809,11 @@ impl KubeClient {
             self.server
         );
         let log_resp = self
-            .auth_req(self.http.get(&log_url))
-            .send()
-            .await
-            .with_context(|| format!("reading pod logs for {namespace}/{pod_name}"))?;
+            .send_resilient(
+                |c| c.http.get(&log_url),
+                &format!("reading pod logs for {namespace}/{pod_name}"),
+            )
+            .await?;
         if !log_resp.status().is_success() {
             bail!("k3s GET pod log returned {}", log_resp.status());
         }
@@ -816,6 +884,37 @@ pub(crate) fn scale_replicas(scale: &serde_json::Value) -> u32 {
         .pointer("/spec/replicas")
         .and_then(|r| r.as_u64())
         .unwrap_or(0) as u32
+}
+
+pub(crate) fn is_transient_apiserver_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+pub(crate) fn is_transient_kube_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "tls handshake eof",
+        "unexpected eof",
+        "connection reset",
+        "connection refused",
+        "broken pipe",
+        "connection closed before message completed",
+        "incomplete message",
+        "pool is closed",
+        "timed out",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_transient_kube_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || is_transient_kube_error_msg(&format!("{err:#}"))
 }
 
 /// Whether a Deployment's current generation is observed and all desired
