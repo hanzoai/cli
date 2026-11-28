@@ -112,19 +112,28 @@ pub(crate) enum KvmState {
     Unreadable,
 }
 
-/// KVM is what `hanzo-vm` runs on, on every Linux architecture. The fix is
-/// printed for the person to run; nothing here escalates.
+/// Validate Linux `/dev/kvm` presence and permissions for any Linux architecture.
 pub(crate) fn require_kvm(kvm: KvmState) -> Result<()> {
+    check_linux_kvm(kvm, std::env::consts::ARCH)
+}
+
+/// Validate Linux `/dev/kvm` presence and permissions for both `x86_64` and `aarch64`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn check_linux_kvm(kvm: KvmState, arch: &str) -> Result<()> {
+    let module_hint = match arch {
+        "x86_64" => "sudo modprobe kvm_intel   # or: sudo modprobe kvm_amd",
+        _ => "sudo modprobe kvm",
+    };
     match kvm {
         KvmState::Missing => bail!(
-            "/dev/kvm does not exist — KVM is required to run hanzo-vm on Linux.\n\
-             Enable Intel VT-x / AMD-V in firmware and load the KVM module:\n  \
-               sudo modprobe kvm_intel   # or: sudo modprobe kvm_amd"
+            "/dev/kvm does not exist — KVM is required to run hanzo-vm on Linux {arch}.\n\
+             Enable CPU virtualization in firmware and load the KVM module:\n  \
+               {module_hint}"
         ),
         KvmState::Unreadable => bail!(
             "/dev/kvm is not readable/writable by the current user.\n\
              Add your user to the `kvm` group and start a new login session:\n  \
-               sudo usermod -aG kvm $USER"
+               sudo usermod -aG kvm $USER && newgrp kvm"
         ),
         KvmState::Available => Ok(()),
     }
@@ -134,7 +143,7 @@ pub(crate) fn require_kvm(kvm: KvmState) -> Result<()> {
 /// issues from a missing `cloud-hypervisor` binary so users never see the
 /// misleading `"Virtualization is not enabled on this machine"` error.
 pub(crate) fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&Path>) -> Result<()> {
-    require_kvm(kvm)?;
+    check_linux_kvm(kvm, "x86_64")?;
     if cloud_hypervisor.is_none() {
         bail!(
             "cloud-hypervisor is required on Linux x86-64 (not found in PATH or ~/.local/bin).\n\
@@ -142,6 +151,35 @@ pub(crate) fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&P
                mkdir -p ~/.local/bin && curl -fsSL -o ~/.local/bin/cloud-hypervisor \\\n    \
                  https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v53.0/cloud-hypervisor-static && \\\n    \
                  chmod +x ~/.local/bin/cloud-hypervisor"
+        );
+    }
+    Ok(())
+}
+
+/// Validate macOS `Virtualization.framework` prerequisites before spawning `hanzo-vm`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn check_macos_virtualization_host(
+    arch: &str,
+    hv_support: Option<i64>,
+    codesigned_entitled: Option<bool>,
+) -> Result<()> {
+    if arch != "aarch64" {
+        bail!(
+            "hanzo-vm requires Apple Silicon (arm64) Virtualization.framework (detected `{arch}`).\n\
+             Connect to a remote cluster (`hanzo network use ...`) or use a Linux KVM host."
+        );
+    }
+    if hv_support == Some(0) {
+        bail!(
+            "Virtualization.framework is unavailable (`kern.hv_support=0`).\n\
+             Ensure this Mac supports hypervisor execution and is not inside an unprivileged nested VM."
+        );
+    }
+    if codesigned_entitled == Some(false) {
+        bail!(
+            "hanzo-vm is missing the `com.apple.security.virtualization` entitlement and macOS will SIGKILL it.\n\
+             Reinstall and re-sign the pinned binary:\n  \
+               hanzo reset --all && hanzo start"
         );
     }
     Ok(())
@@ -191,15 +229,52 @@ pub(crate) fn cloud_hypervisor_present() -> bool {
     false
 }
 
-/// Preflight check before spawning `hanzo-vm` on Linux x86-64.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Preflight check before spawning `hanzo-vm` on Linux.
+#[cfg(target_os = "linux")]
 pub(crate) fn preflight_host() -> Result<()> {
     let kvm = probe_kvm(Path::new("/dev/kvm"));
-    let ch = find_cloud_hypervisor();
-    check_linux_x86_64_host(kvm, ch.as_deref())
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ch = find_cloud_hypervisor();
+        check_linux_x86_64_host(kvm, ch.as_deref())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        check_linux_kvm(kvm, std::env::consts::ARCH)
+    }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+/// Preflight check before spawning `hanzo-vm` on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn preflight_host() -> Result<()> {
+    let hv_support = Command::new("sysctl")
+        .args(["-n", "kern.hv_support"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        });
+    let codesigned_entitled = resolve().and_then(|bin| {
+        let out = Command::new("codesign")
+            .args(["-d", "--entitlements", ":-"])
+            .arg(&bin)
+            .output()
+            .ok()?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(out.status.success() && combined.contains("com.apple.security.virtualization"))
+    });
+    check_macos_virtualization_host(std::env::consts::ARCH, hv_support, codesigned_entitled)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn preflight_host() -> Result<()> {
     Ok(())
 }
