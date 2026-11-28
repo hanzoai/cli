@@ -432,9 +432,9 @@ spec:
             httpGet:
               path: /readyz
               port: {CLOUD_PORT}
-            initialDelaySeconds: 3
-            periodSeconds: 5
-            failureThreshold: 60
+            initialDelaySeconds: 1
+            periodSeconds: 1
+            failureThreshold: 300
           livenessProbe:
             httpGet:
               path: /healthz

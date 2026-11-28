@@ -49,7 +49,7 @@ fn ensure_ground(rpc: &mut Rpc) -> Result<()> {
             // The API server answers before every group it serves is ready (rbac
             // among the last); the same apply succeeds a moment later.
             (_, _, _) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(250));
             }
             (_, err, _) => bail!("laying the ground: {}", err.trim()),
         }
@@ -329,7 +329,7 @@ fn drive_started(
                 READY_TIMEOUT.as_secs()
             );
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     // A checkpoint saved on `hanzo stop` cordoned the node so pods could drain
