@@ -195,6 +195,8 @@ pub(crate) fn measured(dir: &Path) -> Result<Measurement> {
     Measurement::from_json(&text).with_context(|| format!("in {}", path.display()))
 }
 
+pub(crate) const QUIESCE_SENTINEL: &str = "/run/hanzo-quiesce";
+
 pub(crate) fn server_argv() -> [&'static str; 10] {
     [
         "k3s",
@@ -208,6 +210,25 @@ pub(crate) fn server_argv() -> [&'static str; 10] {
         "--disable",
         "metrics-server",
     ]
+}
+
+/// Guest shell supervisor loop for `k3s server`:
+/// - Lowers `oom_score_adj` to `-900` and sets `GOGC=50` so transient
+///   containerd/page-cache spikes on 4 GiB runtimes keep Go heaps compact and
+///   never pick `k3s` as the OOM victim.
+/// - Restarts `k3s` automatically if it ever exits unexpectedly, stopping
+///   cleanly as soon as `QUIESCE_SENTINEL` is planted during `hanzo stop`.
+pub(crate) fn server_loop_script() -> String {
+    let cmd = server_argv().join(" ");
+    format!(
+        "rm -f {q}; \
+         while [ ! -f {q} ]; do \
+           (echo -900 > /proc/self/oom_score_adj 2>/dev/null || true; GOGC=50 exec {cmd}); \
+           [ -f {q} ] && exit 0; \
+           sleep 1; \
+         done",
+        q = QUIESCE_SENTINEL
+    )
 }
 
 pub(crate) fn node_ready(out: &str) -> bool {
@@ -314,7 +335,8 @@ fn drive_started(
     };
 
     write_state(dir, "k3s");
-    rpc.spawn(&server_argv())?;
+    let loop_script = server_loop_script();
+    rpc.spawn(&["sh", "-c", &loop_script])?;
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
         match rpc.exec(&["k3s", "kubectl", "get", "nodes", "--no-headers"]) {

@@ -45,7 +45,7 @@ use manifest::{ground_for, has_workload_overrides, workload_for};
 pub use supervisor::{attest, supervise};
 #[cfg(test)]
 pub(crate) use supervisor::{
-    deployed, measured, node_ready, record, run_args, run_args_in, server_argv,
+    deployed, measured, node_ready, record, run_args, run_args_in, server_argv, server_loop_script,
 };
 pub(crate) use supervisor::{rewrite_server, write_kubeconfig};
 
@@ -726,6 +726,7 @@ pub(crate) async fn stop_runtime_saving(save: bool) -> Result<()> {
     if supervisor.is_none() && vm_pid.is_none() {
         clear_pid(&dir, SUPERVISOR);
         clear_pid(&dir, VM);
+        vm::prune();
         if host_native_k3s_active() {
             if let Ok(kc) = kubeconfig_path() {
                 if kc.exists() {

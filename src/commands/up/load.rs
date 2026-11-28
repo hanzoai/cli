@@ -247,16 +247,40 @@ fn named(rpc: &mut Rpc, reference: &str) -> Result<bool> {
     Ok(out.lines().any(|l| l.trim() == reference))
 }
 
-/// Bytes free where k3s keeps everything.
-fn free_bytes(rpc: &mut Rpc) -> Result<u64> {
-    let (out, err, code) = rpc.exec(&["df", "-B1", "--output=avail", "/var/lib/hanzo"])?;
-    if code != 0 {
-        bail!("reading the node's free disk: {}", err.trim());
+/// Parse POSIX `df -Pk /` output into `(total_bytes, avail_bytes)` from its
+/// 1024-byte `blocks` and `available` columns. Works identically across BusyBox,
+/// Alpine, Debian/GNU coreutils, and BSD `df` regardless of whether `/var/lib/hanzo`
+/// exists yet.
+pub(crate) fn parse_df_pk(out: &str) -> Option<(u64, u64)> {
+    for line in out.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let _fs = cols.next()?;
+        let Some(total_kb) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(_used_kb) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(avail_kb) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        return Some((total_kb.saturating_mul(1024), avail_kb.saturating_mul(1024)));
     }
-    out.lines()
-        .filter_map(|l| l.trim().parse::<u64>().ok())
-        .next()
-        .ok_or_else(|| anyhow!("df answered without a number: {}", out.trim()))
+    None
+}
+
+fn disk_space_bytes(rpc: &mut Rpc) -> Result<(u64, u64)> {
+    let (out, err, code) = rpc.exec(&["df", "-Pk", "/"])?;
+    if code != 0 {
+        bail!("reading the node's disk (`df -Pk /`): {}", err.trim());
+    }
+    parse_df_pk(&out)
+        .ok_or_else(|| anyhow!("`df -Pk /` answered without block counts: {}", out.trim()))
+}
+
+/// Bytes free on the guest root filesystem where k3s keeps everything.
+fn free_bytes(rpc: &mut Rpc) -> Result<u64> {
+    Ok(disk_space_bytes(rpc)?.1)
 }
 
 /// The wire's far end for a tar stream: parts of [`PART`] bytes, numbered in order.
@@ -346,9 +370,24 @@ fn batches<'a>(missing: &[&'a Descriptor], limit: u64) -> Vec<Vec<&'a Descriptor
     out
 }
 
-/// Send one archive to the node in parts and import it. Every import but the last
-/// only stores what it carries; the last unpacks the whole image.
-fn import(rpc: &mut Rpc, image: &Image, layers: &[&Descriptor], last: bool) -> Result<u64> {
+const DROP_CACHES: &str = "sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true";
+
+/// Shell command run inside the guest to stream staged archive parts into
+/// containerd under bounded Go memory (`GOMEMLIMIT=512MiB GOGC=50`) after
+/// reclaiming page cache.
+pub(crate) fn import_script(dir: &str, unpack: bool) -> String {
+    format!(
+        "{DROP_CACHES}; cat {dir}/part-* | GOMEMLIMIT=512MiB GOGC=50 {} images import {}-",
+        CTR.join(" "),
+        if unpack { "" } else { "--no-unpack " }
+    )
+}
+
+/// Send one archive to the node in parts and import it. Layer batches always
+/// import with `--no-unpack` and clear `STAGING` + guest page cache immediately;
+/// the final document-only import (`unpack == true`, zero layer tarballs on disk)
+/// names and unpacks the image under bounded Go GC memory (`GOMEMLIMIT=512MiB GOGC=50`).
+fn import(rpc: &mut Rpc, image: &Image, layers: &[&Descriptor], unpack: bool) -> Result<u64> {
     let dir = format!("{STAGING}/{}", std::process::id());
     let _ = rpc.exec(&["rm", "-rf", STAGING]);
     rpc.mkdir(&dir)?;
@@ -374,13 +413,9 @@ fn import(rpc: &mut Rpc, image: &Image, layers: &[&Descriptor], last: bool) -> R
             return Err(e.context("sending the image to the runtime"));
         }
     };
-    let script = format!(
-        "cat {dir}/part-* | {} images import {}-",
-        CTR.join(" "),
-        if last { "" } else { "--no-unpack " }
-    );
+    let script = import_script(&dir, unpack);
     let out = rpc.exec(&["sh", "-c", &script]);
-    let _ = rpc.exec(&["rm", "-rf", STAGING]);
+    let _ = rpc.exec(&["sh", "-c", &format!("rm -rf {STAGING}; {DROP_CACHES}")]);
     let (stdout, stderr, code) = out?;
     if code != 0 {
         bail!(
@@ -430,23 +465,22 @@ pub(crate) fn load(rpc: &mut Rpc, layout: &Path, progress: &mut dyn FnMut(&str))
         ));
     }
 
-    // The last import always runs, with no new layer when there is none: it is what
-    // names the image and unpacks it, and a node that holds every layer has not
-    // thereby done either.
-    let plan = batches(&missing, BATCH);
+    // Store missing layers first in ~256 MiB `--no-unpack` batches so `STAGING`
+    // is deleted and page cache reclaimed before unpacking; then run one tiny
+    // document-only import (`&[]`, `unpack = true`) that names and unpacks the
+    // image with zero staging archives left on disk.
     let mut sent = 0u64;
-    let mut done = 0usize;
-    for (i, batch) in plan.iter().enumerate() {
-        let last = i + 1 == plan.len();
-        if last && need > 0 {
-            progress("importing into containerd");
-        }
-        sent += import(rpc, &image, batch, last)?;
-        done += batch.len();
-        if !last {
+    if need > 0 {
+        let plan = batches(&missing, BATCH);
+        let mut done = 0usize;
+        for batch in &plan {
+            sent += import(rpc, &image, batch, false)?;
+            done += batch.len();
             progress(&format!("{done} of {} layers sent", missing.len()));
         }
+        progress("importing into containerd");
     }
+    sent += import(rpc, &image, &[], true)?;
     if !named(rpc, &image.reference)? {
         bail!(
             "containerd imported the archive and holds no {} — its store is not what the kubelet reads",
@@ -498,21 +532,7 @@ pub(crate) fn prune(rpc: &mut Rpc, repo: &str, keep: &str) -> Result<Vec<String>
 
 /// What the runtime is and has left.
 pub(crate) fn facts(rpc: &mut Rpc, boot: &Boot) -> Result<Value> {
-    let (df, _, _) = rpc.exec(&["df", "-B1", "--output=size,avail", "/var/lib/hanzo"])?;
-    let mut nums = df
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.split_whitespace().map(|t| t.parse::<u64>());
-            match (it.next(), it.next()) {
-                (Some(Ok(a)), Some(Ok(b))) => Some((a, b)),
-                _ => None,
-            }
-        })
-        .next()
-        .unwrap_or((0, 0));
-    if nums.0 == 0 {
-        nums = (0, free_bytes(rpc).unwrap_or(0));
-    }
+    let (disk_bytes, disk_free_bytes) = disk_space_bytes(rpc).unwrap_or((0, 0));
     let meminfo = rpc
         .read_file("/proc/meminfo")
         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -529,8 +549,8 @@ pub(crate) fn facts(rpc: &mut Rpc, boot: &Boot) -> Result<Value> {
         "cpus": boot.cpus,
         "memory_mb": boot.memory_mb,
         "disk_mb": boot.disk_mb,
-        "disk_bytes": nums.0,
-        "disk_free_bytes": nums.1,
+        "disk_bytes": disk_bytes,
+        "disk_free_bytes": disk_free_bytes,
         "memory_total_kb": kb("MemTotal:"),
         "memory_available_kb": kb("MemAvailable:"),
         "local_images": local_images(rpc).unwrap_or_default(),
@@ -711,5 +731,43 @@ mod tests {
         );
         assert_eq!(sizes(batches(&[], 256)), vec![Vec::<u64>::new()]);
         assert_eq!(sizes(batches(&refs, u64::MAX)).len(), 1);
+    }
+
+    #[test]
+    fn parse_df_pk_handles_busybox_and_gnu_posix_output() {
+        let busybox = "\
+Filesystem           1024-blocks      Used Available Capacity Mounted on
+/dev/root               33004920   3451200  27856384  11% /
+";
+        assert_eq!(
+            parse_df_pk(busybox),
+            Some((33_004_920 * 1024, 27_856_384 * 1024))
+        );
+
+        let gnu = "\
+Filesystem     1024-blocks    Used Available Capacity Mounted on
+/dev/vda          66060288 8123456  54567890      13% /
+";
+        assert_eq!(
+            parse_df_pk(gnu),
+            Some((66_060_288 * 1024, 54_567_890 * 1024))
+        );
+
+        assert_eq!(parse_df_pk("Filesystem 1024-blocks Used Available\n"), None);
+        assert_eq!(parse_df_pk(""), None);
+    }
+
+    #[test]
+    fn import_script_bounds_memory_and_separates_no_unpack_batches_from_unpack_pass() {
+        let batch = import_script("/var/lib/hanzo/load/42", false);
+        assert!(batch.contains("drop_caches"), "{batch}");
+        assert!(batch.contains("GOMEMLIMIT=512MiB GOGC=50"), "{batch}");
+        assert!(batch.contains("images import --no-unpack -"), "{batch}");
+
+        let unpack = import_script("/var/lib/hanzo/load/42", true);
+        assert!(unpack.contains("drop_caches"), "{unpack}");
+        assert!(unpack.contains("GOMEMLIMIT=512MiB GOGC=50"), "{unpack}");
+        assert!(unpack.contains("images import -"), "{unpack}");
+        assert!(!unpack.contains("--no-unpack"), "{unpack}");
     }
 }

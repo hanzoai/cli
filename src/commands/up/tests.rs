@@ -838,3 +838,86 @@ fn resuming_preserves_local_image_and_bound_pvc_size() {
     let saved_ground = ground(8192);
     assert_eq!(persist::existing_claim_mb(&saved_ground), Some(8192));
 }
+
+#[test]
+fn k3s_server_loop_sets_oom_protection_and_honors_quiesce_sentinel() {
+    let loop_sh = server_loop_script();
+    assert!(loop_sh.contains("/proc/self/oom_score_adj"), "{loop_sh}");
+    assert!(loop_sh.contains("-900"), "{loop_sh}");
+    assert!(loop_sh.contains("GOGC=50"), "{loop_sh}");
+    assert!(loop_sh.contains("/run/hanzo-quiesce"), "{loop_sh}");
+    assert!(loop_sh.contains(DATA), "{loop_sh}");
+    assert!(loop_sh.contains(KUBECONFIG), "{loop_sh}");
+
+    let quiesce = persist::QUIESCE_GUEST_SCRIPT;
+    let touch_pos = quiesce
+        .find("touch /run/hanzo-quiesce")
+        .expect("touch sentinel");
+    let kill_pos = quiesce.find("pkill -TERM -x k3s").expect("kill k3s");
+    let rm_pos = quiesce
+        .find("rm -f /run/hanzo-quiesce")
+        .expect("clean sentinel");
+    let sync_pos = quiesce.rfind("sync").expect("final sync");
+    assert!(
+        touch_pos < kill_pos && kill_pos < rm_pos && rm_pos < sync_pos,
+        "sentinel must precede k3s stop and be removed before checkpoint sync:\n{quiesce}"
+    );
+}
+
+#[tokio::test]
+async fn kube_client_retries_transient_eof_resets_and_503_responses() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    assert!(is_transient_kube_error_msg(
+        "error trying to connect: client error (Connect): tls handshake eof"
+    ));
+    assert!(is_transient_kube_error_msg("connection reset by peer"));
+    assert!(is_transient_apiserver_status(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    ));
+    assert!(!is_transient_apiserver_status(
+        reqwest::StatusCode::FORBIDDEN
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        // 1st attempt: abrupt EOF before sending any HTTP bytes (simulates reset / handshake drop)
+        let (s1, _) = listener.accept().unwrap();
+        drop(s1);
+
+        // 2nd attempt: transient 503 apiserver warming up
+        let (mut s2, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s2.read(&mut buf);
+        let _ = s2.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy");
+        drop(s2);
+
+        // 3rd attempt: 200 OK JSON Deployment
+        let (mut s3, _) = listener.accept().unwrap();
+        let _ = s3.read(&mut buf);
+        let body = r#"{"metadata":{"generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s3.write_all(reply.as_bytes()).unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let kc = dir.path().join("kubeconfig.yaml");
+    std::fs::write(
+        &kc,
+        format!(
+            "apiVersion: v1\nclusters:\n- name: local\n  cluster:\n    server: http://{addr}\n    insecure-skip-tls-verify: true\nusers:\n- name: local\n  user:\n    token: test-token\n"
+        ),
+    )
+    .unwrap();
+
+    let kube = KubeClient::from_kubeconfig(&kc).unwrap();
+    kube.rollout("hanzo", "cloud", Duration::from_secs(10))
+        .await
+        .unwrap();
+    server.join().unwrap();
+}
