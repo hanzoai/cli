@@ -535,7 +535,7 @@ pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
                 log.display()
             );
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

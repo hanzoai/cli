@@ -235,7 +235,7 @@ async fn answering(version: &str) -> Option<bool> {
         .build()
         .ok()?;
     let url = format!("http://127.0.0.1:{LOCAL_PORT}/v1/health");
-    for _ in 0..10 {
+    for _ in 0..25 {
         if let Ok(resp) = http.get(&url).send().await {
             if let Some(v) = resp
                 .headers()
@@ -245,7 +245,7 @@ async fn answering(version: &str) -> Option<bool> {
                 return Some(v == version);
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     Some(false)
 }

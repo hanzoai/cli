@@ -503,7 +503,7 @@ impl KubeClient {
                     self.pod_trouble(namespace, &format!("app={name}")).await
                 );
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 

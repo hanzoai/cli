@@ -414,8 +414,8 @@ pub(crate) fn load(rpc: &mut Rpc, layout: &Path, progress: &mut dyn FnMut(&str))
             bail!(
                 "the runtime has {} MiB of disk free and loading this image takes about {} \
                  ({} MiB of new layers, stored and unpacked). `hanzo down` and this again frees \
-                 what the running build holds; a stopped runtime starts empty (`hanzo stop`); \
-                 a larger disk is `hanzo up --local --disk-size 64GiB` on a stopped one",
+                 what the running build holds; an empty disk is `hanzo reset`; \
+                 a larger disk is `hanzo reset` then `hanzo up --local --disk-size 64GiB`",
                 free >> 20,
                 room >> 20,
                 need >> 20,

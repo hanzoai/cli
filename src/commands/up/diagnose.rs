@@ -93,7 +93,7 @@ pub(crate) fn disk_verdict(total: u64, free: u64) -> (&'static str, String) {
     match used {
         95.. => (
             "fail",
-            format!("{said}: pods are evicted at this level — `hanzo stop` and start again"),
+            format!("{said}: pods are evicted at this level — `hanzo reset` and start again"),
         ),
         85.. => (
             "warn",
@@ -274,7 +274,7 @@ pub async fn checks() -> Vec<Check> {
         Some(v) if v.get("persistentVolumeClaim").is_some() => out.push(check(
             "data",
             "ok",
-            "on a volume claim: it survives `hanzo down` and a replaced pod (a stopped runtime's disk is not kept)",
+            "on a volume claim: it survives `hanzo down`, `hanzo stop` / `hanzo start`, and a replaced pod (`hanzo reset` clears it)",
         )),
         _ => out.push(check(
             "data",
@@ -471,7 +471,9 @@ mod tests {
         let gib = 1u64 << 30;
         assert_eq!(disk_verdict(32 * gib, 20 * gib).0, "ok");
         assert_eq!(disk_verdict(32 * gib, 4 * gib).0, "warn");
-        assert_eq!(disk_verdict(32 * gib, gib).0, "fail");
+        let (verdict, msg) = disk_verdict(32 * gib, gib);
+        assert_eq!(verdict, "fail");
+        assert!(msg.contains("hanzo reset"), "{msg}");
         assert_eq!(disk_verdict(0, 0).0, "info");
     }
 
