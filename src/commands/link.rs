@@ -44,6 +44,7 @@
 
 mod dependencies;
 pub mod folders;
+pub mod instructions;
 mod network;
 mod unit;
 mod zt;
@@ -265,14 +266,18 @@ pub async fn run(
     // detached and best-effort, never on the critical path of getting a shell up.
     let root = Root::need()?;
     let host = context::hostname(&root);
+    let machine_id = context::machine_id(&root);
     let (machine, _runner) = target::beat_and_serve(
         crate::commands::dev::Store::host(cfg.clone()),
         &root,
         DEFAULT_BRAND,
         &api,
-        &context::machine_id(&root),
+        &machine_id,
         &host,
     );
+    if let Some(notice) = folders::startup_notice(&caller, &root, &machine_id, &host).await {
+        crate::warn(notice);
+    }
 
     // Fail loudly if another `hanzo link` already holds the loopback shell port.
     if port_taken(TTYD_PORT) {

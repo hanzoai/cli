@@ -575,10 +575,18 @@ fn main() -> std::process::ExitCode {
 
 async fn entry() -> std::process::ExitCode {
     install_broken_pipe_quiet();
+    // Rust sets SIGPIPE to SIG_IGN at startup, causing println!/eprintln! to panic
+    // with `Broken pipe (os error 32)` when piped to `head` or a closed consumer.
+    // Restoring SIG_DFL lets Unix terminate cleanly on broken pipe without panicking.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Error: {err:#}");
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Error: {err:#}");
             std::process::ExitCode::FAILURE
         }
     }

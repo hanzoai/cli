@@ -258,6 +258,77 @@ fn shipped(native: &[String], tools: &[Native]) -> Result<(Vec<String>, Vec<Stri
         .partition(|n| tools.iter().any(|t| &t.name == n)))
 }
 
+/// Unavailable / built-in tools listed in hanzo.sh's `unavailable_rows()` block
+/// as `name|reason` lines (e.g. `engine|the engine is built into hanzod; install hanzod`).
+fn unavailable(script: &str) -> Vec<(String, String)> {
+    let Some(start) = script.find("unavailable_rows()") else {
+        return Vec::new();
+    };
+    let rest = &script[start..];
+    let Some(heredoc) = rest.find("<<'ROWS'").or_else(|| rest.find("<<ROWS")) else {
+        return Vec::new();
+    };
+    let after_marker = &rest[heredoc..];
+    let Some(nl) = after_marker.find('\n') else {
+        return Vec::new();
+    };
+    let body = &after_marker[nl + 1..];
+    let mut rows = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == "ROWS" {
+            break;
+        }
+        if let Some((name, reason)) = trimmed.split_once('|') {
+            let name = name.trim();
+            let reason = reason.trim();
+            if !name.is_empty() && !reason.is_empty() {
+                rows.push((name.to_string(), reason.to_string()));
+            }
+        }
+    }
+    rows
+}
+
+/// Partition requested native tool names into `(installable, skipped)` using the
+/// tool table and unavailable list parsed from `hanzo.sh`. Built-in / unavailable
+/// tools (such as `engine`, which is built into `hanzod`) are skipped with their
+/// reason instead of aborting the rest of `hanzo upgrade`.
+fn partition_native(
+    requested: &[String],
+    available: &[Native],
+    unavail: &[(String, String)],
+) -> (Vec<String>, Vec<(String, String)>) {
+    if available.is_empty() && unavail.is_empty() {
+        return (requested.to_vec(), Vec::new());
+    }
+    let mut installable = Vec::new();
+    let mut skipped = Vec::new();
+    for name in requested {
+        let in_table = available.iter().any(|t| {
+            t.name == *name || t.binary == *name || (!t.alias.is_empty() && t.alias == *name)
+        });
+        if in_table {
+            installable.push(name.clone());
+        } else if let Some((_, reason)) = unavail.iter().find(|(n, _)| n == name) {
+            skipped.push((name.clone(), reason.clone()));
+        } else if name == "engine" {
+            skipped.push((
+                name.clone(),
+                "the engine is built into hanzod; install hanzod".into(),
+            ));
+        } else if !available.is_empty() {
+            skipped.push((
+                name.clone(),
+                "not published as a standalone binary in hanzo.sh".into(),
+            ));
+        } else {
+            installable.push(name.clone());
+        }
+    }
+    (installable, skipped)
+}
+
 /// `<binary>-<platform>.tar.gz` from `tool`'s latest release at `base`, checked
 /// against its `.sha256` before anything is unpacked, then put into `dir` beside
 /// the binary it replaces: a running binary is renamed aside (Windows will not
@@ -394,7 +465,20 @@ pub async fn run(names: Vec<String>) -> Result<()> {
             bail!("hanzo.sh did not answer with an installer");
         }
         let tools = table(&script);
-        let (native, missing) = shipped(&plan.native, &tools)?;
+        // Built-in / unavailable names are warned about and skipped rather than
+        // handed to the installer, so one stale name cannot abort the rest of a
+        // bare `hanzo upgrade`. `shipped` below still guards an unreadable table.
+        let unavail = unavailable(&script);
+        let (installable, skipped) = partition_native(&plan.native, &tools, &unavail);
+        for (name, reason) in &skipped {
+            crate::warn(&format!("skipping {name}: {reason}"));
+        }
+        if installable.is_empty() && !names.is_empty() && !skipped.is_empty() {
+            for (name, reason) in &skipped {
+                failed.push(format!("{name} ({reason})"));
+            }
+        }
+        let (native, missing) = shipped(&installable, &tools)?;
         failed.extend(
             missing
                 .iter()
@@ -795,5 +879,61 @@ mod tests {
         assert!(by_uv(&bin.join("aider")));
         std::fs::write(bin.join("plain"), "").unwrap();
         assert!(!by_uv(&bin.join("plain")));
+    }
+
+    #[test]
+    fn bare_upgrade_skips_builtin_engine_and_continues_with_installable_tools() {
+        let script = "\
+#!/bin/sh
+TOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli
+node:hanzod:hanzoai/node:hanzod:hanzo-node
+zt:hanzozt:hanzozt/zt:zt:hanzozt
+gen:hanzo-gen:hanzoai/gen:gen:hanzo-gen
+dev::hanzoai/dev:dev:
+mcp:hanzo-mcp:hanzoai/mcp:hanzo-mcp:mcp
+cloud:hanzo-cloud:hanzoai/cloud:hanzo-cloud:cloud'
+
+unavailable_rows() {
+    cat <<'ROWS'
+desktop|no standalone desktop release is published yet
+engine|the engine is built into hanzod; install hanzod
+bot|source is public at github.com/hanzoai/bot; its current release has no prebuilt binaries
+ROWS
+}
+";
+        let avail = table(script);
+        let unavail = unavailable(script);
+        assert_eq!(unavail.len(), 3);
+        assert_eq!(
+            unavail[1],
+            (
+                "engine".into(),
+                "the engine is built into hanzod; install hanzod".into()
+            )
+        );
+
+        // Current plan() models the engine as the installable `dev` tool, so a
+        // bare upgrade asks only for names the installer ships: nothing is skipped.
+        let p = plan(&[], |_| false).unwrap();
+        assert!(p.native.iter().any(|n| n == ENGINE), "{:?}", p.native);
+        let (installable, skipped) = partition_native(&p.native, &avail, &unavail);
+        assert_eq!(installable, p.native);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (native, missing) = shipped(&installable, &avail).unwrap();
+        assert_eq!(native, p.native);
+        assert!(missing.is_empty(), "{missing:?}");
+
+        // An unavailable name requested alongside a real one is warned about and
+        // skipped, leaving the installable tool to be upgraded.
+        let (installable, skipped) =
+            partition_native(&names(&["engine", "hanzo"]), &avail, &unavail);
+        assert_eq!(installable, names(&["hanzo"]));
+        assert_eq!(
+            skipped,
+            vec![(
+                "engine".into(),
+                "the engine is built into hanzod; install hanzod".into()
+            )]
+        );
     }
 }
