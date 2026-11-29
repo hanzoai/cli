@@ -41,6 +41,11 @@ impl SessionArgs {
 }
 
 #[derive(clap::Args, Clone)]
+#[command(group(
+    clap::ArgGroup::new("dev_serve")
+        .args(["serve", "vite"])
+        .multiple(true)
+))]
 pub struct CloudArgs {
     /// Run on a Hanzo cloud sandbox; without a task, list cloud coding sessions.
     #[arg(long = "cloud", conflicts_with_all = ["cloud", "link", "no_link", "no_mcp", "project_mcp", "ask", "no_sandbox", "runtime", "gpus", "theme", "passthrough"])]
@@ -72,23 +77,26 @@ pub struct CloudArgs {
     /// Fetch a cloud run's branch into this clean repository.
     #[arg(long, value_name = "SESSION_ID", conflicts_with_all = ["cloud_execution", "resume", "positional", "tail"])]
     pub teleport: Option<String>,
-    /// Run a local hot-reloading Vite web dev server with integrated `/v1/build` and local LLM proxy.
-    #[arg(long, visible_alias = "vite", alias = "hot", alias = "web", conflicts_with_all = ["cloud_execution", "teleport", "resume", "positional", "tail"])]
+    /// Run the native Rust hot-reloading web dev server with integrated `/v1/build` and local LLM proxy.
+    #[arg(long, alias = "hot", alias = "web", conflicts_with_all = ["cloud_execution", "teleport", "resume", "positional", "tail"])]
     pub serve: bool,
+    /// Fall back to spawning an external Vite child process instead of the native Rust dev server.
+    #[arg(long, conflicts_with_all = ["cloud_execution", "teleport", "resume", "positional", "tail"])]
+    pub vite: bool,
     /// Port for the `hanzo dev --serve` hot-reload server & `/v1/build` gateway.
-    #[arg(long, default_value_t = 5173, requires = "serve")]
+    #[arg(long, default_value_t = 5173, requires = "dev_serve")]
     pub port: u16,
     /// Local Hanzo Engine URL proxied at `/v1/chat/completions` and `/v1/models`.
-    #[arg(long, default_value = "http://127.0.0.1:1234", requires = "serve")]
+    #[arg(long, default_value = "http://127.0.0.1:1234", requires = "dev_serve")]
     pub engine_url: String,
     /// Automatically run `/v1/build` verification whenever `src/` files change.
-    #[arg(long, requires = "serve")]
+    #[arg(long, requires = "dev_serve")]
     pub build_on_change: bool,
     /// Project directory to serve (`hanzo dev --serve --dir <PATH>`).
-    #[arg(long, default_value = ".", requires = "serve")]
+    #[arg(long, default_value = ".", requires = "dev_serve")]
     pub dir: std::path::PathBuf,
     /// Execute through the local Rust `hanzod` daemon (`/v1/dev/sessions`, same backend as Hanzo Desktop).
-    #[arg(long, conflicts_with_all = ["cloud_execution", "teleport", "serve"])]
+    #[arg(long, conflicts_with_all = ["cloud_execution", "teleport", "serve", "vite"])]
     pub daemon: bool,
     /// Existing `hanzod` session id to continue when `--daemon` is set.
     #[arg(long, value_name = "SESSION_ID", requires = "daemon")]
@@ -112,6 +120,7 @@ impl Default for CloudArgs {
             await_followup: false,
             teleport: None,
             serve: false,
+            vite: false,
             port: 5173,
             engine_url: "http://127.0.0.1:1234".to_string(),
             build_on_change: false,

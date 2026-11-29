@@ -191,13 +191,14 @@ pub async fn session(config: &mut Config, args: SessionArgs, target: Target) -> 
                 .unwrap_or_else(|_| ".".into())
         );
     }
-    if args.remote.serve {
+    if args.remote.serve || args.remote.vite {
         return super::dev_server::run(
             config,
             args.remote.dir,
             args.remote.port,
             args.remote.engine_url,
             args.remote.build_on_change,
+            args.remote.vite,
         )
         .await;
     }

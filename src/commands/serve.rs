@@ -14,8 +14,10 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
+use flate2::{write::GzEncoder, Compression};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,17 +28,86 @@ use tokio::sync::{broadcast, RwLock};
 
 use crate::config::Config;
 
-const HMR_ENDPOINT: &str = "/__hanzo_hmr";
+pub const HMR_ENDPOINT: &str = "/__hanzo_hmr";
 
-const HMR_CLIENT_SNIPPET: &str = r#"<script data-hanzo-hmr>
+const DEV_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Typed hot-reload SSE event pushed over `/__hanzo_hmr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HmrEvent {
+    /// Only CSS changed — hot-swap `<link rel="stylesheet">` in place with zero state loss.
+    Css,
+    /// JS/TS/HTML/config changed — perform a full browser reload.
+    Reload,
+    /// Rebuild failed — render the monochrome build-error overlay until the next clean build.
+    Error(String),
+}
+
+impl HmrEvent {
+    /// Serialize into a spec-compliant Server-Sent Events frame (`data: ...\n\n`).
+    pub fn to_sse_frame(&self) -> String {
+        match self {
+            HmrEvent::Css => "data: css\n\n".to_string(),
+            HmrEvent::Reload => "data: reload\n\n".to_string(),
+            HmrEvent::Error(msg) => {
+                let normalized = msg.replace("\r\n", "\n").replace('\r', "\n");
+                let mut lines = normalized.lines();
+                let first = lines.next().unwrap_or("build failed");
+                let mut frame = format!("data: error:{first}\n");
+                for line in lines {
+                    frame.push_str("data: ");
+                    frame.push_str(line);
+                    frame.push('\n');
+                }
+                frame.push('\n');
+                frame
+            }
+        }
+    }
+}
+
+const HMR_CLIENT_SNIPPET: &str = r##"<script data-hanzo-hmr>
 (() => {
   if (typeof EventSource === "undefined") return;
+  const ID = "__hanzo_hmr_err";
+  const clear = () => { const el = document.getElementById(ID); if (el) el.remove(); };
+  const show = (msg) => {
+    clear();
+    const el = document.createElement("div");
+    el.id = ID;
+    el.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.92);color:#fafafa;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:32px;overflow:auto;box-sizing:border-box";
+    el.innerHTML = '<div style="max-width:860px;margin:0 auto;border:1px solid #333;background:#0a0a0a;padding:20px 24px"><div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #262626;padding-bottom:12px;margin-bottom:14px"><strong style="letter-spacing:.04em">HANZO BUILD ERROR</strong><button id="__hanzo_hmr_x" style="background:none;border:1px solid #444;color:#ccc;padding:2px 8px;cursor:pointer;font:inherit">ESC</button></div><pre style="margin:0;white-space:pre-wrap;word-break:break-word;color:#e5e5e5"></pre></div>';
+    el.querySelector("pre").textContent = msg;
+    el.querySelector("#__hanzo_hmr_x").onclick = clear;
+    document.body.appendChild(el);
+  };
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape") clear(); });
   const es = new EventSource("/__hanzo_hmr");
   es.onmessage = (ev) => {
-    if (ev.data === "reload") window.location.reload();
+    const d = ev.data || "";
+    if (d === "css") {
+      clear();
+      const ts = String(Date.now());
+      document.querySelectorAll('link[rel="stylesheet"]').forEach((l) => {
+        try {
+          const u = new URL(l.href, location.href);
+          if (u.origin !== location.origin) return;
+          u.searchParams.set("t", ts);
+          const next = l.cloneNode();
+          next.href = u.toString();
+          next.onload = () => l.remove();
+          l.parentNode.insertBefore(next, l.nextSibling);
+        } catch {}
+      });
+    } else if (d === "reload") {
+      clear();
+      window.location.reload();
+    } else if (d.startsWith("error:")) {
+      show(d.slice(6));
+    }
   };
 })();
-</script>"#;
+</script>"##;
 
 #[derive(clap::Args, Debug, Clone)]
 #[command(subcommand_precedence_over_arg = true)]
@@ -115,6 +186,8 @@ pub struct BuildReport {
     pub out_dir: PathBuf,
     pub js_bundle: Option<String>,
     pub css_bundle: Option<String>,
+    pub preload_chunks: Vec<String>,
+    pub precompressed_files: usize,
     pub bundler: &'static str,
 }
 
@@ -138,6 +211,18 @@ pub async fn run(args: Args, _config: &Config) -> Result<()> {
             }
             if let Some(css) = &report.css_bundle {
                 println!("  • CSS: /assets/{css}");
+            }
+            if report.preload_chunks.len() > 1 {
+                println!(
+                    "  • Chunks: {} modulepreload chunks",
+                    report.preload_chunks.len()
+                );
+            }
+            if report.precompressed_files > 0 {
+                println!(
+                    "  • Gzip: {} precompressed .gz assets",
+                    report.precompressed_files
+                );
             }
             Ok(())
         }
@@ -165,6 +250,7 @@ pub async fn run(args: Args, _config: &Config) -> Result<()> {
                     upstream_api: upstream.clone(),
                     dev_mode: false,
                     hmr_tx: None,
+                    last_error: Arc::new(RwLock::new(None)),
                     client: build_http_client()?,
                 },
                 &host,
@@ -368,11 +454,13 @@ pub fn resolve_upstream_api(explicit: Option<&str>) -> String {
     "https://api.hanzo.ai".to_string()
 }
 
-/// Rewrite `index.html` to reference compiled `/assets/...` JS & CSS bundles and optionally inject HMR.
+/// Rewrite `index.html` to reference compiled `/assets/...` JS & CSS bundles,
+/// inject `<link rel="modulepreload">` for entry/split chunks, and optionally inject HMR.
 pub fn rewrite_index_html(
     html: &str,
     js_bundle: Option<&str>,
     css_bundle: Option<&str>,
+    preload_chunks: &[String],
     inject_hmr: bool,
 ) -> String {
     let mut out = html.to_string();
@@ -390,12 +478,26 @@ pub fn rewrite_index_html(
         }
     }
 
+    let mut head_tags = String::new();
+    let mut seen_preloads = HashSet::new();
+    for chunk in preload_chunks {
+        if seen_preloads.insert(chunk.as_str()) {
+            head_tags.push_str(&format!(
+                "  <link rel=\"modulepreload\" crossorigin href=\"/assets/{chunk}\" />\n"
+            ));
+        }
+    }
     if let Some(css) = css_bundle {
-        let link_tag = format!("<link rel=\"stylesheet\" crossorigin href=\"/assets/{css}\" />");
+        head_tags.push_str(&format!(
+            "  <link rel=\"stylesheet\" crossorigin href=\"/assets/{css}\" />\n"
+        ));
+    }
+
+    if !head_tags.is_empty() {
         if let Some(pos) = find_case_insensitive(&out, "</head>") {
-            out.insert_str(pos, &format!("  {link_tag}\n"));
+            out.insert_str(pos, &head_tags);
         } else {
-            out = format!("{link_tag}\n{out}");
+            out = format!("{head_tags}{out}");
         }
     }
 
@@ -438,8 +540,9 @@ fn find_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
     haystack.to_ascii_lowercase().find(needle_lower)
 }
 
-/// Build `root` into `out_dir`. When `production` is true, minifies and emits `404.html`;
-/// when false (dev mode), emits unminified bundles and injects the live-reload SSE client.
+/// Build `root` into `out_dir`. When `production` is true, enables ESM code-splitting,
+/// minification, `<link rel="modulepreload">` injection, `404.html`, and precompressed `.gz` assets;
+/// when false (dev mode), emits stable unminified bundles and injects the live-reload SSE client.
 pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<BuildReport> {
     let kind = detect_project(root)?;
     match &kind {
@@ -457,13 +560,40 @@ pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<Bu
                 copy_dir_recursive(&public_dir, out_dir)?;
             }
 
-            let (js_bundle, css_bundle, bundler) = if let Some(esbuild) = find_esbuild(root) {
-                let (js, css) = run_esbuild(&esbuild, root, entry, out_dir, production)?;
-                (Some(js), css, "esbuild")
-            } else {
-                let (js, css) = bundle_builtin_ts(root, entry, &assets_dir)?;
-                (Some(js), css, "hanzo-builtin")
-            };
+            let aliases = load_tsconfig_aliases(root);
+            let env_defines = load_env_defines(root, production);
+
+            let (js_bundle, mut css_bundle, preload_chunks, bundler) =
+                if let Some(esbuild) = find_esbuild(root) {
+                    let out = run_esbuild(
+                        &esbuild,
+                        root,
+                        entry,
+                        out_dir,
+                        production,
+                        &aliases,
+                        &env_defines,
+                    )?;
+                    (Some(out.js), out.css, out.preload_chunks, "esbuild")
+                } else {
+                    let out = bundle_builtin_ts(
+                        root,
+                        entry,
+                        &assets_dir,
+                        production,
+                        &aliases,
+                        &env_defines,
+                    )?;
+                    (Some(out.js), out.css, out.preload_chunks, "hanzo-builtin")
+                };
+
+            if let Some(ref css_name) = css_bundle {
+                if let Some(updated) =
+                    maybe_compile_tailwind_css(root, &assets_dir, css_name, production)
+                {
+                    css_bundle = Some(updated);
+                }
+            }
 
             let raw_html = std::fs::read_to_string(root.join("index.html"))
                 .context("read project index.html")?;
@@ -471,6 +601,7 @@ pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<Bu
                 &raw_html,
                 js_bundle.as_deref(),
                 css_bundle.as_deref(),
+                if production { &preload_chunks } else { &[] },
                 !production,
             );
             std::fs::write(out_dir.join("index.html"), &rendered_html)
@@ -480,11 +611,19 @@ pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<Bu
                     .context("write SPA fallback 404.html")?;
             }
 
+            let precompressed_files = if production {
+                precompress_gzip_assets(out_dir)?
+            } else {
+                0
+            };
+
             Ok(BuildReport {
                 kind,
                 out_dir: out_dir.to_path_buf(),
                 js_bundle,
                 css_bundle,
+                preload_chunks,
+                precompressed_files,
                 bundler,
             })
         }
@@ -502,11 +641,18 @@ pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<Bu
                     std::fs::copy(out_dir.join("index.html"), out_dir.join("404.html"))?;
                 }
             }
+            let precompressed_files = if production && out_dir != root {
+                precompress_gzip_assets(out_dir)?
+            } else {
+                0
+            };
             Ok(BuildReport {
                 kind,
                 out_dir: out_dir.to_path_buf(),
                 js_bundle: None,
                 css_bundle: None,
+                preload_chunks: Vec::new(),
+                precompressed_files,
                 bundler: "static-copy",
             })
         }
@@ -534,10 +680,18 @@ pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<Bu
                 out_dir: out_dir.to_path_buf(),
                 js_bundle: None,
                 css_bundle: None,
+                preload_chunks: Vec::new(),
+                precompressed_files: 0,
                 bundler: "go-build",
             })
         }
     }
+}
+
+struct BundleOutput {
+    js: String,
+    css: Option<String>,
+    preload_chunks: Vec<String>,
 }
 
 enum EsbuildCommand {
@@ -611,16 +765,328 @@ fn find_esbuild_in_pnpm(pnpm_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_esbuild(
-    esbuild: &EsbuildCommand,
-    project_dir: &Path,
-    entry: &Path,
-    out_dir: &Path,
-    production: bool,
-) -> Result<(String, Option<String>)> {
-    let assets_dir = out_dir.join("assets");
-    let meta_path = out_dir.join(".hanzo-meta.json");
+/// Extract path aliases from `tsconfig.json` (plus `extends` / `references` like `tsconfig.app.json`).
+/// Returns mappings suitable for `--alias:<key>=<target>` (e.g. `@` -> `./src`).
+pub fn load_tsconfig_aliases(project_dir: &Path) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    let mut visited = HashSet::new();
+    let root_cfg = project_dir.join("tsconfig.json");
+    if root_cfg.is_file() {
+        collect_tsconfig_aliases(&root_cfg, project_dir, &mut visited, &mut aliases);
+    }
+    if project_dir.join("src").is_dir() {
+        aliases
+            .entry("~".to_string())
+            .or_insert_with(|| "./src".to_string());
+    }
+    aliases
+}
 
+fn collect_tsconfig_aliases(
+    cfg_path: &Path,
+    project_dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut BTreeMap<String, String>,
+) {
+    let Ok(canon) = std::fs::canonicalize(cfg_path) else {
+        return;
+    };
+    if !visited.insert(canon.clone()) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(&canon) else {
+        return;
+    };
+    let cleaned = strip_jsonc(&raw);
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return;
+    };
+    let cfg_dir = canon.parent().unwrap_or(project_dir);
+
+    // Follow `"extends"` first so child paths override parent paths.
+    if let Some(ext) = doc.get("extends").and_then(|v| v.as_str()) {
+        if ext.starts_with('.') {
+            let mut target = cfg_dir.join(ext);
+            if !target.is_file() && target.extension().is_none() {
+                target.set_extension("json");
+            }
+            if target.is_file() {
+                collect_tsconfig_aliases(&target, project_dir, visited, out);
+            }
+        }
+    }
+
+    // Follow `"references"` (e.g. Vite templates with `tsconfig.app.json`).
+    if let Some(refs) = doc.get("references").and_then(|v| v.as_array()) {
+        for r in refs {
+            if let Some(rel) = r.get("path").and_then(|v| v.as_str()) {
+                let candidate = cfg_dir.join(rel);
+                let target = if candidate.is_dir() {
+                    candidate.join("tsconfig.json")
+                } else {
+                    candidate
+                };
+                if target.is_file() {
+                    collect_tsconfig_aliases(&target, project_dir, visited, out);
+                }
+            }
+        }
+    }
+
+    if let Some(opts) = doc.get("compilerOptions").and_then(|v| v.as_object()) {
+        let base_url = opts.get("baseUrl").and_then(|v| v.as_str()).unwrap_or(".");
+        let base_dir = cfg_dir.join(base_url);
+        if let Some(paths) = opts.get("paths").and_then(|v| v.as_object()) {
+            for (pattern, targets) in paths {
+                let Some(first_target) = targets
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                let key = pattern
+                    .strip_suffix("/*")
+                    .or_else(|| pattern.strip_suffix('*'))
+                    .unwrap_or(pattern)
+                    .trim_end_matches('/');
+                let val_clean = first_target
+                    .strip_suffix("/*")
+                    .or_else(|| first_target.strip_suffix('*'))
+                    .unwrap_or(first_target)
+                    .trim_end_matches('/');
+                if key.is_empty() || val_clean.is_empty() {
+                    continue;
+                }
+                let resolved = base_dir.join(val_clean);
+                let rel_str = if let Ok(rel) = resolved.strip_prefix(project_dir) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    let trimmed = s.trim_start_matches("./");
+                    if trimmed.is_empty() {
+                        ".".to_string()
+                    } else {
+                        format!("./{trimmed}")
+                    }
+                } else {
+                    let s = val_clean.replace('\\', "/");
+                    if s.starts_with("./") || s.starts_with("../") || s.starts_with('/') {
+                        s
+                    } else {
+                        format!("./{s}")
+                    }
+                };
+                out.insert(key.to_string(), rel_str);
+            }
+        }
+    }
+}
+
+/// Strip `//` line comments, `/* */` block comments, and trailing commas from JSONC (`tsconfig.json`).
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b as char);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        no_comments.push(b as char);
+        i += 1;
+    }
+
+    // Remove trailing commas before `}` or `]` outside strings.
+    let mut out = String::with_capacity(no_comments.len());
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut idx = 0;
+    in_string = false;
+    escaped = false;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            idx += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut look = idx + 1;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look < chars.len() && matches!(chars[look], '}' | ']') {
+                idx += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        idx += 1;
+    }
+    out
+}
+
+/// Load client-safe `VITE_*` and `HANZO_*` build-time defines from `.env*` files + process env.
+pub fn load_env_defines(project_dir: &Path, production: bool) -> BTreeMap<String, String> {
+    let mut env_defines: BTreeMap<String, String> = BTreeMap::new();
+    for key in [
+        "VITE_HANZO_API",
+        "VITE_HANZO_IAM",
+        "VITE_HANZO_CLIENT_ID",
+        "HANZO_API",
+        "HANZO_IAM",
+        "HANZO_CLIENT_ID",
+    ] {
+        env_defines.insert(key.to_string(), String::new());
+    }
+
+    let mode = if production {
+        "production"
+    } else {
+        "development"
+    };
+    let env_files = [
+        ".env".to_string(),
+        ".env.local".to_string(),
+        format!(".env.{mode}"),
+        format!(".env.{mode}.local"),
+    ];
+    for file in &env_files {
+        let path = project_dir.join(file);
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                for (k, v) in parse_dotenv(&raw) {
+                    if is_public_client_env_key(&k) {
+                        env_defines.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // Process environment overrides `.env*` files (standard Vite / 12-factor precedence).
+    for (k, v) in std::env::vars() {
+        if is_public_client_env_key(&k) {
+            env_defines.insert(k, v);
+        }
+    }
+
+    env_defines
+}
+
+fn parse_dotenv(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let val_trimmed = v.trim();
+        let val = if (val_trimmed.starts_with('"')
+            && val_trimmed.ends_with('"')
+            && val_trimmed.len() >= 2)
+            || (val_trimmed.starts_with('\'')
+                && val_trimmed.ends_with('\'')
+                && val_trimmed.len() >= 2)
+        {
+            val_trimmed[1..val_trimmed.len() - 1].to_string()
+        } else {
+            val_trimmed
+                .split(" #")
+                .next()
+                .unwrap_or(val_trimmed)
+                .trim()
+                .to_string()
+        };
+        out.push((key.to_string(), val));
+    }
+    out
+}
+
+fn is_public_client_env_key(key: &str) -> bool {
+    if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    // Never leak credentials or private secrets into browser bundles.
+    if upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("PASSWORD")
+        || upper.contains("PRIVATE")
+        || upper.ends_with("_KEY")
+        || upper.contains("API_KEY")
+    {
+        return false;
+    }
+    key.starts_with("VITE_") || key.starts_with("HANZO_")
+}
+
+struct EsbuildOptions<'a> {
+    project_dir: &'a Path,
+    entry: &'a Path,
+    assets_dir: &'a Path,
+    meta_path: &'a Path,
+    production: bool,
+    splitting: bool,
+    aliases: &'a BTreeMap<String, String>,
+    env_defines: &'a BTreeMap<String, String>,
+}
+
+fn build_esbuild_command(
+    esbuild: &EsbuildCommand,
+    opts: &EsbuildOptions<'_>,
+) -> std::process::Command {
     let mut cmd = match esbuild {
         EsbuildCommand::Binary(bin) => {
             let is_cmd = cfg!(windows)
@@ -648,26 +1114,32 @@ fn run_esbuild(
         }
     };
 
-    let mode = if production {
+    let mode = if opts.production {
         "production"
     } else {
         "development"
     };
-    let prod_bool = if production { "true" } else { "false" };
-    let dev_bool = if production { "false" } else { "true" };
+    let prod_bool = if opts.production { "true" } else { "false" };
+    let dev_bool = if opts.production { "false" } else { "true" };
+    let entry_names = if opts.production {
+        "--entry-names=[name]-[hash]"
+    } else {
+        "--entry-names=[name]"
+    };
 
-    cmd.current_dir(project_dir)
-        .arg(entry)
+    cmd.current_dir(opts.project_dir)
+        .arg(opts.entry)
         .arg("--bundle")
         .arg("--format=esm")
         .arg("--platform=browser")
         .arg("--jsx=automatic")
         .arg("--sourcemap")
-        .arg(format!("--outdir={}", assets_dir.display()))
+        .arg(format!("--outdir={}", opts.assets_dir.display()))
         .arg("--public-path=/assets")
-        .arg("--entry-names=[name]-[hash]")
+        .arg(entry_names)
+        .arg("--chunk-names=[name]-[hash]")
         .arg("--asset-names=[name]-[hash]")
-        .arg(format!("--metafile={}", meta_path.display()))
+        .arg(format!("--metafile={}", opts.meta_path.display()))
         .arg("--resolve-extensions=.web.tsx,.web.ts,.web.jsx,.web.js,.mjs,.js,.mts,.ts,.jsx,.tsx,.json")
         .arg("--alias:react-native=react-native-web")
         .arg("--alias:@react-native/assets-registry/registry=react-native-web/dist/modules/AssetRegistry")
@@ -681,47 +1153,97 @@ fn run_esbuild(
         .arg(format!("--define:import.meta.env.DEV={dev_bool}"))
         .arg("--define:import.meta.env.BASE_URL=\"/\"");
 
-    if project_dir.join("src").is_dir() {
-        cmd.arg("--alias:~=./src");
+    if opts.splitting {
+        cmd.arg("--splitting");
     }
 
-    // Forward standard `VITE_*` and `HANZO_*` public client variables, defaulting core keys to `""`.
-    let mut env_defines: BTreeMap<String, String> = BTreeMap::new();
-    for key in [
-        "VITE_HANZO_API",
-        "VITE_HANZO_IAM",
-        "VITE_HANZO_CLIENT_ID",
-        "HANZO_API",
-        "HANZO_IAM",
-        "HANZO_CLIENT_ID",
-    ] {
-        let val = std::env::var(key).unwrap_or_default();
-        env_defines.insert(key.to_string(), val);
+    let tsconfig_path = opts.project_dir.join("tsconfig.json");
+    if tsconfig_path.is_file() {
+        cmd.arg(format!("--tsconfig={}", tsconfig_path.display()));
     }
-    for (k, v) in std::env::vars() {
-        if k.starts_with("VITE_") || k.starts_with("HANZO_PUBLIC_") {
-            env_defines.insert(k, v);
-        }
+
+    for (k, v) in opts.aliases {
+        cmd.arg(format!("--alias:{k}={v}"));
     }
-    for (k, v) in env_defines {
-        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            let json_val = serde_json::to_string(&v).unwrap_or_else(|_| "\"\"".to_string());
-            cmd.arg(format!("--define:import.meta.env.{k}={json_val}"));
-        }
+
+    for (k, v) in opts.env_defines {
+        let json_val = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        cmd.arg(format!("--define:import.meta.env.{k}={json_val}"));
+        cmd.arg(format!("--define:process.env.{k}={json_val}"));
     }
 
     for ext in [
         ".woff2", ".woff", ".ttf", ".otf", ".eot", ".svg", ".png", ".jpg", ".jpeg", ".gif",
-        ".webp", ".ico", ".avif",
+        ".webp", ".ico", ".avif", ".wasm", ".mp4", ".webm", ".mp3", ".wav", ".pdf",
     ] {
         cmd.arg(format!("--loader:{ext}=file"));
     }
 
-    if production {
+    if opts.production {
         cmd.arg("--minify");
     }
 
-    let output = cmd.output().context("execute esbuild bundler")?;
+    cmd
+}
+
+fn run_esbuild(
+    esbuild: &EsbuildCommand,
+    project_dir: &Path,
+    entry: &Path,
+    out_dir: &Path,
+    production: bool,
+    aliases: &BTreeMap<String, String>,
+    env_defines: &BTreeMap<String, String>,
+) -> Result<BundleOutput> {
+    let assets_dir = out_dir.join("assets");
+    let meta_path = out_dir.join(".hanzo-meta.json");
+
+    // Enable native ESM code-splitting in production, with clean non-splitting fallback.
+    let output = if production {
+        let split_opts = EsbuildOptions {
+            project_dir,
+            entry,
+            assets_dir: &assets_dir,
+            meta_path: &meta_path,
+            production: true,
+            splitting: true,
+            aliases,
+            env_defines,
+        };
+        let split_out = build_esbuild_command(esbuild, &split_opts)
+            .output()
+            .context("execute esbuild bundler")?;
+        if split_out.status.success() {
+            split_out
+        } else {
+            // Retry cleanly without `--splitting` in case the project uses a construct
+            // incompatible with ESM code splitting; if this still fails, surface the error.
+            let _ = std::fs::remove_dir_all(&assets_dir);
+            std::fs::create_dir_all(&assets_dir)?;
+            let fallback_opts = EsbuildOptions {
+                splitting: false,
+                ..split_opts
+            };
+            build_esbuild_command(esbuild, &fallback_opts)
+                .output()
+                .context("execute esbuild bundler (fallback)")?
+        }
+    } else {
+        let dev_opts = EsbuildOptions {
+            project_dir,
+            entry,
+            assets_dir: &assets_dir,
+            meta_path: &meta_path,
+            production: false,
+            splitting: false,
+            aliases,
+            env_defines,
+        };
+        build_esbuild_command(esbuild, &dev_opts)
+            .output()
+            .context("execute esbuild bundler")?
+    };
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("bundle failed:\n{}", stderr.trim());
@@ -737,24 +1259,94 @@ fn run_esbuild(
         .and_then(|v| v.as_object())
         .ok_or_else(|| anyhow!("esbuild metafile missing `outputs` map"))?;
 
-    let mut js_file: Option<String> = None;
-    let mut css_file: Option<String> = None;
+    let normalized_entry = entry
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+
+    // Match the primary entry output specifically (when `--splitting` is enabled, lazy dynamic
+    // import chunks also carry an `entryPoint` field in the metafile).
+    let mut primary_entry_key: Option<String> = None;
+    let mut fallback_entry_key: Option<String> = None;
     for (out_key, info) in outputs {
-        if info.get("entryPoint").and_then(|v| v.as_str()).is_some() && out_key.ends_with(".js") {
-            js_file = Path::new(out_key)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string());
-            if let Some(css_key) = info.get("cssBundle").and_then(|v| v.as_str()) {
-                css_file = Path::new(css_key)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string());
+        if !out_key.ends_with(".js") {
+            continue;
+        }
+        if let Some(ep) = info.get("entryPoint").and_then(|v| v.as_str()) {
+            let ep_norm = ep.replace('\\', "/").trim_start_matches("./").to_string();
+            if ep_norm == normalized_entry {
+                primary_entry_key = Some(out_key.clone());
+                break;
             }
-            break;
+            if fallback_entry_key.is_none() {
+                fallback_entry_key = Some(out_key.clone());
+            }
         }
     }
 
-    let js = js_file.ok_or_else(|| anyhow!("esbuild produced no JavaScript entry bundle"))?;
-    Ok((js, css_file))
+    let entry_key = primary_entry_key
+        .or(fallback_entry_key)
+        .ok_or_else(|| anyhow!("esbuild produced no JavaScript entry bundle"))?;
+    let entry_info = &outputs[&entry_key];
+
+    let js = Path::new(&entry_key)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .ok_or_else(|| anyhow!("invalid esbuild entry output path: {entry_key}"))?;
+
+    let mut css = entry_info
+        .get("cssBundle")
+        .and_then(|v| v.as_str())
+        .and_then(|k| Path::new(k).file_name())
+        .map(|f| f.to_string_lossy().to_string());
+
+    if css.is_none() {
+        for out_key in outputs.keys() {
+            if out_key.ends_with(".css") {
+                css = Path::new(out_key)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string());
+                break;
+            }
+        }
+    }
+
+    // Collect entry chunk + all statically imported ESM split chunks for `<link rel="modulepreload">`.
+    let mut preload_chunks = vec![js.clone()];
+    let mut visited_keys = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited_keys.insert(entry_key.clone());
+    queue.push_back(entry_key);
+    while let Some(curr_key) = queue.pop_front() {
+        if let Some(imports) = outputs
+            .get(&curr_key)
+            .and_then(|v| v.get("imports"))
+            .and_then(|v| v.as_array())
+        {
+            for imp in imports {
+                let kind = imp.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(path) = imp.get("path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if kind == "import-statement"
+                    && path.ends_with(".js")
+                    && visited_keys.insert(path.to_string())
+                {
+                    if let Some(fname) = Path::new(path).file_name() {
+                        preload_chunks.push(fname.to_string_lossy().to_string());
+                    }
+                    queue.push_back(path.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(BundleOutput {
+        js,
+        css,
+        preload_chunks,
+    })
 }
 
 /// Pure-Rust zero-dependency TypeScript/TSX/CSS bundler fallback used when `esbuild`
@@ -763,7 +1355,10 @@ fn bundle_builtin_ts(
     project_dir: &Path,
     entry: &Path,
     assets_dir: &Path,
-) -> Result<(String, Option<String>)> {
+    production: bool,
+    aliases: &BTreeMap<String, String>,
+    env_defines: &BTreeMap<String, String>,
+) -> Result<BundleOutput> {
     let mut visited = HashSet::new();
     let mut js_chunks = Vec::new();
     let mut css_chunks = Vec::new();
@@ -771,14 +1366,42 @@ fn bundle_builtin_ts(
     collect_builtin_modules(
         project_dir,
         &entry_abs,
+        aliases,
         &mut visited,
         &mut js_chunks,
         &mut css_chunks,
     )?;
 
-    let js_source = format!("(function() {{\n{}\n}})();\n", js_chunks.join("\n"));
-    let js_hash = short_sha256(js_source.as_bytes());
-    let js_name = format!("main-{js_hash}.js");
+    let mut js_source = format!("(function() {{\n{}\n}})();\n", js_chunks.join("\n"));
+    let mode = if production {
+        "production"
+    } else {
+        "development"
+    };
+    js_source = js_source
+        .replace("import.meta.env.MODE", &format!("\"{mode}\""))
+        .replace(
+            "import.meta.env.PROD",
+            if production { "true" } else { "false" },
+        )
+        .replace(
+            "import.meta.env.DEV",
+            if production { "false" } else { "true" },
+        )
+        .replace("process.env.NODE_ENV", &format!("\"{mode}\""));
+    for (k, v) in env_defines {
+        let json_val = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        js_source = js_source
+            .replace(&format!("import.meta.env.{k}"), &json_val)
+            .replace(&format!("process.env.{k}"), &json_val);
+    }
+
+    let js_name = if production {
+        let js_hash = short_sha256(js_source.as_bytes());
+        format!("main-{js_hash}.js")
+    } else {
+        "main.js".to_string()
+    };
     std::fs::write(assets_dir.join(&js_name), js_source.as_bytes())
         .context("write built-in JS bundle")?;
 
@@ -786,19 +1409,58 @@ fn bundle_builtin_ts(
         None
     } else {
         let css_source = css_chunks.join("\n");
-        let css_hash = short_sha256(css_source.as_bytes());
-        let name = format!("main-{css_hash}.css");
+        let name = if production {
+            let css_hash = short_sha256(css_source.as_bytes());
+            format!("main-{css_hash}.css")
+        } else {
+            "main.css".to_string()
+        };
         std::fs::write(assets_dir.join(&name), css_source.as_bytes())
             .context("write built-in CSS bundle")?;
         Some(name)
     };
 
-    Ok((js_name, css_name))
+    let preload_chunks = vec![js_name.clone()];
+    Ok(BundleOutput {
+        js: js_name,
+        css: css_name,
+        preload_chunks,
+    })
+}
+
+fn resolve_alias_import(
+    project_dir: &Path,
+    spec: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    // Prefer longest matching prefix so `@ui/...` wins over `@/...`.
+    let mut best: Option<(&str, &str)> = None;
+    for (prefix, target) in aliases {
+        let matched = spec == prefix
+            || spec
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matched && best.is_none_or(|(b, _)| prefix.len() > b.len()) {
+            best = Some((prefix.as_str(), target.as_str()));
+        }
+    }
+    let (prefix, target) = best?;
+    let rest = spec
+        .strip_prefix(prefix)
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let base = project_dir.join(target.trim_start_matches("./"));
+    if rest.is_empty() {
+        Some(base)
+    } else {
+        Some(base.join(rest))
+    }
 }
 
 fn collect_builtin_modules(
     project_dir: &Path,
     file_path: &Path,
+    aliases: &BTreeMap<String, String>,
     visited: &mut HashSet<PathBuf>,
     js_chunks: &mut Vec<String>,
     css_chunks: &mut Vec<String>,
@@ -829,16 +1491,17 @@ fn collect_builtin_modules(
             continue;
         }
         if let Some(spec) = parse_import_specifier(trimmed) {
-            if spec.starts_with('.') || spec.starts_with("~/") {
-                let target_base = if let Some(rest) = spec.strip_prefix("~/") {
-                    project_dir.join("src").join(rest)
-                } else {
-                    parent.join(&spec)
-                };
-                if let Some(resolved) = resolve_local_module(&target_base) {
+            let target_base = if spec.starts_with('.') {
+                Some(parent.join(&spec))
+            } else {
+                resolve_alias_import(project_dir, &spec, aliases)
+            };
+            if let Some(base) = target_base {
+                if let Some(resolved) = resolve_local_module(&base) {
                     collect_builtin_modules(
                         project_dir,
                         &resolved,
+                        aliases,
                         visited,
                         js_chunks,
                         css_chunks,
@@ -851,6 +1514,136 @@ fn collect_builtin_modules(
     }
 
     js_chunks.push(body_lines.join("\n"));
+    Ok(())
+}
+
+/// If the emitted CSS contains Tailwind directives and a local `tailwindcss` CLI exists,
+/// compile utility classes in place (re-hashing in production). Silently no-ops otherwise.
+fn maybe_compile_tailwind_css(
+    project_dir: &Path,
+    assets_dir: &Path,
+    css_name: &str,
+    production: bool,
+) -> Option<String> {
+    let css_path = assets_dir.join(css_name);
+    let content = std::fs::read_to_string(&css_path).ok()?;
+    let uses_tailwind = content.contains("@tailwind ")
+        || content.contains("@import \"tailwindcss\"")
+        || content.contains("@import 'tailwindcss'");
+    if !uses_tailwind {
+        return None;
+    }
+
+    let tw_bin_name = if cfg!(windows) {
+        "tailwindcss.cmd"
+    } else {
+        "tailwindcss"
+    };
+    let local_tw = project_dir
+        .join("node_modules")
+        .join(".bin")
+        .join(tw_bin_name);
+    let tw_bin = if local_tw.is_file() {
+        local_tw
+    } else {
+        which::which("tailwindcss").ok()?
+    };
+
+    let tmp_out = assets_dir.join(".tailwind-compiled.css");
+    let mut cmd = if cfg!(windows)
+        && tw_bin
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    {
+        let mut w = std::process::Command::new("cmd");
+        w.arg("/C").arg(&tw_bin);
+        w
+    } else {
+        std::process::Command::new(&tw_bin)
+    };
+    cmd.current_dir(project_dir)
+        .arg("-i")
+        .arg(&css_path)
+        .arg("-o")
+        .arg(&tmp_out);
+    if production {
+        cmd.arg("--minify");
+    }
+
+    let ok = cmd.output().is_ok_and(|o| o.status.success());
+    if !ok || !tmp_out.is_file() {
+        let _ = std::fs::remove_file(&tmp_out);
+        return None;
+    }
+
+    let compiled = std::fs::read(&tmp_out).ok()?;
+    let _ = std::fs::remove_file(&tmp_out);
+    if production {
+        let hash = short_sha256(&compiled);
+        let new_name = format!("main-{hash}.css");
+        let _ = std::fs::remove_file(&css_path);
+        std::fs::write(assets_dir.join(&new_name), &compiled).ok()?;
+        Some(new_name)
+    } else {
+        std::fs::write(&css_path, &compiled).ok()?;
+        Some(css_name.to_string())
+    }
+}
+
+/// Precompress static web assets into sibling `.gz` files for zero-overhead serving.
+pub fn precompress_gzip_assets(out_dir: &Path) -> Result<usize> {
+    let mut count = 0usize;
+    precompress_walk(out_dir, &mut count)?;
+    Ok(count)
+}
+
+fn is_compressible_asset(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "html"
+                | "htm"
+                | "js"
+                | "mjs"
+                | "css"
+                | "svg"
+                | "json"
+                | "xml"
+                | "txt"
+                | "wasm"
+                | "map"
+                | "ico"
+        )
+    )
+}
+
+fn precompress_walk(dir: &Path, count: &mut usize) -> Result<()> {
+    let entries = std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            precompress_walk(&path, count)?;
+        } else if ft.is_file() && is_compressible_asset(&path) {
+            let raw = std::fs::read(&path)
+                .with_context(|| format!("read {} for gzip", path.display()))?;
+            if raw.is_empty() {
+                continue;
+            }
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+            encoder.write_all(&raw)?;
+            let compressed = encoder.finish()?;
+            let mut gz_os = path.as_os_str().to_os_string();
+            gz_os.push(".gz");
+            std::fs::write(PathBuf::from(gz_os), &compressed)
+                .with_context(|| format!("write {}.gz", path.display()))?;
+            *count += 1;
+        }
+    }
     Ok(())
 }
 
@@ -963,12 +1756,180 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 
 // ── Dev / Preview HTTP + SSE + Proxy Server ───────────────────────────────────
 
+/// Reusable native Rust dev engine powering both `hanzo serve` and `hanzo dev --serve`.
+/// Handles initial bundling, sub-50ms file watching with CSS-only vs full-reload classification,
+/// `/__hanzo_hmr` SSE streaming with build-error overlay, and static/SPA serving.
+pub struct NativeDevEngine {
+    serve_root: Arc<RwLock<PathBuf>>,
+    hmr_tx: broadcast::Sender<HmrEvent>,
+    last_error: Arc<RwLock<Option<String>>>,
+    bundler: &'static str,
+    _stage_dir: Option<tempfile::TempDir>,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for NativeDevEngine {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+impl NativeDevEngine {
+    /// Start the native Rust dev engine for a Web SPA or Static project at `root`.
+    pub fn start(root: &Path) -> Result<Self> {
+        let kind = detect_project(root)?;
+        let (hmr_tx, _) = broadcast::channel::<HmrEvent>(32);
+        let last_error = Arc::new(RwLock::new(None));
+
+        match &kind {
+            ProjectKind::WebSpa { .. } => {
+                let mut last_snap = workspace_snapshot(root);
+                let stage_parent =
+                    tempfile::TempDir::new().context("create dev build staging directory")?;
+                let mut build_seq = 0u64;
+                let initial_dir = stage_parent.path().join(format!("b{build_seq}"));
+                let report = build_project(root, &initial_dir, false)?;
+
+                let serve_root = Arc::new(RwLock::new(initial_dir));
+                let watch_root = root.to_path_buf();
+                let stage_base = stage_parent.path().to_path_buf();
+                let serve_root_clone = Arc::clone(&serve_root);
+                let hmr_tx_clone = hmr_tx.clone();
+                let last_error_clone = Arc::clone(&last_error);
+
+                let watcher = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(DEV_WATCH_POLL_INTERVAL).await;
+                        let next_snap = workspace_snapshot(&watch_root);
+                        if let Some(kind_event) = classify_change(&last_snap, &next_snap) {
+                            last_snap = next_snap;
+                            build_seq += 1;
+                            let next_dir = stage_base.join(format!("b{build_seq}"));
+                            let root_for_build = watch_root.clone();
+                            let dir_for_build = next_dir.clone();
+                            let built = tokio::task::spawn_blocking(move || {
+                                build_project(&root_for_build, &dir_for_build, false)
+                            })
+                            .await;
+                            match built {
+                                Ok(Ok(_)) => {
+                                    let prev = {
+                                        let mut guard = serve_root_clone.write().await;
+                                        std::mem::replace(&mut *guard, next_dir)
+                                    };
+                                    let _ = std::fs::remove_dir_all(prev);
+                                    let had_err = last_error_clone.write().await.take().is_some();
+                                    let ev = if had_err {
+                                        HmrEvent::Reload
+                                    } else {
+                                        kind_event
+                                    };
+                                    let label = match &ev {
+                                        HmrEvent::Css => "CSS hot-swap",
+                                        _ => "live reload",
+                                    };
+                                    let _ = hmr_tx_clone.send(ev);
+                                    eprintln!("{} Rebuilt & pushed {label}", "↻".cyan());
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = std::fs::remove_dir_all(&next_dir);
+                                    let msg = format!("{err:#}");
+                                    *last_error_clone.write().await = Some(msg.clone());
+                                    let _ = hmr_tx_clone.send(HmrEvent::Error(msg));
+                                    eprintln!("{} Rebuild error: {err:#}", "!".red().bold());
+                                }
+                                Err(err) => {
+                                    let msg = format!("rebuild task panicked: {err}");
+                                    *last_error_clone.write().await = Some(msg.clone());
+                                    let _ = hmr_tx_clone.send(HmrEvent::Error(msg));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                Ok(Self {
+                    serve_root,
+                    hmr_tx,
+                    last_error,
+                    bundler: report.bundler,
+                    _stage_dir: Some(stage_parent),
+                    watcher,
+                })
+            }
+            ProjectKind::Static => {
+                let mut last_snap = workspace_snapshot(root);
+                let serve_root = Arc::new(RwLock::new(root.to_path_buf()));
+                let watch_root = root.to_path_buf();
+                let hmr_tx_clone = hmr_tx.clone();
+                let watcher = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(DEV_WATCH_POLL_INTERVAL).await;
+                        let next_snap = workspace_snapshot(&watch_root);
+                        if let Some(ev) = classify_change(&last_snap, &next_snap) {
+                            last_snap = next_snap;
+                            let label = match &ev {
+                                HmrEvent::Css => "CSS hot-swap",
+                                _ => "live reload",
+                            };
+                            let _ = hmr_tx_clone.send(ev);
+                            eprintln!("{} Static file updated — pushed {label}", "↻".cyan());
+                        }
+                    }
+                });
+
+                Ok(Self {
+                    serve_root,
+                    hmr_tx,
+                    last_error,
+                    bundler: "static",
+                    _stage_dir: None,
+                    watcher,
+                })
+            }
+            ProjectKind::GoZip => {
+                bail!(
+                    "`{}` is a Go hanzo.ai/zip service; run `hanzo serve` directly for Go live-reload",
+                    root.display()
+                )
+            }
+        }
+    }
+
+    pub fn bundler(&self) -> &'static str {
+        self.bundler
+    }
+
+    #[cfg(test)]
+    pub fn subscribe_hmr(&self) -> broadcast::Receiver<HmrEvent> {
+        self.hmr_tx.subscribe()
+    }
+
+    /// Stream `/__hanzo_hmr` SSE events (`css`, `reload`, `error:<msg>`) on `stream`.
+    pub async fn handle_sse(&self, stream: &mut TokioStream) -> Result<()> {
+        stream_hmr_sse(stream, &self.hmr_tx, &self.last_error).await
+    }
+
+    /// Serve built assets, static files, and SPA history fallback (`/* -> index.html`).
+    pub async fn handle_static(
+        &self,
+        stream: &mut TokioStream,
+        raw_path: &str,
+        method: &str,
+        accept_encoding: Option<&str>,
+    ) -> Result<()> {
+        let root = self.serve_root.read().await.clone();
+        serve_static_or_spa(stream, &root, raw_path, method, true, accept_encoding).await
+    }
+}
+
 #[derive(Clone)]
 struct ServeState {
     serve_root: Arc<RwLock<PathBuf>>,
     upstream_api: String,
     dev_mode: bool,
-    hmr_tx: Option<broadcast::Sender<()>>,
+    hmr_tx: Option<broadcast::Sender<HmrEvent>>,
+    last_error: Arc<RwLock<Option<String>>>,
     client: reqwest::Client,
 }
 
@@ -981,58 +1942,21 @@ fn build_http_client() -> Result<reqwest::Client> {
 }
 
 async fn serve_web_spa_dev(root: &Path, host: &str, port: u16, upstream: &str) -> Result<()> {
-    let stage_parent = tempfile::TempDir::new().context("create dev build staging directory")?;
-    let mut build_seq = 0u64;
-    let initial_dir = stage_parent.path().join(format!("b{build_seq}"));
-    let report = build_project(root, &initial_dir, false)?;
+    let engine = NativeDevEngine::start(root)?;
     println!(
         "{} Bundled {} with {}",
         "✓".green().bold(),
         root.display(),
-        report.bundler.cyan()
+        engine.bundler().cyan()
     );
-
-    let serve_root = Arc::new(RwLock::new(initial_dir));
-    let (hmr_tx, _) = broadcast::channel::<()>(32);
-
-    // Watch `src/`, `public/`, and `index.html` for changes and hot-rebuild.
-    let watch_root = root.to_path_buf();
-    let stage_base = stage_parent.path().to_path_buf();
-    let serve_root_clone = Arc::clone(&serve_root);
-    let hmr_tx_clone = hmr_tx.clone();
-    tokio::spawn(async move {
-        let mut last_sig = workspace_signature(&watch_root);
-        loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let next_sig = workspace_signature(&watch_root);
-            if next_sig != last_sig {
-                last_sig = next_sig;
-                build_seq += 1;
-                let next_dir = stage_base.join(format!("b{build_seq}"));
-                match build_project(&watch_root, &next_dir, false) {
-                    Ok(_) => {
-                        let prev = {
-                            let mut guard = serve_root_clone.write().await;
-                            std::mem::replace(&mut *guard, next_dir)
-                        };
-                        let _ = std::fs::remove_dir_all(prev);
-                        let _ = hmr_tx_clone.send(());
-                        eprintln!("{} Rebuilt & pushed live reload", "↻".cyan());
-                    }
-                    Err(err) => {
-                        eprintln!("{} Rebuild error: {err:#}", "!".red().bold());
-                    }
-                }
-            }
-        }
-    });
 
     serve_http(
         ServeState {
-            serve_root,
+            serve_root: Arc::clone(&engine.serve_root),
             upstream_api: upstream.to_string(),
             dev_mode: true,
-            hmr_tx: Some(hmr_tx),
+            hmr_tx: Some(engine.hmr_tx.clone()),
+            last_error: Arc::clone(&engine.last_error),
             client: build_http_client()?,
         },
         host,
@@ -1044,28 +1968,15 @@ async fn serve_web_spa_dev(root: &Path, host: &str, port: u16, upstream: &str) -
 }
 
 async fn serve_static_dev(root: &Path, host: &str, port: u16, upstream: &str) -> Result<()> {
-    let (hmr_tx, _) = broadcast::channel::<()>(32);
-    let watch_root = root.to_path_buf();
-    let hmr_tx_clone = hmr_tx.clone();
-    tokio::spawn(async move {
-        let mut last_sig = workspace_signature(&watch_root);
-        loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let next_sig = workspace_signature(&watch_root);
-            if next_sig != last_sig {
-                last_sig = next_sig;
-                let _ = hmr_tx_clone.send(());
-                eprintln!("{} Static file updated — reloaded browser", "↻".cyan());
-            }
-        }
-    });
+    let engine = NativeDevEngine::start(root)?;
 
     serve_http(
         ServeState {
-            serve_root: Arc::new(RwLock::new(root.to_path_buf())),
+            serve_root: Arc::clone(&engine.serve_root),
             upstream_api: upstream.to_string(),
             dev_mode: true,
-            hmr_tx: Some(hmr_tx),
+            hmr_tx: Some(engine.hmr_tx.clone()),
+            last_error: Arc::clone(&engine.last_error),
             client: build_http_client()?,
         },
         host,
@@ -1178,6 +2089,54 @@ async fn serve_listener(listener: TcpListener, state: ServeState) -> Result<()> 
     }
 }
 
+async fn stream_hmr_sse(
+    stream: &mut TokioStream,
+    tx: &broadcast::Sender<HmrEvent>,
+    last_error: &Arc<RwLock<Option<String>>>,
+) -> Result<()> {
+    let mut rx = tx.subscribe();
+    let head = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: keep-alive\r\n",
+        "Access-Control-Allow-Origin: *\r\n\r\n",
+        ": connected\n\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+    if let Some(err_msg) = last_error.read().await.clone() {
+        let frame = HmrEvent::Error(err_msg).to_sse_frame();
+        stream.write_all(frame.as_bytes()).await?;
+    }
+    stream.flush().await?;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(ev) => {
+                        let frame = ev.to_sse_frame();
+                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = stream.write_all(HmrEvent::Reload.to_sse_frame().as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct ParsedRequest {
     method: String,
     target: String,
@@ -1269,41 +2228,7 @@ async fn handle_connection(mut stream: TokioStream, state: ServeState) -> Result
     // 1. Live-reload SSE endpoint in dev mode.
     if state.dev_mode && path == HMR_ENDPOINT {
         if let Some(tx) = &state.hmr_tx {
-            let mut rx = tx.subscribe();
-            let head = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Cache-Control: no-cache\r\n",
-                "Connection: keep-alive\r\n",
-                "Access-Control-Allow-Origin: *\r\n\r\n",
-                ": connected\n\n"
-            );
-            stream.write_all(head.as_bytes()).await?;
-            stream.flush().await?;
-            loop {
-                tokio::select! {
-                    msg = rx.recv() => {
-                        match msg {
-                            Ok(()) => {
-                                if stream.write_all(b"data: reload\n\n").await.is_err() {
-                                    break;
-                                }
-                                let _ = stream.flush().await;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                let _ = stream.write_all(b"data: reload\n\n").await;
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
-                        if stream.write_all(b": keepalive\n\n").await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            return Ok(());
+            return stream_hmr_sse(&mut stream, tx, &state.last_error).await;
         }
     }
 
@@ -1313,8 +2238,21 @@ async fn handle_connection(mut stream: TokioStream, state: ServeState) -> Result
     }
 
     // 3. Static asset & SPA history fallback (`/* -> index.html`).
+    let accept_encoding = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+        .map(|(_, v)| v.as_str());
     let root = state.serve_root.read().await.clone();
-    serve_static_or_spa(&mut stream, &root, path, &req.method, state.dev_mode).await
+    serve_static_or_spa(
+        &mut stream,
+        &root,
+        path,
+        &req.method,
+        state.dev_mode,
+        accept_encoding,
+    )
+    .await
 }
 
 async fn proxy_to_upstream(
@@ -1392,12 +2330,23 @@ async fn proxy_to_upstream(
     }
 }
 
+fn accepts_gzip(header: &str) -> bool {
+    header.split(',').any(|enc| {
+        enc.trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("gzip")
+    })
+}
+
 async fn serve_static_or_spa(
     stream: &mut TokioStream,
     root: &Path,
     raw_path: &str,
     method: &str,
     dev_mode: bool,
+    accept_encoding: Option<&str>,
 ) -> Result<()> {
     if method != "GET" && method != "HEAD" {
         return write_http_response(
@@ -1464,9 +2413,42 @@ async fn serve_static_or_spa(
         .await;
     };
 
+    let mime = content_type_for(&file_path);
+    let cache = if is_immutable_asset {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    // Serve precompressed sibling `.gz` directly in production/preview when client supports gzip.
+    if !dev_mode && accept_encoding.is_some_and(accepts_gzip) {
+        let mut gz_os = file_path.as_os_str().to_os_string();
+        gz_os.push(".gz");
+        let gz_path = PathBuf::from(gz_os);
+        if gz_path.is_file() {
+            if let Ok(gz_bytes) = std::fs::read(&gz_path) {
+                let headers = vec![
+                    ("Content-Type".to_string(), mime.to_string()),
+                    ("Cache-Control".to_string(), cache.to_string()),
+                    ("Content-Encoding".to_string(), "gzip".to_string()),
+                    ("Vary".to_string(), "Accept-Encoding".to_string()),
+                ];
+                let total_len = gz_bytes.len();
+                return write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &headers,
+                    if method == "HEAD" { &[] } else { &gz_bytes },
+                    Some(total_len),
+                )
+                .await;
+            }
+        }
+    }
+
     let mut bytes = std::fs::read(&file_path)
         .with_context(|| format!("read served file {}", file_path.display()))?;
-    let mime = content_type_for(&file_path);
 
     // Static dev mode serves from the source directory directly, so inject HMR on the fly.
     if dev_mode
@@ -1476,15 +2458,9 @@ async fn serve_static_or_spa(
             .unwrap_or(true)
     {
         if let Ok(html_str) = std::str::from_utf8(&bytes) {
-            bytes = rewrite_index_html(html_str, None, None, true).into_bytes();
+            bytes = rewrite_index_html(html_str, None, None, &[], true).into_bytes();
         }
     }
-
-    let cache = if is_immutable_asset {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-cache"
-    };
 
     let headers = vec![
         ("Content-Type".to_string(), mime.to_string()),
@@ -1583,18 +2559,108 @@ async fn write_http_response(
 
 // ── File Watcher Signatures ───────────────────────────────────────────────────
 
-fn workspace_signature(root: &Path) -> u64 {
-    let mut hasher = Sha256::new();
-    let index_html = root.join("index.html");
-    hash_file_meta(&index_html, &mut hasher);
+/// Dual-channel workspace snapshot separating stylesheet changes from code/HTML/config changes
+/// so CSS-only edits hot-swap `<link rel="stylesheet">` without losing browser state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub css_sig: u64,
+    pub code_sig: u64,
+}
+
+/// Classify a workspace change into CSS-only hot-swap (`HmrEvent::Css`) or full reload (`HmrEvent::Reload`).
+pub fn classify_change(prev: &WorkspaceSnapshot, next: &WorkspaceSnapshot) -> Option<HmrEvent> {
+    if prev == next {
+        None
+    } else if prev.code_sig == next.code_sig && prev.css_sig != next.css_sig {
+        Some(HmrEvent::Css)
+    } else {
+        Some(HmrEvent::Reload)
+    }
+}
+
+pub fn workspace_snapshot(root: &Path) -> WorkspaceSnapshot {
+    let mut css_hasher = Sha256::new();
+    let mut code_hasher = Sha256::new();
+
+    for top_file in [
+        "index.html",
+        "tsconfig.json",
+        "tsconfig.app.json",
+        ".env",
+        ".env.local",
+        ".env.development",
+        ".env.development.local",
+        ".env.production",
+        ".env.production.local",
+    ] {
+        hash_file_meta(&root.join(top_file), &mut code_hasher);
+    }
+
+    // Also pick up root-level stylesheets & scripts for static projects without `src/`.
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut root_files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        root_files.sort();
+        for p in root_files {
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            match ext.as_deref() {
+                Some("css") => hash_file_meta(&p, &mut css_hasher),
+                Some("js" | "mjs" | "htm") => hash_file_meta(&p, &mut code_hasher),
+                _ => {}
+            }
+        }
+    }
+
     for sub in ["src", "public"] {
         let dir = root.join(sub);
         if dir.is_dir() {
-            hash_dir_meta(&dir, &mut hasher, None);
+            hash_dir_split_meta(&dir, &mut css_hasher, &mut code_hasher);
         }
     }
-    let digest = hasher.finalize();
-    u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]))
+
+    let css_digest = css_hasher.finalize();
+    let code_digest = code_hasher.finalize();
+    WorkspaceSnapshot {
+        css_sig: u64::from_le_bytes(css_digest[..8].try_into().unwrap_or([0; 8])),
+        code_sig: u64::from_le_bytes(code_digest[..8].try_into().unwrap_or([0; 8])),
+    }
+}
+
+fn hash_dir_split_meta(dir: &Path, css_hasher: &mut Sha256, code_hasher: &mut Sha256) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(
+            name,
+            ".git" | "node_modules" | "dist" | "target" | ".next" | "vendor" | ".hanzo"
+        ) {
+            continue;
+        }
+        if p.is_dir() {
+            hash_dir_split_meta(&p, css_hasher, code_hasher);
+        } else if p.is_file() {
+            let is_css = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("css"));
+            if is_css {
+                hash_file_meta(&p, css_hasher);
+            } else {
+                hash_file_meta(&p, code_hasher);
+            }
+        }
+    }
 }
 
 fn go_workspace_signature(root: &Path) -> u64 {
@@ -1653,6 +2719,8 @@ fn hash_file_meta(path: &Path, hasher: &mut Sha256) {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
 
     #[test]
     fn detects_web_spa_go_zip_and_static_projects() {
@@ -1692,7 +2760,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_index_html_with_assets_and_hmr() {
+    fn rewrites_index_html_with_assets_modulepreload_and_hmr() {
         let src = r#"<!doctype html>
 <html>
   <head>
@@ -1704,16 +2772,131 @@ mod tests {
   </body>
 </html>"#;
 
-        let dev_html = rewrite_index_html(src, Some("main-ABCD.js"), Some("main-1234.css"), true);
-        assert!(dev_html.contains("/assets/main-ABCD.js"));
-        assert!(dev_html.contains("/assets/main-1234.css"));
+        let dev_html = rewrite_index_html(src, Some("main.js"), Some("main.css"), &[], true);
+        assert!(dev_html.contains("/assets/main.js"));
+        assert!(dev_html.contains("/assets/main.css"));
         assert!(!dev_html.contains("/src/main.tsx"));
         assert!(dev_html.contains("/__hanzo_hmr"));
+        assert!(dev_html.contains("HANZO BUILD ERROR"));
 
-        let prod_html = rewrite_index_html(src, Some("main-ABCD.js"), Some("main-1234.css"), false);
+        let preloads = vec!["main-ABCD.js".to_string(), "chunk-EF01.js".to_string()];
+        let prod_html = rewrite_index_html(
+            src,
+            Some("main-ABCD.js"),
+            Some("main-1234.css"),
+            &preloads,
+            false,
+        );
         assert!(prod_html.contains("/assets/main-ABCD.js"));
         assert!(prod_html.contains("/assets/main-1234.css"));
+        assert!(prod_html
+            .contains(r#"<link rel="modulepreload" crossorigin href="/assets/main-ABCD.js" />"#));
+        assert!(prod_html
+            .contains(r#"<link rel="modulepreload" crossorigin href="/assets/chunk-EF01.js" />"#));
         assert!(!prod_html.contains("/__hanzo_hmr"));
+    }
+
+    #[test]
+    fn classifies_css_hot_swap_vs_full_reload_and_formats_sse_error_overlay() {
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("src")).unwrap();
+        std::fs::write(
+            proj.path().join("index.html"),
+            "<!doctype html><script type=\"module\" src=\"/src/main.tsx\"></script>",
+        )
+        .unwrap();
+        std::fs::write(proj.path().join("src/theme.css"), "body { color: #fff; }\n").unwrap();
+        std::fs::write(proj.path().join("src/main.tsx"), "console.log('v1');\n").unwrap();
+
+        let s0 = workspace_snapshot(proj.path());
+        assert_eq!(classify_change(&s0, &s0), None);
+
+        // CSS-only edit -> HmrEvent::Css
+        std::fs::write(
+            proj.path().join("src/theme.css"),
+            "body { color: #fafafa; background: #000000; }\n",
+        )
+        .unwrap();
+        let s1 = workspace_snapshot(proj.path());
+        assert_eq!(classify_change(&s0, &s1), Some(HmrEvent::Css));
+        assert_eq!(HmrEvent::Css.to_sse_frame(), "data: css\n\n");
+
+        // JS/TS edit -> HmrEvent::Reload
+        std::fs::write(
+            proj.path().join("src/main.tsx"),
+            "console.log('v2 updated');\n",
+        )
+        .unwrap();
+        let s2 = workspace_snapshot(proj.path());
+        assert_eq!(classify_change(&s1, &s2), Some(HmrEvent::Reload));
+        assert_eq!(HmrEvent::Reload.to_sse_frame(), "data: reload\n\n");
+
+        // Multiline build error -> spec-compliant SSE `error:<msg>` event
+        let err_frame = HmrEvent::Error("src/App.tsx:4:1\nUnexpected token".into()).to_sse_frame();
+        assert_eq!(
+            err_frame,
+            "data: error:src/App.tsx:4:1\ndata: Unexpected token\n\n"
+        );
+    }
+
+    #[test]
+    fn loads_tsconfig_path_aliases_and_dotenv_defines_safely() {
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("src/components")).unwrap();
+        std::fs::write(
+            proj.path().join("tsconfig.json"),
+            r#"{
+              // JSONC comment
+              "references": [{ "path": "./tsconfig.app.json" }],
+              "compilerOptions": {
+                "paths": {
+                  "@/*": ["./src/*"],
+                },
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("tsconfig.app.json"),
+            r#"{
+              "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                  "@ui/*": ["src/components/*"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let aliases = load_tsconfig_aliases(proj.path());
+        assert_eq!(aliases.get("@").map(String::as_str), Some("./src"));
+        assert_eq!(
+            aliases.get("@ui").map(String::as_str),
+            Some("./src/components")
+        );
+        assert_eq!(aliases.get("~").map(String::as_str), Some("./src"));
+
+        std::fs::write(
+            proj.path().join(".env"),
+            "VITE_APP_TITLE=\"Hanzo One\"\nHANZO_PUBLIC_REGION=us-west\nHANZO_API_KEY=must-not-leak\nVITE_SECRET_TOKEN=nope\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join(".env.production"),
+            "VITE_APP_TITLE=Hanzo One Prod\n",
+        )
+        .unwrap();
+        let defs = load_env_defines(proj.path(), true);
+        assert_eq!(
+            defs.get("VITE_APP_TITLE").map(String::as_str),
+            Some("Hanzo One Prod")
+        );
+        assert_eq!(
+            defs.get("HANZO_PUBLIC_REGION").map(String::as_str),
+            Some("us-west")
+        );
+        assert!(!defs.contains_key("HANZO_API_KEY"));
+        assert!(!defs.contains_key("VITE_SECRET_TOKEN"));
     }
 
     #[test]
@@ -1731,11 +2914,21 @@ mod tests {
     }
 
     #[test]
-    fn builds_spa_project_hermetically_with_zero_vite() {
+    fn builds_spa_project_with_modulepreload_aliases_env_and_gzip_assets() {
         let proj = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(proj.path().join("src")).unwrap();
         std::fs::create_dir_all(proj.path().join("public")).unwrap();
         std::fs::write(proj.path().join("public/robots.txt"), "User-agent: *\n").unwrap();
+        std::fs::write(
+            proj.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join(".env"),
+            "VITE_BRAND_TAG=hanzo-native-serve\n",
+        )
+        .unwrap();
         std::fs::write(
             proj.path().join("index.html"),
             r#"<!doctype html><html><head><title>Hermetic</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>"#,
@@ -1747,13 +2940,23 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            proj.path().join("src/shared.ts"),
+            "export const sharedBanner: string = 'shared-chunk-marker-' + 'X'.repeat(32);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("src/lazy.ts"),
+            "import { sharedBanner } from '@/shared';\nexport const loadLazy = () => sharedBanner + ':lazy';\n",
+        )
+        .unwrap();
+        std::fs::write(
             proj.path().join("src/util.ts"),
             "export interface Msg { text: string }\nexport const label: string = 'hanzo-serve-ok';\n",
         )
         .unwrap();
         std::fs::write(
             proj.path().join("src/main.tsx"),
-            "import './theme.css';\nimport { label } from './util';\ndocument.body.dataset.ready = label;\n",
+            "import './theme.css';\nimport { label } from '@/util';\nimport { sharedBanner } from '@/shared';\nexport const lazyLoader = () => import('./lazy');\ndocument.body.dataset.ready = label + ':' + sharedBanner + ':' + import.meta.env.VITE_BRAND_TAG;\n",
         )
         .unwrap();
 
@@ -1765,16 +2968,65 @@ mod tests {
 
         let js_name = report.js_bundle.expect("emits JS bundle");
         let css_name = report.css_bundle.expect("emits CSS bundle");
-        assert!(out.join("assets").join(&js_name).is_file());
-        assert!(out.join("assets").join(&css_name).is_file());
+        let js_path = out.join("assets").join(&js_name);
+        let css_path = out.join("assets").join(&css_name);
+        assert!(js_path.is_file());
+        assert!(css_path.is_file());
+        assert!(js_name.contains('-'), "expected content hash in {js_name}");
+        assert!(
+            css_name.contains('-'),
+            "expected content hash in {css_name}"
+        );
 
         let built_html = std::fs::read_to_string(out.join("index.html")).unwrap();
         assert!(built_html.contains(&format!("/assets/{js_name}")));
         assert!(built_html.contains(&format!("/assets/{css_name}")));
+        assert!(!built_html.contains("/src/main.tsx"));
+        assert!(
+            built_html.contains(r#"<link rel="modulepreload" crossorigin href="/assets/"#),
+            "expected modulepreload link in {built_html}"
+        );
+        assert!(!report.preload_chunks.is_empty());
+        if report.bundler == "esbuild" {
+            assert!(
+                report.preload_chunks.len() >= 2,
+                "expected split shared chunk in preload_chunks: {:?}",
+                report.preload_chunks
+            );
+            for chunk in &report.preload_chunks {
+                assert!(
+                    built_html.contains(&format!(
+                        r#"<link rel="modulepreload" crossorigin href="/assets/{chunk}" />"#
+                    )),
+                    "missing modulepreload for {chunk} in {built_html}"
+                );
+            }
+        }
+
+        // Verify `.env` build-time define made it into the JS bundle.
+        let built_js = std::fs::read_to_string(&js_path).unwrap();
+        assert!(
+            built_js.contains("hanzo-native-serve"),
+            "expected VITE_BRAND_TAG in built JS: {built_js}"
+        );
+
+        // Verify precompressed `.gz` assets exist and decompress to exact original bytes.
+        assert!(report.precompressed_files >= 3);
+        for orig in [out.join("index.html"), js_path, css_path] {
+            let mut gz_os = orig.as_os_str().to_os_string();
+            gz_os.push(".gz");
+            let gz_path = PathBuf::from(gz_os);
+            assert!(gz_path.is_file(), "missing {}", gz_path.display());
+            let mut decoded = Vec::new();
+            GzDecoder::new(std::fs::File::open(&gz_path).unwrap())
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, std::fs::read(&orig).unwrap());
+        }
     }
 
     #[tokio::test]
-    async fn serves_spa_fallback_and_proxies_v1_to_upstream() {
+    async fn serves_spa_fallback_gzip_assets_and_proxies_v1_to_upstream() {
         // Spin up a tiny mock `/v1` upstream server.
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
@@ -1818,6 +3070,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dist.path().join("assets/app.js"), "console.log(1);").unwrap();
+        precompress_gzip_assets(dist.path()).unwrap();
 
         let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let app_addr = app_listener.local_addr().unwrap();
@@ -1826,6 +3079,7 @@ mod tests {
             upstream_api: format!("http://{upstream_addr}"),
             dev_mode: false,
             hmr_tx: None,
+            last_error: Arc::new(RwLock::new(None)),
             client: build_http_client().unwrap(),
         };
         tokio::spawn(async move {
@@ -1850,6 +3104,26 @@ mod tests {
             .unwrap();
         assert_eq!(miss_res.status(), 404);
 
+        // Precompressed `.gz` asset is served directly when client sends `Accept-Encoding: gzip`.
+        let mut gz_sock = TokioStream::connect(app_addr).await.unwrap();
+        gz_sock
+            .write_all(
+                b"GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut gz_raw = Vec::new();
+        gz_sock.read_to_end(&mut gz_raw).await.unwrap();
+        let split = find_subslice(&gz_raw, b"\r\n\r\n").unwrap();
+        let gz_head = std::str::from_utf8(&gz_raw[..split]).unwrap();
+        assert!(gz_head.contains("Content-Encoding: gzip"), "{gz_head}");
+        assert!(gz_head.contains("Vary: Accept-Encoding"), "{gz_head}");
+        let mut decoded_js = String::new();
+        GzDecoder::new(&gz_raw[split + 4..])
+            .read_to_string(&mut decoded_js)
+            .unwrap();
+        assert_eq!(decoded_js, "console.log(1);");
+
         // `/v1/*` proxies to upstream preserving Authorization and query string.
         let api_res = client
             .get(format!(
@@ -1863,6 +3137,137 @@ mod tests {
         let json: serde_json::Value = api_res.json().await.unwrap();
         assert_eq!(json["target"], "/v1/social/posts?status=published");
         assert_eq!(json["auth"], "Bearer tok_123");
+    }
+
+    #[tokio::test]
+    async fn native_hmr_sse_pushes_css_and_error_overlay_events() {
+        let (hmr_tx, _) = broadcast::channel::<HmrEvent>(16);
+        let last_error = Arc::new(RwLock::new(Some(
+            "src/App.tsx:1:1 syntax error".to_string(),
+        )));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = ServeState {
+            serve_root: Arc::new(RwLock::new(PathBuf::from("."))),
+            upstream_api: "http://127.0.0.1:1".to_string(),
+            dev_mode: true,
+            hmr_tx: Some(hmr_tx.clone()),
+            last_error: Arc::clone(&last_error),
+            client: build_http_client().unwrap(),
+        };
+        tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        let mut sock = TokioStream::connect(addr).await.unwrap();
+        sock.write_all(b"GET /__hanzo_hmr HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        // Read initial headers + persisted error event (may arrive across multiple TCP chunks).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !String::from_utf8_lossy(&received)
+            .contains("data: error:src/App.tsx:1:1 syntax error\n\n")
+        {
+            let n = tokio::time::timeout_at(deadline, sock.read(&mut buf))
+                .await
+                .expect("timed out waiting for error SSE frame")
+                .unwrap();
+            assert!(n > 0, "SSE stream closed before error frame");
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        // Clear error and push a CSS hot-swap event.
+        *last_error.write().await = None;
+        hmr_tx.send(HmrEvent::Css).unwrap();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !String::from_utf8_lossy(&received).contains("data: css\n\n") {
+            let n = tokio::time::timeout_at(deadline2, sock.read(&mut buf))
+                .await
+                .expect("timed out waiting for css SSE frame")
+                .unwrap();
+            assert!(n > 0, "SSE stream closed before css frame");
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.contains("Content-Type: text/event-stream"), "{text}");
+        assert!(
+            text.contains("data: error:src/App.tsx:1:1 syntax error\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("data: css\n\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn native_dev_engine_watches_css_hot_swap_code_reload_and_error_recovery() {
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("src")).unwrap();
+        let index_html = r#"<!doctype html><html><head><title>Watch</title></head><body><script type="module" src="/src/main.tsx"></script></body></html>"#;
+        std::fs::write(proj.path().join("index.html"), index_html).unwrap();
+        std::fs::write(proj.path().join("src/app.css"), "body { color: #fff; }\n").unwrap();
+        std::fs::write(
+            proj.path().join("src/main.tsx"),
+            "import './app.css';\nconsole.log('v1');\n",
+        )
+        .unwrap();
+
+        let engine = NativeDevEngine::start(proj.path()).unwrap();
+        let mut rx = engine.subscribe_hmr();
+
+        // 1. CSS-only edit triggers `HmrEvent::Css` without full reload.
+        std::fs::write(
+            proj.path().join("src/app.css"),
+            "body { color: #fafafa; background: #000000; }\n",
+        )
+        .unwrap();
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for CSS HMR event")
+            .unwrap();
+        assert_eq!(ev1, HmrEvent::Css);
+
+        // 2. JS/TS edit triggers `HmrEvent::Reload`.
+        std::fs::write(
+            proj.path().join("src/main.tsx"),
+            "import './app.css';\nconsole.log('v2-reloaded');\n",
+        )
+        .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for Reload HMR event")
+            .unwrap();
+        assert_eq!(ev2, HmrEvent::Reload);
+
+        // 3. Broken build triggers `HmrEvent::Error(...)`, and fixing it emits `HmrEvent::Reload`.
+        if engine.bundler() == "esbuild" {
+            std::fs::write(proj.path().join("src/main.tsx"), "const = ;;;;\n").unwrap();
+        } else {
+            std::fs::remove_file(proj.path().join("index.html")).unwrap();
+        }
+        let ev3 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for Error HMR event")
+            .unwrap();
+        assert!(
+            matches!(ev3, HmrEvent::Error(_)),
+            "expected Error, got {ev3:?}"
+        );
+
+        std::fs::write(proj.path().join("index.html"), index_html).unwrap();
+        std::fs::write(
+            proj.path().join("src/main.tsx"),
+            "import './app.css';\nconsole.log('v3-recovered');\n",
+        )
+        .unwrap();
+        let ev4 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for recovery Reload event")
+            .unwrap();
+        assert_eq!(ev4, HmrEvent::Reload);
     }
 
     #[test]
