@@ -334,31 +334,54 @@ fn lifecycle_resource_flags_and_down_conflicts_validate_cleanly() {
         assert!(err.contains("--cpus"), "{err}");
     }
 
-    // `--memory` enforces >= 256 MiB and `--disk` / `--disk-size` enforces >= 1 GiB.
+    // `hanzo up` enforces budget.rs Cloud minimums (>= 3840 MiB memory, >= 16384 MiB disk),
+    // while bare runtime `hanzo start` enforces >= 768 MiB (`SYSTEM_MB`) and >= 1024 MiB disk.
     assert!(matches!(
         Cli::try_parse_from([
             "hanzo",
             "up",
             "--memory",
-            "256MiB",
+            "3840MiB",
             "--disk",
-            "1GiB",
+            "16GiB",
             "--cloud-only"
         ])
         .unwrap()
         .command,
         Some(Commands::Up {
-            memory: 256,
-            disk_size: 1024,
+            memory: 3840,
+            disk_size: 16384,
             cloud_only: true,
             ..
         })
     ));
-    let low_mem = Cli::try_parse_from(["hanzo", "up", "--memory", "128MiB"])
+    let low_up_mem = Cli::try_parse_from(["hanzo", "up", "--memory", "2GiB"])
         .err()
-        .expect("under-minimum memory must fail")
+        .expect("under-minimum up memory must fail")
         .to_string();
-    assert!(low_mem.contains("256 MiB"), "{low_mem}");
+    assert!(low_up_mem.contains("3840 MiB"), "{low_up_mem}");
+
+    let low_up_disk = Cli::try_parse_from(["hanzo", "up", "--disk", "8GiB"])
+        .err()
+        .expect("under-minimum up disk must fail")
+        .to_string();
+    assert!(low_up_disk.contains("16384 MiB"), "{low_up_disk}");
+
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "start", "--memory", "768MiB", "--disk", "1GiB"])
+            .unwrap()
+            .command,
+        Some(Commands::Start {
+            memory: 768,
+            disk_size: 1024,
+            ..
+        })
+    ));
+    let low_start_mem = Cli::try_parse_from(["hanzo", "start", "--memory", "512MiB"])
+        .err()
+        .expect("under-minimum start memory must fail")
+        .to_string();
+    assert!(low_start_mem.contains("768 MiB"), "{low_start_mem}");
 
     let low_disk = Cli::try_parse_from(["hanzo", "start", "--disk", "512MiB"])
         .err()
