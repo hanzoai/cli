@@ -132,7 +132,9 @@ if [ -n "$TAG" ] && [ -n "$SIGNER" ]; then
     || die "$TAG is not a release tag of $REPO (vX.Y.Z)"
 fi
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+staged_bin=""
+staged_alias=""
+trap 'rm -rf "$tmp" ${staged_bin:+"$staged_bin"} ${staged_alias:+"$staged_alias"}' EXIT
 
 asset="${BIN}-${target}.tar.gz"
 
@@ -260,8 +262,16 @@ tar -xzf "$tmp/$asset" -C "$tmp"
 [ -f "$tmp/$BIN$ext" ] || die "archive did not contain '$BIN$ext'"
 
 mkdir -p "$PREFIX"
-mv "$tmp/$BIN$ext" "$PREFIX/$BIN$ext"
-chmod 755 "$PREFIX/$BIN$ext"
+# Stage inside $PREFIX, chmod +x, then atomically rename into place. Never
+# overwrite a live binary in place: on macOS, mutating a mapped executable's
+# vnode triggers kernel OS_REASON_CODESIGNING kills on running launch agents
+# (such as `hanzo beat` and `hanzo link`).
+staged_bin="$PREFIX/.${BIN}${ext}.tmp.$$"
+rm -f "$staged_bin"
+cp "$tmp/$BIN$ext" "$staged_bin"
+chmod 755 "$staged_bin"
+mv -f "$staged_bin" "$PREFIX/$BIN$ext"
+staged_bin=""
 
 printf '%s: installed %s\n' "$BIN" "$PREFIX/$BIN$ext"
 
@@ -276,10 +286,14 @@ printf '%s: installed %s\n' "$BIN" "$PREFIX/$BIN$ext"
 # are not available (Windows) a copy still matches by version. A caller that
 # wants no second name passes HANZO_INSTALL_ALIAS=''.
 if [ -n "$DELEGATE" ]; then
-  if ln -sf "$BIN$ext" "$PREFIX/$DELEGATE$ext" 2>/dev/null; then
-    :
+  staged_alias="$PREFIX/.${DELEGATE}${ext}.tmp.$$"
+  rm -f "$staged_alias"
+  if ln -s "$BIN$ext" "$staged_alias" 2>/dev/null && mv -f "$staged_alias" "$PREFIX/$DELEGATE$ext" 2>/dev/null; then
+    staged_alias=""
   else
-    cp -f "$PREFIX/$BIN$ext" "$PREFIX/$DELEGATE$ext" && chmod 755 "$PREFIX/$DELEGATE$ext"
+    rm -f "$staged_alias"
+    cp "$PREFIX/$BIN$ext" "$staged_alias" && chmod 755 "$staged_alias" && mv -f "$staged_alias" "$PREFIX/$DELEGATE$ext"
+    staged_alias=""
   fi
   [ -e "$PREFIX/$DELEGATE$ext" ] \
     || die "could not install the second name $PREFIX/$DELEGATE$ext — a half-install is not an install"

@@ -5,9 +5,10 @@ use crate::iam::paths::DEFAULT_BRAND;
 use crate::iam::store;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
+use hanzo_gen::Root;
 use std::time::Duration;
 
-use super::{network, stopped, unit, zt, Caller};
+use super::{instructions, network, stopped, unit, zt, Caller};
 
 /// Who a tunnel, and the calls before it, sign in as.
 #[derive(clap::Args, Debug, Clone, Default)]
@@ -475,6 +476,19 @@ pub async fn status(cfg: &mut Config, signer: Signer) -> Result<()> {
                 "user"
             }
         );
+    }
+    if let Ok(root) = Root::need() {
+        let local_path = instructions::resolve_path(&root);
+        let local_digest = instructions::local_hash(&local_path);
+        let targets = caller.targets().await.ok();
+        println!("{}", "instructions".bold());
+        for line in instructions::status_lines(
+            &local_path,
+            local_digest.as_deref(),
+            targets.as_deref(),
+        ) {
+            println!("{line}");
+        }
     }
     Ok(())
 }

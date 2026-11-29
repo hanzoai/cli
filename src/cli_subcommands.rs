@@ -447,6 +447,11 @@ pub(crate) enum LinkCommands {
         folder: PathBuf,
     },
     Folders,
+    /// Inspect, export, diff, and sync `~/.hanzo/dev/AGENTS.md` across linked machines
+    Instructions {
+        #[command(subcommand)]
+        command: commands::link::instructions::InstructionsCommands,
+    },
 }
 
 #[derive(Subcommand)]

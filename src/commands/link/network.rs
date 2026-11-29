@@ -115,6 +115,13 @@ impl Caller {
         Ok(list.identities)
     }
 
+    /// The org's registered agent run-targets (`GET /v1/agent/targets`).
+    pub async fn targets(&self) -> Result<Vec<TargetSummary>> {
+        let v = self.send(Method::GET, "/v1/agent/targets", None).await?;
+        let list: TargetList = serde_json::from_value(v).context("decode agent targets")?;
+        Ok(list.targets)
+    }
+
     /// Put the caller on the org's network as its IAM subject, with `roles` added
     /// (each scoped to the org by cloud). Idempotent.
     pub async fn ensure(&self, roles: &[String]) -> Result<NetIdentity> {
@@ -232,6 +239,28 @@ pub struct Published {
 struct IdentityList {
     #[serde(default)]
     identities: Vec<NetIdentity>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TargetList {
+    #[serde(default)]
+    targets: Vec<TargetSummary>,
+}
+
+/// Summary of one registered run-target from `GET /v1/agent/targets`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetSummary {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub host: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub instructions_hash: Option<String>,
 }
 
 /// An identity on the org's network, known to the controller by its externalId
