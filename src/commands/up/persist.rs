@@ -150,21 +150,51 @@ pub(crate) fn stop_and_save_in(
     let staging_name = state_staging_checkpoint();
     let state_name = state_checkpoint();
     let staging_path = checkpoint_file(vm_home, &staging_name);
+    let link_rescue_path = checkpoints_dir.join(format!("{staging_name}-rescue.ext4"));
     let final_path = checkpoint_file(vm_home, &state_name);
     let _ = std::fs::remove_file(&staging_path);
+    let _ = std::fs::remove_file(&link_rescue_path);
 
-    if let Err(e) = rpc.checkpoint(&staging_name) {
-        let _ = std::fs::remove_file(&staging_path);
-        return Err(e);
-    }
+    let instance_rootfs = vm_home
+        .join("instances")
+        .join(vm_pid.to_string())
+        .join("rootfs.ext4");
+    let has_rescue_link = std::fs::metadata(&instance_rootfs)
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+        && std::fs::hard_link(&instance_rootfs, &link_rescue_path).is_ok();
 
-    let _ = rpc.wait_stopped(Duration::from_secs(15));
+    let source_to_promote = match rpc.checkpoint(&staging_name) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&link_rescue_path);
+            let _ = rpc.wait_stopped(Duration::from_secs(15));
+            staging_path
+        }
+        Err(_checkpoint_err) if has_rescue_link => {
+            // Rescue path for non-reflink filesystems (e.g. Linux ext4) when the host
+            // lacks space to duplicate a 14–32 GiB image during `rpc.checkpoint`:
+            // `link_rescue_path` already references the quiescent instance rootfs inode
+            // at zero extra disk cost while `hanzo-vm` tears down and unlinks its copy.
+            let _ = std::fs::remove_file(&staging_path);
+            rpc.close_stdin();
+            if rpc.wait_stopped(Duration::from_secs(15)).is_none() {
+                #[cfg(unix)]
+                vm::signal(vm_pid as i32, libc::SIGTERM);
+                let _ = rpc.wait_stopped(Duration::from_secs(5));
+            }
+            link_rescue_path
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&staging_path);
+            let _ = std::fs::remove_file(&link_rescue_path);
+            return Err(e);
+        }
+    };
     vm::remove_instance_dir_in(vm_home, vm_pid);
 
-    std::fs::rename(&staging_path, &final_path).with_context(|| {
+    std::fs::rename(&source_to_promote, &final_path).with_context(|| {
         format!(
             "promoting {} to {}",
-            staging_path.display(),
+            source_to_promote.display(),
             final_path.display()
         )
     })?;
