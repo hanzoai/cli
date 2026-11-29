@@ -169,6 +169,16 @@ pub async fn run(
             println!("{tag} {}: {}", check.name, check.detail);
         }
     }
+    let self_checks = analyze_runtime(&snapshot_runtime());
+    if !self_checks.is_empty() {
+        println!("Runtime self-checks: kubeconfig, local ports, stale runtime sockets");
+        for check in &self_checks {
+            if check.level == Level::Fail {
+                failures += 1;
+            }
+            println!("{} {}: {}", check.level.tag(), check.name, check.detail);
+        }
+    }
     if offline {
         println!("INFO Authentication not checked in offline mode");
     } else {
@@ -428,6 +438,308 @@ pub(crate) fn diagnose_beat_log(
     out
 }
 
+/// Well-known ports the local runtime and common dev servers compete for.
+const SELF_CHECK_PORTS: &[u16] = &[8080, 9090, 1234, 8000];
+/// Runtime sockets untouched for this long are treated as orphaned.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Level::Ok => "OK  ",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Finding {
+    pub level: Level,
+    pub name: &'static str,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SocketState {
+    pub path: String,
+    pub stale: bool,
+    pub reason: &'static str,
+}
+
+/// Everything the self-checks need, gathered once so the analysis stays pure.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Snapshot {
+    pub kubeconfig: String,
+    pub kubeconfig_body: Option<String>,
+    pub busy_ports: Vec<u16>,
+    pub sockets: Vec<SocketState>,
+}
+
+pub(crate) fn analyze_runtime(snapshot: &Snapshot) -> Vec<Finding> {
+    let mut findings = vec![analyze_kubeconfig(
+        &snapshot.kubeconfig,
+        snapshot.kubeconfig_body.as_deref(),
+        &snapshot.busy_ports,
+    )];
+    findings.extend(port_findings(&snapshot.busy_ports));
+    findings.extend(socket_findings(&snapshot.sockets));
+    findings
+}
+
+pub(crate) fn analyze_kubeconfig(
+    display: &str,
+    body: Option<&str>,
+    busy_ports: &[u16],
+) -> Finding {
+    let Some(body) = body else {
+        return Finding {
+            level: Level::Warn,
+            name: "Kubeconfig",
+            detail: format!(
+                "{display} not found — run `hanzo up` to provision the local cluster, then `hanzo k8s status`"
+            ),
+        };
+    };
+    match serde_norway::from_str::<serde_json::Value>(body) {
+        Err(err) => Finding {
+            level: Level::Fail,
+            name: "Kubeconfig",
+            detail: format!(
+                "{display} is not valid YAML ({err}) — back it up and run `hanzo up` to regenerate it"
+            ),
+        },
+        Ok(yaml) => {
+            let has_version = yaml
+                .get("apiVersion")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|version| !version.is_empty());
+            let cluster_count = yaml
+                .get("clusters")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            if !has_version || cluster_count == 0 {
+                return Finding {
+                    level: Level::Fail,
+                    name: "Kubeconfig",
+                    detail: format!(
+                        "{display} has no apiVersion or no clusters — run `hanzo up` to regenerate it"
+                    ),
+                };
+            }
+            let unreachable: Vec<u16> = localhost_server_ports(body)
+                .into_iter()
+                .filter(|port| !busy_ports.contains(port))
+                .collect();
+            if let Some(port) = unreachable.first() {
+                return Finding {
+                    level: Level::Warn,
+                    name: "Kubeconfig",
+                    detail: format!(
+                        "{display} points at 127.0.0.1:{port}, which is not listening — start it with `hanzo up` or reload it with `hanzo k8s restart`"
+                    ),
+                };
+            }
+            Finding {
+                level: Level::Ok,
+                name: "Kubeconfig",
+                detail: format!("{display} is valid and its local API endpoint is listening"),
+            }
+        }
+    }
+}
+
+/// Local API endpoints a kubeconfig points at, so a stopped cluster is obvious.
+pub(crate) fn localhost_server_ports(body: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in body.lines() {
+        if !line.contains("server:") {
+            continue;
+        }
+        for host in ["127.0.0.1:", "localhost:"] {
+            let Some(idx) = line.find(host) else { continue };
+            let rest = &line[idx + host.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                ports.push(port);
+            }
+            break;
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn port_findings(busy_ports: &[u16]) -> Vec<Finding> {
+    let mut busy: Vec<u16> = busy_ports
+        .iter()
+        .copied()
+        .filter(|port| SELF_CHECK_PORTS.contains(port))
+        .collect();
+    busy.sort_unstable();
+    busy.dedup();
+    busy.into_iter()
+        .map(|port| Finding {
+            level: Level::Warn,
+            name: "Local port",
+            detail: format!(
+                "{port} is already in use — find the listener with `{}` and stop it before starting the runtime",
+                listener_hint(port)
+            ),
+        })
+        .collect()
+}
+
+fn socket_findings(sockets: &[SocketState]) -> Vec<Finding> {
+    sockets
+        .iter()
+        .filter(|socket| socket.stale)
+        .map(|socket| Finding {
+            level: Level::Warn,
+            name: "Runtime socket",
+            detail: format!(
+                "{} is orphaned ({}) — remove it with `{}`",
+                socket.path,
+                socket.reason,
+                remove_hint(&socket.path)
+            ),
+        })
+        .collect()
+}
+
+fn listener_hint(port: u16) -> String {
+    if cfg!(windows) {
+        format!("netstat -ano | findstr :{port}")
+    } else {
+        format!("lsof -nP -iTCP:{port} -sTCP:LISTEN")
+    }
+}
+
+fn remove_hint(path: &str) -> String {
+    if cfg!(windows) {
+        format!("del /f \"{path}\"")
+    } else {
+        format!("rm -f {path}")
+    }
+}
+
+fn process_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    }
+    #[cfg(not(unix))]
+    {
+        // Without a portable signal probe assume the process may still exist;
+        // only the pid file's own age can mark it stale on these targets.
+        pid > 0
+    }
+}
+
+fn port_in_use(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+fn snapshot_runtime() -> Snapshot {
+    let path = crate::commands::up::kubeconfig_path().ok();
+    let display = path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.kube/hanzo.yaml".to_string());
+    let body = path.and_then(|p| std::fs::read_to_string(p).ok());
+    Snapshot {
+        kubeconfig: display,
+        kubeconfig_body: body,
+        busy_ports: SELF_CHECK_PORTS
+            .iter()
+            .copied()
+            .filter(|port| port_in_use(*port))
+            .collect(),
+        sockets: scan_sockets(),
+    }
+}
+
+fn scan_sockets() -> Vec<SocketState> {
+    let mut roots = Vec::new();
+    if let Ok(dir) = crate::commands::up::up_dir() {
+        roots.push(dir);
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".hanzo"));
+    }
+    let mut sockets = Vec::new();
+    for root in roots {
+        collect_sockets(&root, &mut sockets, 0);
+    }
+    sockets.sort_by(|a, b| a.path.cmp(&b.path));
+    sockets.dedup_by(|a, b| a.path == b.path);
+    sockets
+}
+
+fn collect_sockets(dir: &Path, out: &mut Vec<SocketState>, depth: usize) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            collect_sockets(&path, out, depth + 1);
+            continue;
+        }
+        let is_pid = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pid"));
+        if !is_pid && !is_unix_socket(&meta) {
+            continue;
+        }
+        let (stale, reason) = if is_pid {
+            match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                Some(pid) if process_alive(pid) => (false, "its process is running"),
+                Some(_) => (true, "the recorded process is gone"),
+                None => (true, "the pid file is unreadable"),
+            }
+        } else {
+            match meta.modified().ok().and_then(|time| time.elapsed().ok()) {
+                Some(age) if age > STALE_AFTER => (true, "untouched for more than 24h"),
+                _ => (false, "recently used"),
+            }
+        };
+        out.push(SocketState {
+            path: path.display().to_string(),
+            stale,
+            reason,
+        });
+    }
+}
+
+#[cfg(unix)]
+fn is_unix_socket(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    meta.file_type().is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_unix_socket(meta: &std::fs::Metadata) -> bool {
+    let _ = meta;
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +789,97 @@ mod tests {
         let same_org = diagnose_beat_log(Some("hanzo/z"), Some("hanzo"), "HTTP 401 Unauthorized");
         assert_eq!(same_org.len(), 1);
         assert!(same_org[0].contains("auth failure"));
+    }
+
+    #[test]
+    fn kubeconfig_self_check_reports_missing_malformed_and_healthy_states() {
+        let missing = analyze_kubeconfig("~/.kube/hanzo.yaml", None, &[]);
+        assert_eq!(missing.level, Level::Warn);
+        assert!(missing.detail.contains("not found"));
+        assert!(missing.detail.contains("hanzo up"));
+
+        let malformed = analyze_kubeconfig("~/.kube/hanzo.yaml", Some("clusters: [oops"), &[]);
+        assert_eq!(malformed.level, Level::Fail);
+        assert!(malformed.detail.contains("not valid YAML"));
+
+        let healthy = analyze_kubeconfig(
+            "~/.kube/hanzo.yaml",
+            "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: hanzo\n",
+            &[6443],
+        );
+        assert_eq!(healthy.level, Level::Ok);
+        assert!(healthy.detail.contains("listening"));
+
+        let stopped = analyze_kubeconfig(
+            "~/.kube/hanzo.yaml",
+            "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: hanzo\n",
+            &[],
+        );
+        assert_eq!(stopped.level, Level::Warn);
+        assert!(stopped.detail.contains("127.0.0.1:6443"));
+        assert!(stopped.detail.contains("hanzo k8s restart"));
+    }
+
+    #[test]
+    fn kubeconfig_without_version_or_clusters_fails() {
+        let no_clusters = analyze_kubeconfig("k", Some("apiVersion: v1\nclusters: []\n"), &[]);
+        assert_eq!(no_clusters.level, Level::Fail);
+        assert!(no_clusters.detail.contains("no apiVersion or no clusters"));
+    }
+
+    #[test]
+    fn localhost_server_ports_reads_both_host_forms_once_each() {
+        let body = "    server: https://127.0.0.1:6443\n    server: http://localhost:8080\n    server: https://10.0.0.5:443\n";
+        assert_eq!(localhost_server_ports(body), vec![6443, 8080]);
+    }
+
+    #[test]
+    fn busy_local_ports_are_reported_with_a_listener_command() {
+        let findings = port_findings(&[8080, 1234, 36930]);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.level == Level::Warn));
+        assert!(findings[0].detail.contains("8080"));
+        assert!(findings[0].detail.contains("8080") && findings[1].detail.contains("1234"));
+        assert!(findings[0].detail.contains("netstat") || findings[0].detail.contains("lsof"));
+    }
+
+    #[test]
+    fn stale_sockets_are_reported_with_a_removal_command() {
+        let sockets = vec![
+            SocketState {
+                path: "/home/u/.hanzo/up/vm.sock".into(),
+                stale: true,
+                reason: "the recorded process is gone",
+            },
+            SocketState {
+                path: "/home/u/.hanzo/up/supervisor.pid".into(),
+                stale: false,
+                reason: "its process is running",
+            },
+        ];
+        let findings = socket_findings(&sockets);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].detail.contains("vm.sock"));
+        assert!(findings[0].detail.contains("orphaned"));
+        assert!(findings[0].detail.contains("rm -f") || findings[0].detail.contains("del /f"));
+    }
+
+    #[test]
+    fn analyze_runtime_combines_all_three_check_families() {
+        let snapshot = Snapshot {
+            kubeconfig: "~/.kube/hanzo.yaml".into(),
+            kubeconfig_body: Some("apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n".into()),
+            busy_ports: vec![8080, 6443],
+            sockets: vec![SocketState {
+                path: "/tmp/hanzo.sock".into(),
+                stale: true,
+                reason: "untouched for more than 24h",
+            }],
+        };
+        let findings = analyze_runtime(&snapshot);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].level, Level::Ok);
+        assert!(findings.iter().any(|f| f.name == "Local port" && f.detail.contains("8080")));
+        assert!(findings.iter().any(|f| f.name == "Runtime socket"));
     }
 }
