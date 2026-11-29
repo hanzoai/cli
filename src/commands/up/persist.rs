@@ -41,6 +41,8 @@ use crate::image;
 ///    checkpoint SQLite WAL, flush NATS JetStream, and unmount PVCs cleanly.
 /// 4. Delete `kube-system` pods, stop `k3s` and `containerd`, remove the quiesce
 ///    sentinel so the saved checkpoint starts clean, and `sync`.
+// Exercised by the unit tests only, so the shipped binary has no caller yet.
+#[allow(dead_code)]
 pub(crate) const QUIESCE_GUEST_SCRIPT: &str = "\
 mkdir -p /run && touch /run/hanzo-quiesce
 if k3s kubectl get nodes >/dev/null 2>&1; then
@@ -124,6 +126,8 @@ pub(crate) fn existing_claim_mb(ground_yaml: &str) -> Option<u64> {
 
 /// Quiesce the guest, optionally save its ext4 disk to [`state_checkpoint`],
 /// reap the exiting `hanzo-vm` child, and sweep any leftover per-instance dir.
+// Exercised by the unit tests only, so the shipped binary has no caller yet.
+#[allow(dead_code)]
 pub(crate) fn stop_and_save_in(
     rpc: &mut Rpc,
     vm_home: &Path,
@@ -203,6 +207,8 @@ pub(crate) fn stop_and_save_in(
     Ok(Some(state_name))
 }
 
+// Exercised by the unit tests only, so the shipped binary has no caller yet.
+#[allow(dead_code)]
 fn warm_digest(vm_home: &Path, checkpoint_ext4: &Path) {
     let mut cache = Cache::open(vm_home.join("digests.json"));
     if cache.digest(checkpoint_ext4).is_ok() {
