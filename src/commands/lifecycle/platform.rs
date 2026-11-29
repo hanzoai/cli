@@ -76,7 +76,9 @@ impl Shell {
         match self {
             Shell::Posix(_) => format!("export {name}={}", posix_quote(value)),
             Shell::Fish => format!("set -gx {name} {}", posix_quote(value)),
-            Shell::Nu => format!("$env.{name} = \"{}\"", value.replace('"', "\\\"")),
+            // Single quotes are literal in nu; a value holding one takes a raw string.
+            Shell::Nu if !value.contains('\'') => format!("$env.{name} = '{value}'"),
+            Shell::Nu => format!("$env.{name} = r#'{value}'#"),
             Shell::Pwsh => format!("$env:{name} = '{}'", value.replace('\'', "''")),
             Shell::Cmd => format!("set \"{name}={value}\""),
             Shell::Unknown => format!("set the environment variable {name} to {value}"),

@@ -8,18 +8,20 @@
 //! invocations that ask for the same thing carry the same key; anything else
 //! is a new apply.
 //!
-//! THE JOURNAL IS THE PROGRESS, written after every transition with an atomic
-//! rename, in `~/.hanzo/lifecycle/apply.json`:
-//! - a step recorded `done` under the SAME key whose observation still holds is
-//!   skipped, so a repeated `hanzo up` acts on nothing and creates nothing twice;
-//! - a step `done` whose observation no longer holds is acted on again — that
-//!   is the repair;
-//! - a process killed mid-step leaves it `running`, and the next `hanzo up` with
-//!   the same key resumes from it, never from the start;
-//! - each act is the existing idempotent command (`up::up`, `engine::up`, the app
-//!   deploy), so re-running a half-done one converges instead of duplicating.
+//! THE JOURNAL IS THE PROGRESS, written (fsync, then rename) after every
+//! transition, in `~/.hanzo/lifecycle/apply.json`:
+//! - a process killed mid-step leaves it `running`, and a failed step stays
+//!   `failed`; the next `hanzo up` with the same key resumes there, never from
+//!   the start;
+//! - an act that returns while its step still does not observe ready is FAILED;
+//! - a step whose act is a reconciler (`cloud`: `up::up` re-pins, re-registers
+//!   hanzod and re-links a warm cluster; an app deploy) runs every time, because
+//!   that act IS the repair and converging twice creates nothing twice;
+//! - a step whose act disturbs a healthy service (`engine` restarts the router)
+//!   is left alone when it is done under the same key and still holds, and is
+//!   acted on again when it stopped holding.
 //!
-//! ROLLBACK is applying the last blueprint that completed, through the same
+//! ROLLBACK is applying the last OTHER blueprint that completed, through the same
 //! apply. It changes what runs, never what is stored: no step deletes data.
 //! Destroying state is `hanzo reset`, and only that.
 
@@ -164,7 +166,11 @@ pub struct Journal {
     pub key: String,
     pub blueprint: Blueprint,
     pub steps: Vec<Entry>,
-    /// The last blueprint whose every step completed — what `rollback` applies.
+    /// Whether every step of THIS blueprint has completed at least once. A
+    /// later repeat that fails a repair does not undo that.
+    #[serde(default)]
+    pub completed: bool,
+    /// The most recent OTHER blueprint that completed — what `rollback` applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good: Option<Blueprint>,
 }
@@ -184,12 +190,20 @@ impl Journal {
                     error: None,
                 })
                 .collect(),
+            completed: false,
             last_good,
         }
     }
 
-    pub fn complete(&self) -> bool {
-        self.steps.iter().all(|e| e.status == Status::Done)
+    /// Whether this journal was made from exactly `bp`'s steps. The key covers
+    /// the release, not the code, so two builds of one version can disagree.
+    fn matches(&self, bp: &Blueprint) -> bool {
+        self.key == bp.digest()
+            && self
+                .steps
+                .iter()
+                .map(|e| e.id.as_str())
+                .eq(bp.steps().iter().map(|s| s.id.as_str()))
     }
 
     fn entry(&mut self, id: &str) -> &mut Entry {
@@ -197,7 +211,7 @@ impl Journal {
             .steps
             .iter()
             .position(|e| e.id == id)
-            .expect("journal entries are made from the same steps");
+            .expect("apply only runs a journal that `matches` its blueprint");
         &mut self.steps[i]
     }
 
@@ -207,12 +221,27 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let j: Journal = serde_json::from_str(&raw)
-            .with_context(|| format!("{} is not a provisioning journal", path.display()))?;
-        if j.blueprint.schema != SCHEMA {
-            return Ok(None);
+        // The schema is read before the shape, so a journal a later release wrote
+        // is replaced rather than refused. Progress is a cache of the world, never
+        // the only record of it: replacing it costs one re-apply, never data.
+        let v: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => return Ok(replaced(path, "it is not valid JSON")),
+        };
+        let schema = v.pointer("/blueprint/schema").and_then(Value::as_str);
+        if schema != Some(SCHEMA) {
+            return Ok(replaced(
+                path,
+                &format!("it is in schema {}", schema.unwrap_or("none")),
+            ));
         }
-        Ok(Some(j))
+        match serde_json::from_value(v) {
+            Ok(j) => Ok(Some(j)),
+            Err(e) => Ok(replaced(
+                path,
+                &format!("it does not read as {SCHEMA}: {e}"),
+            )),
+        }
     }
 
     /// Write-then-rename, so a crash leaves the previous journal or this one,
@@ -222,8 +251,13 @@ impl Journal {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            f.write_all(&serde_json::to_vec_pretty(self)?)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
     }
 }
@@ -233,6 +267,16 @@ impl Journal {
 pub trait Executor {
     fn observe(&mut self, step: &str) -> impl Future<Output = bool>;
     fn act(&mut self, step: &str) -> impl Future<Output = Result<()>>;
+    /// A step whose act is the command that CONVERGES it (`up::up` re-pins,
+    /// re-registers and re-links on a warm cluster) runs every time, done or
+    /// not: skipping it would skip that repair. Default: skipped when it holds.
+    fn reconciles(&self, _step: &str) -> bool {
+        false
+    }
+    /// How long a step may take to become ready after its act returns.
+    fn patience(&self, _step: &str) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     /// What an act that left its step not ready says about it.
     fn not_ready(&self, step: &str) -> String {
         format!("`{step}` was applied but is not ready")
@@ -265,9 +309,10 @@ pub async fn apply<E: Executor>(
 ) -> Result<Journal> {
     let key = bp.digest();
     let mut j = match Journal::load(path)? {
-        Some(prior) if prior.key == key => prior,
+        Some(prior) if prior.matches(bp) => prior,
+        Some(prior) if prior.key == key => Journal::fresh(bp, prior.last_good),
         Some(prior) => {
-            let last_good = if prior.complete() {
+            let last_good = if prior.completed {
                 Some(prior.blueprint)
             } else {
                 prior.last_good
@@ -280,7 +325,7 @@ pub async fn apply<E: Executor>(
 
     for step in bp.steps() {
         let prior = j.entry(&step.id).status;
-        if prior == Status::Done && exec.observe(&step.id).await {
+        if prior == Status::Done && !exec.reconciles(&step.id) && exec.observe(&step.id).await {
             report(&Progress::Satisfied(step.id.clone()));
             continue;
         }
@@ -292,7 +337,7 @@ pub async fn apply<E: Executor>(
         j.save(path)?;
 
         let outcome = match exec.act(&step.id).await {
-            Ok(()) if exec.observe(&step.id).await => Ok(()),
+            Ok(()) if settled(exec, &step.id).await => Ok(()),
             Ok(()) => Err(anyhow!(exec.not_ready(&step.id))),
             Err(e) => Err(e),
         };
@@ -323,7 +368,31 @@ pub async fn apply<E: Executor>(
             }
         }
     }
+    j.completed = true;
+    j.save(path)?;
     Ok(j)
+}
+
+/// Observe until ready or the step's patience runs out.
+async fn settled<E: Executor>(exec: &mut E, step: &str) -> bool {
+    let deadline = std::time::Instant::now() + exec.patience(step);
+    loop {
+        if exec.observe(step).await {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+fn replaced(path: &Path, why: &str) -> Option<Journal> {
+    eprintln!(
+        "note: starting a new provisioning journal: {} {why}",
+        path.display()
+    );
+    None
 }
 
 fn set(j: &mut Journal, id: &str, status: Status, error: Option<String>) {

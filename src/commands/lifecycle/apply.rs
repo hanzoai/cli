@@ -16,6 +16,8 @@ use crate::commands::{engine, up, vm};
 use crate::config::Config;
 
 const APP_READY: Duration = Duration::from_secs(120);
+/// `engine::up` restarts a user unit and returns; the router then binds.
+const ENGINE_READY: Duration = Duration::from_secs(20);
 
 /// A k3s checkpoint is on disk: the pristine one built from the pinned
 /// release, or the state checkpoint `hanzo stop` saved.
@@ -116,9 +118,27 @@ pub struct LocalOs<'a> {
 }
 
 impl Executor for LocalOs<'_> {
+    fn reconciles(&self, step: &str) -> bool {
+        step == "cloud" || step.starts_with("app:")
+    }
+
+    fn patience(&self, step: &str) -> Duration {
+        match step {
+            "engine" => ENGINE_READY,
+            _ => Duration::ZERO,
+        }
+    }
+
     async fn observe(&mut self, step: &str) -> bool {
         match step {
-            "runtime" => up::host_native_k3s_active(),
+            // `up::start` reuses a running hanzo-vm supervisor as readily as it
+            // adopts a host k3s; either is the runtime.
+            "runtime" => {
+                up::host_native_k3s_active()
+                    || up::up_dir()
+                        .ok()
+                        .is_some_and(|d| up::running(&d, up::SUPERVISOR).is_some())
+            }
             "cloud" => cloud_ready().await,
             "engine" => local_engine_healthy().await,
             app => match app
@@ -136,7 +156,9 @@ impl Executor for LocalOs<'_> {
             "engine" => "the engine was started but nothing answers at \
                          127.0.0.1:1234/v1/models or 127.0.0.1:1235/health"
                 .into(),
-            "runtime" => "host k3s is not answering on 127.0.0.1:6443".into(),
+            "runtime" => {
+                "neither host k3s on 127.0.0.1:6443 nor a hanzo-vm supervisor is running".into()
+            }
             "cloud" => "Cloud's Deployment in namespace `hanzo` is not ready".into(),
             app => format!("{app} was deployed but is not running"),
         }
@@ -249,6 +271,7 @@ pub fn print_plan(bp: &Blueprint, platform: &Platform, json: bool) -> Result<()>
                 "id": s.id, "after": s.after, "does": s.does, "status": progress(s),
             })).collect::<Vec<_>>(),
             "downloads": downloads,
+            "privileges": privileges(bp),
             "blocked": blocker,
             "tested_in_ci": platform.tested_in_ci(),
             "rollback_to": journal.as_ref().and_then(|j| j.last_good.as_ref()).map(Blueprint::digest),
@@ -289,14 +312,39 @@ pub fn print_plan(bp: &Blueprint, platform: &Platform, json: bool) -> Result<()>
             println!("  {d}");
         }
     }
-    println!(
-        "{} no step asks for root or installs anything system-wide",
-        "privileges".bold()
-    );
+    println!("{}", "privileges".bold());
+    for p in privileges(bp) {
+        println!("  {p}");
+    }
     if let Some(why) = blocker {
         println!("{} {why}", "blocked".red().bold());
     }
     Ok(())
+}
+
+/// Every service-manager or privileged act the steps make, said plainly. None
+/// prompts and none runs sudo; each is refused unless already permitted.
+pub fn privileges(bp: &Blueprint) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in bp.steps() {
+        match s.id.as_str() {
+            "runtime" => out.push(
+                "starts the system unit k3s.service with `systemctl --no-ask-password` when host \
+                 k3s is down: it never prompts, and is refused unless this user may already"
+                    .to_string(),
+            ),
+            "engine" => out.push(
+                "restarts the user unit hanzo-router.service (`systemctl --user`), Linux only"
+                    .to_string(),
+            ),
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        out.push("none: no step uses sudo, a system unit, or a system-wide install".into());
+    }
+    out.dedup();
+    out
 }
 
 fn runtime_words(r: &Runtime) -> String {

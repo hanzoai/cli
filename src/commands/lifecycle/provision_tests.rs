@@ -37,6 +37,10 @@ struct World {
     fail: HashSet<String>,
     /// Acts succeed but the step never becomes ready.
     stuck: HashSet<String>,
+    /// Steps whose act is a reconciler: run every time.
+    reconcile: HashSet<String>,
+    /// Steps that become ready only after this many more observations.
+    slow: HashMap<String, u32>,
 }
 
 impl World {
@@ -49,7 +53,23 @@ impl World {
 }
 
 impl Executor for World {
+    fn reconciles(&self, step: &str) -> bool {
+        self.reconcile.contains(step)
+    }
+    fn patience(&self, step: &str) -> std::time::Duration {
+        if self.slow.contains_key(step) {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
     async fn observe(&mut self, step: &str) -> bool {
+        if let Some(n) = self.slow.get_mut(step) {
+            if *n > 0 {
+                *n -= 1;
+                return false;
+            }
+        }
         self.ready.contains(step)
     }
     async fn act(&mut self, step: &str) -> Result<()> {
@@ -75,7 +95,7 @@ async fn a_repeated_up_acts_on_nothing_and_creates_nothing_twice() {
     let bp = full(Some("solar-crm"));
     let mut w = World::default();
     let j = run(&bp, &path, &mut w).await.unwrap();
-    assert!(j.complete());
+    assert!(j.completed);
     assert_eq!((w.acts("cloud"), w.acts("app:solar-crm")), (1, 1));
 
     let mut seen = Vec::new();
@@ -295,15 +315,22 @@ fn a_journal_in_another_schema_is_not_read_as_progress() {
         key: bp.digest(),
         blueprint: bp,
         steps: vec![],
+        completed: false,
         last_good: None,
     };
     j.save(&path).unwrap();
     assert!(Journal::load(&path).unwrap().is_none());
+    // A corrupt journal, or one a later release wrote in a richer shape, is
+    // replaced: refusing it would leave `hanzo up` unusable until a person
+    // deleted the file by hand.
     std::fs::write(&path, "{not json").unwrap();
-    assert!(
-        Journal::load(&path).is_err(),
-        "a corrupt journal is said, not ignored"
-    );
+    assert!(Journal::load(&path).unwrap().is_none());
+    std::fs::write(
+        &path,
+        r#"{"blueprint":{"schema":"hanzo.ai/runtime-blueprint/v1"},"key":7}"#,
+    )
+    .unwrap();
+    assert!(Journal::load(&path).unwrap().is_none());
 }
 
 #[test]
@@ -385,7 +412,10 @@ fn each_os_gets_the_runtime_it_can_run_and_a_blocker_it_can_act_on() {
     assert!(why.contains("cloud-hypervisor is required"), "{why}");
     let mut arm = probe("linux", "aarch64");
     arm.cloud_hypervisor = false;
-    assert!(Platform::of(&arm, false).blocker().is_none(), "aarch64 needs only KVM");
+    assert!(
+        Platform::of(&arm, false).blocker().is_none(),
+        "aarch64 needs only KVM"
+    );
 
     let mut p = probe("linux", "aarch64");
     p.kvm = KvmState::Unreadable;
@@ -432,4 +462,90 @@ fn a_blocked_machine_is_refused_before_anything_is_downloaded() {
     // --ai-only needs no runtime, so the same machine may run it.
     let ai = blueprint(&boot(), UpMode::AiOnly, false, None);
     super::apply::refuse_if_blocked(&ai, &host).unwrap();
+}
+
+/// Review of cli#109: skipping a done `cloud` step also skipped what `up::up`
+/// does on a warm cluster (re-pin, hanzod re-registration, `--link`). A
+/// reconciling step runs on every apply; a disturbing one does not.
+#[tokio::test]
+async fn a_reconciling_step_runs_every_time_and_a_disturbing_one_only_when_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.json");
+    let bp = full(Some("solar-crm"));
+    let mut w = World::default();
+    w.reconcile.insert("cloud".into());
+    run(&bp, &path, &mut w).await.unwrap();
+    run(&bp, &path, &mut w).await.unwrap();
+    assert_eq!(w.acts("cloud"), 2, "the warm-cluster reconcile was skipped");
+    assert_eq!(w.acts("app:solar-crm"), 1);
+}
+
+#[tokio::test]
+async fn a_step_that_takes_a_moment_to_answer_is_waited_for_not_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.json");
+    let mut w = World::default();
+    w.slow.insert("engine".into(), 2);
+    let ai = blueprint(&boot(), UpMode::AiOnly, false, None);
+    run(&ai, &path, &mut w).await.unwrap();
+    assert_eq!(w.acts("engine"), 1);
+}
+
+/// Review of cli#109: A completed, a repeat of A failed a repair, then B
+/// failed — and rollback said there was nothing to go back to.
+#[tokio::test]
+async fn a_blueprint_that_once_completed_stays_the_rollback_target_after_a_failed_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.json");
+    let a = full(Some("solar-crm"));
+    let mut w = World::default();
+    run(&a, &path, &mut w).await.unwrap();
+    w.ready.remove("app:solar-crm");
+    w.fail.insert("app:solar-crm".into());
+    assert!(run(&a, &path, &mut w).await.is_err());
+    let mut c = boot();
+    c.cpus = 2;
+    let b = blueprint(&c, UpMode::Full, false, Some("solar-crm"));
+    assert!(run(&b, &path, &mut w).await.is_err());
+    assert_eq!(rollback_target(&path).unwrap(), a);
+}
+
+/// Review of cli#109: the key covers the release, not the code; a journal
+/// whose steps differ from the blueprint's panicked on the missing entry.
+#[tokio::test]
+async fn a_journal_with_other_steps_under_the_same_key_starts_over_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.json");
+    let bp = full(Some("solar-crm"));
+    let mut w = World::default();
+    run(&bp, &path, &mut w).await.unwrap();
+    let mut j = Journal::load(&path).unwrap().unwrap();
+    j.steps.truncate(1);
+    j.save(&path).unwrap();
+    run(&bp, &path, &mut w).await.unwrap();
+    assert_eq!(Journal::load(&path).unwrap().unwrap().steps.len(), 2);
+}
+
+#[test]
+fn nu_takes_a_literal_string_so_a_windows_path_is_not_read_as_escapes() {
+    assert_eq!(
+        Shell::Nu.export_line("KUBECONFIG", "C:\\Users\\a\\hanzo.yaml"),
+        "$env.KUBECONFIG = 'C:\\Users\\a\\hanzo.yaml'"
+    );
+    assert_eq!(Shell::Nu.export_line("K", "it's"), "$env.K = r#'it's'#");
+}
+
+/// Review of cli#109: the plan said "no step asks for root" while the native
+/// runtime step starts a system unit. Each such act is named.
+#[test]
+fn the_plan_names_every_service_manager_act_it_makes() {
+    use super::apply::privileges;
+    let none = privileges(&full(None));
+    assert_eq!(none.len(), 1);
+    assert!(none[0].starts_with("none"), "{none:?}");
+    let native_ai = privileges(&blueprint(&boot(), UpMode::AiOnly, true, None));
+    assert!(native_ai
+        .iter()
+        .any(|p| p.contains("k3s.service") && p.contains("--no-ask-password")));
+    assert!(native_ai.iter().any(|p| p.contains("hanzo-router.service")));
 }
