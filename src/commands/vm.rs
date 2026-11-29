@@ -620,6 +620,8 @@ impl Rpc {
     }
 
     /// Create a guest directory and its parents.
+    // Exercised by the unit tests only, so the shipped binary has no caller yet.
+    #[allow(dead_code)]
     pub(crate) fn mkdir(&mut self, path: &str) -> Result<()> {
         self.call("mkdir", json!({ "path": path, "recursive": true }))?;
         Ok(())
@@ -627,6 +629,7 @@ impl Rpc {
 
     /// Write bytes to a guest file whose directory already exists. One call, where
     /// [`Rpc::write_file`] is two: this is the one a large transfer is cut into.
+    #[allow(dead_code)]
     pub(crate) fn write_bytes(&mut self, path: &str, content: &[u8]) -> Result<()> {
         let content = base64::engine::general_purpose::STANDARD.encode(content);
         self.call("write_file", json!({ "path": path, "content": content }))?;
@@ -655,12 +658,15 @@ impl Rpc {
 
     /// Flush the guest disk, clone the live rootfs to checkpoint `name`, and
     /// stop the vm (`vm-cli/src/stdio.rs` `handle_checkpoint`).
+    // Exercised by the unit tests only, so the shipped binary has no caller yet.
+    #[allow(dead_code)]
     pub(crate) fn checkpoint(&mut self, name: &str) -> Result<()> {
         self.call("checkpoint", json!({ "name": name }))?;
         Ok(())
     }
 
     /// Close the vm's stdin so its `--stdio` loop sees EOF and stops cleanly.
+    #[allow(dead_code)]
     pub(crate) fn close_stdin(&mut self) {
         self.stdin.take();
     }
