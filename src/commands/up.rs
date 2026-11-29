@@ -892,8 +892,10 @@ fn down_vm(dir: &Path, supervisor: Option<i32>) -> Result<()> {
         if !stop(pid, Duration::from_secs(30)) {
             bail!("supervisor (pid {pid}) did not exit");
         }
-        clear_pid(dir, SUPERVISOR);
     }
+    clear_pid(dir, SUPERVISOR);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(control::socket_path(dir));
     if let Some(pid) = running(dir, VM) {
         if !stop(pid, Duration::from_secs(10)) {
             bail!("the vm (pid {pid}) did not exit");

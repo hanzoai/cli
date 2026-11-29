@@ -298,4 +298,9 @@ fn hanzod_wire_contract_deserializes_live_ps_and_doctor_and_404_falls_back() {
         "/v1/lifecycle/runtime"
     )
     .is_err());
+
+    // hanzod only accepts canonical "managed-vm" or "native-linux" backend names
+    assert_eq!(super::hanzod_backend_for("auto"), "managed-vm");
+    assert_eq!(super::hanzod_backend_for("managed-vm"), "managed-vm");
+    assert_eq!(super::hanzod_backend_for("native-linux"), "native-linux");
 }
