@@ -244,6 +244,14 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 strict_registry,
                 local: None,
             };
+            // `--cloud-only` and `--native` never boot the microVM, so their
+            // shape flags cannot fail in the guest either: only check the shape
+            // that is actually about to be created.
+            if !native && !cloud_only {
+                lifecycle::shape::check(&lifecycle::shape::Shape::new(
+                    boot.cpus, boot.memory_mb, boot.disk_mb,
+                ))?;
+            }
             let mode = if ai_only {
                 UpMode::AiOnly
             } else if cloud_only {
@@ -282,6 +290,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             native,
             strict_registry,
         } => {
+            if !native {
+                lifecycle::shape::check(&lifecycle::shape::Shape::new(cpus, memory, disk_size))?;
+            }
             lifecycle::runtime_start(&mut config, cpus, memory, disk_size, native, strict_registry)
                 .await?;
         }
@@ -308,6 +319,11 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 strict_registry,
                 local: None,
             };
+            if !native {
+                lifecycle::shape::check(&lifecycle::shape::Shape::new(
+                    boot.cpus, boot.memory_mb, boot.disk_mb,
+                ))?;
+            }
             lifecycle::runtime_restart(&mut config, boot, native).await?;
         }
         Commands::Reset { all } => lifecycle::reset(&mut config, all).await?,
