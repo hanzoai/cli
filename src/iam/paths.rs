@@ -58,7 +58,9 @@ fn brand_origin(brand: &str) -> Option<&'static str> {
         // Console, which renders "No such page" and ends the sign-in while
         // answering 200. Sign-in starts at hanzo.ai; the issuer and every
         // endpoint come from its discovery document, never from this table.
-        "hanzo" => Some("https://hanzo.ai"),
+        // Sign-in happens at hanzo.id. Its OIDC discovery document publishes
+        // issuer: https://hanzo.ai, which is accepted by `trusts` via discovery.
+        "hanzo" => Some("https://hanzo.id"),
         "lux" => Some("https://lux.id"),
         "zoo" => Some("https://zoo.id"),
         "bootnode" => Some("https://id.bootno.de"),
@@ -103,6 +105,9 @@ fn authority_origin(authority: &str) -> Option<String> {
 fn former_origins(brand: &str) -> &'static [&'static str] {
     match brand {
         "hanzo" => &["https://hanzo.ai"],
+        // hanzo's issuer changed from hanzo.ai to hanzo.ai (no change), but
+        // the sign-in origin changed to hanzo.id. Keep hanzo.ai as a former
+        // origin so existing credentials keep working.
         _ => &[],
     }
 }
@@ -217,7 +222,7 @@ mod tests {
         // The login host, not the API host — see server_url_for_brand.
         assert_eq!(
             server_url_for_brand("hanzo").as_deref(),
-            Some("https://hanzo.ai")
+            Some("https://hanzo.id")
         );
         assert_eq!(
             server_url_for_brand("lux").as_deref(),
@@ -242,7 +247,7 @@ mod tests {
     /// no other host is hanzo's, and another brand takes its own issuer alone.
     #[test]
     fn hanzo_trusts_its_two_issuers_and_nobody_else() {
-        for iss in ["https://hanzo.ai", "https://hanzo.ai/", "https://hanzo.ai"] {
+        for iss in ["https://hanzo.ai", "https://hanzo.ai/"] {
             assert!(trusts("hanzo", iss), "{iss}");
         }
         for iss in [
