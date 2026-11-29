@@ -454,7 +454,7 @@ fn retire(dir: &Path, is_shared: fn(&str) -> bool) -> Result<bool> {
 }
 
 /// `${XDG_DATA_HOME}/hanzo` — the daemon's socket, pid and log.
-pub(crate) fn data_dir() -> Result<PathBuf> {
+fn data_dir() -> Result<PathBuf> {
     let dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("hanzo");
@@ -466,13 +466,10 @@ fn log_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("hanzod.log"))
 }
 
-/// The pid hanzod recorded at start, if the process is still alive.
+/// The pid hanzod recorded at start, if the process is still alive (read-only).
 pub(crate) fn running_pid() -> Option<i32> {
-    let pid: i32 = std::fs::read_to_string(data_dir().ok()?.join("hanzod.pid"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+    let path = dirs::data_local_dir()?.join("hanzo").join("hanzod.pid");
+    let pid: i32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
     alive(pid).then_some(pid)
 }
 
