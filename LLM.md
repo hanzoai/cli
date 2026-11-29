@@ -1634,5 +1634,9 @@ PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `u
 - `deploy_or_spawn_app` starts a project's dev command with `sh -c`. That is pre-existing, and it
   is wrong on Windows without a POSIX shell. `engine::up` drives systemd, so `--ai-only` on macOS
   fails honestly unless a router already answers. `cmd`'s `set` expands `%VAR%` in a value.
+- `--native --ai-only` with host k3s down now FAILS at the runtime step and does not start the
+  engine. The old code ignored that error. A failed step stops the apply, even where the next step
+  does not depend on it.
+- The apply lock covers the apply only: it is dropped before the dashboard opens.
 - `LocalOs` and the `env_up` ordering have no test of their own (they need a runtime). The state
   machine they drive is tested through a fake world.
