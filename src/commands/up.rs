@@ -41,8 +41,6 @@ pub mod tui;
 pub(crate) use kube::KubeClient;
 use manifest::install_cmd;
 pub use manifest::{discover_app_manifest, select_cloud_image};
-#[cfg(test)]
-use manifest::{ground_for, has_workload_overrides, workload_for};
 pub use supervisor::{attest, supervise};
 #[cfg(test)]
 pub(crate) use supervisor::{
