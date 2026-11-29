@@ -1,0 +1,146 @@
+name: Clean Machine Nightly (hanzo up install & recovery)
+
+# This workflow runs on a SCHEDULE (nightly) and on MANUAL DISPATCH only.
+# It is NOT part of the per-PR required checks.
+#
+# It installs the CLI on a fresh runner, runs `hanzo up`, waits for healthy,
+# kills the controller to verify recovery and data integrity, and records
+# time-to-healthy, peak CPU/RAM/disk. Results are uploaded as artifacts.
+#
+# Matrix: ubuntu-24.04 x64, ubuntu-24.04-arm (if available), macos-latest
+# Iterations: configurable via input (default 10)
+
+on:
+  schedule:
+    # Run at 03:00 UTC daily
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Number of iterations per runner"
+        required: false
+        default: "10"
+        type: string
+      install_method:
+        description: "Installation method (installer or npm)"
+        required: false
+        default: "installer"
+        type: choice
+        options: [installer, npm]
+      skip_reboot:
+        description: "Skip reboot test (always true in CI)"
+        required: false
+        default: "true"
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write  # for uploading artifacts
+
+env:
+  # Skip reboot test in CI (requires VM)
+  HANZO_CLEAN_MACHINE_SKIP_REBOOT: "1"
+
+jobs:
+  clean-machine-test:
+    name: ${{ matrix.os }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+            runs-on: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            runs-on: ubuntu-24.04-arm
+          - os: macos-latest
+            arch: x64
+            runs-on: macos-latest
+    timeout-minutes: 120  # 10 iterations * ~10 min each + buffer
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for summary generation)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl jq tar xz-utils
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install curl jq
+
+      - name: Set up Node.js (for npm install method)
+        if: github.event.inputs.install_method == 'npm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Run clean-machine test
+        env:
+          HANZO_CLEAN_MACHINE_ITERATIONS: ${{ github.event.inputs.iterations || '10' }}
+          HANZO_CLEAN_MACHINE_INSTALL_METHOD: ${{ github.event.inputs.install_method || 'installer' }}
+          HANZO_CLEAN_MACHINE_SKIP_REBOOT: "1"
+          HANZO_CLEAN_MACHINE_OUTPUT_DIR: ${{ runner.temp }}/clean-machine-results
+        run: |
+          chmod +x scripts/clean-machine-test.sh
+          scripts/clean-machine-test.sh --iterations "${HANZO_CLEAN_MACHINE_ITERATIONS}" --install-method "${HANZO_CLEAN_MACHINE_INSTALL_METHOD}" --skip-reboot --output-dir "${HANZO_CLEAN_MACHINE_OUTPUT_DIR}"
+
+      - name: Upload results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-machine-results-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/clean-machine-results/
+          retention-days: 30
+
+      - name: Upload summary as workflow summary
+        if: always()
+        run: |
+          SUMMARY_FILE="${{ runner.temp }}/clean-machine-results/summary.json"
+          if [ -f "$SUMMARY_FILE" ]; then
+            echo "### Clean Machine Test Summary (${{ matrix.os }}-${{ matrix.arch }})" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo '```json' >> $GITHUB_STEP_SUMMARY
+            cat "$SUMMARY_FILE" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+
+  # Aggregate results across matrix (optional, runs after all matrix jobs)
+  aggregate:
+    name: Aggregate Results
+    needs: clean-machine-test
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: clean-machine-results-*
+          merge-multiple: false
+
+      - name: Combine summaries
+        run: |
+          echo "### Aggregated Clean Machine Test Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          for dir in artifacts/clean-machine-results-*/; do
+            if [ -f "$dir/summary.json" ]; then
+              echo "#### $(basename $dir)" >> $GITHUB_STEP_SUMMARY
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo '```json' >> $GITHUB_STEP_SUMMARY
+              cat "$dir/summary.json" >> $GITHUB_STEP_SUMMARY
+              echo '```' >> $GITHUB_STEP_SUMMARY
+              echo "" >> $GITHUB_STEP_SUMMARY
+            fi
+          done
