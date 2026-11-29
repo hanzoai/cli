@@ -11,6 +11,8 @@ use crate::{
     iam::{paths::DEFAULT_BRAND, store},
 };
 
+mod host;
+
 const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("hanzo", "hanzo", "hanzoai/cli", ""),
     ("dev", "dev", "hanzoai/dev", ""),
@@ -169,6 +171,14 @@ pub async fn run(
             println!("{tag} {}: {}", check.name, check.detail);
         }
     }
+
+    for line in host::run_local_host_diagnostics().await {
+        if line.status == "FAIL" {
+            failures += 1;
+        }
+        println!("{}", line.format_line());
+    }
+
     if offline {
         println!("INFO Authentication not checked in offline mode");
     } else {
@@ -478,4 +488,5 @@ mod tests {
         assert_eq!(same_org.len(), 1);
         assert!(same_org[0].contains("auth failure"));
     }
+
 }

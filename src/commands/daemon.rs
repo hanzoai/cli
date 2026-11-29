@@ -519,7 +519,7 @@ pub(crate) async fn bearer(cfg: &mut Config) -> Result<String> {
 pub(crate) async fn probe_no_spawn(method: &Method, path: &str) -> Option<Reply> {
     #[cfg(unix)]
     {
-        let sock = host::zap_socket().ok()?;
+        let sock = dirs::data_local_dir()?.join("hanzo").join("hanzod.zap.sock");
         if !sock.exists() {
             return None;
         }
