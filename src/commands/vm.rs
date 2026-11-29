@@ -52,6 +52,14 @@ fn resolve() -> Option<PathBuf> {
     })
 }
 
+/// Whether the pinned `hanzo-vm` is already here, so a plan can say whether
+/// the apply downloads it. Runs the binary's `--version`, nothing else.
+pub(crate) fn installed_current() -> bool {
+    resolve()
+        .and_then(|b| binary_version(&b))
+        .is_some_and(|found| !older(&found, VM_VERSION))
+}
+
 /// Locate `hanzo-vm`, installing the pinned release when it is absent or older
 /// than [`VM_VERSION`]. The ONE entry point — `hanzo vm` and `hanzo up` both
 /// come through here, so a bare machine bootstraps instead of erroring.
@@ -96,28 +104,20 @@ fn args_need_virtualization(args: &[String]) -> bool {
 }
 
 /// State of `/dev/kvm` on a Linux virtualization host.
-#[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
-    allow(dead_code)
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KvmState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum KvmState {
     Available,
     Missing,
     Unreadable,
 }
 
-/// Validate Linux x86-64 virtualization prerequisites, separating `/dev/kvm`
-/// issues from a missing `cloud-hypervisor` binary so users never see the
-/// misleading `"Virtualization is not enabled on this machine"` error.
-#[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
-    allow(dead_code)
-)]
-fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&Path>) -> Result<()> {
+/// KVM is what `hanzo-vm` runs on, on every Linux architecture. The fix is
+/// printed for the person to run; nothing here escalates.
+pub(crate) fn require_kvm(kvm: KvmState) -> Result<()> {
     match kvm {
         KvmState::Missing => bail!(
-            "/dev/kvm does not exist — KVM is required to run hanzo-vm on Linux x86-64.\n\
+            "/dev/kvm does not exist — KVM is required to run hanzo-vm on Linux.\n\
              Enable Intel VT-x / AMD-V in firmware and load the KVM module:\n  \
                sudo modprobe kvm_intel   # or: sudo modprobe kvm_amd"
         ),
@@ -126,8 +126,15 @@ fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&Path>) -> Re
              Add your user to the `kvm` group and start a new login session:\n  \
                sudo usermod -aG kvm $USER"
         ),
-        KvmState::Available => {}
+        KvmState::Available => Ok(()),
     }
+}
+
+/// Validate Linux x86-64 virtualization prerequisites, separating `/dev/kvm`
+/// issues from a missing `cloud-hypervisor` binary so users never see the
+/// misleading `"Virtualization is not enabled on this machine"` error.
+pub(crate) fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&Path>) -> Result<()> {
+    require_kvm(kvm)?;
     if cloud_hypervisor.is_none() {
         bail!(
             "cloud-hypervisor is required on Linux x86-64 (not found in PATH or ~/.local/bin).\n\
@@ -140,8 +147,7 @@ fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&Path>) -> Re
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn probe_kvm(path: &Path) -> KvmState {
+pub(crate) fn probe_kvm(path: &Path) -> KvmState {
     if !path.exists() {
         return KvmState::Missing;
     }
@@ -171,6 +177,18 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
         .unwrap_or(false)
+}
+
+/// Whether `cloud-hypervisor` — what `hanzo-vm` drives on Linux x86-64 — is
+/// on PATH or in `~/.local/bin`. Only that platform needs it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn cloud_hypervisor_present() -> bool {
+    find_cloud_hypervisor().is_some()
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn cloud_hypervisor_present() -> bool {
+    false
 }
 
 /// Preflight check before spawning `hanzo-vm` on Linux x86-64.
