@@ -11,6 +11,7 @@ pub mod platform;
 pub mod project;
 pub mod provision;
 pub mod resources;
+pub mod shape;
 pub mod status;
 pub mod units;
 pub mod workloads;
@@ -590,6 +591,18 @@ pub async fn env_down(
     all_workloads: bool,
 ) -> Result<()> {
     if stop_vm {
+        // `--vm` on a stopped machine is a no-op, not a failure: say so plainly
+        // instead of surfacing whatever the stop path reports for a missing pid.
+        let running = up::up_dir()
+            .ok()
+            .and_then(|dir| up::running(&dir, up::VM));
+        if running.is_none() {
+            println!(
+                "{} no local runtime is running — nothing to stop (start it with `hanzo start`)",
+                "·".dimmed()
+            );
+            return Ok(());
+        }
         return runtime_stop(cfg).await;
     }
 
