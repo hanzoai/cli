@@ -363,19 +363,23 @@ pub async fn env_up(
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .map(|p| p.to_string_lossy().into_owned());
 
-    let mut state = load_state().unwrap_or_default();
     let detected = match (mode, cwd.as_deref()) {
         (UpMode::Full, Some(dir)) => detect_project(dir)?,
         _ => None,
     };
-    let app = detected.map(|proj| upsert_detected_app(&mut state, &proj));
     let boot = up::with_app_manifest(boot)?;
-    let bp = apply::blueprint(&boot, mode, native, app.as_ref().map(|a| a.slug.as_str()));
-    // Refused, and the machine's one apply taken, BEFORE anything is written or
-    // hanzod is told: a refused or concurrent `hanzo up` changes nothing.
+    let slug = detected.as_ref().map(|p| p.slug.as_str());
+    let bp = apply::blueprint(&boot, mode, native, slug);
+    // Refused, and the machine's one apply taken, BEFORE the state file is read
+    // or written or hanzod is told: a refused or concurrent `hanzo up` changes
+    // nothing, and this one reads what the previous holder left.
     apply::refuse_if_blocked(&bp, &platform::Platform::detect(native))?;
     let path = provision::journal_path()?;
-    let _lock = provision::ApplyLock::take(&path)?;
+    let lock = provision::ApplyLock::take(&path)?;
+    let mut state = load_state().unwrap_or_default();
+    if let Some(proj) = &detected {
+        upsert_detected_app(&mut state, proj);
+    }
     record_desired(&mut state, &boot, mode, native);
     save_state(&state)?;
 
@@ -401,6 +405,8 @@ pub async fn env_up(
     .await?;
 
     run_apply(cfg, &mut state, &bp, boot, link, &path).await?;
+    // The apply is over; the dashboard is not part of it.
+    drop(lock);
 
     if mode == UpMode::AiOnly {
         println!(
@@ -491,7 +497,8 @@ pub async fn env_rollback(cfg: &mut Config) -> Result<()> {
     let bp = apply::blueprint(&boot, mode, target.native, target.app.as_deref());
     // `up::up` folds the current directory's hanzo.config.json into its boot; a
     // manifest that would change the target makes the rollback something else.
-    if apply::blueprint(&up::with_app_manifest(boot.clone())?, mode, target.native, target.app.as_deref()) != bp {
+    let folded = up::with_app_manifest(boot.clone())?;
+    if apply::blueprint(&folded, mode, target.native, target.app.as_deref()) != bp {
         anyhow::bail!(
             "this directory's hanzo.config.json would change the blueprint being rolled back to; \
              run `hanzo up rollback` from outside the project"

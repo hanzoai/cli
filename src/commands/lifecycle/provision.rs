@@ -317,7 +317,8 @@ pub async fn apply<E: Executor>(
             } else {
                 prior.last_good
             };
-            Journal::fresh(bp, last_good)
+            // Never the blueprint being applied: rolling back to itself is no rollback.
+            Journal::fresh(bp, last_good.filter(|g| g.digest() != key))
         }
         None => Journal::fresh(bp, None),
     };

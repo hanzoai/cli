@@ -89,7 +89,7 @@ async fn run(bp: &Blueprint, path: &std::path::Path, w: &mut World) -> Result<Jo
 }
 
 #[tokio::test]
-async fn a_repeated_up_acts_on_nothing_and_creates_nothing_twice() {
+async fn a_repeated_apply_leaves_a_non_reconciling_step_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("apply.json");
     let bp = full(Some("solar-crm"));
@@ -548,4 +548,28 @@ fn the_plan_names_every_service_manager_act_it_makes() {
         .iter()
         .any(|p| p.contains("k3s.service") && p.contains("--no-ask-password")));
     assert!(native_ai.iter().any(|p| p.contains("hanzo-router.service")));
+}
+
+/// Review of cli#109: A completed, B failed, rollback applied A — and then
+/// the journal named A as its own rollback target.
+#[tokio::test]
+async fn rolling_back_never_leaves_the_blueprint_as_its_own_rollback_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.json");
+    let a = full(None);
+    let mut w = World::default();
+    run(&a, &path, &mut w).await.unwrap();
+    let mut c = boot();
+    c.cpus = 2;
+    let b = blueprint(&c, UpMode::Full, false, None);
+    w.fail.insert("cloud".into());
+    assert!(run(&b, &path, &mut w).await.is_err());
+    w.fail.clear();
+    run(&rollback_target(&path).unwrap(), &path, &mut w)
+        .await
+        .unwrap();
+    assert!(
+        rollback_target(&path).is_err(),
+        "A became its own rollback target"
+    );
 }
