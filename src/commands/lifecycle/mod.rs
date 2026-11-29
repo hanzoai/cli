@@ -54,8 +54,17 @@ impl UpMode {
     }
 }
 
+pub(crate) fn hanzod_backend_for(backend: &str) -> &'static str {
+    if backend == "native-linux" {
+        "native-linux"
+    } else {
+        "managed-vm"
+    }
+}
+
 /// `hanzo start` — boot Layer 1 infrastructure (`hanzo-vm` or native Linux `k3s`
-/// + `containerd`) ONLY, without deploying Hanzo Cloud or user applications.
+/// and `containerd`), resuming Cloud automatically when a saved checkpoint had it
+/// running, then synchronize `hanzod` desired/actual state.
 pub async fn runtime_start(
     cfg: &mut Config,
     cpus: u32,
@@ -74,12 +83,15 @@ pub async fn runtime_start(
     state.runtime.desired_running = true;
     save_state(&state)?;
 
+    let boot = boot_from_state(&state);
+    up::start(cfg, boot, native).await?;
+
     let req = RuntimeRequest {
         action: "start".to_string(),
         cpus: Some(cpus),
         memory_mb: Some(memory_mb),
         disk_mb: Some(disk_mb),
-        backend: Some(backend.to_string()),
+        backend: Some(hanzod_backend_for(backend).to_string()),
         strict_registry: Some(strict_registry),
     };
     let _ = call_lifecycle(
@@ -89,32 +101,15 @@ pub async fn runtime_start(
         Some(serde_json::to_value(&req)?),
         true,
     )
-    .await?;
-
-    let boot = boot_from_state(&state);
-    up::start(cfg, boot, native).await
+    .await;
+    Ok(())
 }
 
-/// `hanzo stop` — gracefully drain workloads (apps + Cloud), stop `k3s` & VM,
-/// release ports/CPU/memory, and leave `hanzod` running.
+/// `hanzo stop` — gracefully drain workloads (apps + Cloud), checkpoint the
+/// live microVM disk, stop `k3s` & VM, release ports/CPU/memory, and then
+/// notify `hanzod` (never before checkpointing, because `hanzod`'s stop handler
+/// scales Deployments to 0 and sends `SIGTERM` to `supervisor.pid`).
 pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
-    let req = RuntimeRequest {
-        action: "stop".to_string(),
-        cpus: None,
-        memory_mb: None,
-        disk_mb: None,
-        backend: None,
-        strict_registry: None,
-    };
-    let _ = call_lifecycle(
-        Some(cfg),
-        Method::POST,
-        "runtime",
-        Some(serde_json::to_value(&req)?),
-        false,
-    )
-    .await?;
-
     let mut state = load_state().unwrap_or_default();
     state.runtime.desired_running = false;
     let native_only = up::up_dir()
@@ -135,7 +130,25 @@ pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
     }
     save_state(&state)?;
 
-    up::stop_runtime().await
+    up::stop_runtime().await?;
+
+    let req = RuntimeRequest {
+        action: "stop".to_string(),
+        cpus: None,
+        memory_mb: None,
+        disk_mb: None,
+        backend: None,
+        strict_registry: None,
+    };
+    let _ = call_lifecycle(
+        Some(cfg),
+        Method::POST,
+        "runtime",
+        Some(serde_json::to_value(&req)?),
+        false,
+    )
+    .await;
+    Ok(())
 }
 
 /// `hanzo restart` — restart Layer 1 runtime and restore ALL workloads (Cloud,
@@ -178,29 +191,13 @@ pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> 
         .cloned()
         .collect();
 
+    let backend = if native { "native-linux" } else { "auto" };
     state.runtime.cpus = boot.cpus;
     state.runtime.memory_mb = boot.memory_mb;
     state.runtime.disk_mb = boot.disk_mb;
+    state.runtime.backend = backend.to_string();
     state.runtime.strict_registry = boot.strict_registry;
     state.runtime.desired_running = true;
-    save_state(&state)?;
-
-    let req = RuntimeRequest {
-        action: "restart".to_string(),
-        cpus: Some(boot.cpus),
-        memory_mb: Some(boot.memory_mb),
-        disk_mb: Some(boot.disk_mb),
-        backend: Some(if native { "native-linux" } else { "auto" }.into()),
-        strict_registry: Some(boot.strict_registry),
-    };
-    let _ = call_lifecycle(
-        Some(cfg),
-        Method::POST,
-        "runtime",
-        Some(serde_json::to_value(&req)?),
-        true,
-    )
-    .await?;
 
     for app in state.apps.values_mut() {
         if let Some(pid) = app.local_pid.take() {
@@ -209,6 +206,15 @@ pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> 
     }
     save_state(&state)?;
     up::stop_runtime().await?;
+
+    let req = RuntimeRequest {
+        action: "start".to_string(),
+        cpus: Some(boot.cpus),
+        memory_mb: Some(boot.memory_mb),
+        disk_mb: Some(boot.disk_mb),
+        backend: Some(hanzod_backend_for(backend).to_string()),
+        strict_registry: Some(boot.strict_registry),
+    };
 
     if restore_cloud {
         state.platform.cloud_enabled = true;
@@ -233,6 +239,15 @@ pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> 
     } else {
         up::start(cfg, boot, native).await?;
     }
+
+    let _ = call_lifecycle(
+        Some(cfg),
+        Method::POST,
+        "runtime",
+        Some(serde_json::to_value(&req)?),
+        true,
+    )
+    .await;
 
     if restore_engine {
         let _ = engine::up().await;
@@ -273,7 +288,7 @@ pub async fn runtime_resize(
         cpus,
         memory_mb,
         disk_mb,
-        backend: Some(state.runtime.backend.clone()),
+        backend: Some(hanzod_backend_for(&state.runtime.backend).to_string()),
         strict_registry: Some(state.runtime.strict_registry),
     };
     let _ = call_lifecycle(
@@ -283,7 +298,7 @@ pub async fn runtime_resize(
         Some(serde_json::to_value(&req)?),
         true,
     )
-    .await?;
+    .await;
 
     let is_running = up::up_dir()
         .ok()
@@ -466,7 +481,27 @@ async fn env_up_local(
     }
     save_state(&state)?;
 
-    up::up_local(cfg, boot, Some(built), link, ui, no_ui).await
+    let runtime_req = RuntimeRequest {
+        action: "start".to_string(),
+        cpus: Some(boot.cpus),
+        memory_mb: Some(boot.memory_mb),
+        disk_mb: Some(boot.disk_mb),
+        backend: Some("managed-vm".to_string()),
+        strict_registry: Some(boot.strict_registry),
+    };
+    up::up_local(cfg, boot, Some(built), link, false, true).await?;
+    let _ = call_lifecycle(
+        Some(cfg),
+        Method::POST,
+        "runtime",
+        Some(serde_json::to_value(&runtime_req)?),
+        true,
+    )
+    .await;
+    if ui || (!no_ui && std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+        return up::dashboard();
+    }
+    Ok(())
 }
 
 /// `hanzo down` — stop workloads belonging to the selected environment while
