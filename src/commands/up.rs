@@ -227,9 +227,9 @@ pub(crate) fn adopt_native_linux_kubeconfig() -> Result<PathBuf> {
 }
 
 /// `boot` with the current directory's `hanzo.config.json` folded in: a flag
-/// left at its default takes the manifest's value. The ONE reading of it —
-/// `up` boots from it and the provisioner's blueprint digests it, so a changed
-/// manifest is a changed blueprint.
+/// left at its default takes the manifest's value. One implementation, two
+/// readers: `up` boots from it and the provisioner's blueprint digests it, so a
+/// changed manifest is a changed blueprint. Folding twice is a no-op.
 pub(crate) fn with_app_manifest(mut boot: Boot) -> Result<Boot> {
     let Ok(cwd) = std::env::current_dir() else {
         return Ok(boot);

@@ -371,6 +371,11 @@ pub async fn env_up(
     let app = detected.map(|proj| upsert_detected_app(&mut state, &proj));
     let boot = up::with_app_manifest(boot)?;
     let bp = apply::blueprint(&boot, mode, native, app.as_ref().map(|a| a.slug.as_str()));
+    // Refused, and the machine's one apply taken, BEFORE anything is written or
+    // hanzod is told: a refused or concurrent `hanzo up` changes nothing.
+    apply::refuse_if_blocked(&bp, &platform::Platform::detect(native))?;
+    let path = provision::journal_path()?;
+    let _lock = provision::ApplyLock::take(&path)?;
     record_desired(&mut state, &boot, mode, native);
     save_state(&state)?;
 
@@ -395,7 +400,7 @@ pub async fn env_up(
     )
     .await?;
 
-    apply_blueprint(cfg, &mut state, &bp, boot, link, native).await?;
+    run_apply(cfg, &mut state, &bp, boot, link, &path).await?;
 
     if mode == UpMode::AiOnly {
         println!(
@@ -439,20 +444,16 @@ fn record_desired(state: &mut project::DesiredState, boot: &up::Boot, mode: UpMo
     }
 }
 
-/// The one apply path: refuse what this machine cannot run, take the
-/// machine's apply lock, then journal every step (`provision::apply`).
-async fn apply_blueprint(
+/// The one apply path, run by a caller that already refused what this
+/// machine cannot run and holds the machine's apply lock.
+async fn run_apply(
     cfg: &mut Config,
     state: &mut project::DesiredState,
     bp: &provision::Blueprint,
     boot: up::Boot,
     link: Option<String>,
-    native: bool,
+    path: &std::path::Path,
 ) -> Result<()> {
-    let host = platform::Platform::detect(native);
-    apply::refuse_if_blocked(bp, &host)?;
-    let path = provision::journal_path()?;
-    let _lock = provision::ApplyLock::take(&path)?;
     println!("{} {}", "applying".bold(), bp.digest().dimmed());
     let mut exec = apply::LocalOs {
         cfg,
@@ -460,7 +461,7 @@ async fn apply_blueprint(
         boot,
         link,
     };
-    provision::apply(bp, &path, &mut exec, apply::print_progress).await?;
+    provision::apply(bp, path, &mut exec, apply::print_progress).await?;
     Ok(())
 }
 
@@ -481,8 +482,22 @@ pub fn env_plan(boot: up::Boot, mode: UpMode, native: bool, json: bool) -> Resul
 /// machine, through the same journaled apply. Changes what runs, deletes
 /// nothing.
 pub async fn env_rollback(cfg: &mut Config) -> Result<()> {
-    let bp = provision::rollback_target(&provision::journal_path()?)?;
-    let (boot, mode) = apply::boot_of(&bp);
+    let path = provision::journal_path()?;
+    let _lock = provision::ApplyLock::take(&path)?;
+    let target = provision::rollback_target(&path)?;
+    let (boot, mode) = apply::boot_of(&target);
+    // What runs is this release's vm and checkpoint with the target's choices,
+    // so that is what is journaled — never a digest naming software not running.
+    let bp = apply::blueprint(&boot, mode, target.native, target.app.as_deref());
+    // `up::up` folds the current directory's hanzo.config.json into its boot; a
+    // manifest that would change the target makes the rollback something else.
+    if apply::blueprint(&up::with_app_manifest(boot.clone())?, mode, target.native, target.app.as_deref()) != bp {
+        anyhow::bail!(
+            "this directory's hanzo.config.json would change the blueprint being rolled back to; \
+             run `hanzo up rollback` from outside the project"
+        );
+    }
+    apply::refuse_if_blocked(&bp, &platform::Platform::detect(target.native))?;
     let mut state = load_state().unwrap_or_default();
     if let Some(slug) = &bp.app {
         if !state.apps.contains_key(slug) {
@@ -492,15 +507,15 @@ pub async fn env_rollback(cfg: &mut Config) -> Result<()> {
         }
     }
     println!(
-        "{} rolling back to {} (Cloud {}, {} mode)",
+        "{} rolling back to Cloud {} in {} mode (was {})",
         "↺".cyan(),
-        bp.digest().dimmed(),
         bp.cloud,
-        bp.mode
+        bp.mode,
+        target.digest().dimmed()
     );
     record_desired(&mut state, &boot, mode, bp.native);
     save_state(&state)?;
-    apply_blueprint(cfg, &mut state, &bp, boot, None, bp.native).await
+    run_apply(cfg, &mut state, &bp, boot, None, &path).await
 }
 
 /// `hanzo up --local` — Cloud from this machine's source.
