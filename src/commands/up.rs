@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::commands::host;
 #[cfg(test)]
 use crate::commands::host::key;
+use crate::commands::lifecycle;
 use crate::commands::link;
 use crate::commands::vm::{self, alive};
 use crate::config::Config;
@@ -40,8 +41,6 @@ pub mod tui;
 pub(crate) use kube::KubeClient;
 use manifest::install_cmd;
 pub use manifest::{discover_app_manifest, select_cloud_image};
-#[cfg(test)]
-use manifest::{ground_for, has_workload_overrides, workload_for};
 pub use supervisor::{attest, supervise};
 #[cfg(test)]
 pub(crate) use supervisor::{
@@ -227,6 +226,34 @@ pub(crate) fn adopt_native_linux_kubeconfig() -> Result<PathBuf> {
     )
 }
 
+/// `boot` with the current directory's `hanzo.config.json` folded in: a flag
+/// left at its default takes the manifest's value. One implementation, two
+/// readers: `up` boots from it and the provisioner's blueprint digests it, so a
+/// changed manifest is a changed blueprint. Folding twice is a no-op.
+pub(crate) fn with_app_manifest(mut boot: Boot) -> Result<Boot> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(boot);
+    };
+    if let Some(m) = discover_app_manifest(&cwd)? {
+        if boot.cloud == CLOUD {
+            if let Some(img) = m.cloud {
+                boot.cloud = img;
+            }
+        }
+        if boot.staged.is_none() {
+            boot.staged = m.staged;
+        }
+        if boot.iam_issuer.is_none() {
+            boot.iam_issuer = m.iam_issuer;
+        }
+        if boot.ai_base_url.is_none() {
+            boot.ai_base_url = m.ai_base_url;
+        }
+        boot.strict_registry = boot.strict_registry || m.strict_registry;
+    }
+    Ok(boot)
+}
+
 #[cfg_attr(windows, allow(unreachable_code))]
 pub async fn up(
     cfg: &mut Config,
@@ -274,26 +301,7 @@ pub async fn up(
         return up_local(cfg, boot, None, link, ui, no_ui).await;
     }
 
-    let mut boot = boot;
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(m) = discover_app_manifest(&cwd)? {
-            if boot.cloud == CLOUD {
-                if let Some(img) = m.cloud {
-                    boot.cloud = img;
-                }
-            }
-            if boot.staged.is_none() {
-                boot.staged = m.staged;
-            }
-            if boot.iam_issuer.is_none() {
-                boot.iam_issuer = m.iam_issuer;
-            }
-            if boot.ai_base_url.is_none() {
-                boot.ai_base_url = m.ai_base_url;
-            }
-            boot.strict_registry = boot.strict_registry || m.strict_registry;
-        }
-    }
+    let boot = with_app_manifest(boot)?;
 
     let mut resumed_from_state = false;
     let native_warm = running(&dir, SUPERVISOR).is_none() && host_native_k3s_active();
@@ -442,11 +450,22 @@ fn endpoints() -> Result<()> {
 }
 
 fn endpoints_with_hanzod(hanzod_ready: bool) -> Result<()> {
-    print!("{}", format_endpoints(&kubeconfig_path()?, hanzod_ready));
+    print!(
+        "{}",
+        format_endpoints(
+            &kubeconfig_path()?,
+            hanzod_ready,
+            &lifecycle::platform::Shell::here()
+        )
+    );
     Ok(())
 }
 
-pub(crate) fn format_endpoints(kubeconfig: &Path, hanzod_ready: bool) -> String {
+pub(crate) fn format_endpoints(
+    kubeconfig: &Path,
+    hanzod_ready: bool,
+    shell: &lifecycle::platform::Shell,
+) -> String {
     let cloud_line = if hanzod_ready {
         format!(
             "  the cloud             http://127.0.0.1:3690  via hanzod → 127.0.0.1:{LOCAL_PORT}  (hanzo network use local)\n"
@@ -457,8 +476,8 @@ pub(crate) fn format_endpoints(kubeconfig: &Path, hanzod_ready: bool) -> String 
         )
     };
     format!(
-        "  export KUBECONFIG={}\n{cloud_line}  what this cluster is  hanzo up --attest\n",
-        kubeconfig.display()
+        "  {}\n{cloud_line}  what this cluster is  hanzo up --attest\n",
+        shell.export_line("KUBECONFIG", &kubeconfig.display().to_string())
     )
 }
 
@@ -639,7 +658,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
                 "{} Hanzo native Linux runtime ready — k3s at https://127.0.0.1:{K3S_PORT} (run `hanzo up` to start Cloud)",
                 "✓".green()
             );
-            println!("  export KUBECONFIG={}", kc.display());
+            println!("  {}", lifecycle::platform::kubeconfig_line(&kc));
             return Ok(());
         } else if prefer_native || env_native {
             // Attempt to start system k3s unit if installed without password prompt
@@ -653,7 +672,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
                     "{} Hanzo native Linux runtime started — k3s at https://127.0.0.1:{K3S_PORT}",
                     "✓".green()
                 );
-                println!("  export KUBECONFIG={}", kc.display());
+                println!("  {}", lifecycle::platform::kubeconfig_line(&kc));
                 return Ok(());
             }
             bail!(
@@ -691,7 +710,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
                     "{} Hanzo runtime & Cloud resumed — Ready at http://127.0.0.1:{LOCAL_PORT} (API at https://127.0.0.1:{K3S_PORT})",
                     "✓".green()
                 );
-                println!("  export KUBECONFIG={}", kc.display());
+                println!("  {}", lifecycle::platform::kubeconfig_line(&kc));
                 return Ok(());
             }
         }
@@ -701,7 +720,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
         "{} Hanzo runtime started — k3s Ready at https://127.0.0.1:{K3S_PORT} (run `hanzo up` to start Cloud)",
         "✓".green()
     );
-    println!("  export KUBECONFIG={}", kc.display());
+    println!("  {}", lifecycle::platform::kubeconfig_line(&kc));
     Ok(())
 }
 

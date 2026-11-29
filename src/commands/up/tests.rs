@@ -570,15 +570,41 @@ fn the_old_up_spelling_splits_into_service_and_tail() {
 #[test]
 fn endpoints_surface_direct_cloud_url_when_hanzod_is_unavailable() {
     let kc = Path::new("/home/dev/.kube/hanzo.yaml");
-    let with_hanzod = format_endpoints(kc, true);
+    let bash = crate::commands::lifecycle::platform::Shell::Posix("bash".into());
+    let with_hanzod = format_endpoints(kc, true, &bash);
     assert!(with_hanzod.contains("export KUBECONFIG=/home/dev/.kube/hanzo.yaml"));
     assert!(with_hanzod.contains("http://127.0.0.1:3690  via hanzod → 127.0.0.1:36930"));
 
-    let without_hanzod = format_endpoints(kc, false);
+    let without_hanzod = format_endpoints(kc, false, &bash);
     assert!(without_hanzod.contains("export KUBECONFIG=/home/dev/.kube/hanzo.yaml"));
     assert!(without_hanzod.contains("http://127.0.0.1:36930"));
     assert!(without_hanzod.contains("http://127.0.0.1:3690 requires hanzod"));
     assert!(without_hanzod.contains("hanzo upgrade hanzod"));
+}
+
+/// cli#109: the endpoints block printed `export KUBECONFIG=` to every shell —
+/// a syntax error in PowerShell, cmd and nu, and not fish's own form. It is
+/// spelled for the shell that is there, and in words when that is not known.
+#[test]
+fn endpoints_spell_kubeconfig_for_the_shell_that_is_there() {
+    use crate::commands::lifecycle::platform::Shell;
+    let kc = Path::new("/home/dev/.kube/hanzo.yaml");
+    let fish = format_endpoints(kc, true, &Shell::Fish);
+    assert!(
+        fish.contains("set -gx KUBECONFIG /home/dev/.kube/hanzo.yaml"),
+        "{fish}"
+    );
+    assert!(!fish.contains("export "), "{fish}");
+    let ps = format_endpoints(kc, true, &Shell::Pwsh);
+    assert!(
+        ps.contains("$env:KUBECONFIG = '/home/dev/.kube/hanzo.yaml'"),
+        "{ps}"
+    );
+    let unknown = format_endpoints(kc, true, &Shell::Unknown);
+    assert!(
+        unknown.contains("set the environment variable KUBECONFIG to /home/dev/.kube/hanzo.yaml"),
+        "{unknown}"
+    );
 }
 
 #[test]

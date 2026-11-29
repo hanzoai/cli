@@ -5,13 +5,18 @@
 //! seamlessly reconciles local desired state (`~/.hanzo/lifecycle/state.json`)
 //! when `hanzod` is absent or running an older release (`404`).
 
+pub mod apply;
 pub mod client;
+pub mod platform;
 pub mod project;
+pub mod provision;
 pub mod resources;
 pub mod status;
 pub mod units;
 pub mod workloads;
 
+#[cfg(test)]
+mod provision_tests;
 #[cfg(test)]
 mod tests;
 
@@ -358,34 +363,24 @@ pub async fn env_up(
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .map(|p| p.to_string_lossy().into_owned());
 
+    let detected = match (mode, cwd.as_deref()) {
+        (UpMode::Full, Some(dir)) => detect_project(dir)?,
+        _ => None,
+    };
+    let boot = up::with_app_manifest(boot)?;
+    let slug = detected.as_ref().map(|p| p.slug.as_str());
+    let bp = apply::blueprint(&boot, mode, native, slug);
+    // Refused, and the machine's one apply taken, BEFORE the state file is read
+    // or written or hanzod is told: a refused or concurrent `hanzo up` changes
+    // nothing, and this one reads what the previous holder left.
+    apply::refuse_if_blocked(&bp, &platform::Platform::detect(native))?;
+    let path = provision::journal_path()?;
+    let lock = provision::ApplyLock::take(&path)?;
     let mut state = load_state().unwrap_or_default();
-    state.runtime.cpus = boot.cpus;
-    state.runtime.memory_mb = boot.memory_mb;
-    state.runtime.disk_mb = boot.disk_mb;
-    state.runtime.strict_registry = boot.strict_registry;
-    state.runtime.desired_running = true;
-    if native {
-        state.runtime.backend = "native-linux".to_string();
+    if let Some(proj) = &detected {
+        upsert_detected_app(&mut state, proj);
     }
-
-    match mode {
-        UpMode::AiOnly => {
-            state.platform.engine_enabled = true;
-        }
-        UpMode::CloudOnly | UpMode::Full => {
-            state.platform.cloud_enabled = true;
-            state.platform.cloud_image = boot.cloud.clone();
-            if boot.staged.is_some() {
-                state.platform.staged = boot.staged.clone();
-            }
-            if boot.iam_issuer.is_some() {
-                state.platform.iam_issuer = boot.iam_issuer.clone();
-            }
-            if boot.ai_base_url.is_some() {
-                state.platform.ai_base_url = boot.ai_base_url.clone();
-            }
-        }
-    }
+    record_desired(&mut state, &boot, mode, native);
     save_state(&state)?;
 
     let req = EnvironmentRequest {
@@ -409,44 +404,125 @@ pub async fn env_up(
     )
     .await?;
 
+    run_apply(cfg, &mut state, &bp, boot, link, &path).await?;
+    // The apply is over; the dashboard is not part of it.
+    drop(lock);
+
     if mode == UpMode::AiOnly {
-        let runtime_running = up::up_dir()
-            .ok()
-            .and_then(|d| up::running(&d, up::SUPERVISOR))
-            .is_some()
-            || up::host_native_k3s_active();
-        if !runtime_running && native {
-            let _ = up::start(cfg, boot, true).await;
-        }
-        engine::up().await?;
         println!(
             "{} AI-only environment ready (Cloud workloads skipped — run `hanzo up` for full platform)",
             "✓".green()
         );
         return Ok(());
     }
-
-    let detected = if mode == UpMode::Full {
-        match cwd.as_deref() {
-            Some(dir) => detect_project(dir)?,
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    up::up(cfg, boot, link, false, true).await?;
-
-    if let Some(proj) = detected {
-        let app = upsert_detected_app(&mut state, &proj);
-        deploy_or_spawn_app(&mut state, &app).await?;
-        save_state(&state)?;
-    }
-
     if ui || (!no_ui && std::io::IsTerminal::is_terminal(&std::io::stdout())) {
         return up::dashboard();
     }
     Ok(())
+}
+
+/// What `hanzo up` was asked for, kept in the desired-state file `hanzo restart`
+/// and `hanzo ps` read.
+fn record_desired(state: &mut project::DesiredState, boot: &up::Boot, mode: UpMode, native: bool) {
+    state.runtime.cpus = boot.cpus;
+    state.runtime.memory_mb = boot.memory_mb;
+    state.runtime.disk_mb = boot.disk_mb;
+    state.runtime.strict_registry = boot.strict_registry;
+    state.runtime.desired_running = true;
+    if native {
+        state.runtime.backend = "native-linux".to_string();
+    }
+    match mode {
+        UpMode::AiOnly => state.platform.engine_enabled = true,
+        UpMode::CloudOnly | UpMode::Full => {
+            state.platform.cloud_enabled = true;
+            state.platform.cloud_image = boot.cloud.clone();
+            if boot.staged.is_some() {
+                state.platform.staged = boot.staged.clone();
+            }
+            if boot.iam_issuer.is_some() {
+                state.platform.iam_issuer = boot.iam_issuer.clone();
+            }
+            if boot.ai_base_url.is_some() {
+                state.platform.ai_base_url = boot.ai_base_url.clone();
+            }
+        }
+    }
+}
+
+/// The one apply path, run by a caller that already refused what this
+/// machine cannot run and holds the machine's apply lock.
+async fn run_apply(
+    cfg: &mut Config,
+    state: &mut project::DesiredState,
+    bp: &provision::Blueprint,
+    boot: up::Boot,
+    link: Option<String>,
+    path: &std::path::Path,
+) -> Result<()> {
+    println!("{} {}", "applying".bold(), bp.digest().dimmed());
+    let mut exec = apply::LocalOs {
+        cfg,
+        state,
+        boot,
+        link,
+    };
+    provision::apply(bp, path, &mut exec, apply::print_progress).await?;
+    Ok(())
+}
+
+/// `hanzo up plan` — the blueprint, steps, downloads and privileges `hanzo up`
+/// with the same flags would use here. Reads only.
+pub fn env_plan(boot: up::Boot, mode: UpMode, native: bool, json: bool) -> Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let app = match (mode, cwd.as_deref()) {
+        (UpMode::Full, Some(dir)) => detect_project(dir)?.map(|p| p.slug),
+        _ => None,
+    };
+    let boot = up::with_app_manifest(boot)?;
+    let bp = apply::blueprint(&boot, mode, native, app.as_deref());
+    apply::print_plan(&bp, &platform::Platform::detect(native), json)
+}
+
+/// `hanzo up rollback` — apply the last blueprint that completed on this
+/// machine, through the same journaled apply. Changes what runs, deletes
+/// nothing.
+pub async fn env_rollback(cfg: &mut Config) -> Result<()> {
+    let path = provision::journal_path()?;
+    let _lock = provision::ApplyLock::take(&path)?;
+    let target = provision::rollback_target(&path)?;
+    let (boot, mode) = apply::boot_of(&target);
+    // What runs is this release's vm and checkpoint with the target's choices,
+    // so that is what is journaled — never a digest naming software not running.
+    let bp = apply::blueprint(&boot, mode, target.native, target.app.as_deref());
+    // `up::up` folds the current directory's hanzo.config.json into its boot; a
+    // manifest that would change the target makes the rollback something else.
+    let folded = up::with_app_manifest(boot.clone())?;
+    if apply::blueprint(&folded, mode, target.native, target.app.as_deref()) != bp {
+        anyhow::bail!(
+            "this directory's hanzo.config.json would change the blueprint being rolled back to; \
+             run `hanzo up rollback` from outside the project"
+        );
+    }
+    apply::refuse_if_blocked(&bp, &platform::Platform::detect(target.native))?;
+    let mut state = load_state().unwrap_or_default();
+    if let Some(slug) = &bp.app {
+        if !state.apps.contains_key(slug) {
+            anyhow::bail!(
+                "the blueprint to roll back to deploys app `{slug}`, which is no longer registered"
+            );
+        }
+    }
+    println!(
+        "{} rolling back to Cloud {} in {} mode (was {})",
+        "↺".cyan(),
+        bp.cloud,
+        bp.mode,
+        target.digest().dimmed()
+    );
+    record_desired(&mut state, &boot, mode, bp.native);
+    save_state(&state)?;
+    run_apply(cfg, &mut state, &bp, boot, None, &path).await
 }
 
 /// `hanzo up --local` — Cloud from this machine's source.
