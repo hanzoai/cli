@@ -286,6 +286,17 @@ pub(crate) enum UpCommands {
     Console,
     #[command(alias = "ps")]
     Status,
+    /// Show what `hanzo up` with the same flags would do on this machine — its
+    /// blueprint digest, steps and their progress, downloads and privileges —
+    /// changing nothing
+    Plan {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply the last blueprint that completed on this machine (changes what
+    /// runs, deletes nothing)
+    Rollback,
     Down {
         #[arg(long, alias = "all")]
         vm: bool,

@@ -1571,3 +1571,72 @@ hanzoai/cloud `apps/pubsub/budget.go` and `sdk/bus/budget.go`.
   a count of refused stream declarations (JetStream 10047) and refused API requests in the pod's log.
 - `is_system_checkout` knows `github.com/hanzo-inc/cloud`, so `hanzo up` there does not deploy the
   checkout as a user app.
+
+## `hanzo up` is a journaled apply of one blueprint (2026-11-29, hanzoai/cli#109)
+
+`hanzo up` (every mode but `--local`) no longer runs its acts in a straight line. It resolves a
+**blueprint** (`lifecycle/provision.rs`, schema `hanzo.ai/runtime-blueprint/v1`: CLI release, pinned
+`hanzo-vm` and k3s checkpoint, mode, shape, Cloud image, issuer, staged set, project app, with the
+current directory's `hanzo.config.json` folded in by `up::with_app_manifest`, the one reader of it),
+hashes its canonical JSON (keys sorted at every depth) into `sha256:…`, and applies its steps through
+`provision::apply`, journaling each transition to `~/.hanzo/lifecycle/apply.json` by atomic rename.
+The steps are the commands that already existed (`up::up`, `up::start`, `engine::up`, the app
+deploy, `lifecycle/apply.rs` `LocalOs`). There is no second implementation of any of them.
+
+- **The digest is the idempotency key, and skipping is per step.** `cloud` and `app:*` run on
+  EVERY apply, because their acts are the reconcilers: on a warm cluster `up::up` re-pins the image,
+  re-applies the workload, re-registers hanzod's upstream and publishes `--link`. Skipping them when
+  the Deployment looked ready dropped all of that, `--link` included, and the review on
+  hanzoai/cli#126 caught it. `engine`, whose act restarts the router, is left alone when it is
+  `done` under the same key and still answers. A done step that stopped holding is acted on again.
+  No act creates a second resource.
+- **Resume.** A failed step, or one a killed process left `running`, is where the next `hanzo up` with
+  the same flags starts. An act that returns but whose observation stays false within the step's
+  patience (20 s for the engine) is FAILED, not done.
+  That is a behaviour change: `hanzo up --ai-only` used to print "AI-only environment ready" while the
+  router was inactive, and now it names what did not answer.
+- **Rollback** (`hanzo up rollback`) applies the most recent OTHER blueprint that ever completed,
+  through the same apply, with this release's vm and checkpoint. It refuses from a directory whose
+  `hanzo.config.json` would change it. It changes what runs and deletes nothing. Destroying state is
+  `hanzo reset` and only that.
+- **The journal is a cache of the world, never the only record.** A corrupt one, or one in another
+  schema or shape, is replaced with a note. A journal whose steps differ from the blueprint's
+  (same release, different build) starts over.
+- **One apply per machine**: `apply.lock` is taken with `try_lock` BEFORE the state file is written
+  or hanzod is told anything, so a second `hanzo up` is refused and changes nothing. The same goes
+  for a machine that cannot run the runtime.
+- **`hanzo up plan [--json]`** prints the machine, the blueprint digest, each step with its journal
+  status, every download the apply would make here, every service-manager act it makes (the host
+  `k3s.service` via `systemctl --no-ask-password` for `--native --ai-only`, the user unit
+  `hanzo-router.service` for the engine, otherwise none), and the blocker if the runtime cannot
+  start. It changes nothing.
+
+**The machine is read, never assumed** (`lifecycle/platform.rs`). OS, arch, `$SHELL`, WSL, euid,
+`/dev/kvm` and `cloud-hypervisor` are read into a `Probe`. `Platform::of` is a pure function of it,
+so the macOS, Windows and WSL branches are tested on Linux. A blocked runtime is refused before
+anything is downloaded, with the same text `vm::preflight_host` gives (`vm::require_kvm`,
+`vm::check_linux_x86_64_host`). The fix is printed for the person to run. Nothing in the apply runs
+sudo or prompts, and native k3s is adopted, never installed. The `KUBECONFIG` line is spelled for the shell
+that is there (`Shell::export_line`: POSIX, fish, nu, PowerShell, cmd). When the shell is unknown it
+is said in words: it used to be `export KUBECONFIG=` for everyone, which is a syntax error in
+PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `unknown` there.
+
+**Proved vs not, stated where it is true:**
+- Linux x86_64 runs every test, on the forge pool. macOS arm64 and Windows are type-checked (`cargo
+  check --target`), not run: this estate has no macOS or Windows runner. `hanzo up plan` says so on
+  those machines.
+- The steps' acts run live in this release only as far as this machine allows. The full VM boot is
+  exercised by the existing `up` paths, not re-proved by the journal.
+- Not done, and owned elsewhere: the 8 GB performance evidence and an airplane-mode restart run
+  (both need a reference machine). The workspace layer of the blueprint is not done either
+  (apps/agents/skills/policy, hanzoai/hips#33, whose draft PR was not findable when this landed).
+  This blueprint is the RUNTIME layer that one will extend.
+- `deploy_or_spawn_app` starts a project's dev command with `sh -c`. That is pre-existing, and it
+  is wrong on Windows without a POSIX shell. `engine::up` drives systemd, so `--ai-only` on macOS
+  fails honestly unless a router already answers. `cmd`'s `set` expands `%VAR%` in a value.
+- `--native --ai-only` with host k3s down now FAILS at the runtime step and does not start the
+  engine. The old code ignored that error. A failed step stops the apply, even where the next step
+  does not depend on it.
+- The apply lock covers the apply only: it is dropped before the dashboard opens.
+- `LocalOs` and the `env_up` ordering have no test of their own (they need a runtime). The state
+  machine they drive is tested through a fake world.

@@ -220,7 +220,14 @@ pub(crate) async fn up(cfg: &mut Config, boot: Boot, built: Option<Duration>) ->
     let hanzod = host::register_upstream(Some(&format!("127.0.0.1:{LOCAL_PORT}")))
         .await
         .is_ok();
-    print!("{}", super::format_endpoints(&kubeconfig_path()?, hanzod));
+    print!(
+        "{}",
+        super::format_endpoints(
+            &kubeconfig_path()?,
+            hanzod,
+            &crate::commands::lifecycle::platform::Shell::here()
+        )
+    );
     Ok(())
 }
 
