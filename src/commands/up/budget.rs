@@ -94,6 +94,8 @@ pub(crate) fn plan(memory_mb: u64, disk_mb: u64) -> Result<Budget> {
 
 impl Budget {
     /// One line a person can check the arithmetic of.
+    // Exercised by the unit tests only, so the shipped binary has no caller yet.
+    #[allow(dead_code)]
     pub(crate) fn describe(&self) -> String {
         format!(
             "runtime {} MiB memory / {} MiB disk — node {} MiB, Cloud requests {} MiB \
