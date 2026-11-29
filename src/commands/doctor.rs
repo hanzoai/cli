@@ -804,7 +804,7 @@ mod tests {
 
         let healthy = analyze_kubeconfig(
             "~/.kube/hanzo.yaml",
-            "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: hanzo\n",
+            Some("apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: hanzo\n"),
             &[6443],
         );
         assert_eq!(healthy.level, Level::Ok);
@@ -812,7 +812,7 @@ mod tests {
 
         let stopped = analyze_kubeconfig(
             "~/.kube/hanzo.yaml",
-            "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: hanzo\n",
+            Some("apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: hanzo\n"),
             &[],
         );
         assert_eq!(stopped.level, Level::Warn);
@@ -838,9 +838,11 @@ mod tests {
         let findings = port_findings(&[8080, 1234, 36930]);
         assert_eq!(findings.len(), 2);
         assert!(findings.iter().all(|f| f.level == Level::Warn));
-        assert!(findings[0].detail.contains("8080"));
-        assert!(findings[0].detail.contains("8080") && findings[1].detail.contains("1234"));
-        assert!(findings[0].detail.contains("netstat") || findings[0].detail.contains("lsof"));
+        assert!(findings.iter().any(|f| f.detail.contains("1234")));
+        assert!(findings.iter().any(|f| f.detail.contains("8080")));
+        assert!(findings
+            .iter()
+            .all(|f| f.detail.contains("netstat") || f.detail.contains("lsof")));
     }
 
     #[test]
