@@ -206,25 +206,9 @@ pub(crate) fn host_native_k3s_active() -> bool {
         || kubeconfig_path().is_ok_and(|p| p.is_file())
 }
 
-/// Sync host-native Linux k3s kubeconfig into `~/.kube/hanzo.yaml` when readable.
-pub(crate) fn adopt_native_linux_kubeconfig() -> Result<PathBuf> {
-    let dest = kubeconfig_path()?;
-    for src in ["/etc/hanzo/kubeconfig", "/etc/rancher/k3s/k3s.yaml"] {
-        let p = Path::new(src);
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            write_kubeconfig(&dest, &rewrite_server(&raw))?;
-            return Ok(dest);
-        }
-    }
-    if dest.is_file() {
-        return Ok(dest);
-    }
-    bail!(
-        "native Linux k3s requested, but no readable kubeconfig was found at \
-         /etc/hanzo/kubeconfig, /etc/rancher/k3s/k3s.yaml, or {}",
-        dest.display()
-    )
-}
+pub(crate) use diagnose::adopt_native_linux_kubeconfig;
+#[cfg(test)]
+pub(crate) use diagnose::{adopt_native_linux_kubeconfig_from, classify_kubeconfig_adoption_error};
 
 /// `boot` with the current directory's `hanzo.config.json` folded in: a flag
 /// left at its default takes the manifest's value. One implementation, two
@@ -306,6 +290,7 @@ pub async fn up(
     let mut resumed_from_state = false;
     let native_warm = running(&dir, SUPERVISOR).is_none() && host_native_k3s_active();
     if running(&dir, SUPERVISOR).is_none() && !native_warm && persist::has_state_checkpoint() {
+        vm::preflight_host()?;
         collect_orphan_vm(&dir, "hanzo down")?;
         let _ = vm::resolve_or_install().await?;
         write_state(&dir, "starting");
@@ -325,6 +310,7 @@ pub async fn up(
         return res;
     }
 
+    vm::preflight_host()?;
     collect_orphan_vm(&dir, "hanzo down")?;
 
     let has_hanzo_oci = !image::credentials_for("oci.hanzo.ai", cfg).await.is_empty();
@@ -634,7 +620,17 @@ pub async fn status() -> Result<()> {
 
 /// `hanzo start` — boot the local Hanzo runtime (microVM or native Linux k3s)
 /// without deploying Cloud or user workloads.
+#[cfg_attr(windows, allow(unreachable_code, unused_variables))]
 pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        bail!(
+            "`hanzo start` boots a Linux k3s microVM (`hanzo-vm`), which is not supported natively on Windows.\n\
+             Either run `hanzo up` for the native Windows local Cloud host, or run `hanzo start` inside WSL2:\n  \
+               wsl --install   # if WSL2 is not set up yet"
+        );
+    }
+
     let dir = up_dir()?;
     if let Some(pid) = running(&dir, SUPERVISOR) {
         let state = read_state(&dir).unwrap_or_else(|| "unknown".into());
@@ -682,6 +678,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
         }
     }
 
+    vm::preflight_host()?;
     collect_orphan_vm(&dir, "hanzo stop")?;
     let bin = vm::resolve_or_install().await?;
     if !persist::has_state_checkpoint() {
