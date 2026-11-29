@@ -116,7 +116,9 @@ pub async fn runtime_start(
 /// scales Deployments to 0 and sends `SIGTERM` to `supervisor.pid`).
 pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
     let mut state = load_state().unwrap_or_default();
+    let was_engine_enabled = state.platform.engine_enabled;
     state.runtime.desired_running = false;
+    state.platform.engine_enabled = false;
     let native_only = up::up_dir()
         .ok()
         .is_some_and(|d| up::running(&d, up::SUPERVISOR).is_none() && up::host_native_k3s_active());
@@ -135,6 +137,9 @@ pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
     }
     save_state(&state)?;
 
+    if was_engine_enabled {
+        let _ = engine::down().await;
+    }
     up::stop_runtime().await?;
 
     let req = RuntimeRequest {
@@ -359,8 +364,8 @@ pub async fn env_up(
     }
     let cwd = std::env::current_dir().ok();
     let project_dir_str = cwd
-        .as_ref()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .as_deref()
+        .map(project::normalize_project_dir)
         .map(|p| p.to_string_lossy().into_owned());
 
     let detected = match (mode, cwd.as_deref()) {
@@ -595,8 +600,8 @@ pub async fn env_down(
 
     let cwd = std::env::current_dir().ok();
     let project_dir_str = cwd
-        .as_ref()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .as_deref()
+        .map(project::normalize_project_dir)
         .map(|p| p.to_string_lossy().into_owned());
 
     let scope = if all_workloads {
@@ -649,6 +654,11 @@ pub async fn env_down(
         let slugs: Vec<String> = state.apps.keys().cloned().collect();
         for slug in slugs {
             let _ = stop_registered_app_instance(&mut state, &slug).await;
+        }
+        let was_engine_enabled = state.platform.engine_enabled;
+        state.platform.engine_enabled = false;
+        if was_engine_enabled {
+            let _ = engine::down().await;
         }
     }
     state.platform.cloud_enabled = false;
