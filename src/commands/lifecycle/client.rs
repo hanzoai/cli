@@ -17,6 +17,11 @@ use crate::config::Config;
 
 const HANZOD_HTTP_ADDR: &str = "127.0.0.1:3690";
 
+pub(crate) fn hermetic_test_mode() -> bool {
+    std::env::var_os("HANZO_HERMETIC_TEST")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PsRow {
     #[serde(alias = "name")]
@@ -169,6 +174,9 @@ pub async fn call_lifecycle(
     body: Option<Value>,
     auto_start: bool,
 ) -> Result<HanzodOutcome> {
+    if hermetic_test_mode() {
+        return Ok(HanzodOutcome::Unsupported);
+    }
     let token = match cfg {
         Some(c) => crate::commands::daemon::bearer(c).await.unwrap_or_default(),
         None => std::env::var("HANZO_API_KEY").unwrap_or_default(),

@@ -517,6 +517,9 @@ pub(crate) async fn bearer(cfg: &mut Config) -> Result<String> {
 
 /// Read-only probe against a running `hanzod` without auto-spawning it.
 pub(crate) async fn probe_no_spawn(method: &Method, path: &str) -> Option<Reply> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return None;
+    }
     #[cfg(unix)]
     {
         let sock = dirs::data_local_dir()?.join("hanzo").join("hanzod.zap.sock");

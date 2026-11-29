@@ -745,6 +745,9 @@ pub(crate) fn local_kube_client() -> Option<up::KubeClient> {
 }
 
 pub(crate) async fn local_engine_healthy() -> bool {
+    if super::client::hermetic_test_mode() {
+        return false;
+    }
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(300))
         .build()

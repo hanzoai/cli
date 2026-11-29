@@ -101,8 +101,17 @@ const UP_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const SUPERVISOR: &str = "supervisor";
 pub(crate) const VM: &str = "vm";
 
+pub(crate) fn home_root() -> Option<PathBuf> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return Some(PathBuf::from(home));
+        }
+    }
+    dirs::home_dir()
+}
+
 pub(crate) fn up_dir() -> Result<PathBuf> {
-    let d = dirs::home_dir()
+    let d = home_root()
         .ok_or_else(|| anyhow!("no home directory"))?
         .join(".hanzo")
         .join("up");
@@ -111,7 +120,7 @@ pub(crate) fn up_dir() -> Result<PathBuf> {
 }
 
 pub(crate) fn kubeconfig_path() -> Result<PathBuf> {
-    Ok(dirs::home_dir()
+    Ok(home_root()
         .ok_or_else(|| anyhow!("no home directory"))?
         .join(".kube")
         .join("hanzo.yaml"))
@@ -189,7 +198,7 @@ pub(crate) fn read_state(dir: &Path) -> Option<String> {
 /// Detect whether host-native Linux `k3s` is active and listening on `127.0.0.1:6443`
 /// without our `hanzo-vm` supervisor owning the port.
 pub(crate) fn host_native_k3s_active() -> bool {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") || crate::commands::lifecycle::client::hermetic_test_mode() {
         return false;
     }
     if let Ok(dir) = up_dir() {

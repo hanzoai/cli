@@ -89,14 +89,16 @@ pub(crate) async fn run_local_host_diagnostics() -> Vec<DiagLine> {
         hanzod_pid_alive,
         hanzod_dev_healthy,
     );
-    out.extend(diagnose_port_collisions(DEFAULT_LOCAL_PORTS, &active_ports));
+    if !crate::commands::lifecycle::client::hermetic_test_mode() {
+        out.extend(diagnose_port_collisions(DEFAULT_LOCAL_PORTS, &active_ports));
+    }
     out.extend(diagnose_runtime_sockets(&default_socket_candidates()));
     out
 }
 
 fn default_kubeconfig_paths() -> Vec<PathBuf> {
     let mut raw = Vec::new();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = crate::commands::up::home_root() {
         raw.push(home.join(".kube").join("hanzo.yaml"));
     }
     if let Ok(kc) = crate::commands::up::kubeconfig_path() {
@@ -137,8 +139,13 @@ pub(crate) fn default_socket_candidates_in(
 }
 
 fn default_socket_candidates() -> Vec<SocketCandidate> {
-    let data = dirs::data_local_dir().map(|d| d.join("hanzo"));
-    let home = dirs::home_dir();
+    let data = if crate::commands::lifecycle::client::hermetic_test_mode() {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+    } else {
+        dirs::data_local_dir()
+    }
+    .map(|d| d.join("hanzo"));
+    let home = crate::commands::up::home_root();
     default_socket_candidates_in(data.as_deref(), home.as_deref())
 }
 
