@@ -6,11 +6,16 @@
 //! calls it makes, did the message bus get a store it could use. They are read from
 //! the cluster and the runtime as they are, never from what this CLI meant to set.
 
+use anyhow::{anyhow, Result};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::manifest::ACCOUNT;
-use super::{budget, kubeconfig_path, running, up_dir, KubeClient, LOCAL_PORT, SUPERVISOR};
+use super::{
+    budget, kubeconfig_path, rewrite_server, running, up_dir, write_kubeconfig, KubeClient,
+    LOCAL_PORT, SUPERVISOR,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
@@ -424,6 +429,73 @@ pub async fn checks() -> Vec<Check> {
         ));
     }
     out
+}
+
+/// Sync host-native Linux k3s kubeconfig into `~/.kube/hanzo.yaml` when readable.
+pub(crate) fn adopt_native_linux_kubeconfig() -> Result<PathBuf> {
+    let dest = kubeconfig_path()?;
+    adopt_native_linux_kubeconfig_from(
+        &[
+            Path::new("/etc/hanzo/kubeconfig"),
+            Path::new("/etc/rancher/k3s/k3s.yaml"),
+        ],
+        &dest,
+    )
+}
+
+pub(crate) fn adopt_native_linux_kubeconfig_from(
+    candidates: &[&Path],
+    dest: &Path,
+) -> Result<PathBuf> {
+    let mut permission_denied: Option<PathBuf> = None;
+    for p in candidates {
+        match std::fs::read_to_string(p) {
+            Ok(raw) => {
+                write_kubeconfig(dest, &rewrite_server(&raw))?;
+                return Ok(dest.to_path_buf());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if permission_denied.is_none() {
+                    permission_denied = Some((*p).to_path_buf());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if dest.is_file() {
+        return Ok(dest.to_path_buf());
+    }
+    Err(classify_kubeconfig_adoption_error(
+        permission_denied.as_deref(),
+        candidates,
+        dest,
+    ))
+}
+
+pub(crate) fn classify_kubeconfig_adoption_error(
+    denied: Option<&Path>,
+    candidates: &[&Path],
+    dest: &Path,
+) -> anyhow::Error {
+    if let Some(src) = denied {
+        return anyhow!(
+            "permission denied reading {} for native Linux k3s.\n\
+             Copy it with readable permissions (or configure k3s `--write-kubeconfig-mode 644`):\n  \
+               mkdir -p ~/.kube && sudo install -m 600 -o $USER {} {}",
+            src.display(),
+            src.display(),
+            dest.display()
+        );
+    }
+    let searched = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow!(
+        "native Linux k3s requested, but no readable kubeconfig was found at {searched}, or {}",
+        dest.display()
+    )
 }
 
 #[cfg(test)]

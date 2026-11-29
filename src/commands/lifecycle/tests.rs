@@ -13,7 +13,10 @@ use super::project::{
     resolve_registered_app, save_state_to, slugify, upsert_detected_app, DesiredState,
 };
 use super::resources::{is_vm_lifecycle_verb, parse_vm_lifecycle, VmLifecycleCommand};
-use super::units::{format_size_mb, parse_cpus, parse_disk_mb, parse_memory_mb, parse_size_mb};
+use super::units::{
+    format_size_mb, parse_cpus, parse_disk_mb, parse_memory_mb, parse_size_mb, parse_up_disk_mb,
+    parse_up_memory_mb, MIN_DISK_MB, MIN_MEMORY_MB, MIN_UP_DISK_MB, MIN_UP_MEMORY_MB,
+};
 
 #[test]
 fn parse_size_mb_conformance() {
@@ -305,19 +308,34 @@ fn hanzod_wire_contract_deserializes_live_ps_and_doctor_and_404_falls_back() {
 
 #[test]
 fn resource_flag_parsers_validate_bounds_and_vm_subcommands() {
+    assert_eq!(MIN_MEMORY_MB, 768);
+    assert_eq!(MIN_DISK_MB, 1024);
+    assert_eq!(MIN_UP_MEMORY_MB, 3840);
+    assert_eq!(MIN_UP_DISK_MB, 16384);
+
     assert_eq!(parse_cpus("1").unwrap(), 1);
     assert_eq!(parse_cpus("256").unwrap(), 256);
     assert!(parse_cpus("").is_err());
     assert!(parse_cpus("0").is_err());
     assert!(parse_cpus("257").is_err());
 
-    assert_eq!(parse_memory_mb("256MiB").unwrap(), 256);
-    assert!(parse_memory_mb("128MiB").is_err());
+    assert_eq!(parse_memory_mb("768MiB").unwrap(), 768);
+    assert!(parse_memory_mb("512MiB").is_err());
+    assert!(parse_memory_mb("256MiB").is_err());
+    assert_eq!(parse_up_memory_mb("3840MiB").unwrap(), 3840);
+    assert_eq!(parse_up_memory_mb("4GiB").unwrap(), 4096);
+    assert!(parse_up_memory_mb("2GiB").is_err());
+    assert!(parse_up_memory_mb("256MiB").is_err());
+
     assert_eq!(parse_disk_mb("1GiB").unwrap(), 1024);
     assert!(parse_disk_mb("512MiB").is_err());
+    assert_eq!(parse_up_disk_mb("16GiB").unwrap(), 16384);
+    assert!(parse_up_disk_mb("8GiB").is_err());
+    assert!(parse_up_disk_mb("1GiB").is_err());
 
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     assert!(parse_vm_lifecycle(&s(&["start", "--cpus", "0"])).is_err());
-    assert!(parse_vm_lifecycle(&s(&["start", "--memory", "128MiB"])).is_err());
+    assert!(parse_vm_lifecycle(&s(&["start", "--memory", "512MiB"])).is_err());
+    assert!(parse_vm_lifecycle(&s(&["start", "--memory", "768MiB"])).is_ok());
     assert!(parse_vm_lifecycle(&s(&["resize", "--disk", "512MiB"])).is_err());
 }

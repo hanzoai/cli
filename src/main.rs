@@ -23,7 +23,9 @@ pub use hanzo_gen::warn;
 
 use cli_subcommands::*;
 use commands::dev::Target;
-use commands::lifecycle::units::{parse_cpus, parse_disk_mb, parse_memory_mb};
+use commands::lifecycle::units::{
+    parse_cpus, parse_disk_mb, parse_memory_mb, parse_up_disk_mb, parse_up_memory_mb,
+};
 
 #[derive(Parser)]
 #[command(name = "hanzo")]
@@ -272,10 +274,10 @@ enum Commands {
         #[arg(long, default_value = "4", value_parser = parse_cpus)]
         cpus: u32,
         /// Memory size (e.g. `8GiB`, `4096MiB`, or plain MiB integer `4096`)
-        #[arg(long, default_value = "4096", value_parser = parse_memory_mb)]
+        #[arg(long, default_value = "4096", value_parser = parse_up_memory_mb)]
         memory: u64,
-        /// Disk size (e.g. `32GiB`, `8192MiB`, or plain MiB integer `32768`)
-        #[arg(long, visible_alias = "disk", default_value = "32768", value_parser = parse_disk_mb)]
+        /// Disk size (e.g. `32GiB`, `16GiB`, or plain MiB integer `32768`)
+        #[arg(long, visible_alias = "disk", default_value = "32768", value_parser = parse_up_disk_mb)]
         disk_size: u64,
         /// The cloud image to deploy
         #[arg(long, value_name = "IMAGE", default_value = commands::up::CLOUD)]

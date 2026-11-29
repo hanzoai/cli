@@ -2,8 +2,10 @@
 //! lifecycle commands (`32GiB`, `8GiB`, `8192MiB`, `512MiB`, plain `4096` = MiB).
 
 pub const MAX_CPUS: u32 = 256;
-pub const MIN_MEMORY_MB: u64 = 256;
+pub const MIN_MEMORY_MB: u64 = crate::commands::up::budget::SYSTEM_MB;
 pub const MIN_DISK_MB: u64 = 1024;
+pub const MIN_UP_MEMORY_MB: u64 = crate::commands::up::budget::MEMORY_MIN_MB;
+pub const MIN_UP_DISK_MB: u64 = crate::commands::up::budget::DISK_MIN_MB;
 
 /// Parse a `--cpus` value (`1..=256`) with actionable remediation guidance.
 pub fn parse_cpus(input: &str) -> std::result::Result<u32, String> {
@@ -25,12 +27,23 @@ pub fn parse_cpus(input: &str) -> std::result::Result<u32, String> {
     Ok(n)
 }
 
-/// Parse a `--memory` value into MiB (`>= 256 MiB`).
+/// Parse a `--memory` value into MiB (`>= budget::SYSTEM_MB`, 768 MiB).
 pub fn parse_memory_mb(input: &str) -> std::result::Result<u64, String> {
     let mb = parse_size_mb(input)?;
     if mb < MIN_MEMORY_MB {
         return Err(format!(
-            "`--memory {input}` ({mb} MiB) is below minimum {MIN_MEMORY_MB} MiB (e.g. `--memory 4GiB` or `--memory 512MiB`)"
+            "`--memory {input}` ({mb} MiB) is below minimum {MIN_MEMORY_MB} MiB (e.g. `--memory 4GiB` or `--memory 1GiB`)"
+        ));
+    }
+    Ok(mb)
+}
+
+/// Parse a `hanzo up --memory` value into MiB (`>= budget::MEMORY_MIN_MB`, 3840 MiB).
+pub fn parse_up_memory_mb(input: &str) -> std::result::Result<u64, String> {
+    let mb = parse_size_mb(input)?;
+    if mb < MIN_UP_MEMORY_MB {
+        return Err(format!(
+            "`--memory {input}` ({mb} MiB) is below Cloud minimum {MIN_UP_MEMORY_MB} MiB (e.g. `--memory 4GiB`)"
         ));
     }
     Ok(mb)
@@ -42,6 +55,18 @@ pub fn parse_disk_mb(input: &str) -> std::result::Result<u64, String> {
     if mb < MIN_DISK_MB {
         return Err(format!(
             "`--disk {input}` ({mb} MiB) is below minimum 1 GiB / {MIN_DISK_MB} MiB (e.g. `--disk 32GiB` or `--disk 8192MiB`)"
+        ));
+    }
+    Ok(mb)
+}
+
+/// Parse a `hanzo up --disk-size` / `--disk` value into MiB (`>= budget::DISK_MIN_MB`, 16 GiB).
+pub fn parse_up_disk_mb(input: &str) -> std::result::Result<u64, String> {
+    let mb = parse_size_mb(input)?;
+    if mb < MIN_UP_DISK_MB {
+        return Err(format!(
+            "`--disk {input}` ({mb} MiB) is below Cloud minimum {} GiB / {MIN_UP_DISK_MB} MiB (e.g. `--disk-size 32GiB`)",
+            MIN_UP_DISK_MB / 1024
         ));
     }
     Ok(mb)

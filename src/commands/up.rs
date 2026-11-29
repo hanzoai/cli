@@ -206,72 +206,9 @@ pub(crate) fn host_native_k3s_active() -> bool {
         || kubeconfig_path().is_ok_and(|p| p.is_file())
 }
 
-/// Sync host-native Linux k3s kubeconfig into `~/.kube/hanzo.yaml` when readable.
-pub(crate) fn adopt_native_linux_kubeconfig() -> Result<PathBuf> {
-    let dest = kubeconfig_path()?;
-    adopt_native_linux_kubeconfig_from(
-        &[
-            Path::new("/etc/hanzo/kubeconfig"),
-            Path::new("/etc/rancher/k3s/k3s.yaml"),
-        ],
-        &dest,
-    )
-}
-
-pub(crate) fn adopt_native_linux_kubeconfig_from(
-    candidates: &[&Path],
-    dest: &Path,
-) -> Result<PathBuf> {
-    let mut permission_denied: Option<PathBuf> = None;
-    for p in candidates {
-        match std::fs::read_to_string(p) {
-            Ok(raw) => {
-                write_kubeconfig(dest, &rewrite_server(&raw))?;
-                return Ok(dest.to_path_buf());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                if permission_denied.is_none() {
-                    permission_denied = Some((*p).to_path_buf());
-                }
-            }
-            Err(_) => {}
-        }
-    }
-    if dest.is_file() {
-        return Ok(dest.to_path_buf());
-    }
-    Err(classify_kubeconfig_adoption_error(
-        permission_denied.as_deref(),
-        candidates,
-        dest,
-    ))
-}
-
-pub(crate) fn classify_kubeconfig_adoption_error(
-    denied: Option<&Path>,
-    candidates: &[&Path],
-    dest: &Path,
-) -> anyhow::Error {
-    if let Some(src) = denied {
-        return anyhow!(
-            "permission denied reading {} for native Linux k3s.\n\
-             Copy it with readable permissions (or configure k3s `--write-kubeconfig-mode 644`):\n  \
-               mkdir -p ~/.kube && sudo install -m 600 -o $USER {} {}",
-            src.display(),
-            src.display(),
-            dest.display()
-        );
-    }
-    let searched = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    anyhow!(
-        "native Linux k3s requested, but no readable kubeconfig was found at {searched}, or {}",
-        dest.display()
-    )
-}
+pub(crate) use diagnose::adopt_native_linux_kubeconfig;
+#[cfg(test)]
+pub(crate) use diagnose::{adopt_native_linux_kubeconfig_from, classify_kubeconfig_adoption_error};
 
 /// `boot` with the current directory's `hanzo.config.json` folded in: a flag
 /// left at its default takes the manifest's value. One implementation, two
