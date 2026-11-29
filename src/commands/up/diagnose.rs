@@ -40,6 +40,8 @@ pub(crate) const GRANTS: [(&str, &str, &str, &str); 5] = [
 ];
 
 /// This machine's memory, in MiB, when it can be read.
+// Exercised by the unit tests only, so the shipped binary has no caller yet.
+#[allow(dead_code)]
 fn host_memory_mb() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -69,6 +71,8 @@ fn host_memory_mb() -> Option<u64> {
 }
 
 /// What the runtime's shape leaves a host of `host_mb`: the verdict and the words.
+// Exercised by the unit tests only, so the shipped binary has no caller yet.
+#[allow(dead_code)]
 pub(crate) fn host_share(host_mb: u64, vm_mb: u64) -> (&'static str, String) {
     let left = host_mb.saturating_sub(vm_mb);
     let said = format!(
@@ -84,6 +88,8 @@ pub(crate) fn host_share(host_mb: u64, vm_mb: u64) -> (&'static str, String) {
 }
 
 /// Disk: the kubelet removes unused images above 85% and evicts pods above 95%.
+// Exercised by the unit tests only, so the shipped binary has no caller yet.
+#[allow(dead_code)]
 pub(crate) fn disk_verdict(total: u64, free: u64) -> (&'static str, String) {
     if total == 0 {
         return ("info", "the node's disk could not be read".into());
