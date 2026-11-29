@@ -921,3 +921,41 @@ async fn kube_client_retries_transient_eof_resets_and_503_responses() {
         .unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn stop_and_save_in_rescues_instance_rootfs_when_checkpoint_clone_hits_enospc() {
+    let dir = tempfile::tempdir().unwrap();
+    let vm_home = tempfile::tempdir().unwrap();
+
+    // 1st request (`exec` quiesce) succeeds; 2nd request (`checkpoint`) fails with ENOSPC.
+    let script = "\
+        IFS= read -r _exec_line; \
+        printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}}\\n'; \
+        IFS= read -r _cp_line; \
+        printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"checkpoint clone failed: No space left on device\"}}\\n'";
+    let mut rpc = peer(dir.path(), script);
+    let vm_pid = rpc.child.id();
+
+    let inst_dir = vm_home.path().join("instances").join(vm_pid.to_string());
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    let payload = b"ext4-live-state-with-local-image-and-sqlite";
+    std::fs::write(inst_dir.join("rootfs.ext4"), payload).unwrap();
+
+    let mut steps = Vec::new();
+    let saved = persist::stop_and_save_in(&mut rpc, vm_home.path(), true, &mut |s| {
+        steps.push(s.to_string());
+    })
+    .unwrap();
+
+    assert_eq!(saved.as_deref(), Some(persist::state_checkpoint().as_str()));
+    assert!(
+        !inst_dir.exists(),
+        "instance directory must be swept after stop_and_save_in"
+    );
+    let ckpt = persist::checkpoint_file(vm_home.path(), &persist::state_checkpoint());
+    assert_eq!(std::fs::read(&ckpt).unwrap(), payload);
+    assert!(steps.iter().any(|s| s.contains("draining workloads")));
+    assert!(steps
+        .iter()
+        .any(|s| s.contains("saving runtime checkpoint")));
+}
