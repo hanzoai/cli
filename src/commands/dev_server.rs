@@ -1,11 +1,11 @@
-//! `hanzo dev --serve` — local hot-reloading Vite dev server with integrated `/v1/build`,
-//! `/v1/chat/completions` local LLM proxy, `/v1/bot/ask` local HanzoBot bridge, and
-//! `/v1/dev/status` live local-stack telemetry.
+//! `hanzo dev --serve` — local hot-reloading native Rust web dev server with integrated
+//! `/v1/build`, `/v1/chat/completions` local LLM proxy, `/v1/bot/ask` local HanzoBot bridge,
+//! and `/v1/dev/status` live local-stack telemetry.
 //!
-//! Vite owns module graph transformation and `<50ms` HMR over WebSockets (`Upgrade: websocket`);
-//! this Tokio edge sits in front on `--port` (default `5173`), passes browser HTTP & HMR
-//! WebSocket streams straight through to Vite, and serves `/v1/build`, `/v1/chat/completions`,
-//! `/v1/models`, `/v1/messages`, `/v1/bot/ask`, and `/v1/dev/status` natively on the same origin.
+//! By default this server runs our native Rust `serve.rs` engine (`/__hanzo_hmr` SSE with
+//! CSS hot-swap + build-error overlay, native `esbuild`/Rust bundler, SPA history fallback)
+//! with ZERO Vite child process required. Pass `--vite` or configure `dev.command` in
+//! `hanzo.yml` to proxy to an external dev server instead.
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
@@ -24,15 +24,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 use crate::commands::product::Seam;
+use crate::commands::serve::{self, NativeDevEngine};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
-/// Parsed build configuration from `hanzo.yml` or `package.json`.
+/// Parsed build and optional custom dev server configuration from `hanzo.yml` or `package.json`.
 #[derive(Clone, Debug)]
 pub struct WebManifest {
     pub install_cmd: String,
     pub build_cmd: String,
     pub output_dir: String,
+    pub has_custom_build_cmd: bool,
+    pub dev_cmd: Option<String>,
+    pub dev_port: Option<u16>,
 }
 
 /// Receipt recorded for every local or cloud `/v1/build` job.
@@ -61,10 +65,21 @@ pub struct BuildReceipt {
     pub logs: String,
 }
 
+enum FrontendMode {
+    /// Native Rust `serve.rs` engine — zero external Vite process.
+    Native(NativeDevEngine),
+    /// Explicit external fallback (`--vite` or custom `hanzo.yml` `dev.command`).
+    ExternalProxy {
+        port: u16,
+        is_vite: bool,
+        label: String,
+    },
+}
+
 struct ServerState {
     project_dir: PathBuf,
     manifest: WebManifest,
-    vite_port: u16,
+    frontend: FrontendMode,
     engine_url: String,
     cfg: Config,
     builds: RwLock<HashMap<String, BuildReceipt>>,
@@ -83,7 +98,7 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Parse `hanzo.yml` (`build.install`, `build.command`, `build.output`) when present,
+/// Parse `hanzo.yml` (`build.*` and optional `dev.*`) when present,
 /// falling back to lockfile-aware defaults (`pnpm` -> `npm`).
 pub fn load_manifest(project_dir: &Path) -> WebManifest {
     let default_pm = if project_dir.join("pnpm-lock.yaml").is_file() {
@@ -106,37 +121,47 @@ pub fn load_manifest(project_dir: &Path) -> WebManifest {
     };
     let mut build_cmd = format!("{default_pm} run build");
     let mut output_dir = "dist".to_string();
+    let mut has_custom_build_cmd = false;
+    let mut dev_cmd: Option<String> = None;
+    let mut dev_port: Option<u16> = None;
 
     let yml_path = project_dir.join("hanzo.yml");
     if let Ok(raw) = std::fs::read_to_string(&yml_path) {
-        let mut in_build = false;
+        let mut section = "";
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             if !line.starts_with(' ') && !line.starts_with('\t') {
-                in_build = trimmed == "build:";
+                section = match trimmed {
+                    "build:" => "build",
+                    "dev:" => "dev",
+                    _ => "",
+                };
                 continue;
             }
-            if in_build {
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let val = v
-                        .split('#')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'');
-                    if val.is_empty() {
-                        continue;
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let val = v
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if val.is_empty() {
+                    continue;
+                }
+                match (section, k.trim()) {
+                    ("build", "install") => install_cmd = val.to_string(),
+                    ("build", "command") => {
+                        build_cmd = val.to_string();
+                        has_custom_build_cmd = true;
                     }
-                    match k.trim() {
-                        "install" => install_cmd = val.to_string(),
-                        "command" => build_cmd = val.to_string(),
-                        "output" => output_dir = val.to_string(),
-                        _ => {}
-                    }
+                    ("build", "output") => output_dir = val.to_string(),
+                    ("dev", "command") => dev_cmd = Some(val.to_string()),
+                    ("dev", "port") => dev_port = val.parse::<u16>().ok(),
+                    _ => {}
                 }
             }
         }
@@ -146,6 +171,9 @@ pub fn load_manifest(project_dir: &Path) -> WebManifest {
         install_cmd,
         build_cmd,
         output_dir,
+        has_custom_build_cmd,
+        dev_cmd,
+        dev_port,
     }
 }
 
@@ -170,8 +198,45 @@ fn shell_command(cmd_line: &str) -> Command {
     }
 }
 
+fn package_json_value(project_dir: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(project_dir.join("package.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn package_has_dependencies(project_dir: &Path) -> bool {
+    let Some(pkg) = package_json_value(project_dir) else {
+        return false;
+    };
+    let has_map = |key: &str| {
+        pkg.get(key)
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+    };
+    has_map("dependencies") || has_map("devDependencies")
+}
+
+fn package_build_script(project_dir: &Path) -> Option<String> {
+    package_json_value(project_dir)?
+        .get("scripts")?
+        .get("build")?
+        .as_str()
+        .map(String::from)
+}
+
+fn local_vite_installed(project_dir: &Path) -> bool {
+    let bin = if cfg!(windows) { "vite.cmd" } else { "vite" };
+    project_dir
+        .join("node_modules")
+        .join(".bin")
+        .join(bin)
+        .is_file()
+}
+
 fn ensure_dependencies(project_dir: &Path, manifest: &WebManifest) -> Result<()> {
-    if !project_dir.join("package.json").is_file() || project_dir.join("node_modules").is_dir() {
+    if !project_dir.join("package.json").is_file()
+        || project_dir.join("node_modules").is_dir()
+        || !package_has_dependencies(project_dir)
+    {
         return Ok(());
     }
     println!(
@@ -255,6 +320,25 @@ fn persist_receipt(project_dir: &Path, receipt: &BuildReceipt) {
     }
 }
 
+fn should_use_native_build(project_dir: &Path, manifest: &WebManifest) -> bool {
+    if manifest.has_custom_build_cmd {
+        return false;
+    }
+    let Ok(kind) = serve::detect_project(project_dir) else {
+        return false;
+    };
+    if matches!(kind, serve::ProjectKind::GoZip) {
+        return false;
+    }
+    match package_build_script(project_dir) {
+        None => true,
+        Some(script) => {
+            // If `package.json` invokes `vite` but Vite isn't installed locally, use native build.
+            script.contains("vite") && !local_vite_installed(project_dir)
+        }
+    }
+}
+
 /// Execute a single synchronous web/static `/v1/build` pass (`hanzo build --web` and
 /// integrated `POST /v1/build` worker).
 pub fn execute_local_build(
@@ -264,6 +348,68 @@ pub fn execute_local_build(
 ) -> BuildReceipt {
     let started_wall = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let started = Instant::now();
+
+    if should_use_native_build(project_dir, manifest) {
+        let out_path = project_dir.join(&manifest.output_dir);
+        let built = serve::build_project(project_dir, &out_path, true);
+        let finished_wall = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let receipt = match built {
+            Ok(report) => match hash_output_dir(&out_path) {
+                Ok((digest, files, bytes)) => BuildReceipt {
+                    build_job_id,
+                    mode: "native-v1-build".to_string(),
+                    status: "succeeded".to_string(),
+                    command: format!("hanzo serve build ({})", report.bundler),
+                    output_dir: manifest.output_dir.clone(),
+                    started_at: started_wall,
+                    finished_at: Some(finished_wall),
+                    duration_ms: Some(duration_ms),
+                    digest: Some(digest),
+                    files: Some(files),
+                    bytes: Some(bytes),
+                    error: None,
+                    logs: format!(
+                        "native build succeeded ({}, {} precompressed .gz assets)\n",
+                        report.bundler, report.precompressed_files
+                    ),
+                },
+                Err(err) => BuildReceipt {
+                    build_job_id,
+                    mode: "native-v1-build".to_string(),
+                    status: "failed".to_string(),
+                    command: "hanzo serve build".to_string(),
+                    output_dir: manifest.output_dir.clone(),
+                    started_at: started_wall,
+                    finished_at: Some(finished_wall),
+                    duration_ms: Some(duration_ms),
+                    digest: None,
+                    files: None,
+                    bytes: None,
+                    error: Some(err.to_string()),
+                    logs: String::new(),
+                },
+            },
+            Err(err) => BuildReceipt {
+                build_job_id,
+                mode: "native-v1-build".to_string(),
+                status: "failed".to_string(),
+                command: "hanzo serve build".to_string(),
+                output_dir: manifest.output_dir.clone(),
+                started_at: started_wall,
+                finished_at: Some(finished_wall),
+                duration_ms: Some(duration_ms),
+                digest: None,
+                files: None,
+                bytes: None,
+                error: Some(format!("{err:#}")),
+                logs: format!("{err:#}\n"),
+            },
+        };
+        persist_receipt(project_dir, &receipt);
+        return receipt;
+    }
+
     let output = shell_command(&manifest.build_cmd)
         .current_dir(project_dir)
         .output();
@@ -357,16 +503,21 @@ pub fn execute_local_build(
     receipt
 }
 
-/// CLI entrypoint for `hanzo build --web` — builds the `hanzo.yml` / Vite bundle locally
+/// CLI entrypoint for `hanzo build --web` — builds the `hanzo.yml` / native bundle locally
 /// and prints the deterministic SHA-256 artifact receipt.
 pub fn run_static_build(project_dir: &Path) -> Result<BuildReceipt> {
     let manifest = load_manifest(project_dir);
     ensure_dependencies(project_dir, &manifest)?;
     let id = new_build_id();
+    let label = if should_use_native_build(project_dir, &manifest) {
+        "hanzo serve build"
+    } else {
+        manifest.build_cmd.as_str()
+    };
     println!(
         "{} Running `/v1/build` static pipeline (`{}`) [{}]...",
         "→".cyan(),
-        manifest.build_cmd,
+        label,
         id.bold()
     );
     let receipt = execute_local_build(project_dir, &manifest, id);
@@ -448,18 +599,37 @@ fn spawn_vite(project_dir: &Path, vite_port: u16) -> Result<Child> {
     cmd.spawn().context("spawning Vite HMR server")
 }
 
-async fn wait_port_ready(port: u16, child: &mut Child, timeout: Duration) -> Result<()> {
+fn spawn_custom_dev(project_dir: &Path, dev_cmd: &str, upstream_port: u16) -> Result<Child> {
+    let mut cmd = shell_command(dev_cmd);
+    cmd.current_dir(project_dir)
+        .env("PORT", upstream_port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    cmd.spawn()
+        .with_context(|| format!("spawning custom dev server `{dev_cmd}`"))
+}
+
+async fn wait_port_ready(
+    port: u16,
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return Ok(());
         }
-        if let Some(status) = child.try_wait().context("checking Vite child status")? {
-            bail!("Vite dev server exited prematurely ({status})");
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("checking {label} child status"))?
+        {
+            bail!("{label} exited prematurely ({status})");
         }
         if Instant::now() >= deadline {
             bail!(
-                "Vite dev server did not listen on 127.0.0.1:{port} within {}s",
+                "{label} did not listen on 127.0.0.1:{port} within {}s",
                 timeout.as_secs()
             );
         }
@@ -492,15 +662,12 @@ fn newest_mtime(dir: &Path) -> Option<SystemTime> {
     latest
 }
 
-/// Start `hanzo dev --serve`: Vite HMR hot-reload server + integrated `/v1/build` +
-/// local Zen-Nano LLM `/v1/chat/completions` proxy + `/v1/bot/ask` + `/v1/dev/status`.
-pub async fn run(
+async fn init_server_state(
     cfg: &Config,
     project_dir: PathBuf,
-    port: u16,
     engine_url: String,
-    build_on_change: bool,
-) -> Result<()> {
+    use_vite: bool,
+) -> Result<(Arc<ServerState>, ChildGuard)> {
     let project_dir = strip_unc(
         project_dir
             .canonicalize()
@@ -509,18 +676,55 @@ pub async fn run(
     let manifest = load_manifest(&project_dir);
     ensure_dependencies(&project_dir, &manifest)?;
 
-    let vite_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .context("allocating ephemeral port for Vite upstream")?
-        .port();
-
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
-        .with_context(|| format!("binding hanzo dev server on 0.0.0.0:{port}"))?;
-
-    let mut child = spawn_vite(&project_dir, vite_port)?;
-    wait_port_ready(vite_port, &mut child, Duration::from_secs(25)).await?;
-    let _guard = ChildGuard(Some(child));
+    let (frontend, guard) = if use_vite {
+        let vite_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .context("allocating ephemeral port for Vite upstream")?
+            .port();
+        let mut child = spawn_vite(&project_dir, vite_port)?;
+        wait_port_ready(
+            vite_port,
+            &mut child,
+            Duration::from_secs(25),
+            "Vite dev server",
+        )
+        .await?;
+        (
+            FrontendMode::ExternalProxy {
+                port: vite_port,
+                is_vite: true,
+                label: "vite".to_string(),
+            },
+            ChildGuard(Some(child)),
+        )
+    } else if let Some(ref custom_cmd) = manifest.dev_cmd {
+        let upstream_port = match manifest.dev_port {
+            Some(p) => p,
+            None => std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .context("allocating ephemeral port for custom dev upstream")?
+                .port(),
+        };
+        let mut child = spawn_custom_dev(&project_dir, custom_cmd, upstream_port)?;
+        wait_port_ready(
+            upstream_port,
+            &mut child,
+            Duration::from_secs(25),
+            "custom dev server",
+        )
+        .await?;
+        (
+            FrontendMode::ExternalProxy {
+                port: upstream_port,
+                is_vite: false,
+                label: custom_cmd.clone(),
+            },
+            ChildGuard(Some(child)),
+        )
+    } else {
+        let engine = NativeDevEngine::start(&project_dir)?;
+        (FrontendMode::Native(engine), ChildGuard(None))
+    };
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -528,8 +732,8 @@ pub async fn run(
 
     let state = Arc::new(ServerState {
         project_dir: project_dir.clone(),
-        manifest: manifest.clone(),
-        vite_port,
+        manifest,
+        frontend,
         engine_url: engine_url.trim_end_matches('/').to_string(),
         cfg: cfg.clone(),
         builds: RwLock::new(HashMap::new()),
@@ -546,6 +750,26 @@ pub async fn run(
         }
     }
 
+    Ok((state, guard))
+}
+
+/// Start `hanzo dev --serve`: native Rust hot-reload server (or `--vite` / custom `hanzo.yml`
+/// fallback) + integrated `/v1/build` + local LLM `/v1/chat/completions` proxy + `/v1/bot/ask`
+/// + `/v1/dev/status`.
+pub async fn run(
+    cfg: &Config,
+    project_dir: PathBuf,
+    port: u16,
+    engine_url: String,
+    build_on_change: bool,
+    use_vite: bool,
+) -> Result<()> {
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .await
+        .with_context(|| format!("binding hanzo dev server on 0.0.0.0:{port}"))?;
+
+    let (state, _guard) = init_server_state(cfg, project_dir, engine_url, use_vite).await?;
+
     println!();
     println!(
         "  {} {}  {}",
@@ -553,10 +777,36 @@ pub async fn run(
         "hanzo dev".bold(),
         format!("http://127.0.0.1:{port}").cyan().underline()
     );
-    println!(
-        "    {} Vite HMR upstream     127.0.0.1:{vite_port} (WebSocket hot-reload active)",
-        "•".green()
-    );
+    match &state.frontend {
+        FrontendMode::Native(engine) => {
+            println!(
+                "    {} Native Rust server    {} bundler + {} SSE hot-reload (zero Vite)",
+                "•".green(),
+                engine.bundler(),
+                serve::HMR_ENDPOINT
+            );
+        }
+        FrontendMode::ExternalProxy {
+            port: up_port,
+            is_vite: true,
+            ..
+        } => {
+            println!(
+                "    {} Vite HMR upstream     127.0.0.1:{up_port} (--vite fallback active)",
+                "•".green()
+            );
+        }
+        FrontendMode::ExternalProxy {
+            port: up_port,
+            is_vite: false,
+            label,
+        } => {
+            println!(
+                "    {} Custom dev upstream   127.0.0.1:{up_port} (`{label}`)",
+                "•".green()
+            );
+        }
+    }
     println!(
         "    {} Integrated build API  POST/GET http://127.0.0.1:{port}/v1/build",
         "•".green()
@@ -818,15 +1068,32 @@ async fn handle_conn(mut client: TcpStream, state: Arc<ServerState>) -> Result<(
     };
 
     if !is_integrated_api(&head.path) {
-        let mut upstream = TcpStream::connect(("127.0.0.1", state.vite_port)).await?;
-        let to_send = if head.is_upgrade {
-            buf
-        } else {
-            rewrite_connection_close(&buf, head.body_offset)
-        };
-        upstream.write_all(&to_send).await?;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        return Ok(());
+        match &state.frontend {
+            FrontendMode::Native(engine) => {
+                if head.path == serve::HMR_ENDPOINT {
+                    return engine.handle_sse(&mut client).await;
+                }
+                let accept_encoding = head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                    .map(|(_, v)| v.as_str());
+                return engine
+                    .handle_static(&mut client, &head.path, &head.method, accept_encoding)
+                    .await;
+            }
+            FrontendMode::ExternalProxy { port, .. } => {
+                let mut upstream = TcpStream::connect(("127.0.0.1", *port)).await?;
+                let to_send = if head.is_upgrade {
+                    buf
+                } else {
+                    rewrite_connection_close(&buf, head.body_offset)
+                };
+                upstream.write_all(&to_send).await?;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                return Ok(());
+            }
+        }
     }
 
     if head.method == "OPTIONS" {
@@ -1102,12 +1369,44 @@ async fn collect_stack_status(state: &ServerState) -> Value {
         order.last().and_then(|id| map.get(id).cloned())
     };
 
+    let (server_info, vite_info) = match &state.frontend {
+        FrontendMode::Native(engine) => (
+            json!({
+                "engine": "hanzo-native",
+                "running": true,
+                "hmr": true,
+                "hmrEndpoint": serve::HMR_ENDPOINT,
+                "bundler": engine.bundler()
+            }),
+            json!({
+                "running": false,
+                "hmr": true,
+                "upstreamPort": Value::Null
+            }),
+        ),
+        FrontendMode::ExternalProxy {
+            port,
+            is_vite,
+            label,
+        } => (
+            json!({
+                "engine": if *is_vite { "vite" } else { "custom" },
+                "running": true,
+                "hmr": true,
+                "upstreamPort": port,
+                "command": label
+            }),
+            json!({
+                "running": is_vite,
+                "hmr": *is_vite,
+                "upstreamPort": if *is_vite { json!(port) } else { Value::Null }
+            }),
+        ),
+    };
+
     json!({
-        "vite": {
-            "running": true,
-            "hmr": true,
-            "upstreamPort": state.vite_port
-        },
+        "server": server_info,
+        "vite": vite_info,
         "up": {
             "running": up_cloud,
             "kubeconfig": up_kube,
@@ -1256,19 +1555,23 @@ fn normalize_repo_url(remote: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
-    fn parses_hanzo_yml_build_section_and_hashes_output_deterministically() {
+    fn parses_hanzo_yml_build_and_dev_sections_and_hashes_output_deterministically() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("hanzo.yml"),
-            "build:\n  runtime: static\n  install: pnpm install --frozen-lockfile\n  command: pnpm run build # compile\n  output: build_out\n",
+            "build:\n  runtime: static\n  install: pnpm install --frozen-lockfile\n  command: pnpm run build # compile\n  output: build_out\ndev:\n  command: next dev -p 3000\n  port: 3000\n",
         )
         .unwrap();
         let m = load_manifest(tmp.path());
         assert_eq!(m.install_cmd, "pnpm install --frozen-lockfile");
         assert_eq!(m.build_cmd, "pnpm run build");
         assert_eq!(m.output_dir, "build_out");
+        assert!(m.has_custom_build_cmd);
+        assert_eq!(m.dev_cmd.as_deref(), Some("next dev -p 3000"));
+        assert_eq!(m.dev_port, Some(3000));
 
         let out_dir = tmp.path().join("build_out");
         std::fs::create_dir_all(out_dir.join("assets")).unwrap();
@@ -1303,5 +1606,135 @@ mod tests {
         assert!(is_integrated_api("/v1/chat/completions"));
         assert!(is_integrated_api("/v1/dev/status"));
         assert!(is_integrated_api("/v1/bot/ask"));
+    }
+
+    #[tokio::test]
+    async fn boots_natively_without_vite_serving_spa_hmr_status_and_v1_build() {
+        // Standalone SPA project with zero `node_modules` and zero Vite binary.
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("src")).unwrap();
+        std::fs::write(
+            proj.path().join("index.html"),
+            r#"<!doctype html><html><head><title>ZeroVite</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("src/style.css"),
+            "body { background: #000; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("src/main.tsx"),
+            "import './style.css';\nconsole.log('native-dev-ok');\n",
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let (state, _guard) = init_server_state(
+            &cfg,
+            proj.path().to_path_buf(),
+            "http://127.0.0.1:1".to_string(),
+            false,
+        )
+        .await
+        .expect("native dev server boots without Vite");
+
+        assert!(matches!(state.frontend, FrontendMode::Native(_)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&serve_state);
+                tokio::spawn(async move {
+                    let _ = handle_conn(stream, st).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Serves HTML with native `/__hanzo_hmr` client and compiled `/assets/main.js`.
+        let index_res = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(index_res.status(), 200);
+        let html = index_res.text().await.unwrap();
+        assert!(html.contains("/__hanzo_hmr"), "{html}");
+        assert!(html.contains("/assets/main.js"), "{html}");
+        assert!(html.contains("/assets/main.css"), "{html}");
+
+        // 2. Serves compiled JS and CSS bundles.
+        let js_res = client
+            .get(format!("http://{addr}/assets/main.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js_res.status(), 200);
+        assert!(js_res.text().await.unwrap().contains("native-dev-ok"));
+
+        // 3. `/v1/dev/status` reports `hanzo-native` engine and `vite.running == false`.
+        let status_res = client
+            .get(format!("http://{addr}/v1/dev/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), 200);
+        let status_json: Value = status_res.json().await.unwrap();
+        assert_eq!(status_json["server"]["engine"], "hanzo-native");
+        assert_eq!(status_json["server"]["hmr"], true);
+        assert_eq!(status_json["vite"]["running"], false);
+
+        // 4. `/__hanzo_hmr` streams SSE `text/event-stream`.
+        let mut sse_sock = TcpStream::connect(addr).await.unwrap();
+        sse_sock
+            .write_all(b"GET /__hanzo_hmr HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut sse_buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse_sock.read(&mut sse_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let sse_head = String::from_utf8_lossy(&sse_buf[..n]);
+        assert!(
+            sse_head.contains("Content-Type: text/event-stream"),
+            "{sse_head}"
+        );
+
+        // 5. `POST /v1/build?wait=true` builds natively without Vite!
+        let build_res = client
+            .post(format!("http://{addr}/v1/build?wait=true"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(build_res.status(), 200);
+        let receipt: BuildReceipt = build_res.json().await.unwrap();
+        assert_eq!(receipt.status, "succeeded");
+        assert_eq!(receipt.mode, "native-v1-build");
+        assert!(receipt
+            .digest
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("sha256:"));
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn cli_grammar_supports_dev_serve_and_explicit_vite_fallback() {
+        let cmd = crate::commands::product::augment(crate::Cli::command());
+        for argv in [
+            vec!["hanzo", "dev", "--serve"],
+            vec!["hanzo", "dev", "--serve", "--port", "4173"],
+            vec!["hanzo", "dev", "--serve", "--vite"],
+            vec!["hanzo", "dev", "--vite", "--port", "4173"],
+        ] {
+            cmd.clone()
+                .try_get_matches_from(&argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        }
     }
 }
