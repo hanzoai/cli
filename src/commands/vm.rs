@@ -456,6 +456,9 @@ fn has_checkpoint(listing: &str, name: &str) -> bool {
 /// CLI stops ends; `prune` is its own collector for those and leaves a live vm's
 /// alone. Best effort: a disk that stays is space, not an error.
 pub(crate) fn prune() {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return;
+    }
     if let Some(bin) = resolve() {
         let _ = Command::new(bin)
             .arg("prune")

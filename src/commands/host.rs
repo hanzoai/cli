@@ -468,6 +468,9 @@ fn log_path() -> Result<PathBuf> {
 
 /// The pid hanzod recorded at start, if the process is still alive (read-only).
 pub(crate) fn running_pid() -> Option<i32> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return None;
+    }
     let path = dirs::data_local_dir()?.join("hanzo").join("hanzod.pid");
     let pid: i32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
     alive(pid).then_some(pid)
@@ -607,6 +610,9 @@ fn terminate(pid: i32) -> Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn stop_recorded_pid() -> Result<Option<i32>> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return Ok(None);
+    }
     let Some(pid) = running_pid() else {
         return Ok(None);
     };

@@ -116,7 +116,9 @@ pub async fn runtime_start(
 /// scales Deployments to 0 and sends `SIGTERM` to `supervisor.pid`).
 pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
     let mut state = load_state().unwrap_or_default();
+    let was_engine_enabled = state.platform.engine_enabled;
     state.runtime.desired_running = false;
+    state.platform.engine_enabled = false;
     let native_only = up::up_dir()
         .ok()
         .is_some_and(|d| up::running(&d, up::SUPERVISOR).is_none() && up::host_native_k3s_active());
@@ -135,7 +137,9 @@ pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
     }
     save_state(&state)?;
 
-    let _ = engine::down().await;
+    if was_engine_enabled {
+        let _ = engine::down().await;
+    }
     up::stop_runtime().await?;
 
     let req = RuntimeRequest {
@@ -651,8 +655,11 @@ pub async fn env_down(
         for slug in slugs {
             let _ = stop_registered_app_instance(&mut state, &slug).await;
         }
+        let was_engine_enabled = state.platform.engine_enabled;
         state.platform.engine_enabled = false;
-        let _ = engine::down().await;
+        if was_engine_enabled {
+            let _ = engine::down().await;
+        }
     }
     state.platform.cloud_enabled = false;
     save_state(&state)?;

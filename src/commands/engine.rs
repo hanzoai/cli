@@ -392,9 +392,11 @@ pub async fn down() -> Result<()> {
             .cyan()
             .bold()
     );
-    let _ = std::process::Command::new("systemctl")
-        .args(["--user", "stop", "hanzo-router.service"])
-        .status();
+    if !crate::commands::lifecycle::client::hermetic_test_mode() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", "hanzo-router.service"])
+            .status();
+    }
     println!("  {} hanzo-router stopped", "●".yellow());
     Ok(())
 }

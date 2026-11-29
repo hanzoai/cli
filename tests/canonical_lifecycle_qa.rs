@@ -4,23 +4,83 @@
 use assert_cmd::Command;
 use serde_json::Value;
 use std::path::Path;
-use std::time::Instant;
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
 
-fn isolated_hanzo(home: &Path, lifecycle_dir: &Path, cfg_dir: &Path) -> Command {
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn qa_owned_sleeper_helper() {
+    if std::env::var_os("HANZO_QA_HELPER").is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+fn spawn_exited_owned_pid() -> u32 {
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = StdCommand::new(exe)
+        .args(["--exact", "__nonexistent_qa_filter__"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn short-lived helper");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
+
+fn spawn_live_owned_helper() -> Child {
+    let exe = std::env::current_exe().expect("test binary path");
+    StdCommand::new(exe)
+        .env("HANZO_QA_HELPER", "1")
+        .args([
+            "--ignored",
+            "--exact",
+            "qa_owned_sleeper_helper",
+            "--nocapture",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn owned sleeper helper")
+}
+
+fn isolated_hanzo(
+    root: &Path,
+    home: &Path,
+    lifecycle_dir: &Path,
+    cfg_dir: &Path,
+    empty_bin: &Path,
+) -> Command {
     let mut cmd = Command::cargo_bin("hanzo").expect("hanzo binary builds");
+    cmd.env("HANZO_HERMETIC_TEST", "1");
+    cmd.env("DO_NOT_TRACK", "1");
+    cmd.env("HANZO_TELEMETRY", "0");
     cmd.env("NO_COLOR", "1");
     cmd.env("HANZO_NO_ANIMATION", "1");
     cmd.env("HOME", home);
+    cmd.env("USERPROFILE", home);
+    cmd.env("HANZO_VM_HOME", root.join("vm"));
     cmd.env("HANZO_LIFECYCLE_DIR", lifecycle_dir);
-    for v in [
-        "XDG_DATA_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "HANZO_API_KEY",
-    ] {
-        cmd.env_remove(v);
-    }
+    cmd.env("PATH", empty_bin);
+    let xdg = root.join("xdg");
+    cmd.env("XDG_DATA_HOME", xdg.join("data"));
+    cmd.env("XDG_CONFIG_HOME", xdg.join("config"));
+    cmd.env("XDG_CACHE_HOME", xdg.join("cache"));
+    cmd.env("XDG_STATE_HOME", xdg.join("state"));
+    cmd.env_remove("HANZO_API_KEY");
     cmd.arg("--config").arg(cfg_dir.join("config.toml"));
     cmd
 }
@@ -31,13 +91,20 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
     let home = root.path().join("home");
     let lc = root.path().join("lifecycle");
     let cfg = root.path().join("cfg");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&lc).unwrap();
-    std::fs::create_dir_all(&cfg).unwrap();
+    let empty_bin = root.path().join("empty-bin");
+    for d in [
+        home.as_path(),
+        lc.as_path(),
+        cfg.as_path(),
+        empty_bin.as_path(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
 
-    // Seed DesiredState with enabled platform workloads and a dead host app PID
-    // plus an active k8s-backed app so `ps --json` & `down --all-workloads` are exercised.
-    let seeded_state = serde_json::json!({
+    // Obtain an exited owned child PID (read-only `ps --json` check, cleared before `down`).
+    let dead_pid = spawn_exited_owned_pid();
+
+    let mut seeded_state = serde_json::json!({
         "runtime": {
             "cpus": 4,
             "memory_mb": 4096,
@@ -63,7 +130,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
                 "container_port": 3111,
                 "node_port": 31111,
                 "desired_running": true,
-                "local_pid": 999999999u32
+                "local_pid": dead_pid
             },
             "stopped-k8s-app": {
                 "slug": "stopped-k8s-app",
@@ -87,7 +154,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
     )
     .unwrap();
 
-    // Verify canonical CLI subcommand help surfaces + non-destructive live commands.
+    // Verify canonical CLI subcommand help surfaces hermetically.
     for sub in [
         vec!["start", "--help"],
         vec!["up", "--help"],
@@ -97,7 +164,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
         vec!["reset", "--help"],
     ] {
         let t0 = Instant::now();
-        isolated_hanzo(&home, &lc, &cfg)
+        isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
             .args(&sub)
             .assert()
             .success();
@@ -108,9 +175,9 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
         );
     }
 
-    // `hanzo ps --json`: host app with dead PID and offline k3s must report "Stopped".
+    // `hanzo ps --json`: exited owned PID and offline k3s must report "Stopped".
     let t_ps = Instant::now();
-    let ps_out = isolated_hanzo(&home, &lc, &cfg)
+    let ps_out = isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
         .args(["ps", "--json"])
         .assert()
         .success()
@@ -136,9 +203,34 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
         .expect("Stopped K8s App row present");
     assert_eq!(k8s_row["endpoint"], "http://127.0.0.1:31222");
 
-    // `hanzo status --local` and `hanzo doctor --offline`
+    // Clear the reaped PID before mutating commands so it is never signaled, and
+    // spawn a live owned child process held un-waited across `down --all-workloads`.
+    seeded_state["apps"]["dead-host-app"]["local_pid"] = Value::Null;
+    seeded_state["apps"]["dead-host-app"]["desired_running"] = Value::Bool(false);
+    let mut live_guard = ChildGuard(Some(spawn_live_owned_helper()));
+    let live_pid = live_guard.0.as_ref().expect("live child").id();
+    seeded_state["apps"]["live-host-app"] = serde_json::json!({
+        "slug": "live-host-app",
+        "name": "Live Host App",
+        "project_dir": root.path().to_string_lossy(),
+        "namespace": "hanzo-app-live-host-app",
+        "kind": "package.json",
+        "image": null,
+        "command": "sleep",
+        "container_port": 3112,
+        "node_port": 31112,
+        "desired_running": true,
+        "local_pid": live_pid
+    });
+    std::fs::write(
+        &state_file,
+        serde_json::to_string_pretty(&seeded_state).unwrap(),
+    )
+    .unwrap();
+
+    // `hanzo status --local` and `hanzo doctor --offline` (empty PATH, no host binary lookup)
     let t_status = Instant::now();
-    isolated_hanzo(&home, &lc, &cfg)
+    isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
         .args(["status", "--local"])
         .assert()
         .success();
@@ -148,7 +240,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
     );
 
     let t_doc = Instant::now();
-    isolated_hanzo(&home, &lc, &cfg)
+    isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
         .args(["doctor", "--offline"])
         .assert()
         .success();
@@ -157,9 +249,9 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
         t_doc.elapsed().as_secs_f64() * 1000.0
     );
 
-    // `hanzo down --all-workloads` must clear `cloud_enabled`, `engine_enabled`, and app desired_running,
+    // `hanzo down --all-workloads` must clear `cloud_enabled`, `engine_enabled` (calling
+    // `engine::down()` since `engine_enabled` was `true`), and app `desired_running`/`local_pid`,
     // while keeping runtime allocation and `~/.hanzo/up` warm state files intact.
-    #[cfg(unix)]
     let warm_marker = {
         let up_dir = home.join(".hanzo").join("up");
         std::fs::create_dir_all(&up_dir).unwrap();
@@ -169,61 +261,76 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
     };
 
     let t_down = Instant::now();
-    isolated_hanzo(&home, &lc, &cfg)
+    let down_assert = isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
         .args(["down", "--all-workloads"])
         .current_dir(root.path())
         .assert()
         .success();
+    let down_stdout = String::from_utf8_lossy(&down_assert.get_output().stdout).into_owned();
     eprintln!(
         "[TIMING] hanzo down --all-workloads -> {:.2} ms",
         t_down.elapsed().as_secs_f64() * 1000.0
     );
+    assert!(
+        down_stdout.contains("Stopping native bare-metal GPU inference engine"),
+        "down --all-workloads must invoke engine::down() when engine_enabled was true:\n{down_stdout}"
+    );
+
+    if let Some(mut child) = live_guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     let after_down: Value =
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(after_down["platform"]["cloud_enabled"], false);
     assert_eq!(after_down["platform"]["engine_enabled"], false);
     assert_eq!(
-        after_down["apps"]["dead-host-app"]["desired_running"],
+        after_down["apps"]["live-host-app"]["desired_running"],
         false
+    );
+    assert!(
+        after_down["apps"]["live-host-app"]["local_pid"].is_null(),
+        "live-host-app local_pid must be cleared on down"
     );
     assert!(
         state_file.is_file(),
         "down must preserve lifecycle state.json"
     );
-    #[cfg(unix)]
     assert!(
         warm_marker.is_file(),
-        "down must preserve warm cache under ~/.hanzo/up"
+        "down must preserve warm cache under isolated HOME/.hanzo/up"
     );
 
-    // `hanzo stop`: drains runtime cleanly without removing lifecycle config.
+    // `hanzo stop`: now that `engine_enabled` is `false`, `engine::down()` must NOT run.
     let t_stop = Instant::now();
-    isolated_hanzo(&home, &lc, &cfg)
+    let stop_assert = isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
         .args(["stop"])
         .assert()
         .success();
+    let stop_stdout = String::from_utf8_lossy(&stop_assert.get_output().stdout).into_owned();
     eprintln!(
         "[TIMING] hanzo stop -> {:.2} ms",
         t_stop.elapsed().as_secs_f64() * 1000.0
     );
+    assert!(
+        !stop_stdout.contains("Stopping native bare-metal GPU inference engine"),
+        "stop must skip engine::down() when engine_enabled was false:\n{stop_stdout}"
+    );
 
-    // `hanzo reset` wipes isolated HOME/lifecycle state cleanly on Unix (where dirs::home_dir honors HOME).
-    #[cfg(unix)]
-    {
-        let t_reset = Instant::now();
-        isolated_hanzo(&home, &lc, &cfg)
-            .args(["reset"])
-            .assert()
-            .success();
-        eprintln!(
-            "[TIMING] hanzo reset -> {:.2} ms",
-            t_reset.elapsed().as_secs_f64() * 1000.0
-        );
-        assert!(!lc.exists(), "reset should remove isolated lifecycle dir");
-        assert!(
-            !home.join(".hanzo").join("up").exists(),
-            "reset should remove isolated up cache dir"
-        );
-    }
+    // `hanzo reset` wipes isolated HOME/lifecycle state cleanly.
+    let t_reset = Instant::now();
+    isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
+        .args(["reset"])
+        .assert()
+        .success();
+    eprintln!(
+        "[TIMING] hanzo reset -> {:.2} ms",
+        t_reset.elapsed().as_secs_f64() * 1000.0
+    );
+    assert!(!lc.exists(), "reset should remove isolated lifecycle dir");
+    assert!(
+        !home.join(".hanzo").join("up").exists(),
+        "reset should remove isolated up cache dir"
+    );
 }

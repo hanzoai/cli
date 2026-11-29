@@ -434,7 +434,7 @@ pub async fn doctor_checks(cfg: &mut Config) -> Result<DoctorResponse> {
     let hanzod_running =
         host::running_pid().is_some() || daemon::probe_dev_health().await.is_some();
     let hanzod_installed = which::which("hanzod").is_ok()
-        || dirs::home_dir().is_some_and(|h| h.join(".hanzo/bin/hanzod").is_file());
+        || up::home_root().is_some_and(|h| h.join(".hanzo/bin/hanzod").is_file());
     checks.push(DoctorCheck {
         layer: "infrastructure".into(),
         name: "hanzod".into(),
@@ -453,7 +453,7 @@ pub async fn doctor_checks(cfg: &mut Config) -> Result<DoctorResponse> {
     });
 
     let vm_installed = which::which("hanzo-vm").is_ok()
-        || dirs::home_dir().is_some_and(|h| h.join(".local/bin/hanzo-vm").is_file());
+        || up::home_root().is_some_and(|h| h.join(".local/bin/hanzo-vm").is_file());
     let native_k3s = up::host_native_k3s_active();
     let sup_running = up::up_dir()
         .ok()
