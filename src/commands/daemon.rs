@@ -146,15 +146,15 @@ pub async fn run(cfg: &mut Config, args: DaemonArgs) -> Result<()> {
             json,
         } => {
             let text = prompt.join(" ").trim().to_string();
-            if text.is_empty() {
-                bail!("a prompt is required: `hanzo daemon dev \"summarize this repo\"`");
-            }
             let effective_effort = effort.or_else(|| {
                 cfg.code
                     .effort
                     .as_deref()
                     .and_then(hanzo_gen::ReasoningEffort::parse)
             });
+            if text.is_empty() {
+                return run_interactive(cfg, session, workspace, model, effective_effort).await;
+            }
             run_turn(
                 cfg,
                 &text,
@@ -175,6 +175,95 @@ pub async fn run(cfg: &mut Config, args: DaemonArgs) -> Result<()> {
             json,
         } => computer(cfg, action, data, &args, approve, json).await,
     }
+}
+
+fn is_interactive_exit(line: &str) -> bool {
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "/exit" | "/quit" | ":q" | "exit" | "quit"
+    )
+}
+
+/// Interactive multi-turn coding session backed by the machine's single `hanzod`.
+/// Creates one session (or resumes `session_id`) and sends every follow-up turn
+/// to the same `hanzod` session until EOF or `/exit`.
+pub async fn run_interactive(
+    cfg: &mut Config,
+    session_id: Option<String>,
+    workspace: Option<PathBuf>,
+    model: Option<String>,
+    effort: Option<hanzo_gen::ReasoningEffort>,
+) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    let normalized_model = model.map(|m| hanzo_gen::enso::normalize_enso_model(&m).to_string());
+    let token = bearer(cfg).await?;
+    let ws = resolve_workspace(workspace)?;
+    let sid = match session_id {
+        Some(id) => id,
+        None => {
+            let body = create_session_body(None, &ws, normalized_model.as_deref());
+            let reply = call(&Method::POST, "/v1/dev/sessions", &token, Some(body)).await?;
+            let val = expect_ok(reply, "create hanzod dev session")?;
+            val.get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("hanzod returned a session without an id"))?
+        }
+    };
+
+    let model_suffix = normalized_model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map(|m| format!(" · {}", hanzo_gen::enso::format_model_id(m)))
+        .unwrap_or_default();
+    eprintln!(
+        "{} interactive session {}{} · {} (type /exit to quit)",
+        "hanzo".cyan().bold(),
+        sid.dimmed(),
+        model_suffix,
+        ws.dimmed()
+    );
+
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+    loop {
+        if is_tty {
+            eprint!("{} ", "hanzo>".cyan().bold());
+            let _ = std::io::stderr().flush();
+        }
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let prompt = line.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        if is_interactive_exit(prompt) {
+            break;
+        }
+        run_turn(
+            cfg,
+            prompt,
+            Some(sid.clone()),
+            None,
+            normalized_model.clone(),
+            effort,
+            None,
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// True when the local machine's `hanzod` daemon is already reachable on `/v1/dev/health`.
+pub(crate) async fn is_available() -> bool {
+    probe_dev_health().await.is_some()
 }
 
 /// Entry point shared with `hanzo dev --daemon <prompt>`.
@@ -802,6 +891,16 @@ mod tests {
                 assert!(approve && json);
             }
             _ => panic!("expected a computer command"),
+        }
+    }
+
+    #[test]
+    fn interactive_exit_recognizes_quit_commands_only() {
+        for cmd in ["/exit", "/quit", ":q", "exit", "QUIT", " /Exit "] {
+            assert!(is_interactive_exit(cmd), "should exit on {cmd:?}");
+        }
+        for prompt in ["", "Create smoke.py", "exit code 0", "/help"] {
+            assert!(!is_interactive_exit(prompt), "should not exit on {prompt:?}");
         }
     }
 }

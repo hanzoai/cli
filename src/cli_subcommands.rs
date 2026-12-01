@@ -389,6 +389,30 @@ pub(crate) enum NetworkCommands {
     Use {
         name: String,
     },
+    /// Show local `hanzod` version, native Dev runtime health, routes, and catalog
+    Status {
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage local `hanzod` Dev sessions persisted in SQLite
+    Sessions {
+        #[command(subcommand)]
+        command: Option<crate::commands::daemon::SessionCommand>,
+    },
+    /// Drive local `hanzod` computer-control route (read and act ops)
+    Computer {
+        #[arg(value_name = "ACTION")]
+        action: Option<String>,
+        #[arg(long, value_name = "JSON")]
+        data: Option<String>,
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        json: bool,
+    },
     Add {
         name: String,
         #[arg(long)]
