@@ -1735,7 +1735,7 @@ mod tests {
 
     #[test]
     fn server_url_known_and_unknown() {
-        assert_eq!(server_url("hanzo").unwrap(), "https://hanzo.id");
+        assert_eq!(server_url("hanzo").unwrap(), "https://hanzo.ai");
         assert_eq!(server_url("lux").unwrap(), "https://lux.id");
         assert_eq!(server_url("zoo").unwrap(), "https://zoo.id");
         assert!(server_url("bogus").is_err());
