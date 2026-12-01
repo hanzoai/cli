@@ -190,6 +190,16 @@ pub fn endpoint(origin: &str, path: &str) -> String {
         DEVICE => d.device_authorization_endpoint,
         _ => None,
     });
+    browser_endpoint(origin, path, named)
+}
+
+fn browser_endpoint(origin: &str, path: &str, named: Option<String>) -> String {
+    // During the browser-origin migration discovery still advertises the legacy URL.
+    if origin == "https://hanzo.ai" && path == AUTHORIZE
+        && named.as_deref() == Some("https://hanzo.id/v1/iam/oauth/authorize")
+    {
+        return iam_url(origin, path);
+    }
     named.unwrap_or_else(|| iam_url(origin, path))
 }
 
@@ -206,6 +216,13 @@ pub fn iam_url(server_url: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_discovery_starts_hanzo_login_on_the_web_origin() {
+        let origin = "https://hanzo.ai";
+        assert_eq!(browser_endpoint(origin, AUTHORIZE, Some(iam_url("https://hanzo.id", AUTHORIZE))), iam_url(origin, AUTHORIZE));
+        assert_eq!(browser_endpoint(origin, TOKEN, Some(iam_url("https://hanzo.id", TOKEN))), iam_url("https://hanzo.id", TOKEN));
+    }
 
     #[test]
     fn brand_origins_are_canonical() {
