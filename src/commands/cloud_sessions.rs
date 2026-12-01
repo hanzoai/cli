@@ -96,10 +96,13 @@ pub struct CloudArgs {
     #[arg(long, default_value = ".", requires = "dev_serve")]
     pub dir: std::path::PathBuf,
     /// Execute through the local Rust `hanzod` daemon (`/v1/dev/sessions`, same backend as Hanzo Desktop).
-    #[arg(long, conflicts_with_all = ["cloud_execution", "teleport", "serve", "vite"])]
+    #[arg(long, hide = true, conflicts_with_all = ["cloud_execution", "teleport", "serve", "vite", "no_daemon"])]
     pub daemon: bool,
+    /// Bypass auto-detected local `hanzod` and invoke the direct `hanzo-gen` launcher instead.
+    #[arg(long, conflicts_with = "daemon")]
+    pub no_daemon: bool,
     /// Existing `hanzod` session id to continue when `--daemon` is set.
-    #[arg(long, value_name = "SESSION_ID", requires = "daemon")]
+    #[arg(long, hide = true, value_name = "SESSION_ID", requires = "daemon")]
     pub daemon_session: Option<String>,
     /// Enable verbose debug logging and agent session inspector (`HANZO_DEBUG=1`).
     #[arg(long)]
@@ -126,6 +129,7 @@ impl Default for CloudArgs {
             build_on_change: false,
             dir: std::path::PathBuf::from("."),
             daemon: false,
+            no_daemon: false,
             daemon_session: None,
             debug: false,
         }

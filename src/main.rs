@@ -94,7 +94,8 @@ enum Commands {
     /// Point an agent at the desktop and browser instead of the repo
     Desktop(commands::cloud_sessions::SessionArgs),
 
-    /// Talk directly to the local Rust `hanzod` daemon (same backend Hanzo Desktop uses)
+    /// Hidden legacy alias for local `hanzod` node operations (`hanzo net status|sessions|computer`)
+    #[command(hide = true)]
     Daemon(commands::daemon::DaemonArgs),
 
     /// Unified linked machines, provider accounts, and usage (HIP-1350)
@@ -492,7 +493,8 @@ enum Commands {
         command: ChainCommands,
     },
 
-    /// Network selection + custom/sovereign networks (mirrors the console)
+    /// Network selection, local `hanzod` node operations (`status`, `sessions`, `computer`), and sovereign networks
+    #[command(visible_alias = "net")]
     Network {
         #[command(subcommand)]
         command: NetworkCommands,
