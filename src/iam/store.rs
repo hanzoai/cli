@@ -1051,7 +1051,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("hanzo signs in at https://hanzo.id"),
+                err.contains("hanzo signs in at https://hanzo.ai"),
                 "{iss}: {err}"
             );
         }
