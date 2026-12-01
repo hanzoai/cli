@@ -36,8 +36,48 @@ pub const NATIVE: &[&str] = &["hanzo", "mcp", "gen", "zt", "node", "cloud"];
 /// upgraded with it and is not a tool anyone names.
 const ENGINE: &str = "dev";
 
+/// The installer script served directly from hanzo.sh, avoiding reliance on
+/// root-path Accept-header negotiation.
+const INSTALLER_SCRIPT: &str = "https://hanzo.sh/install.sh";
+
 /// The installer, served at the root of hanzo.sh.
 const INSTALLER: &str = "https://hanzo.sh";
+
+/// Fetch the POSIX installer script from the first URL that answers with a `#!`
+/// script. Trying `/install.sh` before `/` avoids breaking when the edge serves
+/// the HTML landing page at `/` without Accept-header negotiation.
+async fn fetch_installer(client: &reqwest::Client, urls: &[&str]) -> Result<String> {
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut saw_non_installer = false;
+    for url in urls {
+        match client
+            .get(*url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            Ok(resp) => {
+                let body = resp
+                    .text()
+                    .await
+                    .with_context(|| format!("reading the installer from {url}"))?;
+                if body.starts_with("#!") {
+                    return Ok(body);
+                }
+                saw_non_installer = true;
+            }
+            Err(err) => {
+                last_err = Some(
+                    anyhow::Error::from(err).context(format!("fetching the installer from {url}")),
+                );
+            }
+        }
+    }
+    if saw_non_installer {
+        bail!("hanzo.sh did not answer with an installer");
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("hanzo.sh did not answer with an installer")))
+}
 
 /// An agent `hanzo upgrade` can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,16 +494,8 @@ pub async fn run(names: Vec<String>) -> Result<()> {
 
     if !plan.native.is_empty() {
         let dir = here()?;
-        let script = reqwest::get(INSTALLER)
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .context("fetching the installer from hanzo.sh")?
-            .text()
-            .await
-            .context("reading the installer")?;
-        if !script.starts_with("#!") {
-            bail!("hanzo.sh did not answer with an installer");
-        }
+        let client = reqwest::Client::new();
+        let script = fetch_installer(&client, &[INSTALLER_SCRIPT, INSTALLER]).await?;
         let tools = table(&script);
         // Built-in / unavailable names are warned about and skipped rather than
         // handed to the installer, so one stale name cannot abort the rest of a
@@ -935,5 +967,50 @@ ROWS
                 "the engine is built into hanzod; install hanzod".into()
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_installer_skips_html_and_uses_shell_script_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /install.sh ") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-shellscript\r\nContent-Length: 18\r\nConnection: close\r\n\r\n#!/bin/sh\necho ok\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\nConnection: close\r\n\r\n<!DOCTYPE html><html>"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let root = format!("http://{addr}/");
+        let script_url = format!("http://{addr}/install.sh");
+
+        // HTML at root is skipped and /install.sh succeeds.
+        let got = fetch_installer(&client, &[&root, &script_url])
+            .await
+            .unwrap();
+        assert!(got.starts_with("#!/bin/sh"), "{got}");
+
+        // HTML-only returns the canonical error.
+        let err = fetch_installer(&client, &[&root]).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("hanzo.sh did not answer with an installer"),
+            "{err}"
+        );
+
+        let _ = server.await;
     }
 }

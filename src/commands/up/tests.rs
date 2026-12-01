@@ -33,6 +33,60 @@ fn select_cloud_image_prefers_hanzo_oci_and_enforces_strict_registry() {
     );
 }
 
+#[tokio::test]
+async fn pin_cloud_image_falls_back_to_ghcr_when_opportunistic_oci_fails() {
+    let mut tried = Vec::new();
+    let pinned = pin_cloud_image_with(CLOUD, false, true, |reference| {
+        tried.push(reference.clone());
+        async move {
+            if reference == CLOUD_OCI {
+                anyhow::bail!(
+                    "https://oci.hanzo.ai/v2/hanzoai/cloud-oss/manifests/main: HTTP 404 Not Found"
+                );
+            }
+            Ok(format!("{reference}@sha256:ok"))
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tried, vec![CLOUD_OCI, CLOUD]);
+    assert_eq!(pinned, format!("{CLOUD}@sha256:ok"));
+}
+
+#[tokio::test]
+async fn pin_cloud_image_strict_mode_never_falls_back_to_ghcr() {
+    let mut tried = Vec::new();
+    let err = pin_cloud_image_with(CLOUD, true, true, |reference| {
+        tried.push(reference.clone());
+        async move {
+            anyhow::bail!(
+                "https://oci.hanzo.ai/v2/hanzoai/cloud-oss/manifests/main: HTTP 404 Not Found"
+            );
+        }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(tried, vec![CLOUD_OCI]);
+    assert!(err.to_string().contains("404"), "{err}");
+}
+
+#[tokio::test]
+async fn pin_cloud_image_explicit_oci_request_does_not_fallback() {
+    let mut tried = Vec::new();
+    let err = pin_cloud_image_with(CLOUD_OCI, false, true, |reference| {
+        tried.push(reference.clone());
+        async move {
+            anyhow::bail!(
+                "https://oci.hanzo.ai/v2/hanzoai/cloud-oss/manifests/main: HTTP 404 Not Found"
+            );
+        }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(tried, vec![CLOUD_OCI]);
+    assert!(err.to_string().contains("404"), "{err}");
+}
+
 #[test]
 fn workload_for_injects_staged_iam_and_ai_env_and_changes_measurement() {
     let plain = workload("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa");

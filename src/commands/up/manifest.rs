@@ -74,6 +74,59 @@ pub fn select_cloud_image(
     Ok(chosen)
 }
 
+/// Select and resolve the Cloud image digest with safe fallback when the
+/// opportunistic `CLOUD -> CLOUD_OCI` upgrade is unavailable.
+///
+/// In `--strict-registry` mode, zero fallback ever occurs. When the caller left
+/// the default `CLOUD` reference and non-strict mode opportunistically upgraded
+/// it to `CLOUD_OCI` because Hanzo OCI credentials were present, a failure
+/// resolving `CLOUD_OCI` (e.g. `oci.hanzo.ai` returning 404 or unreachable)
+/// warns and falls back to pinning `requested`.
+pub(crate) async fn pin_cloud_image(
+    http: &reqwest::Client,
+    requested: &str,
+    strict_registry: bool,
+    has_hanzo_oci_creds: bool,
+    architecture: &str,
+    cfg: &mut crate::config::Config,
+) -> Result<String> {
+    let selected = select_cloud_image(requested, strict_registry, has_hanzo_oci_creds)?;
+    match image::pin_with_config(http, &selected, architecture, cfg).await {
+        Ok(pinned) => Ok(pinned),
+        Err(err) if !strict_registry && selected != requested => {
+            crate::warn(&format!(
+                "could not resolve {selected} ({err:#}); falling back to {requested}"
+            ));
+            image::pin_with_config(http, requested, architecture, cfg).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn pin_cloud_image_with<F, Fut>(
+    requested: &str,
+    strict_registry: bool,
+    has_hanzo_oci_creds: bool,
+    mut pin_fn: F,
+) -> Result<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let selected = select_cloud_image(requested, strict_registry, has_hanzo_oci_creds)?;
+    match pin_fn(selected.clone()).await {
+        Ok(pinned) => Ok(pinned),
+        Err(err) if !strict_registry && selected != requested => {
+            crate::warn(&format!(
+                "could not resolve {selected} ({err:#}); falling back to {requested}"
+            ));
+            pin_fn(requested.to_string()).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Statically discover an optional `hanzo.config.json` or `hanzo.config.ts`
 /// in `dir`. Never executes JavaScript or TypeScript.
 pub fn discover_app_manifest(dir: &Path) -> Result<Option<AppManifest>> {
