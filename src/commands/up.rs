@@ -40,7 +40,7 @@ pub mod tui;
 
 pub(crate) use kube::KubeClient;
 use manifest::install_cmd;
-pub use manifest::{discover_app_manifest, select_cloud_image};
+pub use manifest::discover_app_manifest;
 pub use supervisor::{attest, supervise};
 #[cfg(test)]
 pub(crate) use supervisor::{
