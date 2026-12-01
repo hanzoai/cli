@@ -323,12 +323,13 @@ pub async fn up(
     collect_orphan_vm(&dir, "hanzo down")?;
 
     let has_hanzo_oci = !image::credentials_for("oci.hanzo.ai", cfg).await.is_empty();
-    let selected_image = select_cloud_image(&boot.cloud, boot.strict_registry, has_hanzo_oci)?;
 
     let boot = Boot {
-        cloud: image::pin_with_config(
+        cloud: manifest::pin_cloud_image(
             &reqwest::Client::new(),
-            &selected_image,
+            &boot.cloud,
+            boot.strict_registry,
+            has_hanzo_oci,
             image::architecture(),
             cfg,
         )

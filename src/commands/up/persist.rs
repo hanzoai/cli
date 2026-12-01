@@ -23,7 +23,7 @@ use vm_measure::Cache;
 
 #[cfg(unix)]
 use super::control;
-use super::manifest::{ground_for, has_workload_overrides, select_cloud_image, workload_for};
+use super::manifest::{ground_for, has_workload_overrides, pin_cloud_image, workload_for};
 use super::{
     adopt_native_linux_kubeconfig, checkpoint, kubeconfig_path, read_state, running, write_state,
     Boot, KubeClient, SUPERVISOR, UP_TIMEOUT,
@@ -304,18 +304,17 @@ pub(crate) async fn reconcile_warm_cluster(
             Some(image) => image.to_string(),
             None => {
                 let has_hanzo_oci = !image::credentials_for("oci.hanzo.ai", cfg).await.is_empty();
-                let selected =
-                    select_cloud_image(&boot.cloud, boot.strict_registry, has_hanzo_oci)?;
-                let pinned_ref = image::pin_with_config(
-                    &reqwest::Client::new(),
-                    &selected,
+                let http = reqwest::Client::new();
+                let pinned_ref = pin_cloud_image(
+                    &http,
+                    &boot.cloud,
+                    boot.strict_registry,
+                    has_hanzo_oci,
                     image::architecture(),
                     cfg,
                 )
                 .await?;
-                if let Some(secret) =
-                    image::pull_secret_for(&reqwest::Client::new(), &pinned_ref, cfg).await
-                {
+                if let Some(secret) = image::pull_secret_for(&http, &pinned_ref, cfg).await {
                     kube.ensure_pull_secret(&secret).await?;
                 }
                 pinned_ref
