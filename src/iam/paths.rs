@@ -52,15 +52,8 @@ pub fn server_url_for_brand(realm: &str) -> Option<String> {
 /// This is the SINGLE place the mapping lives.
 fn brand_origin(brand: &str) -> Option<&'static str> {
     match brand {
-        // hanzo.ai is where a person signs in, not api.hanzo.ai: IAM's
-        // authorize endpoint 302s to /login/oauth/authorize on whatever origin
-        // it was reached on, and on the API host that path belongs to the Cloud
-        // Console, which renders "No such page" and ends the sign-in while
-        // answering 200. Sign-in starts at hanzo.ai; the issuer and every
-        // endpoint come from its discovery document, never from this table.
-        // Sign-in happens at hanzo.id. Its OIDC discovery document publishes
-        // issuer: https://hanzo.ai, which is accepted by `trusts` via discovery.
-        "hanzo" => Some("https://hanzo.id"),
+        // Production browser sign-in uses the Hanzo web origin.
+        "hanzo" => Some("https://hanzo.ai"),
         "lux" => Some("https://lux.id"),
         "zoo" => Some("https://zoo.id"),
         "bootnode" => Some("https://id.bootno.de"),
@@ -104,10 +97,7 @@ fn authority_origin(authority: &str) -> Option<String> {
 /// brand's own realm; a re-login replaces them.
 fn former_origins(brand: &str) -> &'static [&'static str] {
     match brand {
-        "hanzo" => &["https://hanzo.ai"],
-        // hanzo's issuer changed from hanzo.ai to hanzo.ai (no change), but
-        // the sign-in origin changed to hanzo.id. Keep hanzo.ai as a former
-        // origin so existing credentials keep working.
+        "hanzo" => &["https://hanzo.id"],
         _ => &[],
     }
 }
@@ -222,7 +212,7 @@ mod tests {
         // The login host, not the API host — see server_url_for_brand.
         assert_eq!(
             server_url_for_brand("hanzo").as_deref(),
-            Some("https://hanzo.id")
+            Some("https://hanzo.ai")
         );
         assert_eq!(
             server_url_for_brand("lux").as_deref(),
@@ -247,7 +237,7 @@ mod tests {
     /// no other host is hanzo's, and another brand takes its own issuer alone.
     #[test]
     fn hanzo_trusts_its_two_issuers_and_nobody_else() {
-        for iss in ["https://hanzo.ai", "https://hanzo.ai/"] {
+        for iss in ["https://hanzo.ai", "https://hanzo.ai/", "https://hanzo.id", "https://hanzo.id/"] {
             assert!(trusts("hanzo", iss), "{iss}");
         }
         for iss in [
