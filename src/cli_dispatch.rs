@@ -394,6 +394,45 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             NetworkCommands::List => commands::network::list(&config)?,
             NetworkCommands::Current => commands::network::current(&config)?,
             NetworkCommands::Use { name } => commands::network::use_network(&mut config, name)?,
+            NetworkCommands::Status { json } => {
+                commands::daemon::run(
+                    &mut config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::Status { json }),
+                    },
+                )
+                .await?
+            }
+            NetworkCommands::Sessions { command } => {
+                commands::daemon::run(
+                    &mut config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::Sessions { command }),
+                    },
+                )
+                .await?
+            }
+            NetworkCommands::Computer {
+                action,
+                data,
+                args,
+                approve,
+                json,
+            } => {
+                commands::daemon::run(
+                    &mut config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::Computer {
+                            action,
+                            data,
+                            args,
+                            approve,
+                            json,
+                        }),
+                    },
+                )
+                .await?
+            }
             NetworkCommands::Add {
                 name,
                 network_id,

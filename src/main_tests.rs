@@ -502,7 +502,16 @@ fn link_speaks_the_network_from_this_machine() {
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }
-    assert!(Cli::command().find_subcommand("net").is_none());
+    assert!(parse(&["hanzo", "net", "status"]).is_ok());
+    assert!(parse(&["hanzo", "network", "sessions"]).is_ok());
+    assert!(parse(&["hanzo", "net", "computer", "info"]).is_ok());
+    assert!(
+        Cli::command()
+            .find_subcommand("daemon")
+            .expect("legacy daemon alias retained")
+            .is_hide_set(),
+        "daemon must stay hidden from top-level help in favor of `hanzo` and `hanzo net`"
+    );
 }
 
 #[test]
