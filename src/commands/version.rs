@@ -142,7 +142,20 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path).map(|dir| dir.join(name)).find(|p| is_executable(p))
+    #[cfg(windows)]
+    const SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat", ""];
+    #[cfg(not(windows))]
+    const SUFFIXES: &[&str] = &[""];
+
+    for dir in std::env::split_paths(path) {
+        for sfx in SUFFIXES {
+            let candidate = dir.join(format!("{name}{sfx}"));
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -189,16 +202,27 @@ mod tests {
     /// A stub binary that prints `body` on `--version`. Call it while holding
     /// [`EXEC`]; [`probe`] is the one-shot form that does both.
     fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let p = dir.join(name);
-        let mut f = std::fs::File::create(&p).unwrap();
-        write!(f, "#!/bin/sh\necho '{body}'\n").unwrap();
-        drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let p = dir.join(name);
+            let mut f = std::fs::File::create(&p).unwrap();
+            write!(f, "#!/bin/sh\necho '{body}'\n").unwrap();
+            drop(f);
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
         }
-        p
+        #[cfg(windows)]
+        {
+            let p = dir.join(format!("{name}.cmd"));
+            let mut f = std::fs::File::create(&p).unwrap();
+            if body.is_empty() {
+                write!(f, "@echo off\r\n").unwrap();
+            } else {
+                write!(f, "@echo off\r\necho {body}\r\n").unwrap();
+            }
+            p
+        }
     }
 
     /// Write a stub that prints `body`, then ask it its version — the write and

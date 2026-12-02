@@ -447,12 +447,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_token_command_runs_without_a_shell_and_is_trimmed() {
-        assert_eq!(run_token_command("echo  tok").await.unwrap(), "tok");
-        // No shell: `$HOME` is an argument, not an expansion.
-        assert_eq!(run_token_command("echo $HOME").await.unwrap(), "$HOME");
-        assert!(run_token_command("false").await.unwrap_err().to_string().contains("exited"));
-        assert!(run_token_command("true").await.unwrap_err().to_string().contains("printed no token"));
-        assert!(run_token_command("   ").await.is_err());
+        #[cfg(not(windows))]
+        {
+            assert_eq!(run_token_command("echo  tok").await.unwrap(), "tok");
+            // No shell: `$HOME` is an argument, not an expansion.
+            assert_eq!(run_token_command("echo $HOME").await.unwrap(), "$HOME");
+            assert!(run_token_command("false").await.unwrap_err().to_string().contains("exited"));
+            assert!(run_token_command("true").await.unwrap_err().to_string().contains("printed no token"));
+            assert!(run_token_command("   ").await.is_err());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(run_token_command("cmd /c echo  tok").await.unwrap(), "tok");
+            assert_eq!(run_token_command("cmd /c echo $HOME").await.unwrap(), "$HOME");
+            assert!(run_token_command("cmd /c exit 1").await.unwrap_err().to_string().contains("exited"));
+            assert!(run_token_command("cmd /c rem").await.unwrap_err().to_string().contains("printed no token"));
+            assert!(run_token_command("   ").await.is_err());
+        }
     }
 
     #[test]

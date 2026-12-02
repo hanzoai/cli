@@ -1024,19 +1024,28 @@ async fn collect_stack_status(state: &ServerState) -> Value {
     let up_kube = dirs::home_dir()
         .map(|h| h.join(".kube").join("hanzo.yaml").is_file())
         .unwrap_or(false);
-    let up_cloud = TcpStream::connect(("127.0.0.1", 3690)).await.is_ok()
+    let cloud_addr = crate::commands::host::effective_addr("127.0.0.1:3690").await;
+    let up_cloud = TcpStream::connect(cloud_addr.as_str()).await.is_ok()
         || TcpStream::connect(("127.0.0.1", 6443)).await.is_ok();
 
-    let engine_models = match state
-        .http
-        .get(format!("{}/v1/models", state.engine_url))
-        .timeout(Duration::from_millis(800))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
-        _ => None,
+    let probe_models = |base: &str| {
+        let http = state.http.clone();
+        let url = format!("{}/v1/models", base.trim_end_matches('/'));
+        async move {
+            match http.get(url).timeout(Duration::from_millis(800)).send().await {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                _ => None,
+            }
+        }
     };
+    let mut engine_endpoint = state.engine_url.clone();
+    let mut engine_models = probe_models(&state.engine_url).await;
+    if engine_models.is_none() && state.engine_url.trim_end_matches('/') == "http://127.0.0.1:1234" {
+        if let Some(m) = probe_models("http://127.0.0.1:36900").await {
+            engine_models = Some(m);
+            engine_endpoint = "http://127.0.0.1:36900".to_string();
+        }
+    }
     let loaded_model = engine_models
         .as_ref()
         .and_then(|v| v.get("data"))
@@ -1049,7 +1058,12 @@ async fn collect_stack_status(state: &ServerState) -> Value {
         })
         .map(String::from);
 
-    let bot_gateway = TcpStream::connect(("127.0.0.1", 19001)).await.is_ok();
+    let mut bot_port: u16 = 19001;
+    let mut bot_gateway = TcpStream::connect(("127.0.0.1", 19001)).await.is_ok();
+    if !bot_gateway && TcpStream::connect(("127.0.0.1", 18789)).await.is_ok() {
+        bot_gateway = true;
+        bot_port = 18789;
+    }
     let bot_installed = crate::commands::bot::bot_bin().is_some();
 
     let latest_build = {
@@ -1067,17 +1081,17 @@ async fn collect_stack_status(state: &ServerState) -> Value {
         "up": {
             "running": up_cloud,
             "kubeconfig": up_kube,
-            "endpoint": "http://127.0.0.1:3690"
+            "endpoint": format!("http://{cloud_addr}")
         },
         "engine": {
             "running": engine_models.is_some(),
-            "endpoint": state.engine_url,
+            "endpoint": engine_endpoint,
             "model": loaded_model
         },
         "bot": {
             "installed": bot_installed,
             "gatewayRunning": bot_gateway,
-            "gatewayPort": 19001
+            "gatewayPort": bot_port
         },
         "latestBuild": latest_build
     })

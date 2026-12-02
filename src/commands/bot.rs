@@ -17,7 +17,13 @@ use crate::commands::{engine, launch, vm};
 
 /// Locate the local `hanzo-bot` / `bot` runtime binary.
 pub fn bot_bin() -> Option<PathBuf> {
-    launch::resolve("HANZO_BOT_BIN", &["hanzo-bot", "bot"])
+    if let Some(p) = launch::resolve("HANZO_BOT_BIN", &["hanzo-bot", "bot"]) {
+        return Some(p);
+    }
+    let name = if cfg!(windows) { "hanzo-bot.exe" } else { "hanzo-bot" };
+    dirs::data_local_dir()
+        .map(|d| d.join("Hanzo Bot").join(name))
+        .filter(|p| p.is_file())
 }
 
 /// Locate the local `hanzo-dev` / `dev` coding agent binary (used for Seatbelt sandboxing).
@@ -368,26 +374,44 @@ pub fn browser(args: Vec<String>) -> Result<()> {
 /// `hanzo bot status` — inspect local HanzoBot binary, gateway listener, and local LLM engine.
 pub async fn status(engine_url: String, port: u16) -> Result<()> {
     let bin = bot_bin();
-    let gw_up = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+    let mut active_port = port;
+    let mut gw_up = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+    if !gw_up && port == 19001 && tokio::net::TcpStream::connect(("127.0.0.1", 18789)).await.is_ok() {
+        gw_up = true;
+        active_port = 18789;
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1200))
         .build()?;
-    let models_url = format!("{}/v1/models", engine_url.trim_end_matches('/'));
-    let engine_model = match client.get(&models_url).send().await {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| {
-                v.get("data")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|m| m.get("id")?.as_str())
-                    .find(|id| *id != "default")
-                    .map(String::from)
-            }),
-        _ => None,
+    let probe_model = |base: &str| {
+        let client = client.clone();
+        let url = format!("{}/v1/models", base.trim_end_matches('/'));
+        async move {
+            match client.get(&url).send().await {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|m| m.get("id")?.as_str())
+                            .find(|id| *id != "default")
+                            .map(String::from)
+                    }),
+                _ => None,
+            }
+        }
     };
+    let mut display_engine_url = engine_url.clone();
+    let mut engine_model = probe_model(&engine_url).await;
+    if engine_model.is_none() && engine_url.trim_end_matches('/') == "http://127.0.0.1:1234" {
+        if let Some(m) = probe_model("http://127.0.0.1:36900").await {
+            engine_model = Some(m);
+            display_engine_url = "http://127.0.0.1:36900".to_string();
+        }
+    }
 
     println!("{}", "local hanzo bot".bold());
     match bin {
@@ -396,7 +420,7 @@ pub async fn status(engine_url: String, port: u16) -> Result<()> {
     }
     if gw_up {
         println!(
-            "  {} gateway    online (ws://127.0.0.1:{port} · http://127.0.0.1:{port}/__bot__)",
+            "  {} gateway    online (ws://127.0.0.1:{active_port} · http://127.0.0.1:{active_port}/__bot__)",
             "●".green()
         );
     } else {
@@ -406,11 +430,11 @@ pub async fn status(engine_url: String, port: u16) -> Result<()> {
         );
     }
     match engine_model {
-        Some(m) => println!("  {} local llm  {} ({})", "●".green(), m.bold(), engine_url),
+        Some(m) => println!("  {} local llm  {} ({})", "●".green(), m.bold(), display_engine_url),
         None => println!(
             "  {} local llm  offline at {} (start with `hanzo engine serve zen-nano`)",
             "○".yellow(),
-            engine_url
+            display_engine_url
         ),
     }
     Ok(())

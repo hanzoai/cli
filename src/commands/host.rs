@@ -74,8 +74,8 @@ pub async fn origin(cfg: &Config) -> Result<Origin> {
     let api = network::active(cfg).api.trim_end_matches('/').to_string();
     match loopback_addr(&api) {
         Some(addr) => {
-            ensure(&addr).await?;
-            local_wire(&addr)
+            let actual = ensure(&addr).await?;
+            local_wire(&actual)
         }
         None => Ok(Origin::Http(api)),
     }
@@ -142,17 +142,64 @@ pub(crate) async fn healthy(addr: &str) -> bool {
     false
 }
 
-/// Reuse a running host, or start one and wait for it to listen.
-pub(crate) async fn ensure(addr: &str) -> Result<()> {
-    if healthy(addr).await {
-        return Ok(()); // already serving — never double-start
+/// Last loopback `host:port` recorded by [`spawn`], if present.
+pub(crate) fn recorded_addr() -> Option<String> {
+    std::fs::read_to_string(state_dir().ok()?.join("host.addr"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolve the active local cloud address: `preferred` when healthy, else a
+/// healthy address recorded in `host.addr`, else `preferred`.
+pub(crate) async fn effective_addr(preferred: &str) -> String {
+    if healthy(preferred).await {
+        return preferred.to_string();
     }
+    if let Some(rec) = recorded_addr() {
+        if rec != preferred && healthy(&rec).await {
+            return rec;
+        }
+    }
+    preferred.to_string()
+}
+
+/// Pick a free bind address starting at `preferred`. When `preferred` is
+/// occupied by a non-cloud listener (such as `hanzo-node` on `:3690`), step
+/// upward through the next 10 ports and return the first bindable address.
+fn pick_bind_addr(preferred: &str) -> String {
+    let Ok(sock) = preferred.parse::<std::net::SocketAddr>() else {
+        return preferred.to_string();
+    };
+    if std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(150)).is_err() {
+        return preferred.to_string();
+    }
+    for offset in 1..=10u16 {
+        let port = sock.port().saturating_add(offset);
+        if port == sock.port() {
+            break;
+        }
+        if std::net::TcpListener::bind((sock.ip(), port)).is_ok() {
+            return format!("{}:{port}", sock.ip());
+        }
+    }
+    preferred.to_string()
+}
+
+/// Reuse a running host, or start one and wait for it to listen. Returns the
+/// `host:port` address that is actually serving the local cloud host.
+pub(crate) async fn ensure(preferred: &str) -> Result<String> {
+    let current = effective_addr(preferred).await;
+    if healthy(&current).await {
+        return Ok(current); // already serving — never double-start
+    }
+    let bind = pick_bind_addr(preferred);
     let bin = binary()?;
-    let mut child = spawn(&bin, addr)?;
+    let mut child = spawn(&bin, &bind)?;
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
-        if healthy(addr).await {
-            return Ok(());
+        if healthy(&bind).await {
+            return Ok(bind);
         }
         // A host that died has already written why. Surfacing its exit beats
         // spending the whole timeout to report a generic one.
@@ -161,7 +208,7 @@ pub(crate) async fn ensure(addr: &str) -> Result<()> {
         }
         if Instant::now() >= deadline {
             bail!(
-                "local cloud host did not listen on {addr} within {}s — see {}",
+                "local cloud host did not listen on {bind} within {}s — see {}",
                 READY_TIMEOUT.as_secs(),
                 log_path()?.display()
             );
@@ -247,19 +294,21 @@ fn spawn(bin: &Path, addr: &str) -> Result<Child> {
     // daemon outlive the command that started it.
     std::fs::write(state.join("host.pid"), child.id().to_string())
         .with_context(|| format!("writing {}", state.join("host.pid").display()))?;
+    std::fs::write(state.join("host.addr"), addr)
+        .with_context(|| format!("writing {}", state.join("host.addr").display()))?;
     Ok(child)
 }
 
 /// Put the host in its own process group so the Ctrl-C that interrupts the CLI
 /// does not also kill the daemon it just started.
 #[cfg(unix)]
-fn detach(cmd: &mut Command) {
+pub(crate) fn detach(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 
 #[cfg(windows)]
-fn detach(cmd: &mut Command) {
+pub(crate) fn detach(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -267,7 +316,7 @@ fn detach(cmd: &mut Command) {
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn detach(_cmd: &mut Command) {}
+pub(crate) fn detach(_cmd: &mut Command) {}
 
 // ---- the at-rest key -----------------------------------------------------------
 
@@ -425,27 +474,31 @@ fn alive(_pid: i32) -> bool {
 /// `hanzo host start` — bring the local host up (and warm nothing else: its
 /// plugins still start on the first request that needs them).
 pub async fn start(cfg: &Config) -> Result<()> {
-    let (api, addr) = local_origin(cfg)?;
-    let existed = healthy(&addr).await;
-    origin(cfg).await?;
+    let (api, preferred) = local_origin(cfg)?;
+    let current = effective_addr(&preferred).await;
+    let existed = healthy(&current).await;
+    let actual = ensure(&preferred).await?;
+    let shown = if actual == preferred { api } else { format!("http://{actual}") };
     let verb = if existed { "already running" } else { "started" };
-    println!("{} local cloud host {} at {}", "✓".green(), verb, api.cyan());
+    println!("{} local cloud host {} at {}", "✓".green(), verb, shown.cyan());
     Ok(())
 }
 
 /// `hanzo host status` — is it up, where, and as which pid.
 pub async fn status(cfg: &Config) -> Result<()> {
-    let (api, addr) = local_origin(cfg)?;
+    let (api, preferred) = local_origin(cfg)?;
+    let addr = effective_addr(&preferred).await;
+    let shown = if addr == preferred { api } else { format!("http://{addr}") };
     if healthy(&addr).await {
         match running_pid() {
-            Some(pid) => println!("{} running at {} (pid {pid})", "●".green(), api.cyan()),
+            Some(pid) => println!("{} running at {} (pid {pid})", "●".green(), shown.cyan()),
             // Serving, but not by a process this CLI started — a `make run`, a
             // container, whatever. Reported honestly rather than claimed.
-            None => println!("{} running at {} (started elsewhere)", "●".green(), api.cyan()),
+            None => println!("{} running at {} (started elsewhere)", "●".green(), shown.cyan()),
         }
         println!("  logs {}", log_path()?.display().to_string().dimmed());
     } else {
-        println!("{} not running ({})", "○".dimmed(), api.dimmed());
+        println!("{} not running ({})", "○".dimmed(), shown.dimmed());
     }
     Ok(())
 }
@@ -453,18 +506,22 @@ pub async fn status(cfg: &Config) -> Result<()> {
 /// `hanzo host stop` — SIGTERM the host, which drains zip's shutdown hooks and
 /// stops every plugin child it started.
 pub async fn stop(cfg: &Config) -> Result<()> {
-    let (api, addr) = local_origin(cfg)?;
+    let (api, preferred) = local_origin(cfg)?;
+    let addr = effective_addr(&preferred).await;
+    let shown = if addr == preferred { api } else { format!("http://{addr}") };
     // Liveness is checked BEFORE the pidfile is trusted. A pid alone is not proof:
     // pids are recycled, so a stale file plus an unlucky wrap would aim SIGTERM at
     // whatever process inherited the number. Nothing serving means nothing to stop,
     // whatever the file says.
     if !healthy(&addr).await {
-        let _ = std::fs::remove_file(state_dir()?.join("host.pid"));
+        let dir = state_dir()?;
+        let _ = std::fs::remove_file(dir.join("host.pid"));
+        let _ = std::fs::remove_file(dir.join("host.addr"));
         println!("{} not running", "○".dimmed());
         return Ok(());
     }
     let Some(pid) = running_pid() else {
-        bail!("{api} is served by a host this CLI did not start — stop it where it was started");
+        bail!("{shown} is served by a host this CLI did not start — stop it where it was started");
     };
     terminate(pid)?;
     let deadline = Instant::now() + READY_TIMEOUT;
@@ -474,7 +531,9 @@ pub async fn stop(cfg: &Config) -> Result<()> {
     if alive(pid) {
         bail!("local cloud host (pid {pid}) did not exit within {}s", READY_TIMEOUT.as_secs());
     }
-    let _ = std::fs::remove_file(state_dir()?.join("host.pid"));
+    let dir = state_dir()?;
+    let _ = std::fs::remove_file(dir.join("host.pid"));
+    let _ = std::fs::remove_file(dir.join("host.addr"));
     println!("{} local cloud host stopped", "✓".green());
     Ok(())
 }
@@ -510,7 +569,9 @@ pub(crate) fn stop_recorded_pid() -> Result<Option<i32>> {
         return Ok(None);
     };
     terminate(pid)?;
-    let _ = std::fs::remove_file(state_dir()?.join("host.pid"));
+    let dir = state_dir()?;
+    let _ = std::fs::remove_file(dir.join("host.pid"));
+    let _ = std::fs::remove_file(dir.join("host.addr"));
     Ok(Some(pid))
 }
 
@@ -660,5 +721,16 @@ mod tests {
         assert_eq!(loopback_addr("https://api.hanzo.ai"), None);
         assert_eq!(loopback_addr("https://localhost.attacker.example"), None);
         assert_eq!(loopback_addr("not a url"), None);
+    }
+
+    #[test]
+    fn pick_bind_addr_moves_off_occupied_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied = listener.local_addr().unwrap().to_string();
+        let picked = pick_bind_addr(&occupied);
+        assert_ne!(picked, occupied);
+        assert!(std::net::TcpListener::bind(&picked).is_ok());
+        drop(listener);
+        assert_eq!(pick_bind_addr(&occupied), occupied);
     }
 }

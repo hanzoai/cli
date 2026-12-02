@@ -19,7 +19,7 @@ use crate::image;
 const BUILDKIT: &str = "0.33.0";
 
 /// sha256 of each release tarball this CLI fetches, by BuildKit's platform name.
-const TARBALLS: [(&str, &str); 3] = [
+const TARBALLS: [(&str, &str); 5] = [
     (
         "darwin-arm64",
         "730ac4ffd6f4a88dc404fc675aeaf4cfee414915036042847f0a60861cc8790c",
@@ -31,6 +31,14 @@ const TARBALLS: [(&str, &str); 3] = [
     (
         "linux-arm64",
         "e5acfb5929f967fde3b925ddb39f79fd481a0e96774c641fab3a0e83950d7bfa",
+    ),
+    (
+        "windows-amd64",
+        "5b4bc24d425f4dfdecf575d386ebf19db12b5f46fef9e95a776bcbaf3b4e486f",
+    ),
+    (
+        "windows-arm64",
+        "4e8ab6ce0393b74ee4a2fa64f0632bbdeec55f83dff67469e45662420a62ec5b",
     ),
 ];
 
@@ -292,9 +300,14 @@ fn argv(a: &Args) -> Result<Vec<String>> {
 
 /// buildctl for this host, from the pinned release, verified before it is kept.
 async fn client() -> Result<PathBuf> {
+    let exe = if cfg!(windows) {
+        "buildctl.exe"
+    } else {
+        "buildctl"
+    };
     let bin = home()?
         .join(format!("buildkit-{BUILDKIT}"))
-        .join("buildctl");
+        .join(exe);
     if bin.is_file() {
         return Ok(bin);
     }
@@ -312,7 +325,7 @@ async fn client() -> Result<PathBuf> {
     vm::verify_sha256(&bytes, digest, &asset)?;
     let dir = bin.parent().context("buildctl has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    vm::extract(&bytes, "buildctl", &bin)?;
+    vm::extract(&bytes, exe, &bin)?;
     Ok(bin)
 }
 
@@ -461,6 +474,6 @@ mod tests {
             assert_eq!(digest.len(), 64, "{platform}");
             assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{platform}");
         }
-        assert!(tarball("windows-amd64").is_err());
+        assert!(tarball("freebsd-amd64").is_err());
     }
 }

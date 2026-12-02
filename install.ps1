@@ -144,17 +144,19 @@ function Invoke-HanzoInstall {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
 
-    # Ensure $Prefix is on User PATH and current session PATH.
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $parts = @()
-    if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
-    if ($parts -notcontains $Prefix) {
-        $newPath = (@($Prefix) + $parts) -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Write-Host "${Bin}: added $Prefix to User PATH"
-    }
-    if (($env:Path -split ';') -notcontains $Prefix) {
-        $env:Path = "$Prefix;$env:Path"
+    # Ensure $Prefix is on User PATH and current session PATH (unless suppressed for verification).
+    if (-not $env:HANZO_INSTALL_NO_PATH) {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $parts = @()
+        if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
+        if ($parts -notcontains $Prefix) {
+            $newPath = (@($Prefix) + $parts) -join ';'
+            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+            Write-Host "${Bin}: added $Prefix to User PATH"
+        }
+        if (($env:Path -split ';') -notcontains $Prefix) {
+            $env:Path = "$Prefix;$env:Path"
+        }
     }
 
     if ($Bin -eq 'hanzo') {

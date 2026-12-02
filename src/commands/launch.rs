@@ -22,7 +22,25 @@ pub fn resolve(env: &str, candidates: &[&str]) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    candidates.iter().find_map(|c| which::which(c).ok())
+    if let Some(found) = candidates.iter().find_map(|c| which::which(c).ok()) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local").join("bin");
+        for c in candidates {
+            let name = if c.ends_with(".exe") {
+                (*c).to_string()
+            } else {
+                format!("{c}.exe")
+            };
+            let p = local_bin.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Exec `bin args…` in the FOREGROUND, inheriting stdio, and map its exit status

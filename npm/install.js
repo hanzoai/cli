@@ -290,7 +290,13 @@ async function main() {
       const name = arg.replace(/^hanzo-/, "");
       const toolKey = TOOLS[arg] ? arg : TOOLS[name] ? name : null;
       if (toolKey) {
-        await installOne(toolKey, { key, target, dest, ext, optional: toolKey === "node" || toolKey === "gen" });
+        await installOne(toolKey, {
+          key,
+          target,
+          dest,
+          ext,
+          optional: toolKey === "node" || toolKey === "gen" || (toolKey === "vm" && !VM_TARGETS[key]),
+        });
       }
     }
     return;

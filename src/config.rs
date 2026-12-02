@@ -306,6 +306,21 @@ pub struct StoredWallet {
 impl Config {
     /// The default config path: `${XDG_CONFIG_HOME}/hanzo/config.toml`.
     pub fn default_path() -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("hanzo").join("config.toml");
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(home) = std::env::var("HOME") {
+            let hp = PathBuf::from(&home);
+            let same_as_profile = std::env::var("USERPROFILE")
+                .map(|u| std::path::Path::new(&u) == hp.as_path())
+                .unwrap_or(false);
+            if !home.is_empty() && !same_as_profile {
+                return hp.join(".config").join("hanzo").join("config.toml");
+            }
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("hanzo")

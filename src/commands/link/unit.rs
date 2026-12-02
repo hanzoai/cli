@@ -41,6 +41,45 @@ impl Unit {
         format!("com.ai.hanzo.link.{}", self.id)
     }
 
+    pub fn windows_file_name(&self) -> String {
+        format!("hanzo-link-{}.cmd", self.id)
+    }
+
+    pub fn windows_task_name(&self, scope: Scope) -> String {
+        match scope {
+            Scope::User => format!("HanzoLink\\{}", self.id),
+            Scope::System => format!("HanzoLinkSystem\\{}", self.id),
+        }
+    }
+
+    /// A self-restarting Windows `.cmd` wrapper registered with Task Scheduler (`schtasks`).
+    pub fn windows_cmd(&self) -> String {
+        let cmdline = self
+            .argv
+            .iter()
+            .map(|a| {
+                let escaped = a.replace('%', "%%");
+                if !escaped.is_empty() && !escaped.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^')) {
+                    escaped
+                } else {
+                    format!("\"{}\"", escaped.replace('"', "\\\""))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "@echo off\r\n\
+             REM Written by `{source}`. Run it again to change this task.\r\n\
+             REM {description}\r\n\
+             :loop\r\n\
+             {cmdline}\r\n\
+             timeout /t 2 /nobreak >nul\r\n\
+             goto loop\r\n",
+            source = self.source,
+            description = self.description,
+        )
+    }
+
     /// The systemd unit file.
     pub fn systemd(&self, scope: Scope) -> String {
         let exec = self.argv.iter().map(|a| systemd_arg(a)).collect::<Vec<_>>().join(" ");
@@ -111,6 +150,13 @@ fn xml(s: &str) -> String {
 /// Where this unit's file lives on this OS.
 pub fn path(unit: &Unit, scope: Scope) -> Result<PathBuf> {
     let home = || dirs::home_dir().context("no home directory");
+    if cfg!(windows) {
+        let base = match scope {
+            Scope::User => dirs::data_local_dir().or_else(dirs::home_dir).context("no local data directory")?.join("hanzo").join("units"),
+            Scope::System => PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Hanzo").join("units"),
+        };
+        return Ok(base.join(unit.windows_file_name()));
+    }
     Ok(match (cfg!(target_os = "macos"), scope) {
         (true, Scope::User) => home()?.join("Library/LaunchAgents").join(format!("{}.plist", unit.launchd_label())),
         (true, Scope::System) => PathBuf::from("/Library/LaunchDaemons").join(format!("{}.plist", unit.launchd_label())),
@@ -122,14 +168,36 @@ pub fn path(unit: &Unit, scope: Scope) -> Result<PathBuf> {
 /// Write the unit, enable it, and (re)start it. Returns the file written.
 pub fn install(unit: &Unit, scope: Scope) -> Result<PathBuf> {
     let file = path(unit, scope)?;
-    let body = if cfg!(target_os = "macos") { unit.launchd() } else { unit.systemd(scope) };
+    let body = if cfg!(windows) {
+        unit.windows_cmd()
+    } else if cfg!(target_os = "macos") {
+        unit.launchd()
+    } else {
+        unit.systemd(scope)
+    };
     let dir = file.parent().context("a unit path has a parent")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::write(&file, body).with_context(|| match scope {
-        Scope::System => format!("writing {} (a system unit is root's: run it with sudo)", file.display()),
+        Scope::System => format!("writing {} (a system unit requires administrator/root privileges)", file.display()),
         Scope::User => format!("writing {}", file.display()),
     })?;
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        let task = unit.windows_task_name(scope);
+        let tr = format!("cmd.exe /c \"{}\"", file.display());
+        let _ = Command::new("schtasks.exe").args(["/End", "/TN", &task]).status();
+        let mut create = Command::new("schtasks.exe");
+        create.args(["/Create", "/F", "/TN", &task, "/TR", &tr]);
+        match scope {
+            Scope::User => {
+                create.args(["/SC", "ONLOGON"]);
+            }
+            Scope::System => {
+                create.args(["/SC", "ONSTART", "/RU", "SYSTEM"]);
+            }
+        }
+        run(&mut create)?;
+        run(Command::new("schtasks.exe").args(["/Run", "/TN", &task]))?;
+    } else if cfg!(target_os = "macos") {
         let domain = match scope {
             Scope::User => format!("gui/{}", uid()?),
             Scope::System => "system".to_string(),
@@ -167,9 +235,9 @@ pub fn root_only(_path: &Path) -> bool {
 }
 
 /// Whether a user unit will run with nobody logged in. `None` where the answer
-/// does not apply (macOS, a system unit) or cannot be read.
+/// does not apply (macOS, Windows, a system unit) or cannot be read.
 pub fn lingers(scope: Scope) -> Option<bool> {
-    if cfg!(target_os = "macos") || scope == Scope::System {
+    if cfg!(target_os = "macos") || cfg!(windows) || scope == Scope::System {
         return None;
     }
     let user = std::env::var("USER").ok()?;
@@ -179,7 +247,15 @@ pub fn lingers(scope: Scope) -> Option<bool> {
 /// Every `hanzo link` unit installed here, with its scope.
 pub fn installed() -> Vec<(String, Scope)> {
     let mut out = Vec::new();
-    let dirs: [(Option<PathBuf>, Scope); 2] = if cfg!(target_os = "macos") {
+    let dirs: [(Option<PathBuf>, Scope); 2] = if cfg!(windows) {
+        [
+            (dirs::data_local_dir().or_else(dirs::home_dir).map(|d| d.join("hanzo").join("units")), Scope::User),
+            (
+                Some(PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Hanzo").join("units")),
+                Scope::System,
+            ),
+        ]
+    } else if cfg!(target_os = "macos") {
         [
             (dirs::home_dir().map(|h| h.join("Library/LaunchAgents")), Scope::User),
             (Some(PathBuf::from("/Library/LaunchDaemons")), Scope::System),
@@ -208,14 +284,32 @@ pub fn installed() -> Vec<(String, Scope)> {
 fn ours(file: &str) -> bool {
     let id = file
         .strip_prefix("hanzo-link-")
-        .and_then(|r| r.strip_suffix(".service"))
+        .and_then(|r| r.strip_suffix(".service").or_else(|| r.strip_suffix(".cmd")))
         .or_else(|| file.strip_prefix("com.ai.hanzo.link.").and_then(|r| r.strip_suffix(".plist")));
     matches!(id, Some(id) if id == "host" || id.starts_with("dial-"))
 }
 
 /// A unit's state as its service manager reports it: `active`, `inactive`,
-/// `failed`… (systemd), or `loaded` / `not loaded` (launchd).
+/// `failed`… (systemd), `loaded` / `not loaded` (launchd), or Task Scheduler status on Windows.
 pub fn state(name: &str, scope: Scope) -> String {
+    if cfg!(windows) {
+        let id = name.strip_prefix("hanzo-link-").and_then(|r| r.strip_suffix(".cmd")).unwrap_or(name);
+        let task = match scope {
+            Scope::User => format!("HanzoLink\\{id}"),
+            Scope::System => format!("HanzoLinkSystem\\{id}"),
+        };
+        return match Command::new("schtasks.exe").args(["/Query", "/TN", &task, "/FO", "CSV", "/NH"]).output() {
+            Ok(o) if o.status.success() => {
+                let line = String::from_utf8_lossy(&o.stdout);
+                line.lines()
+                    .next()
+                    .and_then(|l| l.split(',').nth(2))
+                    .map(|s| s.trim_matches('"').trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "scheduled".into())
+            }
+            _ => "inactive".into(),
+        };
+    }
     if cfg!(target_os = "macos") {
         let label = name.trim_end_matches(".plist");
         let loaded = Command::new("launchctl").args(["list", label]).output().map(|o| o.status.success());
@@ -340,7 +434,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn units_live_where_systemd_reads_them() {
         let u = dial();
@@ -351,5 +445,15 @@ mod tests {
         assert!(path(&u, Scope::User)
             .unwrap()
             .ends_with(".config/systemd/user/hanzo-link-dial-k8s.hanzo.service"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn units_live_where_windows_task_scheduler_runs_them() {
+        let u = dial();
+        assert!(path(&u, Scope::User).unwrap().ends_with(r"hanzo\units\hanzo-link-dial-k8s.hanzo.cmd"));
+        assert!(path(&u, Scope::System).unwrap().ends_with(r"Hanzo\units\hanzo-link-dial-k8s.hanzo.cmd"));
+        assert!(ours("hanzo-link-host.cmd"));
+        assert!(ours("hanzo-link-dial-k8s.hanzo.cmd"));
     }
 }

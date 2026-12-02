@@ -103,6 +103,25 @@ impl FileVault {
     /// The store's location: `${XDG_DATA_HOME}/hanzo/credentials`
     /// (`~/.local/share/hanzo/credentials` on Linux), beside `machine-id`.
     pub fn resolve() -> Result<Self> {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return Ok(Self {
+                    path: std::path::PathBuf::from(xdg).join("hanzo").join("credentials"),
+                });
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(home) = std::env::var("HOME") {
+            let hp = std::path::PathBuf::from(&home);
+            let same_as_profile = std::env::var("USERPROFILE")
+                .map(|u| std::path::Path::new(&u) == hp.as_path())
+                .unwrap_or(false);
+            if !home.is_empty() && !same_as_profile {
+                return Ok(Self {
+                    path: hp.join(".local").join("share").join("hanzo").join("credentials"),
+                });
+            }
+        }
         let dir = dirs::data_local_dir()
             .ok_or_else(|| anyhow::anyhow!("no data directory for the credential store"))?
             .join("hanzo");

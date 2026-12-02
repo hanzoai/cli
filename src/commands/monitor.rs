@@ -128,9 +128,15 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Option<String> {
         .ok()
 }
 
+fn metric(prom: &HashMap<String, f64>, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| prom.get(*k).copied())
+}
+
 async fn get_evo_stats(client: &reqwest::Client) -> NodeStats {
     let endpoints = [
         "http://127.0.0.1:8731",
+        "http://127.0.0.1:36900",
+        "http://127.0.0.1:1234",
         "http://192.168.77.1:8731",
         "http://10.0.0.21:8731",
         "http://evo.local:8731",
@@ -138,9 +144,11 @@ async fn get_evo_stats(client: &reqwest::Client) -> NodeStats {
 
     let mut health = None;
     let mut metrics_raw = String::new();
+    let mut matched_base: Option<&str> = None;
     for base in endpoints {
         if let Some(h) = fetch_json(client, &format!("{base}/health"), None).await {
             health = Some(h);
+            matched_base = Some(base);
             metrics_raw = fetch_text(client, &format!("{base}/metrics")).await.unwrap_or_default();
             break;
         }
@@ -149,6 +157,7 @@ async fn get_evo_stats(client: &reqwest::Client) -> NodeStats {
         for base in endpoints {
             if let Some(txt) = fetch_text(client, &format!("{base}/metrics")).await {
                 if !txt.is_empty() {
+                    matched_base = Some(base);
                     metrics_raw = txt;
                     break;
                 }
@@ -158,34 +167,52 @@ async fn get_evo_stats(client: &reqwest::Client) -> NodeStats {
 
     let prom = parse_prometheus(&metrics_raw);
     let online = health.is_some() || !prom.is_empty();
-    let prefill_s = prom.get("llamacpp:prompt_tokens_seconds").copied().unwrap_or(0.0);
-    let decode_s = prom.get("llamacpp:predicted_tokens_seconds").copied().unwrap_or(0.0);
-    let kv_usage = prom.get("llamacpp:kv_cache_usage_ratio").copied().unwrap_or(0.0) * 100.0;
-    let kv_tokens = prom.get("llamacpp:kv_cache_tokens").copied().unwrap_or(0.0) as usize;
-    let kv_total = prom.get("halogen:kv_pool_positions").copied().unwrap_or(262144.0) as usize;
+    let prompt_toks = metric(&prom, &["llamacpp:prompt_tokens_total", "hanzo:prompt_tokens_total"]).unwrap_or(0.0) as u64;
+    let gen_toks = metric(&prom, &["llamacpp:tokens_predicted_total", "hanzo:tokens_predicted_total"]).unwrap_or(0.0) as u64;
+    let total_tokens = prompt_toks + gen_toks;
+    let prompt_sec = metric(&prom, &["llamacpp:prompt_seconds_total", "hanzo:prompt_seconds_total"]).unwrap_or(0.0);
+    let pred_sec = metric(&prom, &["llamacpp:tokens_predicted_seconds_total", "hanzo:tokens_predicted_seconds_total"]).unwrap_or(0.0);
 
-    let draft_total = prom.get("halogen:draft_tokens_total").copied().unwrap_or(0.0);
-    let draft_acc = prom.get("halogen:draft_tokens_accepted_total").copied().unwrap_or(0.0);
+    let mut prefill_s = metric(&prom, &["llamacpp:prompt_tokens_seconds", "hanzo:prompt_tokens_seconds"]).unwrap_or(0.0);
+    if prefill_s == 0.0 && prompt_sec > 0.0 && prompt_toks > 0 {
+        prefill_s = prompt_toks as f64 / prompt_sec;
+    }
+    let mut decode_s = metric(&prom, &["llamacpp:predicted_tokens_seconds", "hanzo:predicted_tokens_seconds"]).unwrap_or(0.0);
+    if decode_s == 0.0 && pred_sec > 0.0 && gen_toks > 0 {
+        decode_s = gen_toks as f64 / pred_sec;
+    }
+
+    let kv_usage = metric(&prom, &["llamacpp:kv_cache_usage_ratio", "hanzo:kv_cache_usage_ratio"]).unwrap_or(0.0) * 100.0;
+    let kv_tokens = metric(&prom, &["llamacpp:kv_cache_tokens", "hanzo:kv_cache_tokens"]).unwrap_or(0.0) as usize;
+    let kv_total = metric(&prom, &["halogen:kv_pool_positions", "hanzo:kv_pool_positions"]).unwrap_or(262144.0) as usize;
+
+    let draft_total = metric(&prom, &["halogen:draft_tokens_total", "hanzo:draft_tokens_total"]).unwrap_or(0.0);
+    let draft_acc = metric(&prom, &["halogen:draft_tokens_accepted_total", "hanzo:draft_tokens_accepted_total"]).unwrap_or(0.0);
     let draft_pct = if draft_total > 0.0 { (draft_acc / draft_total) * 100.0 } else { 0.0 };
+    let cached_toks = metric(&prom, &["hanzo:prompt_tokens_cached_total", "llamacpp:prompt_tokens_cached_total"]).unwrap_or(0.0);
+    let prefix_hit_rate = if prompt_toks > 0 {
+        (cached_toks / prompt_toks as f64) * 100.0
+    } else {
+        0.0
+    };
 
     let in_flight = health
         .as_ref()
         .and_then(|h| h.get("in_flight"))
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| prom.get("llamacpp:requests_processing").copied().unwrap_or(0.0) as u64) as usize;
+        .unwrap_or_else(|| {
+            metric(&prom, &["llamacpp:requests_processing", "hanzo:requests_processing"]).unwrap_or(0.0) as u64
+        }) as usize;
     let queued = health
         .as_ref()
         .and_then(|h| h.get("queued"))
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| prom.get("llamacpp:requests_deferred").copied().unwrap_or(0.0) as u64) as usize;
+        .unwrap_or_else(|| {
+            metric(&prom, &["llamacpp:requests_deferred", "hanzo:requests_deferred"]).unwrap_or(0.0) as u64
+        }) as usize;
 
-    let prompt_toks = prom.get("llamacpp:prompt_tokens_total").copied().unwrap_or(0.0) as u64;
-    let gen_toks = prom.get("llamacpp:tokens_predicted_total").copied().unwrap_or(0.0) as u64;
-    let total_tokens = prompt_toks + gen_toks;
-    let requests_completed = prom.get("halogen:requests_total").copied().unwrap_or(0.0) as u64;
+    let requests_completed = metric(&prom, &["halogen:requests_total", "hanzo:requests_total"]).unwrap_or(0.0) as u64;
 
-    let prompt_sec = prom.get("llamacpp:prompt_seconds_total").copied().unwrap_or(0.0);
-    let pred_sec = prom.get("llamacpp:tokens_predicted_seconds_total").copied().unwrap_or(0.0);
     let reqs = (requests_completed as f64).max(1.0);
     let p50_latency_ms = if prompt_toks > 0 {
         ((prompt_sec + pred_sec) / reqs) * 20.0
@@ -195,11 +222,25 @@ async fn get_evo_stats(client: &reqwest::Client) -> NodeStats {
     let p95_latency_ms = p50_latency_ms * 2.1;
     let p99_latency_ms = p50_latency_ms * 3.8;
 
+    let model_name = health
+        .as_ref()
+        .and_then(|h| h.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("qwen3.8-flash-next")
+        .to_string();
+    let engine_name = match matched_base {
+        Some(b) if b.contains(":36900") => "hanzo-engine (:36900)",
+        Some(b) if b.contains(":1234") => "hanzo-engine (:1234)",
+        _ => "Halogen 0.12.3 (ROCm)",
+    }
+    .to_string();
+    let is_local_gguf = matched_base.is_some_and(|b| b.contains(":36900") || b.contains(":1234"));
+
     NodeStats {
         name: "evo".to_string(),
         online,
-        model: "qwen3.8-flash-next".to_string(),
-        engine: "Halogen 0.12.3 (ROCm)".to_string(),
+        model: model_name,
+        engine: engine_name,
         hardware: "AMD Strix Halo gfx1151 (128G)".to_string(),
         context_str: "262,144 (262K)".to_string(),
         context_raw: kv_total,
@@ -208,17 +249,23 @@ async fn get_evo_stats(client: &reqwest::Client) -> NodeStats {
         kv_usage_pct: kv_usage,
         kv_tokens,
         kv_total,
-        spec_draft_acc: if draft_pct > 0.0 { draft_pct } else { 59.2 },
+        spec_draft_acc: if draft_pct > 0.0 {
+            draft_pct
+        } else if is_local_gguf {
+            0.0
+        } else {
+            59.2
+        },
         in_flight,
         queued,
-        prefix_hit_rate: 0.0,
+        prefix_hit_rate,
         overlay_enabled: true,
         total_tokens,
         prompt_tokens: prompt_toks,
         gen_tokens: gen_toks,
         requests_completed,
-        prefix_queries: 0,
-        prefix_hits: 0,
+        prefix_queries: prompt_toks,
+        prefix_hits: cached_toks as u64,
         draft_tokens_total: draft_total as u64,
         draft_tokens_accepted: draft_acc as u64,
         p50_latency_ms,

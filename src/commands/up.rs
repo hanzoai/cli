@@ -716,7 +716,6 @@ fn drive(dir: &Path, boot: &Boot, bin: &Path, pull_secret: Option<&str>) -> Resu
 /// Bare `hanzo up`: pin the image, ensure the checkpoint, leave a supervisor
 /// behind, wait for `ready`, print the lines to paste. If interactive, launches
 /// the Sandboxes TUI dashboard.
-#[cfg_attr(windows, allow(unreachable_code))]
 pub async fn up(
     cfg: &mut Config,
     boot: Boot,
@@ -725,29 +724,6 @@ pub async fn up(
     no_ui: bool,
 ) -> Result<()> {
     let dir = up_dir()?;
-    #[cfg(windows)]
-    {
-        let _ = (boot, ui, no_ui);
-        let addr = format!("127.0.0.1:{LOCAL_PORT}");
-        let existed = host::healthy(&addr).await;
-        host::ensure(&addr).await?;
-        write_state(&dir, "ready");
-        let kc = kubeconfig_path()?;
-        if !kc.exists() {
-            if let Some(default_kc) = dirs::home_dir().map(|h| h.join(".kube").join("config")) {
-                if default_kc.is_file() {
-                    if let Some(parent) = kc.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::copy(&default_kc, &kc);
-                }
-            }
-        }
-        let verb = if existed { "already running" } else { "started" };
-        println!("{} local cloud {verb} at {}", "✓".green(), format!("http://{addr}").cyan());
-        endpoints()?;
-        return finish_link(cfg, link).await;
-    }
 
     if let Some(pid) = running(&dir, SUPERVISOR) {
         let state = read_state(&dir).unwrap_or_else(|| "unknown".into());
@@ -771,6 +747,42 @@ pub async fn up(
         clear_pid(&dir, VM);
     }
 
+    let bin = match vm::resolve_or_install().await {
+        Ok(b) => b,
+        #[cfg(windows)]
+        Err(vm_err) => {
+            crate::warn(&format!(
+                "microVM unavailable ({vm_err}); falling back to local cloud host"
+            ));
+            let preferred = format!("127.0.0.1:{LOCAL_PORT}");
+            let current = host::effective_addr(&preferred).await;
+            let existed = host::healthy(&current).await;
+            let addr = host::ensure(&preferred).await?;
+            write_state(&dir, "ready");
+            let kc = kubeconfig_path()?;
+            if !kc.exists() {
+                if let Some(default_kc) = dirs::home_dir().map(|h| h.join(".kube").join("config")) {
+                    if default_kc.is_file() {
+                        if let Some(parent) = kc.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::copy(&default_kc, &kc);
+                    }
+                }
+            }
+            let verb = if existed { "already running" } else { "started" };
+            println!(
+                "{} local cloud {verb} at {}",
+                "✓".green(),
+                format!("http://{addr}").cyan()
+            );
+            endpoints()?;
+            return finish_link(cfg, link).await;
+        }
+        #[cfg(not(windows))]
+        Err(e) => return Err(e),
+    };
+
     // Pinned HERE, once, in the foreground: the digest reaches the supervisor
     // as an argument, so the cluster and the measurement cannot end up naming
     // different bytes, and a tag that moves mid-boot cannot change what runs.
@@ -784,7 +796,6 @@ pub async fn up(
         .await?,
         ..boot
     };
-    let bin = vm::resolve_or_install().await?;
     vm::ensure_checkpoint(&bin, &checkpoint(), &install_cmd())?;
 
     write_state(&dir, "starting");
@@ -854,11 +865,7 @@ fn spawn_supervisor(dir: &Path, boot: &Boot, org: Option<&str>) -> Result<u32> {
     .stdin(Stdio::null())
     .stdout(Stdio::from(log.try_clone().context("duplicating the log handle")?))
     .stderr(Stdio::from(log));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    host::detach(&mut cmd);
     let child = cmd.spawn().context("starting the k3s supervisor")?;
     Ok(child.id())
 }
@@ -897,39 +904,39 @@ async fn finish_link(cfg: &mut Config, cluster: Option<String>) -> Result<()> {
 /// `hanzo up status` — the supervisor and the node, honestly separated: the
 /// pidfile answers for the first, the kubeconfig (via kubectl) for the second.
 pub async fn status() -> Result<()> {
-    #[cfg(windows)]
-    {
-        let addr = format!("127.0.0.1:{LOCAL_PORT}");
-        if host::healthy(&addr).await {
-            match host::running_pid() {
-                Some(pid) => println!("{} local cloud running at http://{addr} (pid {pid})", "●".green()),
-                None => println!("{} local cloud running at http://{addr}", "●".green()),
-            }
-            let kc = kubeconfig_path()?;
-            if kc.exists() {
-                if let Ok(kubectl) = which::which("kubectl") {
-                    let _ = Command::new(kubectl)
-                        .arg("--kubeconfig")
-                        .arg(&kc)
-                        .args(["get", "nodes"])
-                        .status();
-                } else {
-                    println!("  kubeconfig {}", kc.display());
-                }
-            }
-            return Ok(());
-        }
-    }
-
     let dir = up_dir()?;
     let Some(pid) = running(&dir, SUPERVISOR) else {
         // A vm with no supervisor is the one state worth naming: it is running
         // and nothing is driving it.
         if let Some(vm) = running(&dir, VM) {
             println!("{} a vm (pid {vm}) is running with no supervisor — `hanzo down`", "●".yellow());
-        } else {
-            println!("{} not running", "○".dimmed());
+            return Ok(());
         }
+        #[cfg(windows)]
+        {
+            let preferred = format!("127.0.0.1:{LOCAL_PORT}");
+            let addr = host::effective_addr(&preferred).await;
+            if host::healthy(&addr).await {
+                match host::running_pid() {
+                    Some(pid) => println!("{} local cloud running at http://{addr} (pid {pid})", "●".green()),
+                    None => println!("{} local cloud running at http://{addr}", "●".green()),
+                }
+                let kc = kubeconfig_path()?;
+                if kc.exists() {
+                    if let Ok(kubectl) = which::which("kubectl") {
+                        let _ = Command::new(kubectl)
+                            .arg("--kubeconfig")
+                            .arg(&kc)
+                            .args(["get", "nodes"])
+                            .status();
+                    } else {
+                        println!("  kubeconfig {}", kc.display());
+                    }
+                }
+                return Ok(());
+            }
+        }
+        println!("{} not running", "○".dimmed());
         return Ok(());
     };
     let state = read_state(&dir).unwrap_or_else(|| "unknown".into());
@@ -964,17 +971,15 @@ pub async fn status() -> Result<()> {
 /// recorded pid is how we collect it, and a pid we recorded is the only thing
 /// we will signal.
 pub fn down() -> Result<()> {
-    #[cfg(windows)]
-    if let Some(_pid) = host::stop_recorded_pid()? {
-        let dir = up_dir()?;
-        write_state(&dir, "down");
-        println!("{} local cloud down", "✓".green());
-        return Ok(());
-    }
-
     let dir = up_dir()?;
     let (supervisor, vm) = (running(&dir, SUPERVISOR), running(&dir, VM));
     if supervisor.is_none() && vm.is_none() {
+        #[cfg(windows)]
+        if let Some(_pid) = host::stop_recorded_pid()? {
+            write_state(&dir, "down");
+            println!("{} local cloud down", "✓".green());
+            return Ok(());
+        }
         clear_pid(&dir, SUPERVISOR);
         clear_pid(&dir, VM);
         println!("{} not running", "○".dimmed());

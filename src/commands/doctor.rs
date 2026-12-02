@@ -44,22 +44,45 @@ fn digest(path: &Path) -> Result<Vec<u8>> {
 
 async fn verify(path: &Path, binary: &str, repo: &str, signer: &str) -> Result<bool> {
     let dir = tempfile::tempdir()?;
-    let script = dir.path().join("install.sh");
-    std::fs::write(&script, include_str!("../../install.sh"))?;
     let bin = dir.path().join("bin");
-    let result = output(
-        Command::new("sh")
-            .arg(&script)
-            .env("HANZO_INSTALL_REPO", repo)
-            .env("HANZO_INSTALL_BIN", binary)
-            .env("HANZO_INSTALL_ALIAS", "")
-            .env("HANZO_INSTALL_PREFIX", &bin)
-            .env("HANZO_INSTALL_SIGNER", signer)
-            .env("HANZO_INSTALL_STRICT", "1")
-            .env_remove("HANZO_VERSION"),
-        180,
-    )
-    .await?;
+    #[cfg(windows)]
+    let result = {
+        let script = dir.path().join("install.ps1");
+        std::fs::write(&script, include_str!("../../install.ps1"))?;
+        output(
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script)
+                .env("HANZO_INSTALL_REPO", repo)
+                .env("HANZO_INSTALL_BIN", binary)
+                .env("HANZO_INSTALL_ALIAS", "")
+                .env("HANZO_INSTALL_PREFIX", &bin)
+                .env("HANZO_INSTALL_SIGNER", signer)
+                .env("HANZO_INSTALL_STRICT", "1")
+                .env("HANZO_INSTALL_NO_PATH", "1")
+                .env_remove("HANZO_VERSION"),
+            180,
+        )
+        .await?
+    };
+    #[cfg(not(windows))]
+    let result = {
+        let script = dir.path().join("install.sh");
+        std::fs::write(&script, include_str!("../../install.sh"))?;
+        output(
+            Command::new("sh")
+                .arg(&script)
+                .env("HANZO_INSTALL_REPO", repo)
+                .env("HANZO_INSTALL_BIN", binary)
+                .env("HANZO_INSTALL_ALIAS", "")
+                .env("HANZO_INSTALL_PREFIX", &bin)
+                .env("HANZO_INSTALL_SIGNER", signer)
+                .env("HANZO_INSTALL_STRICT", "1")
+                .env_remove("HANZO_VERSION"),
+            180,
+        )
+        .await?
+    };
     if !result.status.success() {
         bail!("release provenance could not be verified; check GitHub CLI, login and release attestations with the strict installer");
     }

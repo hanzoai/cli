@@ -100,28 +100,30 @@ fn every_version_spelling_prints_the_one_line() {
 /// command with its own help.
 #[test]
 fn status_is_a_command_not_a_coding_session() {
+    let bin = if cfg!(windows) { "hanzo.exe" } else { "hanzo" };
     hanzo()
         .args(["status", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("unhealthy").and(predicate::str::contains("Usage: hanzo status")));
+        .stdout(predicate::str::contains("unhealthy").and(predicate::str::contains(format!("Usage: {bin} status"))));
 }
 
 /// `hanzo pull <model>` and `hanzo engine pull <model>` are real commands (never
 /// swallowed as coding-session tasks), and `hanzo engine list` reads `HF_HUB_CACHE`.
 #[test]
 fn pull_is_a_command_and_engine_lists_cached_models() {
+    let bin = if cfg!(windows) { "hanzo.exe" } else { "hanzo" };
     hanzo()
         .args(["pull", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Usage: hanzo pull"));
+        .stdout(predicate::str::contains(format!("Usage: {bin} pull")));
 
     hanzo()
         .args(["engine", "pull", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Usage: hanzo engine pull"));
+        .stdout(predicate::str::contains(format!("Usage: {bin} engine pull")));
 
     let hub = tmp();
     let model_dir = hub.path().join("models--zenlm--zen-nano-0.6b");
@@ -253,26 +255,42 @@ fn graph_asks_at_both_times() {
 /// this stays hermetic.)
 #[test]
 fn vm_passes_through_to_a_resolved_binary() {
-    let home = tmp();
-    let bin_dir = home.path().join(".local/bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    // First line is the version contract (last token); second proves the args
-    // arrived verbatim.
-    let fake = bin_dir.join("hanzo-vm");
-    std::fs::write(&fake, "#!/bin/sh\necho \"hanzo-vm 99.0.0\"\necho \"args: $@\"\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let home = tmp();
+        let bin_dir = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // First line is the version contract (last token); second proves the args
+        // arrived verbatim.
+        let fake = bin_dir.join("hanzo-vm");
+        std::fs::write(&fake, "#!/bin/sh\necho \"hanzo-vm 99.0.0\"\necho \"args: $@\"\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hanzo()
+            .args(["vm", "--version"])
+            .env("PATH", "/nonexistent")
+            .env("HOME", home.path())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("hanzo-vm 99.0.0"))
+            .stdout(predicate::str::contains("args: --version"));
     }
-    hanzo()
-        .args(["vm", "--version"])
-        .env("PATH", "/nonexistent")
-        .env("HOME", home.path())
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("hanzo-vm 99.0.0"))
-        .stdout(predicate::str::contains("args: --version"));
+    #[cfg(windows)]
+    {
+        let home = tmp();
+        let bin_dir = home.path().join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake = bin_dir.join("hanzo-vm.cmd");
+        std::fs::write(&fake, "@echo off\r\necho hanzo-vm 99.0.0\r\necho args: %*\r\n").unwrap();
+        hanzo()
+            .args(["vm", "--version"])
+            .env("HOME", home.path())
+            .env("HANZO_HOME", home.path())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("hanzo-vm 99.0.0"))
+            .stdout(predicate::str::contains("args: --version"));
+    }
 }
 
 // ── Network model (hermetic, config-isolated) ────────────────────────────────

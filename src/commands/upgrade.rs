@@ -115,11 +115,26 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
     Ok(p)
 }
 
-/// Whether `t` is installed the way it upgrades: an npm agent under `~/.hanzo/bin`,
-/// a self-updating one anywhere, a uv one in uv's tool directory.
+/// Where `npm install --global --prefix <prefix>` places executables (`<prefix>/bin` on Unix, `<prefix>` on Windows).
+fn npm_bin_dir(prefix: &Path) -> PathBuf {
+    if cfg!(windows) {
+        prefix.to_path_buf()
+    } else {
+        prefix.join("bin")
+    }
+}
+
+/// Whether `t` is installed the way it upgrades: an npm agent under `~/.hanzo/bin`
+/// (`~/.hanzo` on Windows), a self-updating one anywhere, a uv one in uv's tool directory.
 fn installed(root: &Root, t: &Tool) -> bool {
     match t.upgrade {
-        Upgrade::Npm(_) => t.programs.iter().any(|b| agents::prefix(root).join("bin").join(b).is_file()),
+        Upgrade::Npm(_) => {
+            let p = agents::prefix(root);
+            t.programs.iter().any(|b| {
+                p.join("bin").join(b).is_file()
+                    || (cfg!(windows) && (p.join(format!("{b}.cmd")).is_file() || p.join(format!("{b}.exe")).is_file()))
+            })
+        }
         Upgrade::Own(_) => agents::find_program(root, t.programs).is_some(),
         Upgrade::Uv(_) => agents::find_program(root, t.programs).is_some_and(|p| by_uv(&p)),
     }
@@ -300,13 +315,14 @@ pub async fn run(names: Vec<String>) -> Result<()> {
     }
 
     let prefix = agents::prefix(&root);
+    let npm_bins = npm_bin_dir(&prefix);
     let mut npm_used = false;
     for t in &plan.tools {
         let ok = match t.upgrade {
             Upgrade::Npm(package) => {
                 let npm = hanzo_gen::exe::find("npm").context("installing an agent needs npm (Node.js 20 or newer)")?;
                 npm_used = true;
-                println!("{} {} ({package}) → {}", "upgrading".bold(), t.title, prefix.join("bin").display());
+                println!("{} {} ({package}) → {}", "upgrading".bold(), t.title, npm_bins.display());
                 tokio::process::Command::from(hanzo_gen::exe::command(&npm))
                     .args(["install", "--global", "--no-audit", "--no-fund", "--no-update-notifier", "--loglevel=error", "--prefix"])
                     .arg(&prefix)
@@ -345,8 +361,8 @@ pub async fn run(names: Vec<String>) -> Result<()> {
             _ => failed.push(t.name.to_string()),
         }
     }
-    if npm_used && std::env::var_os("PATH").is_some_and(|p| !std::env::split_paths(&p).any(|d| d == prefix.join("bin"))) {
-        println!("  {}", format!("hanzo runs them from {} without it on PATH; add it to run them directly", prefix.join("bin").display()).dimmed());
+    if npm_used && std::env::var_os("PATH").is_some_and(|p| !std::env::split_paths(&p).any(|d| d == npm_bins)) {
+        println!("  {}", format!("hanzo runs them from {} without it on PATH; add it to run them directly", npm_bins.display()).dimmed());
     }
 
     if !failed.is_empty() {

@@ -42,22 +42,12 @@ fn clear_pid() {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    crate::commands::vm::alive(pid as i32)
 }
 
-/// Resolve a runnable hanzod: explicit override, then PATH. We do NOT build.
+/// Resolve a runnable hanzod: explicit override, then PATH / ~/.local/bin. We do NOT build.
 fn resolve_node_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("HANZO_NODE_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-    }
-    which::which("hanzod").ok()
+    crate::commands::launch::resolve("HANZO_NODE_BIN", &["hanzod", "hanzo-node"])
 }
 
 fn missing_bin_err() -> anyhow::Error {
@@ -168,14 +158,24 @@ pub fn stop(_cfg: &Config) -> Result<()> {
             println!("{}", "no hanzod pidfile — nothing to stop".dimmed());
         }
         Some(pid) => {
+            #[cfg(unix)]
             let ok = Command::new("kill")
                 .arg(pid.to_string())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
+            #[cfg(windows)]
+            let ok = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
             clear_pid();
             if ok {
-                println!("{} sent SIGTERM to hanzod (pid {pid})", "✓".green());
+                println!("{} stopped hanzod (pid {pid})", "✓".green());
             } else {
                 println!("{} no process {pid} (cleared stale pidfile)", "○".yellow());
             }

@@ -24,6 +24,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("darwin-arm64", "3f2205075a76a3b9767e9984ab944f03baf8624273a066a67f170749bc156d2f"),
     ("linux-amd64", "4a6d2b2f3dc8a581c7c1561df1d0ed2e5d1bdc612be131a177607ebddb96d9ed"),
     ("linux-arm64", "d107d2d55a2137992db6f94a501d8a86b65dbfe4c59be5d0c497a5028d30bfb7"),
+    ("windows-amd64", "e8233be4d33f0b4e2874d94142846fe238d8745f07cba119a3fb37dd5b35d4c6"),
 ];
 
 /// What a tunnel does.
@@ -252,7 +253,8 @@ pub async fn resolve_or_install() -> Result<PathBuf> {
 }
 
 fn local_bin() -> Result<PathBuf> {
-    Ok(dirs::home_dir().context("no home directory")?.join(".local/bin/zt"))
+    let exe = if cfg!(windows) { "zt.exe" } else { "zt" };
+    Ok(dirs::home_dir().context("no home directory")?.join(".local/bin").join(exe))
 }
 
 async fn install(dest: &std::path::Path) -> Result<PathBuf> {
@@ -271,7 +273,8 @@ async fn install(dest: &std::path::Path) -> Result<PathBuf> {
     vm::verify_sha256(&tarball, digest(platform).expect("every platform has a digest"), &asset)?;
     let dir = dest.parent().context("zt's install path has no parent")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    vm::extract(&tarball, "zt", dest)?;
+    let exe = if cfg!(windows) { "zt.exe" } else { "zt" };
+    vm::extract(&tarball, exe, dest)?;
     Ok(dest.to_path_buf())
 }
 
@@ -282,6 +285,7 @@ fn platform(os: &str, arch: &str) -> Option<&'static str> {
         ("macos", "aarch64") => Some("darwin-arm64"),
         ("linux", "x86_64") => Some("linux-amd64"),
         ("linux", "aarch64") => Some("linux-arm64"),
+        ("windows", "x86_64") => Some("windows-amd64"),
         _ => None,
     }
 }
@@ -341,13 +345,19 @@ mod tests {
 
     #[test]
     fn every_platform_zt_ships_has_a_pinned_digest() {
-        for (os, arch) in [("macos", "x86_64"), ("macos", "aarch64"), ("linux", "x86_64"), ("linux", "aarch64")] {
+        for (os, arch) in [
+            ("macos", "x86_64"),
+            ("macos", "aarch64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("windows", "x86_64"),
+        ] {
             let p = platform(os, arch).unwrap();
             let d = digest(p).unwrap();
             assert_eq!(d.len(), 64, "{p}");
             assert!(d.bytes().all(|b| b.is_ascii_hexdigit()), "{p}");
         }
-        assert_eq!(platform("windows", "x86_64"), None);
+        assert_eq!(platform("freebsd", "x86_64"), None);
     }
 
     /// The pinned digest is what the download is held to: a tarball that does

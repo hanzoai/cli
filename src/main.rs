@@ -835,7 +835,7 @@ enum WalletCommands {
 /// frames under one sentence.
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("Error: {err:#}");
@@ -935,7 +935,7 @@ async fn run() -> Result<()> {
         Some(command) => {
             let command_label = telemetry::label(&command);
             let started = std::time::Instant::now();
-            let outcome = dispatch(command, config).await;
+            let outcome = Box::pin(dispatch(command, config)).await;
             telemetry.command(command_label, started.elapsed(), outcome.is_ok());
             telemetry.flush().await;
             outcome

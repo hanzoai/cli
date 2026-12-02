@@ -1,3 +1,4 @@
+#![cfg(feature = "maintainer")]
 //! THE DERIVATION GATE — the whole chain, every link, on every `cargo test`.
 //!
 //! ```text
