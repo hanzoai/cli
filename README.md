@@ -233,10 +233,21 @@ hanzo init [template]           # scaffold a new project
 hanzo build [path] -t <ref> --push  # an image built by BuildKit in its own microVM; -o <file> for an OCI archive
 hanzo share <port|host:port|url># public https://<token>.share.hanzo.ai URL on the zero-trust fabric
 hanzo scan <path>               # find exposed secrets before you commit (non-zero on a find)
-hanzo mcp                       # every tool your org can call, in one list
+hanzo mcp                       # start the local MCP server over stdio
 ```
 
 ## Configuration
+
+Configure an MCP client to launch the installed `hanzo` binary with
+`["mcp"]` as its arguments. The CLI starts the companion `hanzo-mcp` binary
+from the same directory or from PATH. Use `--mcp-config FILE` to select a
+server configuration file, or `--transport http --port 3000` for loopback HTTP.
+
+In WSL, `hanzo mcp` runs the Linux companion by default, so `exec` and filesystem
+tools operate inside WSL. Add a second MCP entry with
+`hanzo mcp --platform=windows --tools computer` for desktop control from your
+signed-in Windows session. Use `--platform=auto` to prefer Windows for all tools
+when the Windows companion can launch.
 
 - `hanzo config list | get <key> | set <key> <value>` — non-secret local settings,
   stored at `~/.config/hanzo/config.toml` (network selection, active identity index,

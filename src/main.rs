@@ -97,6 +97,36 @@ enum Commands {
     /// With no index verb (bare, a task, or an agent flag) it is `hanzo dev`.
     Code,
 
+    /// Start the Hanzo MCP server for tool integration
+    Mcp {
+        /// Server platform (auto uses the Windows companion when available in WSL)
+        #[arg(long, default_value = "native", value_parser = ["auto", "native", "windows"])]
+        platform: String,
+        /// Transport type (stdio, http)
+        #[arg(short, long, default_value = "stdio", value_parser = ["stdio", "http"])]
+        transport: String,
+        /// Port for HTTP transport
+        #[arg(short, long, default_value = "3000")]
+        port: u16,
+        /// Server configuration file (defaults to ~/.hanzo/mcp.toml)
+        #[arg(long)]
+        mcp_config: Option<PathBuf>,
+        /// Disable sudo in the native Unix MCP shell tool
+        #[arg(long)]
+        deny_sudo: bool,
+        /// Expose only these MCP tools, comma-separated
+        #[arg(long)]
+        tools: Option<String>,
+    },
+
+    #[command(name = "__mcp", hide = true)]
+    McpProxy {
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        #[arg(last = true, required = true)]
+        server: Vec<String>,
+    },
+
     /// Start a coding session: a coding agent with the Hanzo MCP toolset
     /// attached, on the account its tool is signed in to (`--metered` for
     /// Hanzo's metered models), and the session streamed live to mission control.
@@ -845,15 +875,6 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<()> {
-    // The lazy MCP proxy a coding agent is handed in place of hanzo-mcp
-    // (`hanzo_gen::mcp`). It runs before the command tree is built: the agent
-    // waits on it, and the tree is not needed to forward a pipe.
-    {
-        let argv: Vec<String> = std::env::args().skip(1).collect();
-        if argv.first().map(String::as_str) == Some("__mcp") {
-            return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &argv[1..]).await;
-        }
-    }
     // `hanzo --help` or `hanzo help` prints the root man page — NAME/SYNOPSIS/
     // GROUPS/COMMANDS, one line per product, like a proper cloud CLI. A truly bare
     // `hanzo` is the coding session, the same as `hanzo dev`. Everything else
@@ -895,7 +916,7 @@ async fn run() -> Result<()> {
         2 => "debug",
         _ => "trace",
     };
-    tracing_subscriber::fmt().with_env_filter(log_level).init();
+    tracing_subscriber::fmt().with_env_filter(log_level).with_writer(std::io::stderr).init();
     if matches.subcommand_name() != Some("doctor") {
         commands::host::retire_shared();
     }
@@ -1089,6 +1110,69 @@ async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
         // `retired` refuses every argv that reaches a bare `code`, so only the
         // code-index operations (resolved before this match) run under that name.
         Commands::Code => anyhow::bail!("`hanzo code` takes a code-index subcommand: `hanzo code --help`"),
+
+        Commands::Mcp { platform, transport, port, mcp_config, deny_sudo, tools } => {
+            let name = if cfg!(windows) { "hanzo-mcp.exe" } else { "hanzo-mcp" };
+            let native = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name(name))
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from(name));
+            let windows = if platform != "native" && cfg!(target_os = "linux") {
+                match windows_mcp().await {
+                    Ok(exe) if platform == "windows" => Some(exe),
+                    Ok(exe) if windows_mcp_available(&exe).await => Some(exe),
+                    Ok(_) => None,
+                    Err(err) if platform == "windows" => return Err(err),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            anyhow::ensure!(
+                platform != "windows" || cfg!(windows) || windows.is_some(),
+                "Windows MCP requires Windows or WSL interop with hanzo-mcp.exe installed on Windows"
+            );
+            let mcp_config = match (mcp_config, windows.is_some()) {
+                (Some(path), true) => {
+                    let output = tokio::process::Command::new("wslpath")
+                        .args(["-aw", "--"])
+                        .arg(&path)
+                        .output()
+                        .await?;
+                    anyhow::ensure!(output.status.success(), "could not translate MCP config path: {}", path.display());
+                    Some(PathBuf::from(String::from_utf8(output.stdout)?.trim_end()))
+                }
+                (path, _) => path,
+            };
+            let disable_sudo = deny_sudo && cfg!(unix) && windows.is_none();
+            let program = windows.unwrap_or(native);
+            let mut server = tokio::process::Command::new(program);
+            server.args(["--transport", &transport, "--port", &port.to_string()]);
+            if disable_sudo {
+                server.arg("--deny-sudo");
+            }
+            if let Some(tools) = tools {
+                server.arg("--tools").arg(tools);
+            }
+            if let Some(path) = mcp_config {
+                server.arg("--config").arg(path);
+            }
+            let status = server.kill_on_drop(true).status().await.map_err(|err| {
+                anyhow::anyhow!("could not start hanzo-mcp ({err}); install it and put it on PATH")
+            })?;
+            anyhow::ensure!(status.success(), "hanzo-mcp exited with {status}");
+        }
+
+        Commands::McpProxy { ledger, server } => {
+            let mut args = Vec::new();
+            if let Some(path) = ledger {
+                args.extend(["--ledger".to_owned(), path.to_string_lossy().into_owned()]);
+            }
+            args.push("--".to_owned());
+            args.extend(server);
+            return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &args).await;
+        }
 
         Commands::Desktop(args) => commands::dev::session(&mut config, args, Target::Desktop).await?,
 
@@ -1308,6 +1392,53 @@ async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
         Commands::Init { template, name } => commands::init::run(template, name).await?,
     }
     Ok(())
+}
+
+async fn windows_mcp() -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(exe) = std::env::split_paths(&path)
+        .map(|dir| dir.join("hanzo-mcp.exe"))
+        .find(|exe| exe.is_file())
+    {
+        return Ok(exe);
+    }
+    let cmd = std::env::split_paths(&path)
+        .map(|dir| dir.join("cmd.exe"))
+        .find(|exe| exe.is_file())
+        .or_else(|| {
+            let exe = PathBuf::from("/mnt/c/Windows/System32/cmd.exe");
+            exe.is_file().then_some(exe)
+        })
+        .ok_or_else(|| anyhow::anyhow!("Windows MCP could not find cmd.exe. Check WSL interop."))?;
+    let mut command = tokio::process::Command::new(cmd);
+    command
+        .args(["/D", "/U", "/C", "echo %USERPROFILE%"])
+        .kill_on_drop(true);
+    let profile = tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("Windows MCP timed out launching cmd.exe through WSL interop"))?
+        .map_err(|err| anyhow::anyhow!("Windows MCP could not launch cmd.exe through WSL interop: {err}"))?;
+    anyhow::ensure!(profile.status.success(), "Windows MCP could not query the Windows profile through WSL interop: {}", String::from_utf8_lossy(&profile.stderr).trim());
+    let profile: Vec<u16> = profile.stdout.chunks_exact(2)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        .collect();
+    let profile = String::from_utf16(&profile)?;
+    let output = tokio::process::Command::new("wslpath")
+        .args(["-u", "--", profile.trim()])
+        .output()
+        .await?;
+    anyhow::ensure!(output.status.success(), "Windows MCP could not translate the Windows profile path");
+    let dir = String::from_utf8(output.stdout)?;
+    let installed = PathBuf::from(dir.trim_end()).join(".local/bin/hanzo-mcp.exe");
+    anyhow::ensure!(installed.is_file(), "Windows MCP executable was not found on PATH or at {}", installed.display());
+    Ok(installed)
+}
+
+async fn windows_mcp_available(exe: &std::path::Path) -> bool {
+    let mut command = tokio::process::Command::new(exe);
+    command.arg("--version").kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
+        .await.is_ok_and(|result| result.is_ok_and(|out| out.status.success()))
 }
 
 fn explore_sandboxes() {

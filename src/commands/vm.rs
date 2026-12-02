@@ -31,6 +31,48 @@ use vm_measure::{attest, Log};
 /// The hanzoai/vm release this CLI installs and spawns.
 pub(crate) const VM_VERSION: &str = "2.0.2";
 
+/// Pinned Cloud Hypervisor static binary for Linux x86_64 hosts (and WSL2).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CH_VERSION: &str = "53.0";
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
+const CH_X86_64_URL: &str =
+    "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v53.0/cloud-hypervisor-static";
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
+const CH_X86_64_SHA256: &str =
+    "448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc";
+
+/// Home directory, honoring `HANZO_HOME` and (in tests / overrides) `HOME` on Windows.
+fn home_dir() -> Option<PathBuf> {
+    if let Ok(h) = std::env::var("HANZO_HOME") {
+        let p = PathBuf::from(h);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(h) = std::env::var("HOME") {
+        let p = PathBuf::from(h);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    dirs::home_dir()
+}
+
+/// Build a `Command` that can execute `.exe` as well as `.cmd`/`.bat` shims on Windows.
+pub(crate) fn command_for(bin: &Path) -> Command {
+    #[cfg(windows)]
+    if matches!(
+        bin.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("cmd" | "bat")
+    ) {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(bin);
+        return c;
+    }
+    Command::new(bin)
+}
+
 /// The Virtualization.framework entitlement (hanzoai/vm's `vm.entitlements`),
 /// vendored so signing needs no second download.
 #[cfg(target_os = "macos")]
@@ -44,12 +86,32 @@ const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 "#;
 
-/// Locate an existing `hanzo-vm`: PATH first, then the installer's default.
+/// Locate an existing `hanzo-vm`: `$HANZO_VM_BIN`, `PATH`, then `~/.local/bin`.
 fn resolve() -> Option<PathBuf> {
-    which::which("hanzo-vm").ok().or_else(|| {
-        let p = dirs::home_dir()?.join(".local/bin/hanzo-vm");
-        p.is_file().then_some(p)
-    })
+    if let Ok(p) = std::env::var("HANZO_VM_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(h) = home_dir() {
+        let dir = h.join(".local").join("bin");
+        #[cfg(windows)]
+        for name in ["hanzo-vm.exe", "hanzo-vm.cmd", "hanzo-vm"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let p = dir.join("hanzo-vm");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    which::which("hanzo-vm").ok()
 }
 
 /// Locate `hanzo-vm`, installing the pinned release when it is absent or older
@@ -58,7 +120,10 @@ fn resolve() -> Option<PathBuf> {
 pub(crate) async fn resolve_or_install() -> Result<PathBuf> {
     if let Some(bin) = resolve() {
         match binary_version(&bin) {
-            Some(found) if !older(&found, VM_VERSION) => return Ok(bin),
+            Some(found) if !older(&found, VM_VERSION) => {
+                ensure_host_deps_if_needed().await?;
+                return Ok(bin);
+            }
             Some(found) => eprintln!(
                 "hanzo-vm {found} at {} is older than the pinned v{VM_VERSION} — updating",
                 bin.display()
@@ -71,7 +136,9 @@ pub(crate) async fn resolve_or_install() -> Result<PathBuf> {
             ),
         }
     }
-    install().await
+    let bin = install().await?;
+    ensure_host_deps_if_needed().await?;
+    Ok(bin)
 }
 
 /// `hanzo vm <args…>` — exec the binary with the args verbatim. A passthrough is
@@ -79,17 +146,110 @@ pub(crate) async fn resolve_or_install() -> Result<PathBuf> {
 /// the [`launch`] contract.
 pub async fn run(args: Vec<String>) -> Result<()> {
     let bin = resolve_or_install().await?;
+    #[cfg(windows)]
+    if matches!(
+        bin.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("cmd" | "bat")
+    ) {
+        let status = command_for(&bin)
+            .args(&args)
+            .status()
+            .with_context(|| format!("running {}", bin.display()))?;
+        if !status.success() {
+            bail!("{} exited with {status}", bin.display());
+        }
+        return Ok(());
+    }
     launch::exec(&bin, &args)
+}
+
+/// Ensure Linux x86_64 VMM helpers (`cloud-hypervisor` + `virtiofsd` symlink)
+/// are present when `/dev/kvm` exists on the host.
+async fn ensure_host_deps_if_needed() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if !Path::new("/dev/kvm").exists() {
+            return Ok(());
+        }
+        let dir = home_dir()
+            .context("no home directory")?
+            .join(".local/bin");
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+        // 1. Ensure cloud-hypervisor is installed in PATH or ~/.local/bin
+        let ch_local = dir.join("cloud-hypervisor");
+        if which::which("cloud-hypervisor").is_err() && !ch_local.is_file() {
+            eprintln!(
+                "installing cloud-hypervisor v{CH_VERSION} (linux-x86_64) → {} …",
+                ch_local.display()
+            );
+            let bytes = fetch(&reqwest::Client::new(), CH_X86_64_URL).await?;
+            verify_sha256(&bytes, CH_X86_64_SHA256, "cloud-hypervisor-static")?;
+            let tmp = ch_local.with_extension("tmp");
+            std::fs::write(&tmp, &bytes)
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            }
+            std::fs::rename(&tmp, &ch_local)
+                .with_context(|| format!("installing {}", ch_local.display()))?;
+        }
+
+        // 2. Symlink system virtiofsd (/usr/libexec/virtiofsd) into ~/.local/bin if not on PATH
+        let fsd_local = dir.join("virtiofsd");
+        if which::which("virtiofsd").is_err() && !fsd_local.exists() {
+            for sys_fsd in [
+                "/usr/libexec/virtiofsd",
+                "/usr/lib/qemu/virtiofsd",
+                "/usr/lib/virtiofsd",
+                "/usr/lib64/virtiofsd",
+            ] {
+                if Path::new(sys_fsd).is_file() {
+                    let _ = std::os::unix::fs::symlink(sys_fsd, &fsd_local);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---- the bootstrap ------------------------------------------------------------
 
 /// Download the pinned release, verify its sha256 sidecar, extract `hanzo-vm`
 /// to `~/.local/bin`, and (macOS) sign it for Virtualization.framework.
+/// On Windows, tries a native `windows-x86_64` release first and falls back to
+/// bootstrapping `hanzo-vm` + `cloud-hypervisor` inside WSL2 with a `.cmd` shim.
 async fn install() -> Result<PathBuf> {
+    let dir = home_dir()
+        .context("no home directory")?
+        .join(".local/bin");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    #[cfg(windows)]
+    {
+        if std::env::consts::ARCH == "x86_64" {
+            let asset = format!("hanzo-vm-v{VM_VERSION}-windows-x86_64.tar.gz");
+            let url = format!(
+                "https://github.com/hanzoai/vm/releases/download/v{VM_VERSION}/{asset}"
+            );
+            let http = reqwest::Client::new();
+            if let Ok(tarball) = fetch(&http, &url).await {
+                let sidecar = String::from_utf8(fetch(&http, &format!("{url}.sha256")).await?)
+                    .context("the .sha256 sidecar is not utf-8")?;
+                verify_sha256(&tarball, &sidecar, &asset)?;
+                let bin = dir.join("hanzo-vm.exe");
+                extract(&tarball, "hanzo-vm.exe", &bin)?;
+                return Ok(bin);
+            }
+            return install_wsl_fallback(&dir).await;
+        }
+    }
+
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         anyhow!(
-            "no hanzo-vm build for {}-{} — it supports macOS arm64 and Linux x86_64/aarch64",
+            "no hanzo-vm build for {}-{} — it supports macOS arm64, Linux x86_64/aarch64, and Windows x86_64",
             std::env::consts::OS,
             std::env::consts::ARCH
         )
@@ -104,15 +264,118 @@ async fn install() -> Result<PathBuf> {
         .context("the .sha256 sidecar is not utf-8")?;
     verify_sha256(&tarball, &sidecar, &asset)?;
 
-    let dir = dirs::home_dir()
-        .context("no home directory")?
-        .join(".local/bin");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let bin = dir.join("hanzo-vm");
     extract(&tarball, "hanzo-vm", &bin)?;
     #[cfg(target_os = "macos")]
     codesign(&bin)?;
     Ok(bin)
+}
+
+#[cfg(windows)]
+async fn install_wsl_fallback(dir: &Path) -> Result<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let wsl = which::which("wsl.exe")
+        .or_else(|_| which::which("wsl"))
+        .context("neither native hanzo-vm.exe nor wsl.exe was found — install WSL2 (`wsl --install`)")?;
+
+    let probe = Command::new(&wsl)
+        .env("WSL_UTF8", "1")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-e", "sh", "-lc", "uname -m && printf '%s\n' \"$HOME\""])
+        .output()
+        .context("probing WSL2 environment")?;
+    if !probe.status.success() {
+        bail!(
+            "WSL2 is not ready ({})",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&probe.stdout);
+    let mut lines = stdout.lines();
+    let wsl_arch = lines.next().unwrap_or("x86_64").trim();
+    let wsl_home = lines.next().unwrap_or("/root").trim();
+    let linux_platform = match wsl_arch {
+        "x86_64" => "linux-x86_64",
+        "aarch64" | "arm64" => "linux-aarch64",
+        other => bail!("unsupported WSL2 architecture: {other}"),
+    };
+
+    eprintln!(
+        "bootstrapping hanzo-vm v{VM_VERSION} ({linux_platform}) inside WSL2 → {wsl_home}/.local/bin/hanzo-vm …"
+    );
+    let http = reqwest::Client::new();
+    let asset = format!("hanzo-vm-v{VM_VERSION}-{linux_platform}.tar.gz");
+    let url = format!("https://github.com/hanzoai/vm/releases/download/v{VM_VERSION}/{asset}");
+    let tarball = fetch(&http, &url).await?;
+    let sidecar = String::from_utf8(fetch(&http, &format!("{url}.sha256")).await?)
+        .context("the .sha256 sidecar is not utf-8")?;
+    verify_sha256(&tarball, &sidecar, &asset)?;
+
+    let tmp_bin = dir.join("hanzo-vm-linux.tmp");
+    extract(&tarball, "hanzo-vm", &tmp_bin)?;
+    let linux_bytes = std::fs::read(&tmp_bin)?;
+    let _ = std::fs::remove_file(&tmp_bin);
+
+    let mut install_vm = Command::new(&wsl)
+        .env("WSL_UTF8", "1")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-e",
+            "sh",
+            "-ec",
+            "mkdir -p \"$HOME/.local/bin\" && cat > \"$HOME/.local/bin/hanzo-vm.tmp\" && chmod 755 \"$HOME/.local/bin/hanzo-vm.tmp\" && mv \"$HOME/.local/bin/hanzo-vm.tmp\" \"$HOME/.local/bin/hanzo-vm\"",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("installing hanzo-vm into WSL2")?;
+    if let Some(mut stdin) = install_vm.stdin.take() {
+        stdin.write_all(&linux_bytes)?;
+    }
+    let out = install_vm.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "installing hanzo-vm into WSL2 failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    if wsl_arch == "x86_64" {
+        let ch_bytes = fetch(&http, CH_X86_64_URL).await?;
+        verify_sha256(&ch_bytes, CH_X86_64_SHA256, "cloud-hypervisor-static")?;
+        let mut install_ch = Command::new(&wsl)
+            .env("WSL_UTF8", "1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-u",
+                "root",
+                "sh",
+                "-ec",
+                &format!(
+                    "chmod 666 /dev/kvm 2>/dev/null || true; mkdir -p '{wsl_home}/.local/bin'; cat > '{wsl_home}/.local/bin/cloud-hypervisor.tmp' && chmod 755 '{wsl_home}/.local/bin/cloud-hypervisor.tmp' && mv '{wsl_home}/.local/bin/cloud-hypervisor.tmp' '{wsl_home}/.local/bin/cloud-hypervisor'; if [ -x /usr/libexec/virtiofsd ] && [ ! -e '{wsl_home}/.local/bin/virtiofsd' ]; then ln -sf /usr/libexec/virtiofsd '{wsl_home}/.local/bin/virtiofsd'; fi"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("installing cloud-hypervisor into WSL2")?;
+        if let Some(mut stdin) = install_ch.stdin.take() {
+            let _ = stdin.write_all(&ch_bytes);
+        }
+        let _ = install_ch.wait();
+    }
+
+    let shim = dir.join("hanzo-vm.cmd");
+    let shim_body = format!(
+        "@echo off\r\nset WSL_UTF8=1\r\nwsl.exe -e \"{wsl_home}/.local/bin/hanzo-vm\" %*\r\n"
+    );
+    std::fs::write(&shim, shim_body)
+        .with_context(|| format!("writing {}", shim.display()))?;
+    Ok(shim)
 }
 
 /// One GET, whole body, non-2xx is an error (a release asset either exists in
@@ -210,7 +473,7 @@ pub(crate) fn run_args(
 /// inherited stdio, so its one-time download is visible rather than a silent
 /// minute.
 pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result<()> {
-    let out = Command::new(bin)
+    let out = command_for(bin)
         .args(["checkpoint", "list"])
         .output()
         .with_context(|| format!("running {} checkpoint list", bin.display()))?;
@@ -218,7 +481,7 @@ pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result
         return Ok(());
     }
     println!("{} creating the {name} checkpoint (once)…", "→".cyan());
-    let status = Command::new(bin)
+    let status = command_for(bin)
         .args(checkpoint_args(name, install))
         .status()
         .with_context(|| format!("running {} checkpoint create", bin.display()))?;
@@ -312,7 +575,7 @@ impl Rpc {
             .append(true)
             .open(log)
             .with_context(|| format!("opening {}", log.display()))?;
-        let mut cmd = Command::new(bin);
+        let mut cmd = command_for(bin);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -324,6 +587,13 @@ impl Rpc {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         }
         let mut child = cmd
             .spawn()
@@ -515,6 +785,16 @@ impl Drop for Rpc {
             }
             signal(pid, libc::SIGKILL);
         }
+        #[cfg(windows)]
+        {
+            let pid = self.child.id();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.wait();
     }
 }
@@ -524,10 +804,27 @@ impl Drop for Rpc {
 pub(crate) mod wire {
     use super::*;
 
+    fn sh_bin() -> PathBuf {
+        if let Ok(p) = which::which("sh") {
+            return p;
+        }
+        #[cfg(windows)]
+        for cand in [
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from("sh")
+    }
+
     /// A fake peer speaking the real protocol, driven by a script.
     pub(crate) fn peer(dir: &Path, script: &str) -> Rpc {
         Rpc::start(
-            Path::new("sh"),
+            &sh_bin(),
             &["-c".into(), script.into()],
             &dir.join("log"),
         )
@@ -564,10 +861,14 @@ fn platform(os: &str, arch: &str) -> Option<&'static str> {
 /// `hanzo-vm --version` → its semver, from the last token of the first line
 /// (`hanzo-vm 2.0.0`). `None` when the binary will not run or prints no version.
 fn binary_version(bin: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin)
-        .arg("--version")
-        .output()
-        .ok()?;
+    let mut cmd = command_for(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
     }

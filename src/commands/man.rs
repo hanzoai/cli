@@ -24,7 +24,7 @@ type Entry<'a> = (&'a str, String);
 /// so a command states what it does in exactly one place.
 fn hand(cmd: &clap::Command) -> (Vec<Entry<'_>>, Vec<Entry<'_>>) {
     let (mut groups, mut commands) = (Vec::new(), Vec::new());
-    for sub in cmd.get_subcommands() {
+    for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
         let name = sub.get_name();
         let entry = (name, sub.get_about().map(ToString::to_string).unwrap_or_default());
         // clap's `help` builtin mirrors the whole tree beneath itself so that
@@ -211,7 +211,7 @@ mod tests {
         // The other direction: a command absent from the page is a command nobody
         // can find. `hanzo up` and `hanzo link` both were.
         let named: Vec<&str> = groups.iter().chain(commands.iter()).map(|(n, _)| *n).collect();
-        for sub in built.get_subcommands().map(clap::Command::get_name) {
+        for sub in built.get_subcommands().filter(|sub| !sub.is_hide_set()).map(clap::Command::get_name) {
             assert!(named.contains(&sub), "`hanzo {sub}` is a command the page never names");
         }
 
