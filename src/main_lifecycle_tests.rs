@@ -14,7 +14,7 @@ use clap::{CommandFactory, Parser};
 
 #[test]
 fn canonical_runtime_and_environment_commands_parse_with_human_units() {
-    // Plain defaults
+    // Plain defaults: local cloud-only, headless (no-ui), never mainnet implicitly
     let cli = Cli::try_parse_from(["hanzo", "up"]).expect("bare up parses");
     let Some(Commands::Up {
         command: None,
@@ -22,9 +22,12 @@ fn canonical_runtime_and_environment_commands_parse_with_human_units() {
         memory,
         disk_size,
         cloud,
+        ui,
+        no_ui,
+        full,
         ai_only,
         cloud_only,
-        no_ui,
+        mainnet,
         native,
         ..
     }) = cli.command
@@ -33,7 +36,12 @@ fn canonical_runtime_and_environment_commands_parse_with_human_units() {
     };
     assert_eq!((cpus, memory, disk_size), (4, 4096, 32768));
     assert_eq!(cloud, commands::up::CLOUD);
-    assert!(!ai_only && !cloud_only && !no_ui && !native);
+    assert!(!ui && !no_ui && !full && !ai_only && !cloud_only && !mainnet && !native);
+    assert_eq!(
+        commands::lifecycle::resolve_up_mode(full, ai_only, cloud_only),
+        commands::lifecycle::UpMode::CloudOnly
+    );
+    assert!(!commands::lifecycle::should_launch_ui(ui, no_ui));
 
     // Human-readable size flags on `hanzo start`
     let cli = Cli::try_parse_from([
@@ -98,7 +106,7 @@ fn canonical_runtime_and_environment_commands_parse_with_human_units() {
         Some(Commands::Reset { all: true })
     ));
 
-    // `hanzo up --ai-only`, `--cloud-only`, `--no-ui`
+    // `hanzo up --ai-only`, `--cloud-only`, `--full`, `--ui`, `--no-ui`, `--mainnet`, `--production`
     let ai = Cli::try_parse_from(["hanzo", "up", "--ai-only", "--no-ui"])
         .expect("up --ai-only --no-ui parses");
     assert!(matches!(
@@ -106,24 +114,70 @@ fn canonical_runtime_and_environment_commands_parse_with_human_units() {
         Some(Commands::Up {
             ai_only: true,
             cloud_only: false,
+            full: false,
             no_ui: true,
             ..
         })
     ));
 
-    let cloud_only =
-        Cli::try_parse_from(["hanzo", "up", "--cloud-only"]).expect("up --cloud-only parses");
+    // Legacy explicit `--cloud-only --no-ui` remain accepted and resolve to CloudOnly + headless
+    let cloud_only = Cli::try_parse_from(["hanzo", "up", "--cloud-only", "--no-ui"])
+        .expect("up --cloud-only --no-ui parses");
     assert!(matches!(
         cloud_only.command,
         Some(Commands::Up {
             ai_only: false,
             cloud_only: true,
+            full: false,
+            ui: false,
+            no_ui: true,
+            mainnet: false,
             ..
         })
     ));
 
-    // `--ai-only` and `--cloud-only` conflict
+    // Opt-in `--ui` enables interactive TUI; conflicts with `--no-ui`
+    let with_ui = Cli::try_parse_from(["hanzo", "up", "--ui"]).expect("up --ui parses");
+    assert!(matches!(
+        with_ui.command,
+        Some(Commands::Up {
+            ui: true,
+            no_ui: false,
+            ..
+        })
+    ));
+    assert!(Cli::try_parse_from(["hanzo", "up", "--ui", "--no-ui"]).is_err());
+
+    // Opt-in `--full` deploys current project alongside Cloud
+    let with_full = Cli::try_parse_from(["hanzo", "up", "--full"]).expect("up --full parses");
+    assert!(matches!(
+        with_full.command,
+        Some(Commands::Up {
+            full: true,
+            ai_only: false,
+            cloud_only: false,
+            ..
+        })
+    ));
+
+    // Explicit `--mainnet` and `--production` alias both enable mainnet targeting
+    let with_mainnet =
+        Cli::try_parse_from(["hanzo", "up", "--mainnet"]).expect("up --mainnet parses");
+    assert!(matches!(
+        with_mainnet.command,
+        Some(Commands::Up { mainnet: true, .. })
+    ));
+    let with_prod =
+        Cli::try_parse_from(["hanzo", "up", "--production"]).expect("up --production parses");
+    assert!(matches!(
+        with_prod.command,
+        Some(Commands::Up { mainnet: true, .. })
+    ));
+
+    // Mutually exclusive mode flags conflict
     assert!(Cli::try_parse_from(["hanzo", "up", "--ai-only", "--cloud-only"]).is_err());
+    assert!(Cli::try_parse_from(["hanzo", "up", "--full", "--cloud-only"]).is_err());
+    assert!(Cli::try_parse_from(["hanzo", "up", "--full", "--ai-only"]).is_err());
 
     // `hanzo down` variants
     assert!(matches!(

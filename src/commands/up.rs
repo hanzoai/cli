@@ -3,11 +3,12 @@
 //!
 //! Bare `hanzo up` boots k3s inside a `hanzo-vm` microVM (or reuses/starts
 //! native Linux k3s when `--native` / `HANZO_RUNTIME=native` or host k3s is
-//! active), deploys the Hanzo cloud into it, and hands back `~/.kube/hanzo.yaml`.
+//! active), deploys and serves the Hanzo Cloud on `http://127.0.0.1:36930`
+//! (and `http://127.0.0.1:3690` via `hanzod`), headless by default, and hands
+//! back `~/.kube/hanzo.yaml`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
-use std::io::IsTerminal;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -313,7 +314,7 @@ pub async fn up(
         let hanzod_ready = register_hanzod_upstream().await;
         endpoints_with_hanzod(hanzod_ready)?;
         let res = finish_link(cfg, link).await;
-        if ui || (!no_ui && std::io::stdout().is_terminal()) {
+        if lifecycle::should_launch_ui(ui, no_ui) {
             return tui::run_dashboard();
         }
         return res;
@@ -355,7 +356,7 @@ pub async fn up(
     let hanzod_ready = register_hanzod_upstream().await;
     endpoints_with_hanzod(hanzod_ready)?;
     let res = finish_link(cfg, link).await;
-    if ui || (!no_ui && std::io::stdout().is_terminal()) {
+    if lifecycle::should_launch_ui(ui, no_ui) {
         return tui::run_dashboard();
     }
     res
@@ -402,7 +403,7 @@ pub async fn up_local(
 ) -> Result<()> {
     local::up(cfg, boot, built).await?;
     let res = finish_link(cfg, link).await;
-    if ui || (!no_ui && std::io::stdout().is_terminal()) {
+    if lifecycle::should_launch_ui(ui, no_ui) {
         return tui::run_dashboard();
     }
     res

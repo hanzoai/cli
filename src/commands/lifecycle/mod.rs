@@ -59,6 +59,65 @@ impl UpMode {
     }
 }
 
+/// Resolve the `hanzo up` execution mode from CLI flags.
+///
+/// Bare `hanzo up` defaults to `UpMode::CloudOnly` (local k3s + Cloud served on
+/// `http://127.0.0.1:36930`, skipping deploying the current directory's user app).
+/// `--cloud-only` remains accepted as a compatibility alias for the default.
+/// Pass `--full` to also deploy the current directory's app, or `--ai-only`
+/// for the local AI engine only.
+pub fn resolve_up_mode(full: bool, ai_only: bool, cloud_only: bool) -> UpMode {
+    let _ = cloud_only;
+    if ai_only {
+        UpMode::AiOnly
+    } else if full {
+        UpMode::Full
+    } else {
+        UpMode::CloudOnly
+    }
+}
+
+/// Whether `hanzo up` should open the interactive Sandboxes TUI dashboard.
+///
+/// Bare `hanzo up` is headless by default; only an explicit `--ui` (without
+/// `--no-ui`) launches the TUI. `--no-ui` remains accepted for compatibility.
+pub fn should_launch_ui(ui: bool, no_ui: bool) -> bool {
+    ui && !no_ui
+}
+
+/// Bind `cfg.network` for `hanzo up` so mainnet / production is NEVER targeted
+/// implicitly:
+/// - Explicit `--mainnet` / `--production` binds `mainnet`.
+/// - Without `--mainnet` / `--production`:
+///   - `--link` against `mainnet` (configured or default) is refused with a
+///     prompt to pass `--mainnet` / `--production` explicitly.
+///   - `--link` against an explicitly configured non-mainnet network (`devnet`,
+///     `testnet`, `local`, or custom) keeps that network bound.
+///   - Otherwise, `hanzo up` always binds `local` so bare `hanzo up` never
+///     reaches mainnet/production APIs.
+pub fn resolve_up_network(cfg: &mut Config, mainnet: bool, has_link: bool) -> Result<()> {
+    if mainnet {
+        return crate::commands::network::bind(cfg, "mainnet");
+    }
+    let configured = cfg
+        .network
+        .active
+        .as_deref()
+        .unwrap_or(crate::commands::network::DEFAULT)
+        .to_string();
+    if has_link {
+        if configured == "mainnet" {
+            anyhow::bail!(
+                "refusing to target mainnet implicitly with `hanzo up --link`: pass `--mainnet` \
+                 (or `--production`) to target mainnet explicitly, or switch networks with \
+                 `hanzo network use devnet|testnet|local`"
+            );
+        }
+        return crate::commands::network::bind(cfg, &configured);
+    }
+    crate::commands::network::bind(cfg, "local")
+}
+
 pub(crate) fn hanzod_backend_for(backend: &str) -> &'static str {
     if backend == "native-linux" {
         "native-linux"
@@ -347,7 +406,7 @@ pub async fn runtime_resize(
     Ok(())
 }
 
-/// `hanzo up` — bring up the developer environment (`full`, `ai-only`, or `cloud-only`).
+/// `hanzo up` — bring up the developer environment (`cloud-only` by default, or `full` / `ai-only`), headless unless `--ui` is passed.
 #[allow(clippy::too_many_arguments)]
 pub async fn env_up(
     cfg: &mut Config,
@@ -391,7 +450,7 @@ pub async fn env_up(
     let req = EnvironmentRequest {
         action: "up".to_string(),
         mode: Some(mode.as_str().to_string()),
-        no_ui: Some(no_ui || !ui),
+        no_ui: Some(!should_launch_ui(ui, no_ui)),
         project_dir: project_dir_str,
         scope: Some("auto".to_string()),
         cloud_image: Some(boot.cloud.clone()),
@@ -415,12 +474,12 @@ pub async fn env_up(
 
     if mode == UpMode::AiOnly {
         println!(
-            "{} AI-only environment ready (Cloud workloads skipped — run `hanzo up` for full platform)",
+            "{} AI-only environment ready (Cloud workloads skipped — run `hanzo up` for local Cloud or `hanzo up --full` to include this project)",
             "✓".green()
         );
         return Ok(());
     }
-    if ui || (!no_ui && std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+    if should_launch_ui(ui, no_ui) {
         return up::dashboard();
     }
     Ok(())
@@ -579,7 +638,7 @@ async fn env_up_local(
         true,
     )
     .await;
-    if ui || (!no_ui && std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+    if should_launch_ui(ui, no_ui) {
         return up::dashboard();
     }
     Ok(())
