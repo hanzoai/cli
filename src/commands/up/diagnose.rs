@@ -528,7 +528,7 @@ mod tests {
         assert_eq!(wrong.status, "fail");
 
         let pulled = provenance(&deployment(
-            "oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa",
+            "oci.hanzo.ai/hanzoai/cloud@sha256:aa",
             "IfNotPresent",
         ));
         assert_eq!(pulled.status, "info");

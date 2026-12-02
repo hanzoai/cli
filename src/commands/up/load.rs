@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn what_is_not_a_local_build_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        layout(dir.path(), "ghcr.io/hanzoai/cloud-oss:main", &[b"x"]);
+        layout(dir.path(), "ghcr.io/hanzoai/cloud:main", &[b"x"]);
         let e = read_layout(dir.path()).unwrap_err().to_string();
         assert!(e.contains("named under hanzo.local/"), "{e}");
 

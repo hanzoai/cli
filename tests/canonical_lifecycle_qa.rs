@@ -115,7 +115,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
         },
         "platform": {
             "cloud_enabled": true,
-            "cloud_image": "ghcr.io/hanzoai/cloud-oss:main",
+            "cloud_image": "ghcr.io/hanzoai/cloud:main",
             "engine_enabled": true
         },
         "apps": {

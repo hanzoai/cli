@@ -283,7 +283,7 @@ supervise`. Three things are worth knowing:
   manifest endpoint, the anonymous token dance, platform selection) and the
   digest is handed to the supervisor as `--cloud`, so what the manifest names,
   what containerd verifies and what the measurement covers are one decision.
-  The default is `ghcr.io/hanzoai/cloud-oss:main` (published publicly from
+  The default is `ghcr.io/hanzoai/cloud:main` (published publicly from
   `github.com/hanzoai/cloud`) with an OCI index for both `linux/amd64` and `linux/arm64`.
 - **Every boot is measured.** The vm reports its launch register before it says
   `ready` (a vm that reports none is refused); the supervisor extends a second
