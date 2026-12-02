@@ -825,11 +825,124 @@ fn shipped_binary_intercepts_unique_nested_subcommand_typo() {
         .arg("balance")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("did you mean `hanzo billing balance`?"))
+        .stderr(predicate::str::contains(
+            "did you mean `hanzo billing balance`?",
+        ))
         .stderr(predicate::str::contains("`hanzo dev \"balance\"`"));
     hanzo()
         .arg("quota")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("did you mean `hanzo sandbox quota`?"));
+        .stderr(predicate::str::contains(
+            "did you mean `hanzo sandbox quota`?",
+        ));
+}
+
+#[test]
+fn up_ca_generates_local_root_ca_and_prints_env_without_touching_keychains() {
+    let home = tmp();
+    let expected_cert = home
+        .path()
+        .join(".hanzo")
+        .join("up")
+        .join("pki")
+        .join("ca.crt");
+    let expected_key = home
+        .path()
+        .join(".hanzo")
+        .join("up")
+        .join("pki")
+        .join("ca.key");
+
+    // 1. Default `hanzo up ca` generates the CA and prints human-readable summary.
+    let out = hanzo()
+        .env("HOME", home.path())
+        .env("SHELL", "/bin/bash")
+        .args(["up", "ca"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let summary = String::from_utf8(out).expect("utf8");
+    assert!(expected_cert.is_file(), "ca.crt must be created");
+    assert!(expected_key.is_file(), "ca.key must be created");
+    assert!(
+        summary.contains(&expected_cert.display().to_string()),
+        "{summary}"
+    );
+    assert!(summary.contains("https://127.0.0.1:36943"), "{summary}");
+    assert!(summary.contains("127.0.0.1:36953"), "{summary}");
+    assert!(
+        !summary.contains("PRIVATE KEY"),
+        "must never leak private key"
+    );
+    for forbidden in [
+        "security add-trusted-cert",
+        "certutil",
+        "update-ca-certificates",
+        "sudo",
+    ] {
+        assert!(
+            !summary.contains(forbidden),
+            "must never emit {forbidden}:\n{summary}"
+        );
+    }
+
+    // 2. `hanzo up ca --path` returns just the cert path.
+    let path_out = String::from_utf8(
+        hanzo()
+            .env("HOME", home.path())
+            .args(["up", "ca", "--path"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .expect("utf8");
+    assert_eq!(path_out.trim(), expected_cert.display().to_string());
+
+    // 3. `hanzo up ca --env` prints shell exports for all standard TLS runtimes + DNS.
+    let env_out = String::from_utf8(
+        hanzo()
+            .env("HOME", home.path())
+            .env("SHELL", "/bin/zsh")
+            .args(["up", "ca", "--env"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .expect("utf8");
+    for var in [
+        "HANZO_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "HANZO_ZT_DNS",
+    ] {
+        assert!(env_out.contains(&format!("export {var}=")), "{env_out}");
+    }
+
+    // 4. `hanzo up ca --json` emits structured JSON without private key fields.
+    let json_out = String::from_utf8(
+        hanzo()
+            .env("HOME", home.path())
+            .args(["up", "ca", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .expect("utf8");
+    let v: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+    assert_eq!(v["certPath"], expected_cert.display().to_string());
+    assert_eq!(v["dnsAddr"], "127.0.0.1:36953");
+    assert_eq!(v["httpsAddr"], "https://127.0.0.1:36943");
+    assert!(v.get("keyPath").is_none());
+    assert!(v.get("keyPem").is_none());
 }

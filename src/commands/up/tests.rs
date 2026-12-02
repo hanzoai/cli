@@ -157,6 +157,8 @@ fn the_vm_is_booted_with_the_stdio_wire_and_the_forwards() {
             "6443:6443",
             "-p",
             "36930:30080",
+            "-p",
+            "36943:30443",
             "--from",
             cp.as_str(),
         ]
@@ -360,7 +362,47 @@ fn no_manifest_ever_contains_the_key() {
         PULLFILE_FALLBACK.starts_with("/run/"),
         "{PULLFILE_FALLBACK}"
     );
+    assert!(CA_CERT_FILE.starts_with("/dev/shm/"), "{CA_CERT_FILE}");
+    assert!(
+        CA_CERT_FILE_FALLBACK.starts_with("/run/"),
+        "{CA_CERT_FILE_FALLBACK}"
+    );
+    assert!(CA_KEY_FILE.starts_with("/dev/shm/"), "{CA_KEY_FILE}");
+    assert!(
+        CA_KEY_FILE_FALLBACK.starts_with("/run/"),
+        "{CA_KEY_FILE_FALLBACK}"
+    );
     assert_eq!(CLOUD, "ghcr.io/hanzoai/cloud:main");
+}
+
+#[test]
+fn the_workload_renders_https_nodeport_and_local_ca_env() {
+    let y = workload("ghcr.io/hanzoai/cloud@sha256:c10d");
+    assert!(y.contains("containerPort: 8080"), "{y}");
+    assert!(y.contains("nodePort: 30080"), "{y}");
+    assert!(y.contains("containerPort: 8443"), "{y}");
+    assert!(y.contains("nodePort: 30443"), "{y}");
+    for (k, v) in [
+        ("CLOUD_INGRESS_EDGE_ENABLED", "true"),
+        ("CLOUD_INGRESS_HTTP_ADDR", ":8081"),
+        ("CLOUD_INGRESS_HTTPS_ADDR", ":8443"),
+        ("CLOUD_INGRESS_LOCAL_CA", "1"),
+        ("CLOUD_INGRESS_LOCAL_CA_CERT", "/var/run/hanzo-ca/ca.crt"),
+        ("CLOUD_INGRESS_LOCAL_CA_KEY", "/var/run/hanzo-ca/ca.key"),
+    ] {
+        let needle = format!("name: {k}\n              value: \"{v}\"");
+        assert!(y.contains(&needle), "missing {needle} in:\n{y}");
+    }
+    assert!(y.contains("secretName: cloud-local-ca"), "{y}");
+    assert!(y.contains("mountPath: /var/run/hanzo-ca"), "{y}");
+    assert!(y.contains("readOnly: true"), "{y}");
+    assert!(y.contains("defaultMode: 288"), "{y}");
+
+    // Both Deployment and Service YAML documents must parse cleanly.
+    let deploy_yaml = extract_deployment_yaml(&y).unwrap();
+    let svc_yaml = extract_service_yaml(&y).unwrap();
+    let _: serde_json::Value = serde_norway::from_str(deploy_yaml).unwrap();
+    let _: serde_json::Value = serde_norway::from_str(svc_yaml).unwrap();
 }
 
 #[test]

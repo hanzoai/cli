@@ -588,6 +588,56 @@ impl KubeClient {
 
     /// Plant or refresh the `registry-pull` dockerconfigjson Secret in `hanzo`
     /// and attach it to `ServiceAccount/cloud` over the Kubernetes API.
+    pub(crate) async fn ensure_local_ca_secret(&self, cert_pem: &str, key_pem: &str) -> Result<()> {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": super::LOCAL_CA_SECRET, "namespace": "hanzo" },
+            "type": "Opaque",
+            "data": {
+                "ca.crt": b64.encode(cert_pem.as_bytes()),
+                "ca.key": b64.encode(key_pem.as_bytes()),
+            }
+        });
+        let secrets = format!("{}/api/v1/namespaces/hanzo/secrets", self.server);
+        let one = format!("{secrets}/{}", super::LOCAL_CA_SECRET);
+        let have = self
+            .send_resilient(|c| c.http.get(&one), "reading cloud-local-ca secret")
+            .await?;
+        let resp = if have.status() == reqwest::StatusCode::NOT_FOUND {
+            self.send_resilient(
+                |c| c.http.post(&secrets).json(&secret),
+                "writing cloud-local-ca secret",
+            )
+            .await?
+        } else if have.status().is_success() {
+            let live: serde_json::Value = have
+                .json()
+                .await
+                .context("decoding cloud-local-ca secret")?;
+            let mut updated = secret;
+            updated["metadata"]["resourceVersion"] = live
+                .pointer("/metadata/resourceVersion")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            self.send_resilient(
+                |c| c.http.put(&one).json(&updated),
+                "writing cloud-local-ca secret",
+            )
+            .await?
+        } else {
+            bail!("k3s GET cloud-local-ca secret returned {}", have.status());
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("writing cloud-local-ca secret: {status}: {}", body.trim());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ensure_pull_secret(&self, dockerconfigjson: &str) -> Result<()> {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::STANDARD.encode(dockerconfigjson);

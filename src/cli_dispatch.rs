@@ -257,6 +257,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 }
                 Some(UpCommands::Console) => commands::up::dashboard()?,
                 Some(UpCommands::Status) => commands::up::status().await?,
+                Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json)?,
                 Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, native, json)?,
                 Some(UpCommands::Rollback) => lifecycle::env_rollback(&mut config).await?,
                 Some(UpCommands::Down {

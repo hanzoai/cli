@@ -325,6 +325,10 @@ pub(crate) async fn reconcile_warm_cluster(
             ..running_shape(dir, boot)
         };
         let manifest = workload_for(&pinned)?;
+        let ca = super::pki::ensure_ca()?;
+        kube.ensure_namespace("hanzo").await?;
+        kube.ensure_local_ca_secret(&ca.cert_pem, &ca.key_pem)
+            .await?;
         kube.apply_workload(&ground_for(&pinned), &manifest).await?;
         write_state(dir, "cloud-starting");
         kube.rollout("hanzo", "cloud", UP_TIMEOUT).await?;
