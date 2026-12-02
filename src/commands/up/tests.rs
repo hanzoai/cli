@@ -26,10 +26,10 @@ fn select_cloud_image_prefers_hanzo_oci_and_enforces_strict_registry() {
     assert_eq!(select_cloud_image(CLOUD, false, true).unwrap(), CLOUD_OCI);
     assert_eq!(select_cloud_image(CLOUD, false, false).unwrap(), CLOUD);
     assert_eq!(select_cloud_image(CLOUD, true, false).unwrap(), CLOUD_OCI);
-    assert!(select_cloud_image("ghcr.io/hanzoai/cloud-oss@sha256:aa", true, true).is_err());
+    assert!(select_cloud_image("ghcr.io/hanzoai/cloud@sha256:aa", true, true).is_err());
     assert_eq!(
-        select_cloud_image("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa", true, true).unwrap(),
-        "oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa"
+        select_cloud_image("oci.hanzo.ai/hanzoai/cloud@sha256:aa", true, true).unwrap(),
+        "oci.hanzo.ai/hanzoai/cloud@sha256:aa"
     );
 }
 
@@ -41,7 +41,7 @@ async fn pin_cloud_image_falls_back_to_ghcr_when_opportunistic_oci_fails() {
         async move {
             if reference == CLOUD_OCI {
                 anyhow::bail!(
-                    "https://oci.hanzo.ai/v2/hanzoai/cloud-oss/manifests/main: HTTP 404 Not Found"
+                    "https://oci.hanzo.ai/v2/hanzoai/cloud/manifests/main: HTTP 404 Not Found"
                 );
             }
             Ok(format!("{reference}@sha256:ok"))
@@ -60,7 +60,7 @@ async fn pin_cloud_image_strict_mode_never_falls_back_to_ghcr() {
         tried.push(reference.clone());
         async move {
             anyhow::bail!(
-                "https://oci.hanzo.ai/v2/hanzoai/cloud-oss/manifests/main: HTTP 404 Not Found"
+                "https://oci.hanzo.ai/v2/hanzoai/cloud/manifests/main: HTTP 404 Not Found"
             );
         }
     })
@@ -77,7 +77,7 @@ async fn pin_cloud_image_explicit_oci_request_does_not_fallback() {
         tried.push(reference.clone());
         async move {
             anyhow::bail!(
-                "https://oci.hanzo.ai/v2/hanzoai/cloud-oss/manifests/main: HTTP 404 Not Found"
+                "https://oci.hanzo.ai/v2/hanzoai/cloud/manifests/main: HTTP 404 Not Found"
             );
         }
     })
@@ -89,12 +89,12 @@ async fn pin_cloud_image_explicit_oci_request_does_not_fallback() {
 
 #[test]
 fn workload_for_injects_staged_iam_and_ai_env_and_changes_measurement() {
-    let plain = workload("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa");
+    let plain = workload("oci.hanzo.ai/hanzoai/cloud@sha256:aa");
     let fc = workload_for(&Boot {
         cpus: 4,
         memory_mb: 4096,
         disk_mb: 16384,
-        cloud: "oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa".into(),
+        cloud: "oci.hanzo.ai/hanzoai/cloud@sha256:aa".into(),
         staged: Some("fanclub".into()),
         iam_issuer: Some("https://hanzo.ai".into()),
         ai_base_url: Some("https://api.hanzo.ai".into()),
@@ -113,8 +113,8 @@ fn workload_for_injects_staged_iam_and_ai_env_and_changes_measurement() {
     assert!(fc.contains("name: CLOUD_AI_BASE_URL"), "{fc}");
     assert!(fc.contains("value: \"https://api.hanzo.ai\""), "{fc}");
     assert_ne!(
-        deployed("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa", &plain).register(),
-        deployed("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa", &fc).register()
+        deployed("oci.hanzo.ai/hanzoai/cloud@sha256:aa", &plain).register(),
+        deployed("oci.hanzo.ai/hanzoai/cloud@sha256:aa", &fc).register()
     );
 }
 
@@ -123,7 +123,7 @@ fn static_ts_and_json_app_manifest_parse_without_executing_ts() {
     let parsed = parse_static_ts_manifest(
         r#"
         export default {
-          cloud: "oci.hanzo.ai/hanzoai/cloud-oss:main",
+          cloud: "oci.hanzo.ai/hanzoai/cloud:main",
           staged: "fanclub",
           iamIssuer: "https://hanzo.ai",
           aiBaseUrl: "https://api.hanzo.ai",
@@ -360,7 +360,7 @@ fn no_manifest_ever_contains_the_key() {
         PULLFILE_FALLBACK.starts_with("/run/"),
         "{PULLFILE_FALLBACK}"
     );
-    assert_eq!(CLOUD, "ghcr.io/hanzoai/cloud-oss:main");
+    assert_eq!(CLOUD, "ghcr.io/hanzoai/cloud:main");
 }
 
 #[test]
@@ -636,7 +636,7 @@ fn endpoints_spell_kubeconfig_for_the_shell_that_is_there() {
 #[test]
 fn extract_deployment_yaml_isolates_cloud_deployment() {
     // OSS-pure image ref in unit test
-    let manifest = workload("ghcr.io/hanzoai/cloud-oss@sha256:abc");
+    let manifest = workload("ghcr.io/hanzoai/cloud@sha256:abc");
     let deploy = extract_deployment_yaml(&manifest).unwrap();
     assert!(deploy.contains("kind: Deployment"), "{deploy}");
     assert!(!deploy.contains("kind: Service"), "{deploy}");
@@ -665,7 +665,7 @@ fn has_workload_overrides_detects_changed_flags() {
         ..base.clone()
     }));
     assert!(has_workload_overrides(&Boot {
-        cloud: "ghcr.io/hanzoai/cloud-oss:v8.5.1453".into(),
+        cloud: "ghcr.io/hanzoai/cloud:v8.5.1453".into(),
         ..base.clone()
     }));
     assert!(has_workload_overrides(&Boot {
@@ -846,7 +846,7 @@ fn resuming_preserves_local_image_and_bound_pvc_size() {
     );
     // Explicit `--cloud` replaces the image.
     let explicit_cloud = Boot {
-        cloud: "ghcr.io/hanzoai/cloud-oss:v8.5.1473".into(),
+        cloud: "ghcr.io/hanzoai/cloud:v8.5.1473".into(),
         ..b.clone()
     };
     assert_eq!(
@@ -863,8 +863,8 @@ fn resuming_preserves_local_image_and_bound_pvc_size() {
         None
     );
     assert_eq!(
-        persist::preserved_cluster_image(&strict, Some("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa")),
-        Some("oci.hanzo.ai/hanzoai/cloud-oss@sha256:aa")
+        persist::preserved_cluster_image(&strict, Some("oci.hanzo.ai/hanzoai/cloud@sha256:aa")),
+        Some("oci.hanzo.ai/hanzoai/cloud@sha256:aa")
     );
 
     // Resumed `GROUND` preserves the bound PVC's immutable storage request.

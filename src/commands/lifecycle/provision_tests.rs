@@ -217,7 +217,7 @@ async fn a_changed_blueprint_is_a_new_apply_and_the_completed_one_is_what_rollba
     );
 
     let mut b = boot();
-    b.cloud = "oci.hanzo.ai/hanzoai/cloud-oss:next".into();
+    b.cloud = "oci.hanzo.ai/hanzoai/cloud:next".into();
     let second = blueprint(&b, UpMode::Full, false, None);
     assert_ne!(first.digest(), second.digest());
     run(&second, &path, &mut w).await.unwrap();
