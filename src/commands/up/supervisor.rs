@@ -7,9 +7,11 @@ use vm_measure::{Log, Measurement};
 
 use super::manifest::{ground, workload_for, ACCOUNT};
 use super::{
-    budget, clear_pid, kubeconfig_path, measure_path, persist, up_dir, write_pid, write_state,
-    Boot, CLOUD_NODE_PORT, DATA, GROUND, K3S_PORT, KEYFILE, KEYFILE_FALLBACK, KUBECONFIG,
-    LOCAL_PORT, PULLFILE, PULLFILE_FALLBACK, PULL_SECRET, READY_TIMEOUT, SUPERVISOR, VM, WORKLOAD,
+    budget, clear_pid, dns, kubeconfig_path, measure_path, persist, pki, up_dir, write_pid,
+    write_state, Boot, CA_CERT_FILE, CA_CERT_FILE_FALLBACK, CA_KEY_FILE, CA_KEY_FILE_FALLBACK,
+    CLOUD_HTTPS_NODE_PORT, CLOUD_NODE_PORT, DATA, GROUND, K3S_PORT, KEYFILE, KEYFILE_FALLBACK,
+    KUBECONFIG, LOCAL_CA_SECRET, LOCAL_HTTPS_PORT, LOCAL_PORT, PULLFILE, PULLFILE_FALLBACK,
+    PULL_SECRET, READY_TIMEOUT, SUPERVISOR, VM, WORKLOAD,
 };
 use crate::commands::host::key;
 use crate::commands::vm::{self, Rpc};
@@ -22,7 +24,11 @@ pub(crate) fn run_args(boot: &Boot) -> Vec<String> {
         boot.cpus,
         boot.memory_mb,
         boot.disk_mb,
-        &[(K3S_PORT, K3S_PORT), (LOCAL_PORT, CLOUD_NODE_PORT)],
+        &[
+            (K3S_PORT, K3S_PORT),
+            (LOCAL_PORT, CLOUD_NODE_PORT),
+            (LOCAL_HTTPS_PORT, CLOUD_HTTPS_NODE_PORT),
+        ],
         &super::checkpoint(),
     )
 }
@@ -33,7 +39,11 @@ pub(crate) fn run_args_in(boot: &Boot, vm_home: &Path) -> Vec<String> {
         boot.cpus,
         boot.memory_mb,
         disk_mb,
-        &[(K3S_PORT, K3S_PORT), (LOCAL_PORT, CLOUD_NODE_PORT)],
+        &[
+            (K3S_PORT, K3S_PORT),
+            (LOCAL_PORT, CLOUD_NODE_PORT),
+            (LOCAL_HTTPS_PORT, CLOUD_HTTPS_NODE_PORT),
+        ],
         &from,
     )
 }
@@ -94,6 +104,54 @@ fn plant_key(rpc: &mut Rpc) -> Result<()> {
     match made {
         Ok((_, err, code)) if code != 0 && !err.contains("already exists") => {
             bail!("creating the at-rest key: {}", err.trim())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn plant_local_ca(rpc: &mut Rpc, ca: &pki::CaMaterial) -> Result<()> {
+    let cert_path = match rpc.write_file(CA_CERT_FILE, &ca.cert_pem) {
+        Ok(()) => CA_CERT_FILE,
+        Err(_) => {
+            rpc.write_file(CA_CERT_FILE_FALLBACK, &ca.cert_pem)?;
+            CA_CERT_FILE_FALLBACK
+        }
+    };
+    let key_path = match rpc.write_file(CA_KEY_FILE, &ca.key_pem) {
+        Ok(()) => CA_KEY_FILE,
+        Err(_) => {
+            rpc.write_file(CA_KEY_FILE_FALLBACK, &ca.key_pem)?;
+            CA_KEY_FILE_FALLBACK
+        }
+    };
+    let _ = rpc.exec(&["chmod", "600", cert_path, key_path]);
+    let _ = rpc.exec(&[
+        "k3s",
+        "kubectl",
+        "delete",
+        "secret",
+        LOCAL_CA_SECRET,
+        "-n",
+        "hanzo",
+        "--ignore-not-found",
+    ]);
+    let made = rpc.exec(&[
+        "k3s",
+        "kubectl",
+        "create",
+        "secret",
+        "generic",
+        LOCAL_CA_SECRET,
+        "-n",
+        "hanzo",
+        &format!("--from-file=ca.crt={cert_path}"),
+        &format!("--from-file=ca.key={key_path}"),
+    ]);
+    let _ = rpc.exec(&["rm", "-f", cert_path, key_path]);
+    match made {
+        Ok((_, err, code)) if code != 0 => {
+            bail!("creating local CA secret: {}", err.trim())
         }
         Ok(_) => Ok(()),
         Err(e) => Err(e),
@@ -364,9 +422,19 @@ fn drive_started(
         plant_pull_secret(rpc, secret)?;
     }
     plant_key(rpc)?;
+    let ca = pki::ensure_ca()?;
+    plant_local_ca(rpc, &ca)?;
     if let Some(manifest) = &manifest {
         apply_workload(rpc, manifest)?;
     }
+
+    let _dns_server = match dns::DnsServer::spawn(dns::local_dns_addr()) {
+        Ok(srv) => Some(srv),
+        Err(err) => {
+            eprintln!("hanzo up: local .zt DNS responder unavailable ({err:#}); continuing");
+            None
+        }
+    };
 
     let yaml = String::from_utf8(rpc.read_file(KUBECONFIG)?)
         .context("the guest kubeconfig is not utf-8")?;

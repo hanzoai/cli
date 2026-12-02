@@ -105,16 +105,53 @@ pub struct Http {
     client: reqwest::Client,
 }
 
-/// An HTTPS client that trusts the web's roots AND this machine's own.
+fn home_dir() -> Option<std::path::PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(h));
+    }
+    if let Some(h) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(h));
+    }
+    let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+    let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+    let mut combined = drive;
+    combined.push(path);
+    Some(std::path::PathBuf::from(combined))
+}
+
+/// Path to Hanzo's own self-contained local dev Root CA (`~/.hanzo/up/pki/ca.crt`),
+/// when a home directory can be resolved.
+pub fn local_ca_path() -> Option<std::path::PathBuf> {
+    home_dir().map(|h| h.join(".hanzo").join("up").join("pki").join("ca.crt"))
+}
+
+fn add_pem_bundle(
+    mut builder: reqwest::ClientBuilder,
+    path: &std::path::Path,
+) -> reqwest::ClientBuilder {
+    if let Ok(pem) = std::fs::read(path) {
+        if let Ok(roots) = reqwest::Certificate::from_pem_bundle(&pem) {
+            for root in roots {
+                builder = builder.add_root_certificate(root);
+            }
+        }
+    }
+    builder
+}
+
+/// An HTTPS client that trusts the web's roots, Hanzo's local dev Root CA, AND
+/// this machine's own.
 ///
 /// `reqwest` with `rustls-tls` trusts only webpki's Mozilla set, so a machine
-/// whose egress re-signs TLS — a corporate proxy, a sandbox MITM — fails
-/// every call with an unknown-issuer error even though the machine itself
-/// trusts its own CA. This builder keeps the Mozilla set and adds every root
-/// the OS store carries (that is where such a CA lives), plus every
-/// certificate in a PEM bundle `HANZO_CA_BUNDLE` names when one is set, so
-/// one extra CA file covers a machine whose store was never updated. Added
-/// roots are trusted in addition to, never instead of, the built-ins.
+/// whose egress re-signs TLS — a corporate proxy, a sandbox MITM — or a local
+/// `hanzo up` cluster with its own Root CA (`~/.hanzo/up/pki/ca.crt`) would
+/// otherwise fail with an unknown-issuer error. This builder keeps the Mozilla
+/// set and adds:
+/// - every root the OS store carries (read-only; never mutates OS keychains),
+/// - Hanzo's own local dev Root CA at `~/.hanzo/up/pki/ca.crt` when present,
+/// - every certificate in a PEM bundle `HANZO_CA_BUNDLE` names when set.
+///
+/// Added roots are trusted in addition to, never instead of, the built-ins.
 pub fn tls_builder() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder();
     for cert in rustls_native_certs::load_native_certs().certs {
@@ -122,14 +159,11 @@ pub fn tls_builder() -> reqwest::ClientBuilder {
             builder = builder.add_root_certificate(root);
         }
     }
+    if let Some(local_ca) = local_ca_path() {
+        builder = add_pem_bundle(builder, &local_ca);
+    }
     if let Ok(bundle) = std::env::var("HANZO_CA_BUNDLE") {
-        if let Ok(pem) = std::fs::read(&bundle) {
-            if let Ok(roots) = reqwest::Certificate::from_pem_bundle(&pem) {
-                for root in roots {
-                    builder = builder.add_root_certificate(root);
-                }
-            }
-        }
+        builder = add_pem_bundle(builder, std::path::Path::new(&bundle));
     }
     builder
 }
@@ -212,5 +246,28 @@ impl Transport for Http {
             tokio::time::sleep(named.unwrap_or_else(|| retry::backoff(attempt))).await;
             attempt += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_ca_path_points_to_hanzo_up_pki_ca_crt() {
+        let path = local_ca_path().expect("home directory resolves");
+        assert!(
+            path.ends_with(std::path::Path::new(".hanzo/up/pki/ca.crt")),
+            "unexpected local CA path: {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn tls_builder_builds_with_or_without_local_ca() {
+        // Missing path is a clean no-op; builder still succeeds.
+        let missing = std::path::Path::new("/nonexistent/hanzo/pki/ca.crt");
+        let client = add_pem_bundle(reqwest::Client::builder(), missing).build();
+        assert!(client.is_ok(), "tls builder must tolerate missing local CA");
     }
 }

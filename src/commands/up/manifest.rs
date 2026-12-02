@@ -5,7 +5,10 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 use super::budget;
-use super::{Boot, CLOUD, CLOUD_NODE_PORT, CLOUD_OCI, CLOUD_PORT, DATA};
+use super::{
+    Boot, CLOUD, CLOUD_EDGE_HTTP_PORT, CLOUD_HTTPS_NODE_PORT, CLOUD_HTTPS_PORT, CLOUD_NODE_PORT,
+    CLOUD_OCI, CLOUD_PORT, DATA, LOCAL_CA_MOUNT, LOCAL_CA_SECRET,
+};
 use crate::image;
 
 /// Declarative subset of `hanzo.config.json` / `hanzo.config.ts` read
@@ -458,6 +461,8 @@ spec:
           ports:
             - name: api
               containerPort: {CLOUD_PORT}
+            - name: https
+              containerPort: {CLOUD_HTTPS_PORT}
           env:
             - name: ZIP_RUNTIME_DIR
               value: /var/lib/cloud/run
@@ -478,6 +483,18 @@ spec:
                   fieldPath: spec.nodeName
             - name: CLOUD_PUBSUB_MAX_STORE
               value: \"{store_bytes}\"
+            - name: CLOUD_INGRESS_EDGE_ENABLED
+              value: \"true\"
+            - name: CLOUD_INGRESS_HTTP_ADDR
+              value: \":{CLOUD_EDGE_HTTP_PORT}\"
+            - name: CLOUD_INGRESS_HTTPS_ADDR
+              value: \":{CLOUD_HTTPS_PORT}\"
+            - name: CLOUD_INGRESS_LOCAL_CA
+              value: \"1\"
+            - name: CLOUD_INGRESS_LOCAL_CA_CERT
+              value: \"{LOCAL_CA_MOUNT}/ca.crt\"
+            - name: CLOUD_INGRESS_LOCAL_CA_KEY
+              value: \"{LOCAL_CA_MOUNT}/ca.key\"
 {extra_env}          resources:
             requests:
               memory: {cloud_memory_mi}Mi
@@ -499,12 +516,20 @@ spec:
               mountPath: /var/lib/cloud
             - name: tmp
               mountPath: /tmp
+            - name: local-ca
+              mountPath: {LOCAL_CA_MOUNT}
+              readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {DATA_CLAIM}
         - name: tmp
           emptyDir: {{}}
+        - name: local-ca
+          secret:
+            secretName: {LOCAL_CA_SECRET}
+            optional: true
+            defaultMode: 288
 ---
 apiVersion: v1
 kind: Service
@@ -520,6 +545,10 @@ spec:
       port: {CLOUD_PORT}
       targetPort: {CLOUD_PORT}
       nodePort: {CLOUD_NODE_PORT}
+    - name: https
+      port: {CLOUD_HTTPS_PORT}
+      targetPort: {CLOUD_HTTPS_PORT}
+      nodePort: {CLOUD_HTTPS_NODE_PORT}
 "
     ))
 }

@@ -28,6 +28,7 @@ pub mod compute;
 #[cfg(unix)]
 pub(crate) mod control;
 pub mod diagnose;
+pub(crate) mod dns;
 pub(crate) mod kube;
 #[cfg(unix)]
 pub(crate) mod load;
@@ -35,13 +36,14 @@ pub(crate) mod load;
 pub(crate) mod local;
 pub(crate) mod manifest;
 pub(crate) mod persist;
+pub(crate) mod pki;
 pub mod savings;
 pub(crate) mod supervisor;
 pub mod tui;
 
 pub(crate) use kube::KubeClient;
-use manifest::install_cmd;
 pub use manifest::discover_app_manifest;
+use manifest::install_cmd;
 pub use supervisor::{attest, supervise};
 #[cfg(test)]
 pub(crate) use supervisor::{
@@ -74,6 +76,11 @@ pub(crate) const K3S_PORT: u16 = 6443;
 pub(crate) const CLOUD_PORT: u16 = 8080;
 pub(crate) const CLOUD_NODE_PORT: u16 = 30080;
 pub(crate) const LOCAL_PORT: u16 = 36930;
+pub(crate) const CLOUD_EDGE_HTTP_PORT: u16 = 8081;
+pub(crate) const CLOUD_HTTPS_PORT: u16 = 8443;
+pub(crate) const CLOUD_HTTPS_NODE_PORT: u16 = 30443;
+pub(crate) const LOCAL_HTTPS_PORT: u16 = 36943;
+pub(crate) const LOCAL_DNS_PORT: u16 = 36953;
 
 /// Default OSS Cloud image (`github.com/hanzoai/cloud`).
 pub const CLOUD: &str = "ghcr.io/hanzoai/cloud:main";
@@ -90,6 +97,12 @@ pub(crate) const KEYFILE: &str = "/dev/shm/.hanzo-cloud-master";
 pub(crate) const KEYFILE_FALLBACK: &str = "/run/.hanzo-cloud-master";
 pub(crate) const PULLFILE: &str = "/dev/shm/.hanzo-registry-pull";
 pub(crate) const PULLFILE_FALLBACK: &str = "/run/.hanzo-registry-pull";
+pub(crate) const CA_CERT_FILE: &str = "/dev/shm/.hanzo-local-ca.crt";
+pub(crate) const CA_CERT_FILE_FALLBACK: &str = "/run/.hanzo-local-ca.crt";
+pub(crate) const CA_KEY_FILE: &str = "/dev/shm/.hanzo-local-ca.key";
+pub(crate) const CA_KEY_FILE_FALLBACK: &str = "/run/.hanzo-local-ca.key";
+pub(crate) const LOCAL_CA_SECRET: &str = "cloud-local-ca";
+pub(crate) const LOCAL_CA_MOUNT: &str = "/var/run/hanzo-ca";
 const PULL_SECRET: &str = "registry-pull";
 
 pub(crate) fn checkpoint() -> String {
@@ -257,6 +270,7 @@ pub async fn up(
     no_ui: bool,
 ) -> Result<()> {
     let dir = up_dir()?;
+    let _ = pki::ensure_ca()?;
     #[cfg(windows)]
     {
         let _ = (boot, ui, no_ui);
@@ -473,9 +487,34 @@ pub(crate) fn format_endpoints(
         )
     };
     format!(
-        "  {}\n{cloud_line}  what this cluster is  hanzo up --attest\n",
+        "  {}\n{cloud_line}  the cloud (HTTPS)     https://127.0.0.1:{LOCAL_HTTPS_PORT}  (.zt DNS: 127.0.0.1:{LOCAL_DNS_PORT} · CA env: hanzo up ca)\n  what this cluster is  hanzo up --attest\n",
         shell.export_line("KUBECONFIG", &kubeconfig.display().to_string())
     )
+}
+
+/// `hanzo up ca` — ensure Hanzo's self-contained local dev Root CA exists and
+/// print its path, `.zt` DNS responder address, and shell TLS exports (zero OS
+/// keychain manipulation).
+pub fn ca(env_only: bool, path_only: bool, json: bool) -> Result<()> {
+    let ca = pki::ensure_ca()?;
+    if path_only {
+        println!("{}", ca.cert_path.display());
+        return Ok(());
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pki::ca_json(&ca.cert_path))?
+        );
+        return Ok(());
+    }
+    let shell = lifecycle::platform::Shell::here();
+    if env_only {
+        print!("{}", pki::format_ca_exports(&ca.cert_path, &shell));
+    } else {
+        print!("{}", pki::format_ca_summary(&ca.cert_path, &shell));
+    }
+    Ok(())
 }
 
 fn spawn_supervisor(dir: &Path, boot: &Boot, org: Option<&str>, runtime_only: bool) -> Result<u32> {
