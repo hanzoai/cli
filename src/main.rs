@@ -267,7 +267,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Bring up the local Hanzo developer environment (runtime, Cloud, and current project)
+    /// Bring up the local Hanzo Cloud environment (headless, local Cloud on :36930 by default; pass `--ui` for TUI, `--full` to deploy the current project, or `--mainnet` / `--production` to target mainnet explicitly)
     Up {
         #[command(subcommand)]
         command: Option<UpCommands>,
@@ -313,18 +313,24 @@ enum Commands {
         /// Publish the cluster's API on the org's network as `k8s-<CLUSTER>`
         #[arg(long, value_name = "CLUSTER")]
         link: Option<String>,
-        /// Launch the interactive Sandboxes TUI dashboard immediately
+        /// Launch the interactive Sandboxes TUI dashboard (headless by default)
         #[arg(long, conflicts_with = "no_ui")]
         ui: bool,
-        /// Suppress the interactive Sandboxes TUI dashboard
+        /// Suppress the interactive Sandboxes TUI dashboard (default; kept for compatibility)
         #[arg(long, conflicts_with = "ui")]
         no_ui: bool,
+        /// Also detect and deploy the current directory's user app alongside local Cloud
+        #[arg(long, conflicts_with_all = ["ai_only", "cloud_only"])]
+        full: bool,
         /// Start local AI runtime (`engine`) only without deploying heavy Cloud workloads
-        #[arg(long, conflicts_with = "cloud_only")]
+        #[arg(long, conflicts_with_all = ["cloud_only", "full"])]
         ai_only: bool,
-        /// Bring up Hanzo Cloud only (skip deploying the current directory's user app)
-        #[arg(long, conflicts_with = "ai_only")]
+        /// Bring up Hanzo Cloud only, skipping the current directory's user app (default; kept for compatibility)
+        #[arg(long, conflicts_with_all = ["ai_only", "full"])]
         cloud_only: bool,
+        /// Explicitly target Hanzo mainnet / production (never implicit on `hanzo up`)
+        #[arg(long, visible_alias = "production")]
+        mainnet: bool,
         /// Use native Linux host runtime (`k3s` + `containerd`) instead of a microVM
         #[arg(long)]
         native: bool,

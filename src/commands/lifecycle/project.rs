@@ -669,7 +669,7 @@ pub fn resolve_registered_app<'a>(
         return match matches.as_slice() {
             [single] => Ok(*single),
             [] => bail!(
-                "no registered application matching `{q}` (run `hanzo app list` or `hanzo up` inside the project directory)"
+                "no registered application matching `{q}` (run `hanzo app list` or `hanzo up --full` inside the project directory)"
             ),
             many => {
                 let names: Vec<&str> = many.iter().map(|a| a.slug.as_str()).collect();

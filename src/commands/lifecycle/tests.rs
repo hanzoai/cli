@@ -339,3 +339,63 @@ fn resource_flag_parsers_validate_bounds_and_vm_subcommands() {
     assert!(parse_vm_lifecycle(&s(&["start", "--memory", "768MiB"])).is_ok());
     assert!(parse_vm_lifecycle(&s(&["resize", "--disk", "512MiB"])).is_err());
 }
+
+#[test]
+fn up_defaults_are_local_cloud_only_headless_and_require_explicit_mainnet() {
+    use super::{resolve_up_mode, resolve_up_network, should_launch_ui, UpMode};
+    use crate::commands::network;
+    use crate::config::Config;
+
+    // Mode resolution: bare `hanzo up` and `--cloud-only` both resolve to CloudOnly;
+    // `--full` and `--ai-only` are explicit opt-ins.
+    assert_eq!(resolve_up_mode(false, false, false), UpMode::CloudOnly);
+    assert_eq!(resolve_up_mode(false, false, true), UpMode::CloudOnly);
+    assert_eq!(resolve_up_mode(true, false, false), UpMode::Full);
+    assert_eq!(resolve_up_mode(false, true, false), UpMode::AiOnly);
+
+    // UI resolution: headless by default; only explicit `--ui` launches TUI.
+    assert!(!should_launch_ui(false, false));
+    assert!(!should_launch_ui(false, true));
+    assert!(should_launch_ui(true, false));
+    assert!(!should_launch_ui(true, true));
+
+    // Bare `hanzo up` always binds `local`, even when config defaults to `mainnet`
+    // or explicitly has `network.active = Some("mainnet")`.
+    let mut default_cfg = Config::default();
+    assert_eq!(network::active(&default_cfg).name, "mainnet");
+    resolve_up_network(&mut default_cfg, false, false).expect("bare up binds local");
+    assert_eq!(network::active(&default_cfg).name, "local");
+    assert_eq!(network::active(&default_cfg).api, "http://localhost:3690");
+
+    let mut explicit_mainnet_cfg = Config::default();
+    explicit_mainnet_cfg.network.active = Some("mainnet".into());
+    resolve_up_network(&mut explicit_mainnet_cfg, false, false)
+        .expect("bare up overrides active mainnet to local");
+    assert_eq!(network::active(&explicit_mainnet_cfg).name, "local");
+
+    // Explicit `--mainnet` / `--production` binds `mainnet` even when config is `local`.
+    let mut local_cfg = Config::default();
+    local_cfg.network.active = Some("local".into());
+    resolve_up_network(&mut local_cfg, true, false).expect("--mainnet binds mainnet");
+    assert_eq!(network::active(&local_cfg).name, "mainnet");
+    assert_eq!(network::active(&local_cfg).api, "https://api.hanzo.ai");
+
+    // `--link` against mainnet without `--mainnet`/`--production` is refused.
+    let mut link_default_cfg = Config::default();
+    let err = resolve_up_network(&mut link_default_cfg, false, true)
+        .expect_err("implicit mainnet --link must fail")
+        .to_string();
+    assert!(err.contains("--mainnet"), "{err}");
+    assert!(err.contains("--production"), "{err}");
+
+    // `--link` with explicit `--mainnet`/`--production` succeeds and targets mainnet.
+    resolve_up_network(&mut link_default_cfg, true, true).expect("--link with --mainnet succeeds");
+    assert_eq!(network::active(&link_default_cfg).name, "mainnet");
+
+    // `--link` on an explicitly configured non-mainnet network (`devnet`) is allowed.
+    let mut devnet_cfg = Config::default();
+    devnet_cfg.network.active = Some("devnet".into());
+    resolve_up_network(&mut devnet_cfg, false, true)
+        .expect("--link on devnet succeeds without --mainnet");
+    assert_eq!(network::active(&devnet_cfg).name, "devnet");
+}

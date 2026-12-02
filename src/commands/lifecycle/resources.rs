@@ -368,7 +368,7 @@ pub async fn app_start(cfg: &mut Config, name: Option<&str>) -> Result<()> {
         upsert_detected_app(&mut state, &detected)
     } else {
         bail!(
-            "no registered application matching `{}` — run `hanzo up` inside its project directory first",
+            "no registered application matching `{}` — run `hanzo up --full` inside its project directory first",
             name.unwrap_or_default()
         );
     };
@@ -578,7 +578,7 @@ pub async fn app_list(cfg: &mut Config, as_json: bool) -> Result<()> {
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({ "apps": [] }))?);
         } else {
-            println!("No local applications registered. Run `hanzo up` inside a project directory to deploy one.");
+            println!("No local applications registered. Run `hanzo up --full` inside a project directory to deploy one.");
         }
         return Ok(());
     }

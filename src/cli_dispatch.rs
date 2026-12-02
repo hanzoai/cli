@@ -4,7 +4,7 @@ use anyhow::Result;
 use colored::*;
 
 use crate::commands::dev::Target;
-use crate::commands::lifecycle::{self, resources, UpMode};
+use crate::commands::lifecycle::{self, resources};
 use crate::{commands, config};
 use crate::{
     first_word, iam, warn, AppCommands, AuthCommands, BotCommands, ChainCommands, Commands,
@@ -224,8 +224,10 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             link,
             ui,
             no_ui,
+            full,
             ai_only,
             cloud_only,
+            mainnet,
             native,
         } => {
             if local.is_some() && cloud != commands::up::CLOUD {
@@ -245,16 +247,11 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 strict_registry,
                 local: None,
             };
-            let mode = if ai_only {
-                UpMode::AiOnly
-            } else if cloud_only {
-                UpMode::CloudOnly
-            } else {
-                UpMode::Full
-            };
+            let mode = lifecycle::resolve_up_mode(full, ai_only, cloud_only);
             match command {
                 None if attest => commands::up::attest()?,
                 None => {
+                    lifecycle::resolve_up_network(&mut config, mainnet, link.is_some())?;
                     lifecycle::env_up(&mut config, boot, mode, link, ui, no_ui, native, local)
                         .await?
                 }
