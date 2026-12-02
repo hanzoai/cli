@@ -138,9 +138,11 @@ pub(crate) enum ModelCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum AuthCommands {
+    /// Sign in (defaults to Hanzo IAM; pass `--provider <name>` for another provider)
     Login {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Provider to sign in with (defaults to `hanzo`; or `claude`, `chatgpt`, `agy`, `cursor`, `openai`, `anthropic`, `pick`)
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
         #[arg(long, value_name = "TOKEN")]
