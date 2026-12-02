@@ -293,6 +293,19 @@ pub(crate) enum UpCommands {
     Console,
     #[command(alias = "ps")]
     Status,
+    /// Print the local dev Root CA path, `.zt` DNS responder, and shell TLS exports
+    /// (self-contained — no OS keychain changes)
+    Ca {
+        /// Print only shell export statements (suitable for `eval "$(hanzo up ca --env)"`)
+        #[arg(long, conflicts_with_all = ["path", "json"])]
+        env: bool,
+        /// Print only the local Root CA certificate path
+        #[arg(long, conflicts_with_all = ["env", "json"])]
+        path: bool,
+        /// Emit structured JSON
+        #[arg(long, conflicts_with_all = ["env", "path"])]
+        json: bool,
+    },
     /// Show what `hanzo up` with the same flags would do on this machine — its
     /// blueprint digest, steps and their progress, downloads and privileges —
     /// changing nothing

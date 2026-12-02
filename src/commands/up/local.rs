@@ -163,6 +163,10 @@ pub(crate) async fn up(cfg: &mut Config, boot: Boot, built: Option<Duration>) ->
 
     let t = Instant::now();
     let kube = KubeClient::from_kubeconfig(&kubeconfig_path()?)?;
+    let ca = super::pki::ensure_ca()?;
+    kube.ensure_namespace("hanzo").await?;
+    kube.ensure_local_ca_secret(&ca.cert_pem, &ca.key_pem)
+        .await?;
     kube.apply_workload(&ground_for(&shape), &workload_for(&shape)?)
         .await?;
     kube.rollout("hanzo", "cloud", ROLLOUT)
