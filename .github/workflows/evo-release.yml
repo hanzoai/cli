@@ -1,0 +1,70 @@
+# Self-hosted multi-platform release builder on `evo` (cross-builds all 5 targets via Zig).
+name: Release Matrix (evo)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Cross-build & publish 5 targets (evo x86_64)
+    runs-on: [self-hosted, Linux, X64, evo-cli]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross-build and upload release assets
+        env:
+          PATH: /home/z/zig:/home/z/.cargo/bin:/home/z/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          TOKEN: ${{ secrets.GH_PAT || github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          [ "v$v" = "$TAG" ] || { echo "Tag $TAG != Cargo.toml v$v"; exit 1; }
+
+          dist="$(mktemp -d)"
+          trap 'rm -rf "$dist" target' EXIT
+
+          build_leg() {
+            local id="$1" rust="$2" bin="$3" apple="$4"
+            if [ "$apple" = "1" ]; then
+              SDKROOT="/home/z/MacOSX11.3.sdk" cargo zigbuild --release --bin hanzo --locked --target "$rust"
+            else
+              cargo zigbuild --release --bin hanzo --locked --target "$rust"
+            fi
+            local out="target/$rust/release/$bin"
+            test -f "$out"
+            tar -czf "$dist/hanzo-$id.tar.gz" -C "$(dirname "$out")" "$bin"
+            (cd "$dist" && sha256sum "hanzo-$id.tar.gz" > "hanzo-$id.tar.gz.sha256")
+            rm -rf "target/$rust"
+          }
+
+          build_leg linux-amd64   x86_64-unknown-linux-gnu  hanzo     0
+          build_leg linux-arm64   aarch64-unknown-linux-gnu hanzo     0
+          build_leg windows-amd64 x86_64-pc-windows-gnu     hanzo.exe 0
+          build_leg darwin-amd64  x86_64-apple-darwin       hanzo     1
+          build_leg darwin-arm64  aarch64-apple-darwin      hanzo     1
+
+          api="https://api.github.com/repos/$REPO"
+          uploads="https://uploads.github.com/repos/$REPO"
+          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
+          id="$(curl -fsSL "${auth[@]}" "$api/releases?per_page=100" | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty')"
+          if [ -z "$id" ]; then
+            id="$(curl -fsSL -X POST "${auth[@]}" -d "$(jq -nc --arg t "$TAG" '{tag_name:$t,name:$t,draft:true,generate_release_notes:true}')" "$api/releases" | jq -r '.id // empty')"
+          fi
+          [ -n "$id" ] || { echo "Failed to create release $TAG"; exit 1; }
+
+          cd "$dist"
+          for f in hanzo-*.tar.gz hanzo-*.tar.gz.sha256; do
+            old="$(curl -fsSL "${auth[@]}" "$api/releases/$id/assets" | jq -r --arg n "$f" '.[] | select(.name==$n) | .id')"
+            [ -n "$old" ] && curl -fsSL -X DELETE "${auth[@]}" "$api/releases/assets/$old" >/dev/null
+            curl -fsSL -X POST "${auth[@]}" -H "Content-Type: application/octet-stream" --data-binary @"$f" "$uploads/releases/$id/assets?name=$f" >/dev/null
+          done
+
+          curl -fsSL -X PATCH "${auth[@]}" -d '{"draft":false,"make_latest":"true"}' "$api/releases/$id" | jq -r '.html_url'
