@@ -399,10 +399,56 @@ fn login_invocation(agent: &NativeAgent) -> Result<(String, Vec<String>)> {
     Ok((program.to_string(), args))
 }
 
-/// `hanzo auth login` — the command entrypoint. `--provider` drives the
-/// non-interactive path; without it, an interactive terminal gets the picker
-/// (with the fresh-machine banner the first time) and a non-terminal falls back
-/// to the browser OIDC flow, exactly as before.
+/// Resolved sign-in dispatch for `hanzo auth login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginPlan {
+    /// Sign in to Hanzo IAM (default when `--provider` is omitted or `hanzo`).
+    Hanzo,
+    /// Sign in to a coding agent via its own CLI (`claude`, `chatgpt`, `agy`, `cursor`).
+    Native(&'static NativeAgent),
+    /// Store a direct vendor API key (`openai`, `anthropic`).
+    ProviderKey(Provider),
+    /// Open the interactive provider picker (`--provider pick` / `--provider choose`).
+    Picker,
+}
+
+fn plan_login(provider: Option<&str>, has_account: bool) -> Result<LoginPlan> {
+    let Some(p) = provider else {
+        // Hanzo is the default provider — never block `hanzo auth login` on a picker.
+        return Ok(LoginPlan::Hanzo);
+    };
+    if matches!(p.trim().to_ascii_lowercase().as_str(), "pick" | "choose") {
+        if has_account {
+            bail!("--account picks a Hanzo account; omit --account to pick another provider");
+        }
+        return Ok(LoginPlan::Picker);
+    }
+    if let Some(agent) = native::find(p) {
+        if has_account {
+            bail!(
+                "--account picks a Hanzo account; `--provider {p}` signs in to {}",
+                agent.title
+            );
+        }
+        return Ok(LoginPlan::Native(agent));
+    }
+    let parsed = Provider::parse(p)?;
+    match parsed {
+        Provider::Hanzo => Ok(LoginPlan::Hanzo),
+        Provider::OpenAI | Provider::Anthropic if has_account => {
+            bail!(
+                "--account picks a Hanzo account; `--provider {p}` stores a {} key",
+                parsed.label()
+            )
+        }
+        Provider::OpenAI | Provider::Anthropic => Ok(LoginPlan::ProviderKey(parsed)),
+    }
+}
+
+/// `hanzo auth login` — the command entrypoint. Defaults directly to Hanzo
+/// OIDC sign-in; pass `--provider <name>` for another provider (`claude`,
+/// `chatgpt`, `agy`, `cursor`, `openai`, `anthropic`) or `--provider pick` for
+/// the interactive menu.
 pub async fn run_login(
     cfg: &mut Config,
     brand: &str,
@@ -410,54 +456,28 @@ pub async fn run_login(
     token: Option<String>,
     account: Option<String>,
 ) -> Result<()> {
-    // Naming the account is a Hanzo sign-in.
-    let hanzo = account.is_some();
-    if let Some(p) = provider {
-        if let Some(agent) = native::find(&p) {
-            if hanzo {
+    match plan_login(provider.as_deref(), account.is_some())? {
+        LoginPlan::Hanzo => hanzo_login(cfg, brand, token, account.as_deref()).await,
+        LoginPlan::Native(agent) => native_login(cfg, agent).await,
+        LoginPlan::ProviderKey(p) => provider_key_login(cfg, p, token).await,
+        LoginPlan::Picker => {
+            if !interactive() {
                 bail!(
-                    "--account picks a Hanzo account; `--provider {p}` signs in to {}",
-                    agent.title
+                    "interactive provider picker requires a terminal — pass `--provider hanzo|claude|chatgpt|agy|cursor|openai|anthropic`"
                 );
             }
-            return native_login(cfg, agent).await;
+            if is_fresh(cfg) {
+                show_banner();
+            }
+            match pick_provider()? {
+                Some(choice) => dispatch_choice(cfg, brand, choice).await,
+                None => {
+                    println!("Sign-in cancelled.");
+                    Ok(())
+                }
+            }
         }
-        let provider = Provider::parse(&p)?;
-        return match provider {
-            Provider::Hanzo => hanzo_login(cfg, brand, token, account.as_deref()).await,
-            Provider::OpenAI | Provider::Anthropic if hanzo => {
-                bail!(
-                    "--account picks a Hanzo account; `--provider {p}` stores a {} key",
-                    provider.label()
-                )
-            }
-            Provider::OpenAI | Provider::Anthropic => {
-                provider_key_login(cfg, provider, token).await
-            }
-        };
     }
-
-    // No explicit provider.
-    if token.is_some() || hanzo {
-        // `--token -` files a Hanzo identity; `--account` signs one in.
-        return hanzo_login(cfg, brand, token, account.as_deref()).await;
-    }
-
-    if interactive() {
-        if is_fresh(cfg) {
-            show_banner();
-        }
-        return match pick_provider()? {
-            Some(choice) => dispatch_choice(cfg, brand, choice).await,
-            None => {
-                println!("Sign-in cancelled.");
-                Ok(())
-            }
-        };
-    }
-
-    // Non-interactive, nothing specified: the browser OIDC default (unchanged).
-    hanzo_login(cfg, brand, None, None).await
 }
 
 /// The bare-`hanzo` FRESH greeting: on an interactive terminal with no
@@ -603,5 +623,30 @@ mod tests {
         assert!(refuse_provider_mismatch(Provider::OpenAI, "sk-ant-x").is_err()); // Anthropic key
         assert!(refuse_provider_mismatch(Provider::Hanzo, "sk-ant-x").is_err()); // Anthropic key
         assert!(refuse_provider_mismatch(Provider::OpenAI, "hk-x").is_err()); // Hanzo key
+    }
+
+    #[test]
+    fn login_defaults_to_hanzo_without_provider_flag() {
+        assert_eq!(plan_login(None, false).unwrap(), LoginPlan::Hanzo);
+        assert_eq!(plan_login(None, true).unwrap(), LoginPlan::Hanzo);
+        assert_eq!(plan_login(Some("hanzo"), false).unwrap(), LoginPlan::Hanzo);
+        assert_eq!(plan_login(Some("pick"), false).unwrap(), LoginPlan::Picker);
+        assert_eq!(
+            plan_login(Some("choose"), false).unwrap(),
+            LoginPlan::Picker
+        );
+        assert!(plan_login(Some("pick"), true).is_err());
+        assert_eq!(
+            plan_login(Some("openai"), false).unwrap(),
+            LoginPlan::ProviderKey(Provider::OpenAI)
+        );
+        assert_eq!(
+            plan_login(Some("anthropic"), false).unwrap(),
+            LoginPlan::ProviderKey(Provider::Anthropic)
+        );
+        assert!(matches!(
+            plan_login(Some("claude"), false).unwrap(),
+            LoginPlan::Native(_)
+        ));
     }
 }

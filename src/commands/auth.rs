@@ -20,10 +20,12 @@ use anyhow::{anyhow, bail, Result};
 use crate::config::Config;
 use crate::iam::{context_switch, login as iam, onboarding, store};
 
-/// `hanzo auth login` — sign in through Hanzo IAM (OIDC), or store a provider key.
-/// Bare on a terminal shows the interactive picker; `--provider`/`--token -` is
-/// the non-interactive path, and `--account` signs in to Hanzo as that account
-/// (otherwise hanzo.ai asks which). The credential is filed in the portable vault.
+/// `hanzo auth login` — sign in through Hanzo IAM (OIDC) by default, or pass
+/// `--provider <name>` to sign in with another provider (`claude`, `chatgpt`,
+/// `agy`, `cursor`, `openai`, `anthropic`, or `pick` for the interactive menu).
+/// `--token -` reads a token/key from stdin, and `--account` signs in to Hanzo
+/// as that account (otherwise hanzo.id asks which). The credential is filed in
+/// the portable vault.
 pub async fn login(
     cfg: &mut Config,
     brand: &str,
