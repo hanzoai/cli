@@ -590,27 +590,56 @@ fn spawn_supervisor(
 }
 
 pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let log = dir.join("supervisor.log");
-    let deadline = Instant::now() + UP_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + UP_TIMEOUT;
+    let is_tty = std::io::stderr().is_terminal();
+    let mut frame_idx: usize = 0;
+    let mut drew = false;
+    let clear = |d: bool| {
+        if is_tty && d {
+            let _ = write!(std::io::stderr(), "\r\x1b[2K");
+            let _ = std::io::stderr().flush();
+        }
+    };
     loop {
-        match read_state(dir).as_deref() {
+        let state = read_state(dir);
+        match state.as_deref() {
             // "stopped" means `hanzo down` scaled Cloud to 0 while keeping the k3s
             // supervisor warm; "cloud-starting" means k3s is already up while a
             // rollout is in flight. In all four states the k3s runtime is ready.
             Some("ready") | Some("runtime-ready") | Some("stopped") | Some("cloud-starting") => {
-                return Ok(())
+                clear(drew);
+                return Ok(());
             }
             Some(s) if s.starts_with("error") || s.starts_with("down") => {
+                clear(drew);
                 bail!("{s} — see {}", log.display())
             }
             _ => {}
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
+            clear(drew);
             bail!(
                 "k3s did not come up within {}s — see {}",
                 UP_TIMEOUT.as_secs(),
                 log.display()
             );
+        }
+        if is_tty {
+            let spinner = FRAMES[frame_idx % FRAMES.len()];
+            frame_idx = frame_idx.wrapping_add(1);
+            let label = state.as_deref().unwrap_or("booting k3s");
+            let elapsed = now.duration_since(started).as_secs();
+            let _ = write!(
+                std::io::stderr(),
+                "\r\x1b[2K  {spinner} runtime — {label} ({elapsed}s)"
+            );
+            let _ = std::io::stderr().flush();
+            drew = true;
         }
         std::thread::sleep(Duration::from_millis(200));
     }

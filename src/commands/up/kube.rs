@@ -561,15 +561,40 @@ impl KubeClient {
         name: &str,
         patience: Duration,
     ) -> Result<()> {
-        let deadline = std::time::Instant::now() + patience;
+        use std::io::{IsTerminal, Write};
+
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let started = std::time::Instant::now();
+        let deadline = started + patience;
         let path = format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}");
+        let selector = format!("app={name}");
+        let is_tty = std::io::stderr().is_terminal();
+        let mut frame_idx: usize = 0;
+        let mut last_probe = started;
+        let mut last_log_at = started - Duration::from_secs(30);
+        let mut last_logged = String::new();
+        let mut detail = String::from("scheduling pod");
+        let mut drew_line = false;
+
+        let clear_spinner = |drew: bool| {
+            if is_tty && drew {
+                let _ = write!(std::io::stderr(), "\r\x1b[2K");
+                let _ = std::io::stderr().flush();
+            }
+        };
+
         loop {
             let last_err = match self.get(&path).await {
-                Ok(Some(d)) if cloud_deployment_ready(&d) => return Ok(()),
+                Ok(Some(d)) if cloud_deployment_ready(&d) => {
+                    clear_spinner(drew_line);
+                    return Ok(());
+                }
                 Ok(_) => None,
                 Err(e) => Some(e),
             };
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                clear_spinner(drew_line);
                 if let Some(e) = last_err {
                     bail!(
                         "{namespace}/{name} is not ready after {}s — last API error: {e:#}",
@@ -579,11 +604,60 @@ impl KubeClient {
                 bail!(
                     "{namespace}/{name} is not ready after {}s — {}",
                     patience.as_secs(),
-                    self.pod_trouble(namespace, &format!("app={name}")).await
+                    self.pod_trouble(namespace, &selector).await
                 );
+            }
+            if last_err.is_none() && now.duration_since(last_probe) >= Duration::from_secs(2) {
+                last_probe = now;
+                if let Some(live) = self.pod_progress(namespace, &selector).await {
+                    detail = live;
+                }
+            }
+            let elapsed = now.duration_since(started).as_secs();
+            if is_tty {
+                let spinner = FRAMES[frame_idx % FRAMES.len()];
+                frame_idx = frame_idx.wrapping_add(1);
+                let _ = write!(
+                    std::io::stderr(),
+                    "\r\x1b[2K  {spinner} {name} — {detail} ({elapsed}s)"
+                );
+                let _ = std::io::stderr().flush();
+                drew_line = true;
+            } else if detail != last_logged || now.duration_since(last_log_at) >= Duration::from_secs(15) {
+                let _ = writeln!(std::io::stderr(), "  … {name} — {detail} ({elapsed}s)");
+                last_logged = detail.clone();
+                last_log_at = now;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    async fn pod_progress(&self, namespace: &str, selector: &str) -> Option<String> {
+        let pods_path = format!("/api/v1/namespaces/{namespace}/pods?labelSelector={selector}");
+        let list = self.get(&pods_path).await.ok()??;
+        let pod = list
+            .pointer("/items")
+            .and_then(|i| i.as_array())?
+            .iter()
+            .max_by_key(|p| {
+                p.pointer("/metadata/creationTimestamp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            })?;
+        let pod_name = pod.pointer("/metadata/name").and_then(|v| v.as_str()).unwrap_or("");
+        let latest_event = if !pod_name.is_empty() {
+            let ev_path = format!(
+                "/api/v1/namespaces/{namespace}/events?fieldSelector=involvedObject.name={pod_name}"
+            );
+            self.get(&ev_path)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|ev| latest_event_summary(&ev))
+        } else {
+            None
+        };
+        Some(format_pod_progress(pod, latest_event.as_deref()))
     }
 
     /// Plant or refresh the `registry-pull` dockerconfigjson Secret in `hanzo`
@@ -997,4 +1071,75 @@ pub(crate) fn cloud_deployment_ready(d: &serde_json::Value) -> bool {
         && n("/status/readyReplicas") == want
         && n("/status/availableReplicas") == want
         && n("/status/replicas") == want
+}
+
+
+pub(crate) fn latest_event_summary(events: &serde_json::Value) -> Option<String> {
+    let items = events.pointer("/items").and_then(|i| i.as_array())?;
+    let latest = items.iter().max_by_key(|e| {
+        e.get("lastTimestamp")
+            .or_else(|| e.get("eventTime"))
+            .or_else(|| e.pointer("/metadata/creationTimestamp"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    })?;
+    let reason = latest.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    let message = latest.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    match reason {
+        "Pulling" => {
+            let img = message
+                .split('"')
+                .nth(1)
+                .map(|s| s.split('@').next().unwrap_or(s))
+                .unwrap_or("image");
+            Some(format!("pulling {img}"))
+        }
+        "Pulled" => Some("image pulled, creating container".into()),
+        "Created" | "Started" => Some("container started, waiting for /readyz".into()),
+        "Failed" | "BackOff" | "FailedScheduling" => {
+            let trimmed = message.trim();
+            let short: String = trimmed.chars().take(90).collect();
+            Some(format!("{reason}: {short}"))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn format_pod_progress(pod: &serde_json::Value, latest_event: Option<&str>) -> String {
+    if let Some(statuses) = pod.pointer("/status/containerStatuses").and_then(|v| v.as_array()) {
+        for c in statuses {
+            if let Some(w) = c.pointer("/state/waiting") {
+                let reason = w.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let msg = w.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if reason == "ContainerCreating" {
+                    if let Some(ev) = latest_event {
+                        return ev.to_string();
+                    }
+                    return "creating container (pulling image if uncached)".into();
+                }
+                if !reason.is_empty() {
+                    if msg.is_empty() {
+                        return reason.to_string();
+                    }
+                    let short: String = msg.chars().take(80).collect();
+                    return format!("{reason}: {short}");
+                }
+            }
+            if c.pointer("/state/running").is_some() {
+                let ready = c.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ready {
+                    return "ready".into();
+                }
+                return "running, waiting for /readyz".into();
+            }
+        }
+    }
+    if let Some(ev) = latest_event {
+        return ev.to_string();
+    }
+    let phase = pod
+        .pointer("/status/phase")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Pending");
+    format!("pod {phase}")
 }
