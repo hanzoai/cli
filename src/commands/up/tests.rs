@@ -1101,13 +1101,13 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
                 .any(|l| l.eq_ignore_ascii_case("x-org-id: hanzo"));
             let (status, body) = if !authed || !org_ok {
                 ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
-            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_ID?env=dev" {
+            } else if path == "/v1/kms/secrets/local-dev/HANZO_DEV_GITHUB_CLIENT_ID?env=dev" {
                 ("200 OK", r#"{"value":"Iv23kms-gh-id"}"#.to_string())
-            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=dev" {
+            } else if path == "/v1/kms/secrets/local-dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=dev" {
                 ("404 Not Found", r#"{"error":"not found"}"#.to_string())
-            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_SECRET" {
+            } else if path == "/v1/kms/secrets/local-dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=prod" {
                 ("200 OK", r#"{"value":"kms-gh-secret-default-env"}"#.to_string())
-            } else if path == "/v1/kms/secrets/dev/GITHUB_APP_ID?env=dev" {
+            } else if path == "/v1/kms/secrets/local-dev/GITHUB_APP_ID?env=dev" {
                 ("200 OK", r#"{"value":"6048323"}"#.to_string())
             } else {
                 ("404 Not Found", r#"{"error":"not found"}"#.to_string())

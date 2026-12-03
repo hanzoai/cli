@@ -400,7 +400,7 @@ pub(crate) const DEV_PASSTHROUGH_ENV: &[&str] = &[
 ];
 
 /// Local-dev OAuth credentials optionally hydrated from Cloud KMS under
-/// `orgs/hanzo/dev/` when the developer is signed into `hanzo auth` and has not
+/// `orgs/hanzo/local-dev/` when the developer is signed into `hanzo auth` and has not
 /// explicitly set them in their shell.
 pub(crate) const KMS_DEV_OAUTH_KEYS: &[&str] = &[
     "HANZO_DEV_GITHUB_CLIENT_ID",
@@ -435,8 +435,8 @@ async fn fetch_kms_dev_secret(
 ) -> Option<String> {
     let base = api_base.trim_end_matches('/');
     let urls = [
-        format!("{base}/v1/kms/secrets/dev/{key}?env=dev"),
-        format!("{base}/v1/kms/secrets/dev/{key}"),
+        format!("{base}/v1/kms/secrets/local-dev/{key}?env=dev"),
+        format!("{base}/v1/kms/secrets/local-dev/{key}?env=prod"),
     ];
     for url in urls {
         let Ok(resp) = http
@@ -486,7 +486,7 @@ pub(crate) async fn fetch_dev_oauth_from_kms_at(
 }
 
 /// Best-effort, fail-open hydration of local-dev OAuth credentials from Cloud
-/// KMS (`orgs/hanzo/dev/`). Skips cleanly when unauthenticated, offline, in
+/// KMS (`orgs/hanzo/local-dev/`). Skips cleanly when unauthenticated, offline, in
 /// hermetic tests, or when all keys are already provided in the shell.
 pub(crate) async fn fetch_dev_oauth_from_kms(
     cfg: &mut crate::config::Config,
