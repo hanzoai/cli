@@ -125,6 +125,9 @@ pub async fn login(cfg: &mut Config, brand: &str, account: Option<&str>) -> Resu
         }
     };
     report(cfg, brand, &filed, want.as_ref()).await;
+    if super::paths::brand_of(brand) == DEFAULT_BRAND {
+        crate::commands::machines::ensure_linked(cfg).await;
+    }
     Ok(())
 }
 
@@ -320,6 +323,9 @@ pub async fn login_with_token(cfg: &mut Config, brand: &str, access_token: &str)
     let org = cfg.org.clone();
     let filed = file(cfg, brand, &tokens, org.as_deref(), before.as_ref(), None)?;
     report(cfg, brand, &filed, None).await;
+    if super::paths::brand_of(brand) == DEFAULT_BRAND {
+        crate::commands::machines::ensure_linked(cfg).await;
+    }
     Ok(())
 }
 
