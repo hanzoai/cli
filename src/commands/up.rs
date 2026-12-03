@@ -311,6 +311,7 @@ pub async fn up(
 
     let boot = with_app_manifest(boot)?;
 
+    let kms_env = manifest::fetch_dev_oauth_from_kms(cfg).await;
     let mut resumed_from_state = false;
     let native_warm = running(&dir, SUPERVISOR).is_none() && host_native_k3s_active();
     if running(&dir, SUPERVISOR).is_none() && !native_warm && persist::has_state_checkpoint() {
@@ -318,13 +319,13 @@ pub async fn up(
         collect_orphan_vm(&dir, "hanzo down")?;
         let _ = vm::resolve_or_install().await?;
         write_state(&dir, "starting");
-        spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true)?;
+        spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true, &kms_env)?;
         wait_ready_state(&dir)?;
         resumed_from_state = true;
     }
 
     if running(&dir, SUPERVISOR).is_some() || native_warm {
-        persist::reconcile_warm_cluster(cfg, &dir, boot, native_warm, resumed_from_state).await?;
+        persist::reconcile_warm_cluster(cfg, &dir, boot, native_warm, resumed_from_state, &kms_env).await?;
         let hanzod_ready = register_hanzod_upstream().await;
         endpoints_with_hanzod(hanzod_ready)?;
         let res = finish_link(cfg, link).await;
@@ -356,7 +357,7 @@ pub async fn up(
     vm::ensure_checkpoint(&bin, &checkpoint(), &k3s_install)?;
 
     write_state(&dir, "starting");
-    spawn_supervisor(&dir, &boot, cfg.org.as_deref(), false)?;
+    spawn_supervisor(&dir, &boot, cfg.org.as_deref(), false, &kms_env)?;
     wait_ready_state(&dir)?;
     write_state(&dir, "cloud-starting");
     KubeClient::from_kubeconfig(&kubeconfig_path()?)?
@@ -517,7 +518,13 @@ pub fn ca(env_only: bool, path_only: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn spawn_supervisor(dir: &Path, boot: &Boot, org: Option<&str>, runtime_only: bool) -> Result<u32> {
+fn spawn_supervisor(
+    dir: &Path,
+    boot: &Boot,
+    org: Option<&str>,
+    runtime_only: bool,
+    extra_env: &std::collections::BTreeMap<String, String>,
+) -> Result<u32> {
     let exe = std::env::current_exe().context("resolving our own binary")?;
     let path = dir.join("supervisor.log");
     let log = std::fs::OpenOptions::new()
@@ -558,6 +565,16 @@ fn spawn_supervisor(dir: &Path, boot: &Boot, org: Option<&str>, runtime_only: bo
     if runtime_only {
         cmd.arg("--runtime-only");
     }
+    for (k, v) in extra_env {
+        if std::env::var(k)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            cmd.env(k, v);
+        }
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(
             log.try_clone().context("duplicating the log handle")?,
@@ -577,7 +594,12 @@ pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
     let deadline = Instant::now() + UP_TIMEOUT;
     loop {
         match read_state(dir).as_deref() {
-            Some("ready") | Some("runtime-ready") => return Ok(()),
+            // "stopped" means `hanzo down` scaled Cloud to 0 while keeping the k3s
+            // supervisor warm; "cloud-starting" means k3s is already up while a
+            // rollout is in flight. In all four states the k3s runtime is ready.
+            Some("ready") | Some("runtime-ready") | Some("stopped") | Some("cloud-starting") => {
+                return Ok(())
+            }
             Some(s) if s.starts_with("error") || s.starts_with("down") => {
                 bail!("{s} — see {}", log.display())
             }
@@ -737,7 +759,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
     }
 
     write_state(&dir, "starting");
-    spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true)?;
+    spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true, &std::collections::BTreeMap::new())?;
     wait_ready_state(&dir)?;
 
     let kc = kubeconfig_path()?;

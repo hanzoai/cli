@@ -23,7 +23,7 @@ use vm_measure::Cache;
 
 #[cfg(unix)]
 use super::control;
-use super::manifest::{ground_for, has_workload_overrides, pin_cloud_image, workload_for};
+use super::manifest::{ground_for, has_dev_env_passthrough, has_workload_overrides, pin_cloud_image, workload_for_with_extra};
 use super::{
     adopt_native_linux_kubeconfig, checkpoint, kubeconfig_path, read_state, running, write_state,
     Boot, KubeClient, SUPERVISOR, UP_TIMEOUT,
@@ -278,6 +278,7 @@ pub(crate) async fn reconcile_warm_cluster(
     boot: Boot,
     native_warm: bool,
     resumed_from_state: bool,
+    kms_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
     let pid = running(dir, SUPERVISOR).unwrap_or(0);
     let state = read_state(dir).unwrap_or_else(|| {
@@ -294,7 +295,7 @@ pub(crate) async fn reconcile_warm_cluster(
     };
     let kube = KubeClient::from_kubeconfig(&kc)?;
     let replicas = kube.cloud_replicas().await?;
-    let overrides = has_workload_overrides(&boot);
+    let overrides = has_workload_overrides(&boot) || !kms_env.is_empty() || has_dev_env_passthrough(|k| std::env::var(k).ok());
     if overrides || replicas.is_none() {
         let live_image = match replicas {
             Some(_) => kube.cloud_image().await?,
@@ -324,7 +325,7 @@ pub(crate) async fn reconcile_warm_cluster(
             cloud,
             ..running_shape(dir, boot)
         };
-        let manifest = workload_for(&pinned)?;
+        let manifest = workload_for_with_extra(&pinned, kms_env)?;
         let ca = super::pki::ensure_ca()?;
         kube.ensure_namespace("hanzo").await?;
         kube.ensure_local_ca_secret(&ca.cert_pem, &ca.key_pem)

@@ -577,6 +577,17 @@ fn the_state_file_carries_the_phase() {
     write_state(dir.path(), "ready");
     wait_ready_state(dir.path()).unwrap();
 
+    write_state(dir.path(), "runtime-ready");
+    wait_ready_state(dir.path()).unwrap();
+
+    // `hanzo down` keeps the k3s runtime warm with state="stopped" and Cloud scaled to 0;
+    // a subsequent `hanzo up --local` must not hang 300s waiting for state to leave "stopped".
+    write_state(dir.path(), "stopped");
+    wait_ready_state(dir.path()).unwrap();
+
+    write_state(dir.path(), "cloud-starting");
+    wait_ready_state(dir.path()).unwrap();
+
     write_state(dir.path(), "error: no assets");
     let err = wait_ready_state(dir.path()).unwrap_err();
     assert!(err.to_string().contains("no assets"), "{err}");
@@ -975,4 +986,212 @@ fn stop_and_save_in_rescues_instance_rootfs_when_checkpoint_clone_hits_enospc() 
     assert!(steps
         .iter()
         .any(|s| s.contains("saving runtime checkpoint")));
+}
+
+#[test]
+fn workload_mounts_1gi_memory_dev_shm() {
+    let y = workload("ghcr.io/hanzoai/cloud@sha256:c10d");
+    assert!(
+        y.contains("- name: shm\n              mountPath: /dev/shm"),
+        "cloud container must mount /dev/shm:\n{y}"
+    );
+    assert!(
+        y.contains("- name: shm\n          emptyDir:\n            medium: Memory\n            sizeLimit: 1Gi"),
+        "cloud pod must back /dev/shm with a 1Gi Memory emptyDir:\n{y}"
+    );
+}
+
+#[test]
+fn workload_passes_through_dev_oauth_and_ai_env_vars() {
+    let env_map = std::collections::HashMap::from([
+        ("HANZO_DEV_GITHUB_CLIENT_ID", "gh-dev-id"),
+        ("HANZO_DEV_GITHUB_CLIENT_SECRET", "gh-dev-secret"),
+        ("HANZO_DEV_GOOGLE_CLIENT_ID", "goog-dev-id"),
+        ("HANZO_DEV_GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
+        ("HANZO_API_KEY", "hk-local-dev"),
+        ("OPENAI_API_KEY", "sk-openai-dev"),
+        ("ANTHROPIC_API_KEY", "sk-ant-dev"),
+        ("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
+    ]);
+    let b = Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 16384,
+        cloud: CLOUD.to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: None,
+    };
+    let y = super::manifest::workload_for_with_env(&b, |k| env_map.get(k).map(|v| (*v).to_string()))
+        .unwrap();
+    for (k, v) in [
+        ("HANZO_DEV_GITHUB_CLIENT_ID", "gh-dev-id"),
+        ("HANZO_DEV_GITHUB_CLIENT_SECRET", "gh-dev-secret"),
+        ("HANZO_DEV_GOOGLE_CLIENT_ID", "goog-dev-id"),
+        ("HANZO_DEV_GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
+        ("HANZO_API_KEY", "hk-local-dev"),
+        ("OPENAI_API_KEY", "sk-openai-dev"),
+        ("ANTHROPIC_API_KEY", "sk-ant-dev"),
+        ("CLOUD_AI_BASE_URL", "http://127.0.0.1:11434/v1"),
+    ] {
+        let needle = format!("- name: {k}\n              value: \"{v}\"");
+        assert!(y.contains(&needle), "missing {k} in manifest:\n{y}");
+    }
+    assert!(super::manifest::has_dev_env_passthrough(|k| env_map
+        .get(k)
+        .map(|v| (*v).to_string())));
+    assert!(!super::manifest::has_dev_env_passthrough(|_| None));
+}
+
+#[test]
+fn warm_down_then_up_with_local_image_unblocks_and_scales_back_to_one() {
+    // Simulates `make down && make up`:
+    // 1. `hanzo down` keeps the k3s supervisor warm and writes state="stopped".
+    let dir = tempfile::tempdir().unwrap();
+    write_state(dir.path(), "stopped");
+    // 2. `hanzo up --local` (or `hanzo up --cloud hanzo.local/...`) sees the warm
+    //    supervisor and calls `wait_ready_state`, which must return Ok immediately.
+    wait_ready_state(dir.path()).unwrap();
+    // 3. The rendered manifest for the new local image restores replicas: 1, sets
+    //    imagePullPolicy: Never, and mounts 1Gi /dev/shm.
+    let local_boot = Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 16384,
+        cloud: "hanzo.local/hanzo-inc/cloud:b31ce429f78ced94".to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: Some("/tmp/bin/local/image".to_string()),
+    };
+    let y = super::manifest::workload_for_with_env(&local_boot, |_| None).unwrap();
+    assert!(y.contains("replicas: 1"), "{y}");
+    assert!(
+        y.contains("image: hanzo.local/hanzo-inc/cloud:b31ce429f78ced94"),
+        "{y}"
+    );
+    assert!(y.contains("imagePullPolicy: Never"), "{y}");
+    assert!(y.contains("mountPath: /dev/shm"), "{y}");
+}
+
+#[tokio::test]
+async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overrides() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+            let authed = req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: bearer test-tok"));
+            let org_ok = req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("x-org-id: hanzo"));
+            let (status, body) = if !authed || !org_ok {
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_ID?env=dev" {
+                ("200 OK", r#"{"value":"Iv23kms-gh-id"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=dev" {
+                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_SECRET" {
+                ("200 OK", r#"{"value":"kms-gh-secret-default-env"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/GITHUB_APP_ID?env=dev" {
+                ("200 OK", r#"{"value":"6048323"}"#.to_string())
+            } else {
+                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http = reqwest::Client::new();
+    let api = format!("http://{addr}");
+    // Shell already sets HANZO_DEV_GOOGLE_CLIENT_ID -> must NOT be overwritten or fetched.
+    let fetched = super::manifest::fetch_dev_oauth_from_kms_at(&http, &api, "test-tok", |k| {
+        if k == "HANZO_DEV_GOOGLE_CLIENT_ID" {
+            Some("shell-google-id".into())
+        } else {
+            None
+        }
+    })
+    .await;
+
+    assert_eq!(
+        fetched.get("HANZO_DEV_GITHUB_CLIENT_ID").map(String::as_str),
+        Some("Iv23kms-gh-id")
+    );
+    assert_eq!(
+        fetched
+            .get("HANZO_DEV_GITHUB_CLIENT_SECRET")
+            .map(String::as_str),
+        Some("kms-gh-secret-default-env")
+    );
+    assert_eq!(
+        fetched.get("GITHUB_APP_ID").map(String::as_str),
+        Some("6048323")
+    );
+    assert!(!fetched.contains_key("HANZO_DEV_GOOGLE_CLIENT_ID"));
+
+    // Fail-open when token is rejected (401).
+    let unauthed =
+        super::manifest::fetch_dev_oauth_from_kms_at(&http, &api, "bad-tok", |_| None).await;
+    assert!(unauthed.is_empty());
+
+    srv.abort();
+}
+
+#[test]
+fn workload_defaults_public_localhost_oauth_ids_only_when_secret_present() {
+    let b = Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 16384,
+        cloud: CLOUD.to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: None,
+    };
+    // Without secrets, NO public dev OAuth IDs are injected.
+    let none = super::manifest::workload_for_with_env(&b, |_| None).unwrap();
+    assert!(!none.contains("HANZO_DEV_GITHUB_CLIENT_ID"), "{none}");
+    assert!(!none.contains("HANZO_DEV_GOOGLE_CLIENT_ID"), "{none}");
+    assert!(!none.contains("GITHUB_APP_ID"), "{none}");
+
+    // With secrets only, public localhost IDs and App ID default cleanly.
+    let with_secrets = super::manifest::workload_for_with_env(&b, |k| match k {
+        "HANZO_DEV_GITHUB_CLIENT_SECRET" => Some("secret-gh".into()),
+        "HANZO_DEV_GOOGLE_CLIENT_SECRET" => Some("secret-goog".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(
+        with_secrets.contains(super::manifest::DEFAULT_DEV_GITHUB_CLIENT_ID),
+        "{with_secrets}"
+    );
+    assert!(
+        with_secrets.contains(super::manifest::DEFAULT_DEV_GITHUB_APP_ID),
+        "{with_secrets}"
+    );
+    assert!(
+        with_secrets.contains(super::manifest::DEFAULT_DEV_GOOGLE_CLIENT_ID),
+        "{with_secrets}"
+    );
 }

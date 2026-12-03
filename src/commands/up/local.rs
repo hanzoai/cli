@@ -18,7 +18,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::control::{self, Request, Unreachable};
-use super::manifest::{discover_app_manifest, ground_for, workload_for};
+use super::manifest::{discover_app_manifest, fetch_dev_oauth_from_kms, ground_for, workload_for_with_extra};
 use super::{
     budget, kubeconfig_path, load, running, start, up_dir, wait_ready_state, Boot, KubeClient,
     LOCAL_PORT, SUPERVISOR,
@@ -167,8 +167,10 @@ pub(crate) async fn up(cfg: &mut Config, boot: Boot, built: Option<Duration>) ->
     kube.ensure_namespace("hanzo").await?;
     kube.ensure_local_ca_secret(&ca.cert_pem, &ca.key_pem)
         .await?;
-    kube.apply_workload(&ground_for(&shape), &workload_for(&shape)?)
+    let kms_env = fetch_dev_oauth_from_kms(cfg).await;
+    kube.apply_workload(&ground_for(&shape), &workload_for_with_extra(&shape, &kms_env)?)
         .await?;
+    super::write_state(&dir, "cloud-starting");
     kube.rollout("hanzo", "cloud", ROLLOUT)
         .await
         .with_context(|| {
