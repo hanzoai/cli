@@ -1020,7 +1020,7 @@ mod tests {
         assert!(list(&c, "hanzo").is_empty());
     }
 
-    /// hanzo signs in at hanzo.ai and still honours what hanzo.ai signed: a
+    /// hanzo signs in at hanzo.ai and still honours what hanzo.id signed: a
     /// credential from either is filed and sent; an issuer that is neither is
     /// refused, and no other brand takes hanzo's two.
     #[test]
@@ -1029,7 +1029,7 @@ mod tests {
         for (iss, name) in [
             ("https://hanzo.ai", "a"),
             ("https://hanzo.ai/", "b"),
-            ("https://hanzo.ai", "c"),
+            ("https://hanzo.id", "c"),
         ] {
             let token = issued_jwt(iss, "hanzo", name);
             add_in(&v, &mut c, "hanzo", &tokens(&token))
@@ -1051,13 +1051,13 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("hanzo signs in at https://hanzo.id"),
+                err.contains("hanzo signs in at https://hanzo.ai"),
                 "{iss}: {err}"
             );
         }
         assert_eq!(list(&c, "hanzo").len(), 3, "a refused credential was filed");
 
-        for iss in ["https://hanzo.ai", "https://hanzo.ai"] {
+        for iss in ["https://hanzo.ai", "https://hanzo.id"] {
             let err = add_in(&v, &mut c, "lux", &tokens(&issued_jwt(iss, "lux", "z")))
                 .unwrap_err()
                 .to_string();

@@ -58,9 +58,7 @@ fn brand_origin(brand: &str) -> Option<&'static str> {
         // Console, which renders "No such page" and ends the sign-in while
         // answering 200. Sign-in starts at hanzo.ai; the issuer and every
         // endpoint come from its discovery document, never from this table.
-        // Sign-in happens at hanzo.id. Its OIDC discovery document publishes
-        // issuer: https://hanzo.ai, which is accepted by `trusts` via discovery.
-        "hanzo" => Some("https://hanzo.id"),
+        "hanzo" => Some("https://hanzo.ai"),
         "lux" => Some("https://lux.id"),
         "zoo" => Some("https://zoo.id"),
         "bootnode" => Some("https://id.bootno.de"),
@@ -104,10 +102,9 @@ fn authority_origin(authority: &str) -> Option<String> {
 /// brand's own realm; a re-login replaces them.
 fn former_origins(brand: &str) -> &'static [&'static str] {
     match brand {
-        "hanzo" => &["https://hanzo.ai"],
-        // hanzo's issuer changed from hanzo.ai to hanzo.ai (no change), but
-        // the sign-in origin changed to hanzo.id. Keep hanzo.ai as a former
-        // origin so existing credentials keep working.
+        // Keep hanzo.id as a former origin so existing tokens stay trusted
+        // until they expire or are refreshed against hanzo.ai.
+        "hanzo" => &["https://hanzo.id"],
         _ => &[],
     }
 }
@@ -222,7 +219,7 @@ mod tests {
         // The login host, not the API host — see server_url_for_brand.
         assert_eq!(
             server_url_for_brand("hanzo").as_deref(),
-            Some("https://hanzo.id")
+            Some("https://hanzo.ai")
         );
         assert_eq!(
             server_url_for_brand("lux").as_deref(),
@@ -247,7 +244,12 @@ mod tests {
     /// no other host is hanzo's, and another brand takes its own issuer alone.
     #[test]
     fn hanzo_trusts_its_two_issuers_and_nobody_else() {
-        for iss in ["https://hanzo.ai", "https://hanzo.ai/"] {
+        for iss in [
+            "https://hanzo.ai",
+            "https://hanzo.ai/",
+            "https://hanzo.id",
+            "https://hanzo.id/",
+        ] {
             assert!(trusts("hanzo", iss), "{iss}");
         }
         for iss in [
@@ -259,10 +261,15 @@ mod tests {
         ] {
             assert!(!trusts("hanzo", iss), "{iss}");
         }
-        assert!(trusts("lux", "https://lux.id") && !trusts("lux", "https://hanzo.ai"));
+        assert!(
+            trusts("lux", "https://lux.id")
+                && !trusts("lux", "https://hanzo.ai")
+                && !trusts("lux", "https://hanzo.id")
+        );
         assert!(
             trusts("hanzo@id-dev.hanzo.ai", "https://id-dev.hanzo.ai")
                 && !trusts("hanzo@id-dev.hanzo.ai", "https://hanzo.ai")
+                && !trusts("hanzo@id-dev.hanzo.ai", "https://hanzo.id")
         );
     }
 
@@ -274,13 +281,13 @@ mod tests {
         for own in [
             "https://hanzo.ai",
             "https://hanzo.ai/",
-            "https://hanzo.ai",
-            "https://hanzo.ai/",
+            "https://hanzo.id",
+            "https://hanzo.id/",
         ] {
             assert_eq!(realm("hanzo", own).unwrap(), "hanzo", "{own}");
         }
         assert_eq!(realm("lux", "https://hanzo.ai").unwrap(), "lux");
-        assert_eq!(realm("lux", "https://hanzo.ai").unwrap(), "lux");
+        assert_eq!(realm("lux", "https://hanzo.id").unwrap(), "lux");
         let dev = realm("hanzo", "https://id-dev.hanzo.ai").unwrap();
         assert_eq!(dev, "hanzo@id-dev.hanzo.ai");
         assert_eq!(

@@ -203,15 +203,71 @@ async fn list(cfg: &mut Config, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn link(
+const HANZOD_ENGINE_CATALOG_URL: &str = "http://127.0.0.1:3690/v1/engine/catalog";
+
+struct LinkOutcome {
+    seam: Seam,
+    kp: Ed25519KeyPair,
+    id: String,
+    host_name: String,
+    version: String,
+    interval_secs: u64,
+    effective_zap: String,
+    linked: Value,
+    beat_reply: Value,
+    providers: Vec<MachineProvider>,
+}
+
+fn is_signed_in(cfg: &Config) -> bool {
+    if std::env::var("HANZO_API_KEY")
+        .ok()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        return true;
+    }
+    let realm = crate::iam::store::realm(cfg, DEFAULT_BRAND)
+        .unwrap_or_else(|_| DEFAULT_BRAND.to_string());
+    crate::iam::store::active(cfg, &realm).is_some()
+}
+
+/// Best-effort auto-link: if signed in, register/heartbeat this machine on
+/// `/v1/machines` using its persistent Ed25519 device keypair. Never fails the
+/// caller; emits a non-fatal warning when offline or unreachable.
+pub async fn ensure_linked(cfg: &mut Config) {
+    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
+        return;
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        register_and_heartbeat(cfg, None, None, false),
+    )
+    .await
+    {
+        Ok(Ok(out)) => {
+            println!(
+                "  {} {} ({}) — {} provider(s)",
+                "machine:".dimmed(),
+                out.host_name.bold(),
+                out.id.cyan(),
+                out.providers.len()
+            );
+        }
+        Ok(Err(e)) => {
+            crate::warn(&format!("could not auto-link machine: {e:#}"));
+        }
+        Err(_) => {
+            crate::warn("could not auto-link machine: timed out reaching cloud");
+        }
+    }
+}
+
+async fn register_and_heartbeat(
     cfg: &mut Config,
     name: Option<String>,
     zap: Option<String>,
     share_providers: bool,
-    once: bool,
-    as_json: bool,
-) -> Result<()> {
-    let mut seam = Seam::open(cfg, DEFAULT_BRAND).await?;
+) -> Result<LinkOutcome> {
+    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let key_path = machine_key_path()?;
     let kp = load_or_create_keypair(&key_path)?;
     let pub_b64 = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
@@ -252,9 +308,44 @@ async fn link(
         .max(5);
     let effective_zap = zap.unwrap_or_else(|| format!("https://zap.hanzo.ai/v1/dev/zap/{id}"));
 
-    let providers = discover_local_providers(share_providers);
+    let providers = discover_local_providers(share_providers).await;
     let beat_reply =
         send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &providers, 0).await?;
+
+    Ok(LinkOutcome {
+        seam,
+        kp,
+        id,
+        host_name,
+        version,
+        interval_secs,
+        effective_zap,
+        linked,
+        beat_reply,
+        providers,
+    })
+}
+
+async fn link(
+    cfg: &mut Config,
+    name: Option<String>,
+    zap: Option<String>,
+    share_providers: bool,
+    once: bool,
+    as_json: bool,
+) -> Result<()> {
+    let LinkOutcome {
+        mut seam,
+        kp,
+        id,
+        host_name,
+        version,
+        interval_secs,
+        effective_zap,
+        linked,
+        beat_reply,
+        providers,
+    } = register_and_heartbeat(cfg, name, zap, share_providers).await?;
 
     if as_json {
         println!(
@@ -310,7 +401,7 @@ async fn link(
                         last_auth_refresh = tokio::time::Instant::now();
                     }
                 }
-                let provs = discover_local_providers(share_providers);
+                let provs = discover_local_providers(share_providers).await;
                 match send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
                     Ok(_) => {}
                     Err(e) if is_auth_failure(&e) => {
@@ -611,9 +702,93 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// Standard binary locations missed by minimal launchd/systemd `PATH`.
+fn standard_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        if is_executable_file(&dir.join(bin)) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if is_executable_file(&dir.join(format!("{bin}.{ext}"))) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn binary_installed(bin: &str) -> bool {
+    which::which(bin).is_ok() || binary_in_dirs(bin, &standard_bin_dirs())
+}
+
+/// Probe a local `hanzod` engine catalog endpoint without spawning `hanzod`.
+async fn probe_hanzod_engine(url: &str, shared: bool) -> Option<MachineProvider> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(400))
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let count = body
+        .get("models")
+        .or_else(|| body.get("data"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.len())
+        .unwrap_or(0);
+    let plan = if count > 0 {
+        format!("{count} models")
+    } else {
+        "local".into()
+    };
+    Some(MachineProvider {
+        provider: "hanzod".into(),
+        instance: "hanzod-engine".into(),
+        kind: "login".into(),
+        state: "ready".into(),
+        plan,
+        shared,
+    })
+}
+
 /// Discover local AI provider state on this machine (metadata/state only —
 /// never credentials, tokens, or emails).
-fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
+async fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
     let mut out = vec![MachineProvider {
         provider: "hanzo".into(),
         instance: "hanzo-gateway".into(),
@@ -640,17 +815,18 @@ fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
         }
     }
 
-    // Local coding-agent CLIs installed on this machine, using the canonical
-    // HIP-1350 provider catalog names (`policy.go`: claude, codex, copilot get
-    // `desktop` + `local` dispatch classes when shared).
+    // Local coding-agent CLIs installed on this machine, checking PATH plus
+    // standard Homebrew/local paths so launchd/systemd finds them too.
     for (bin, prov) in [
         ("claude", "claude"),
         ("codex", "codex"),
+        ("agy", "agy"),
+        ("cursor", "cursor"),
         ("copilot", "copilot"),
         ("gemini", "gemini"),
         ("opencode", "opencode"),
     ] {
-        if which::which(bin).is_ok() {
+        if binary_installed(bin) {
             out.push(MachineProvider {
                 provider: prov.into(),
                 instance: prov.into(),
@@ -662,19 +838,65 @@ fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
         }
     }
 
+    // Local `hanzod` inference engine catalog, if running.
+    if !crate::commands::lifecycle::client::hermetic_test_mode() {
+        if let Some(engine) = probe_hanzod_engine(HANZOD_ENGINE_CATALOG_URL, shared).await {
+            out.push(engine);
+        }
+    }
+
     out
+}
+
+fn command_output_trimmed(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    let cleaned = trimmed
+        .strip_suffix(".local")
+        .filter(|h| !h.is_empty())
+        .unwrap_or(trimmed);
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 fn default_hostname() -> String {
     std::env::var("HOSTNAME")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var("COMPUTERNAME")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
         .or_else(|| {
             std::fs::read_to_string("/etc/hostname")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                command_output_trimmed("scutil", &["--get", "LocalHostName"])
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        })
+        .or_else(|| command_output_trimmed("hostname", &[]))
         .unwrap_or_else(|| "hanzo-machine".to_string())
 }
 
@@ -801,5 +1023,82 @@ mod tests {
         assert!(!is_auth_failure(&anyhow!(
             "machine heartbeat failed (503): no instance running"
         )));
+    }
+
+    #[test]
+    fn default_hostname_resolves_real_os_hostname() {
+        let name = default_hostname();
+        assert!(!name.trim().is_empty());
+        assert_ne!(
+            name, "hanzo-machine",
+            "expected OS hostname fallback rather than generic hanzo-machine"
+        );
+    }
+
+    #[test]
+    fn binary_in_dirs_discovers_executables_outside_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_path = tmp.path().join("agy");
+        std::fs::write(&bin_path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Non-executable file should not match on Unix.
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!binary_in_dirs("agy", &[tmp.path().to_path_buf()]));
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(binary_in_dirs("agy", &[tmp.path().to_path_buf()]));
+        assert!(!binary_in_dirs("does-not-exist", &[tmp.path().to_path_buf()]));
+    }
+
+    #[tokio::test]
+    async fn probe_hanzod_engine_reports_ready_provider_from_catalog() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let body = r#"{"models":[{"id":"zen-nano"},{"id":"zen-pro"}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let url = format!("http://{addr}/v1/engine/catalog");
+        let prov = probe_hanzod_engine(&url, true).await.unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(prov.provider, "hanzod");
+        assert_eq!(prov.instance, "hanzod-engine");
+        assert_eq!(prov.kind, "login");
+        assert_eq!(prov.state, "ready");
+        assert_eq!(prov.plan, "2 models");
+        assert!(prov.shared);
+
+        // Unreachable endpoint cleanly returns None without error.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(probe_hanzod_engine(&format!("http://{dead_addr}/v1/engine/catalog"), false)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn ensure_linked_is_noop_when_signed_out() {
+        let mut cfg = Config::default();
+        // With no active identity (and assuming HANZO_API_KEY is unset), returns immediately.
+        if std::env::var_os("HANZO_API_KEY").is_none() {
+            assert!(!is_signed_in(&cfg));
+            ensure_linked(&mut cfg).await;
+        }
     }
 }

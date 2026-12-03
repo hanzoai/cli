@@ -306,34 +306,30 @@ mod tests {
     /// under follows it: mainnet and testnet share hanzo.ai's, devnet has its own.
     #[test]
     fn each_network_signs_in_at_the_issuer_its_api_trusts() {
-        for (name, api, iam, realm_name, signin_url) in [
+        for (name, api, iam, realm_name) in [
             (
                 "mainnet",
                 "https://api.hanzo.ai",
                 "https://hanzo.ai",
                 "hanzo",
-                "https://hanzo.id",
             ),
             (
                 "testnet",
                 "https://api-test.hanzo.ai",
                 "https://hanzo.ai",
                 "hanzo",
-                "https://hanzo.id",
             ),
             (
                 "devnet",
                 "https://api-dev.hanzo.ai",
                 "https://id-dev.hanzo.ai",
                 "hanzo@id-dev.hanzo.ai",
-                "https://id-dev.hanzo.ai",
             ),
             (
                 "local",
                 "http://localhost:3690",
                 "https://hanzo.ai",
                 "hanzo",
-                "https://hanzo.id",
             ),
         ] {
             let n = builtin(name);
@@ -341,7 +337,7 @@ mod tests {
             assert_eq!(n.iam.as_deref(), Some(iam), "{name}");
             let r = realm(DEFAULT_BRAND, n.iam.as_deref().unwrap()).unwrap();
             assert_eq!(r, realm_name, "{name}");
-            assert_eq!(server_url_for_brand(&r).as_deref(), Some(signin_url), "{name}");
+            assert_eq!(server_url_for_brand(&r).as_deref(), Some(iam), "{name}");
         }
     }
 
