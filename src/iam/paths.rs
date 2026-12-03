@@ -52,15 +52,8 @@ pub fn server_url_for_brand(realm: &str) -> Option<String> {
 /// This is the SINGLE place the mapping lives.
 fn brand_origin(brand: &str) -> Option<&'static str> {
     match brand {
-        // hanzo.ai is where a person signs in, not api.hanzo.ai: IAM's
-        // authorize endpoint 302s to /login/oauth/authorize on whatever origin
-        // it was reached on, and on the API host that path belongs to the Cloud
-        // Console, which renders "No such page" and ends the sign-in while
-        // answering 200. Sign-in starts at hanzo.ai; the issuer and every
-        // endpoint come from its discovery document, never from this table.
-        // Sign-in happens at hanzo.id. Its OIDC discovery document publishes
-        // issuer: https://hanzo.ai, which is accepted by `trusts` via discovery.
-        "hanzo" => Some("https://hanzo.id"),
+        // Production browser sign-in uses the Hanzo web origin.
+        "hanzo" => Some("https://hanzo.ai"),
         "lux" => Some("https://lux.id"),
         "zoo" => Some("https://zoo.id"),
         "bootnode" => Some("https://id.bootno.de"),
@@ -104,10 +97,7 @@ fn authority_origin(authority: &str) -> Option<String> {
 /// brand's own realm; a re-login replaces them.
 fn former_origins(brand: &str) -> &'static [&'static str] {
     match brand {
-        "hanzo" => &["https://hanzo.ai"],
-        // hanzo's issuer changed from hanzo.ai to hanzo.ai (no change), but
-        // the sign-in origin changed to hanzo.id. Keep hanzo.ai as a former
-        // origin so existing credentials keep working.
+        "hanzo" => &["https://hanzo.id"],
         _ => &[],
     }
 }
@@ -200,6 +190,16 @@ pub fn endpoint(origin: &str, path: &str) -> String {
         DEVICE => d.device_authorization_endpoint,
         _ => None,
     });
+    browser_endpoint(origin, path, named)
+}
+
+fn browser_endpoint(origin: &str, path: &str, named: Option<String>) -> String {
+    // During the browser-origin migration discovery still advertises the legacy URL.
+    if origin == "https://hanzo.ai" && path == AUTHORIZE
+        && named.as_deref() == Some("https://hanzo.id/v1/iam/oauth/authorize")
+    {
+        return iam_url(origin, path);
+    }
     named.unwrap_or_else(|| iam_url(origin, path))
 }
 
@@ -218,11 +218,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_discovery_starts_hanzo_login_on_the_web_origin() {
+        let origin = "https://hanzo.ai";
+        assert_eq!(browser_endpoint(origin, AUTHORIZE, Some(iam_url("https://hanzo.id", AUTHORIZE))), iam_url(origin, AUTHORIZE));
+        assert_eq!(browser_endpoint(origin, TOKEN, Some(iam_url("https://hanzo.id", TOKEN))), iam_url("https://hanzo.id", TOKEN));
+    }
+
+    #[test]
     fn brand_origins_are_canonical() {
         // The login host, not the API host — see server_url_for_brand.
         assert_eq!(
             server_url_for_brand("hanzo").as_deref(),
-            Some("https://hanzo.id")
+            Some("https://hanzo.ai")
         );
         assert_eq!(
             server_url_for_brand("lux").as_deref(),
@@ -247,7 +254,7 @@ mod tests {
     /// no other host is hanzo's, and another brand takes its own issuer alone.
     #[test]
     fn hanzo_trusts_its_two_issuers_and_nobody_else() {
-        for iss in ["https://hanzo.ai", "https://hanzo.ai/"] {
+        for iss in ["https://hanzo.ai", "https://hanzo.ai/", "https://hanzo.id", "https://hanzo.id/"] {
             assert!(trusts("hanzo", iss), "{iss}");
         }
         for iss in [

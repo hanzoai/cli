@@ -312,14 +312,14 @@ mod tests {
                 "https://api.hanzo.ai",
                 "https://hanzo.ai",
                 "hanzo",
-                "https://hanzo.id",
+                "https://hanzo.ai",
             ),
             (
                 "testnet",
                 "https://api-test.hanzo.ai",
                 "https://hanzo.ai",
                 "hanzo",
-                "https://hanzo.id",
+                "https://hanzo.ai",
             ),
             (
                 "devnet",
@@ -333,7 +333,7 @@ mod tests {
                 "http://localhost:3690",
                 "https://hanzo.ai",
                 "hanzo",
-                "https://hanzo.id",
+                "https://hanzo.ai",
             ),
         ] {
             let n = builtin(name);
