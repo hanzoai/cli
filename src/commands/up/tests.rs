@@ -1076,3 +1076,122 @@ fn warm_down_then_up_with_local_image_unblocks_and_scales_back_to_one() {
     assert!(y.contains("imagePullPolicy: Never"), "{y}");
     assert!(y.contains("mountPath: /dev/shm"), "{y}");
 }
+
+#[tokio::test]
+async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overrides() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+            let authed = req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: bearer test-tok"));
+            let org_ok = req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("x-org-id: hanzo"));
+            let (status, body) = if !authed || !org_ok {
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_ID?env=dev" {
+                ("200 OK", r#"{"value":"Iv23kms-gh-id"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=dev" {
+                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/HANZO_DEV_GITHUB_CLIENT_SECRET" {
+                ("200 OK", r#"{"value":"kms-gh-secret-default-env"}"#.to_string())
+            } else if path == "/v1/kms/secrets/dev/GITHUB_APP_ID?env=dev" {
+                ("200 OK", r#"{"value":"6048323"}"#.to_string())
+            } else {
+                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http = reqwest::Client::new();
+    let api = format!("http://{addr}");
+    // Shell already sets HANZO_DEV_GOOGLE_CLIENT_ID -> must NOT be overwritten or fetched.
+    let fetched = super::manifest::fetch_dev_oauth_from_kms_at(&http, &api, "test-tok", |k| {
+        if k == "HANZO_DEV_GOOGLE_CLIENT_ID" {
+            Some("shell-google-id".into())
+        } else {
+            None
+        }
+    })
+    .await;
+
+    assert_eq!(
+        fetched.get("HANZO_DEV_GITHUB_CLIENT_ID").map(String::as_str),
+        Some("Iv23kms-gh-id")
+    );
+    assert_eq!(
+        fetched
+            .get("HANZO_DEV_GITHUB_CLIENT_SECRET")
+            .map(String::as_str),
+        Some("kms-gh-secret-default-env")
+    );
+    assert_eq!(
+        fetched.get("GITHUB_APP_ID").map(String::as_str),
+        Some("6048323")
+    );
+    assert!(!fetched.contains_key("HANZO_DEV_GOOGLE_CLIENT_ID"));
+
+    // Fail-open when token is rejected (401).
+    let unauthed =
+        super::manifest::fetch_dev_oauth_from_kms_at(&http, &api, "bad-tok", |_| None).await;
+    assert!(unauthed.is_empty());
+
+    srv.abort();
+}
+
+#[test]
+fn workload_defaults_public_localhost_oauth_ids_only_when_secret_present() {
+    let b = Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 16384,
+        cloud: CLOUD.to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: None,
+    };
+    // Without secrets, NO public dev OAuth IDs are injected.
+    let none = super::manifest::workload_for_with_env(&b, |_| None).unwrap();
+    assert!(!none.contains("HANZO_DEV_GITHUB_CLIENT_ID"), "{none}");
+    assert!(!none.contains("HANZO_DEV_GOOGLE_CLIENT_ID"), "{none}");
+    assert!(!none.contains("GITHUB_APP_ID"), "{none}");
+
+    // With secrets only, public localhost IDs and App ID default cleanly.
+    let with_secrets = super::manifest::workload_for_with_env(&b, |k| match k {
+        "HANZO_DEV_GITHUB_CLIENT_SECRET" => Some("secret-gh".into()),
+        "HANZO_DEV_GOOGLE_CLIENT_SECRET" => Some("secret-goog".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(
+        with_secrets.contains(super::manifest::DEFAULT_DEV_GITHUB_CLIENT_ID),
+        "{with_secrets}"
+    );
+    assert!(
+        with_secrets.contains(super::manifest::DEFAULT_DEV_GITHUB_APP_ID),
+        "{with_secrets}"
+    );
+    assert!(
+        with_secrets.contains(super::manifest::DEFAULT_DEV_GOOGLE_CLIENT_ID),
+        "{with_secrets}"
+    );
+}

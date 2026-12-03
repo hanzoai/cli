@@ -388,6 +388,9 @@ pub(crate) const DEV_PASSTHROUGH_ENV: &[&str] = &[
     "HANZO_DEV_GITHUB_CLIENT_SECRET",
     "HANZO_DEV_GOOGLE_CLIENT_ID",
     "HANZO_DEV_GOOGLE_CLIENT_SECRET",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_CLIENT_ID",
+    "GITHUB_APP_CLIENT_SECRET",
     "HANZO_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -395,6 +398,149 @@ pub(crate) const DEV_PASSTHROUGH_ENV: &[&str] = &[
     "GEMINI_API_KEY",
     "GROQ_API_KEY",
 ];
+
+/// Local-dev OAuth credentials optionally hydrated from Cloud KMS under
+/// `orgs/hanzo/dev/` when the developer is signed into `hanzo auth` and has not
+/// explicitly set them in their shell.
+pub(crate) const KMS_DEV_OAUTH_KEYS: &[&str] = &[
+    "HANZO_DEV_GITHUB_CLIENT_ID",
+    "HANZO_DEV_GITHUB_CLIENT_SECRET",
+    "HANZO_DEV_GOOGLE_CLIENT_ID",
+    "HANZO_DEV_GOOGLE_CLIENT_SECRET",
+    "GITHUB_APP_ID",
+];
+
+/// Public (non-secret) localhost OAuth app identifiers configured for local dev.
+/// Only emitted into the pod when the corresponding client secret is present.
+pub(crate) const DEFAULT_DEV_GITHUB_APP_ID: &str = "6048323";
+pub(crate) const DEFAULT_DEV_GITHUB_CLIENT_ID: &str = "Iv23liteMrQBMMKICoLj";
+pub(crate) const DEFAULT_DEV_GOOGLE_CLIENT_ID: &str =
+    "113591532635-i9hse6g1grc18bd327m2upbvki7qf3er.apps.googleusercontent.com";
+
+fn extract_kms_secret_value(v: &serde_json::Value) -> Option<String> {
+    let raw = v
+        .get("value")
+        .or_else(|| v.get("secret").and_then(|s| s.get("value")))
+        .or_else(|| v.get("data").and_then(|d| d.get("value")))
+        .and_then(|x| x.as_str())?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+async fn fetch_kms_dev_secret(
+    http: &reqwest::Client,
+    api_base: &str,
+    bearer: &str,
+    key: &str,
+) -> Option<String> {
+    let base = api_base.trim_end_matches('/');
+    let urls = [
+        format!("{base}/v1/kms/secrets/dev/{key}?env=dev"),
+        format!("{base}/v1/kms/secrets/dev/{key}"),
+    ];
+    for url in urls {
+        let Ok(resp) = http
+            .get(&url)
+            .bearer_auth(bearer)
+            .header("X-Org-Id", "hanzo")
+            .send()
+            .await
+        else {
+            return None;
+        };
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(val) = extract_kms_secret_value(&json) {
+                    return Some(val);
+                }
+            }
+            return None;
+        }
+        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+            return None;
+        }
+    }
+    None
+}
+
+pub(crate) async fn fetch_dev_oauth_from_kms_at(
+    http: &reqwest::Client,
+    api_base: &str,
+    bearer: &str,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for key in KMS_DEV_OAUTH_KEYS {
+        if env_lookup(key)
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        if let Some(val) = fetch_kms_dev_secret(http, api_base, bearer, key).await {
+            out.insert((*key).to_string(), val);
+        }
+    }
+    out
+}
+
+/// Best-effort, fail-open hydration of local-dev OAuth credentials from Cloud
+/// KMS (`orgs/hanzo/dev/`). Skips cleanly when unauthenticated, offline, in
+/// hermetic tests, or when all keys are already provided in the shell.
+pub(crate) async fn fetch_dev_oauth_from_kms(
+    cfg: &mut crate::config::Config,
+) -> std::collections::BTreeMap<String, String> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return std::collections::BTreeMap::new();
+    }
+    let any_missing = KMS_DEV_OAUTH_KEYS.iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    });
+    if !any_missing {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(Some((_id, tok))) =
+        crate::iam::store::active_token(cfg, crate::iam::paths::DEFAULT_BRAND).await
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let active_api = crate::commands::network::active(cfg).api;
+    let api_base = if active_api.contains("127.0.0.1")
+        || active_api.contains("localhost")
+        || active_api.contains("[::1]")
+    {
+        "https://api.hanzo.ai".to_string()
+    } else {
+        active_api
+    };
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    fetch_dev_oauth_from_kms_at(&http, &api_base, &tok.access_token, |k| {
+        std::env::var(k).ok()
+    })
+    .await
+}
+
+pub(crate) fn workload_for_with_extra(
+    boot: &Boot,
+    extra: &std::collections::BTreeMap<String, String>,
+) -> Result<String> {
+    workload_for_with_env(boot, |k| {
+        std::env::var(k)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| extra.get(k).cloned())
+    })
+}
 
 pub(crate) fn has_dev_env_passthrough(env_lookup: impl Fn(&str) -> Option<String>) -> bool {
     let non_empty = |k: &str| {
@@ -452,14 +598,42 @@ pub(crate) fn workload_for_with_env(
     if let Some(v) = ai_base_url.as_deref() {
         extra_env.push_str(&yaml_env_block("CLOUD_AI_BASE_URL", v)?);
     }
-    for name in DEV_PASSTHROUGH_ENV {
-        if let Some(v) = env_lookup(name)
-            .as_deref()
-            .map(str::trim)
+    let non_empty = |name: &str| {
+        env_lookup(name)
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-        {
-            extra_env.push_str(&yaml_env_block(name, v)?);
+    };
+    let mut emitted = std::collections::BTreeSet::new();
+    for name in DEV_PASSTHROUGH_ENV {
+        if let Some(v) = non_empty(name) {
+            extra_env.push_str(&yaml_env_block(name, &v)?);
+            emitted.insert(*name);
         }
+    }
+    if (emitted.contains("HANZO_DEV_GITHUB_CLIENT_SECRET")
+        || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
+        && !emitted.contains("HANZO_DEV_GITHUB_CLIENT_ID")
+        && !emitted.contains("GITHUB_APP_CLIENT_ID")
+    {
+        extra_env.push_str(&yaml_env_block(
+            "HANZO_DEV_GITHUB_CLIENT_ID",
+            DEFAULT_DEV_GITHUB_CLIENT_ID,
+        )?);
+        emitted.insert("HANZO_DEV_GITHUB_CLIENT_ID");
+    }
+    if (emitted.contains("HANZO_DEV_GITHUB_CLIENT_SECRET")
+        || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
+        && !emitted.contains("GITHUB_APP_ID")
+    {
+        extra_env.push_str(&yaml_env_block("GITHUB_APP_ID", DEFAULT_DEV_GITHUB_APP_ID)?);
+    }
+    if emitted.contains("HANZO_DEV_GOOGLE_CLIENT_SECRET")
+        && !emitted.contains("HANZO_DEV_GOOGLE_CLIENT_ID")
+    {
+        extra_env.push_str(&yaml_env_block(
+            "HANZO_DEV_GOOGLE_CLIENT_ID",
+            DEFAULT_DEV_GOOGLE_CLIENT_ID,
+        )?);
     }
     // The pod's share of the node, the bus's share of the disk: budget.rs.
     let budget = budget::plan(boot.memory_mb, boot.disk_mb)?;
