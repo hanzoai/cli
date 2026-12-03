@@ -146,11 +146,10 @@ fn print_outcome(brand: &str, outcome: &SwitchOutcome) {
             "(saved for all subsequent commands)".dimmed()
         ),
         None => println!(
-            "{} Active identity on {}: {} — billing to {}",
+            "{} Active identity on {}: {}",
             "✓".green(),
             brand.cyan(),
-            outcome.identity.to_string().bold(),
-            outcome.identity.owner.cyan()
+            outcome.identity.to_string().bold()
         ),
     }
 }
