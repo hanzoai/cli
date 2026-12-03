@@ -384,10 +384,10 @@ pub(crate) fn workload(image: &str) -> String {
 /// Developer-shell environment variables forwarded into the local `cloud` pod
 /// when set and non-empty (local OAuth dev credentials and AI provider keys).
 pub(crate) const DEV_PASSTHROUGH_ENV: &[&str] = &[
-    "HANZO_DEV_GITHUB_CLIENT_ID",
-    "HANZO_DEV_GITHUB_CLIENT_SECRET",
-    "HANZO_DEV_GOOGLE_CLIENT_ID",
-    "HANZO_DEV_GOOGLE_CLIENT_SECRET",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
     "GITHUB_APP_ID",
     "GITHUB_APP_CLIENT_ID",
     "GITHUB_APP_CLIENT_SECRET",
@@ -403,10 +403,10 @@ pub(crate) const DEV_PASSTHROUGH_ENV: &[&str] = &[
 /// `orgs/hanzo/local-dev/` when the developer is signed into `hanzo auth` and has not
 /// explicitly set them in their shell.
 pub(crate) const KMS_DEV_OAUTH_KEYS: &[&str] = &[
-    "HANZO_DEV_GITHUB_CLIENT_ID",
-    "HANZO_DEV_GITHUB_CLIENT_SECRET",
-    "HANZO_DEV_GOOGLE_CLIENT_ID",
-    "HANZO_DEV_GOOGLE_CLIENT_SECRET",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
     "GITHUB_APP_ID",
 ];
 
@@ -610,28 +610,28 @@ pub(crate) fn workload_for_with_env(
             emitted.insert(*name);
         }
     }
-    if (emitted.contains("HANZO_DEV_GITHUB_CLIENT_SECRET")
+    if (emitted.contains("GITHUB_CLIENT_SECRET")
         || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
-        && !emitted.contains("HANZO_DEV_GITHUB_CLIENT_ID")
+        && !emitted.contains("GITHUB_CLIENT_ID")
         && !emitted.contains("GITHUB_APP_CLIENT_ID")
     {
         extra_env.push_str(&yaml_env_block(
-            "HANZO_DEV_GITHUB_CLIENT_ID",
+            "GITHUB_CLIENT_ID",
             DEFAULT_DEV_GITHUB_CLIENT_ID,
         )?);
-        emitted.insert("HANZO_DEV_GITHUB_CLIENT_ID");
+        emitted.insert("GITHUB_CLIENT_ID");
     }
-    if (emitted.contains("HANZO_DEV_GITHUB_CLIENT_SECRET")
+    if (emitted.contains("GITHUB_CLIENT_SECRET")
         || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
         && !emitted.contains("GITHUB_APP_ID")
     {
         extra_env.push_str(&yaml_env_block("GITHUB_APP_ID", DEFAULT_DEV_GITHUB_APP_ID)?);
     }
-    if emitted.contains("HANZO_DEV_GOOGLE_CLIENT_SECRET")
-        && !emitted.contains("HANZO_DEV_GOOGLE_CLIENT_ID")
+    if emitted.contains("GOOGLE_CLIENT_SECRET")
+        && !emitted.contains("GOOGLE_CLIENT_ID")
     {
         extra_env.push_str(&yaml_env_block(
-            "HANZO_DEV_GOOGLE_CLIENT_ID",
+            "GOOGLE_CLIENT_ID",
             DEFAULT_DEV_GOOGLE_CLIENT_ID,
         )?);
     }
