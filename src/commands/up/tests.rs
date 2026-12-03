@@ -1195,3 +1195,39 @@ fn workload_defaults_public_localhost_oauth_ids_only_when_secret_present() {
         "{with_secrets}"
     );
 }
+
+
+#[test]
+fn rollout_progress_formats_pulling_and_readyz_states() {
+    let ev = serde_json::json!({
+        "items": [{
+            "lastTimestamp": "2026-12-03T21:12:00Z",
+            "reason": "Pulling",
+            "message": "Pulling image \"ghcr.io/hanzoai/cloud@sha256:1629a6dc\""
+        }]
+    });
+    let summary = super::kube::latest_event_summary(&ev);
+    assert_eq!(summary.as_deref(), Some("pulling ghcr.io/hanzoai/cloud"));
+
+    let creating_pod = serde_json::json!({
+        "status": {
+            "phase": "Pending",
+            "containerStatuses": [{"state": {"waiting": {"reason": "ContainerCreating"}}}]
+        }
+    });
+    assert_eq!(
+        super::kube::format_pod_progress(&creating_pod, summary.as_deref()),
+        "pulling ghcr.io/hanzoai/cloud"
+    );
+
+    let running_pod = serde_json::json!({
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [{"ready": false, "state": {"running": {"startedAt": "2026-12-03T21:14:00Z"}}}]
+        }
+    });
+    assert_eq!(
+        super::kube::format_pod_progress(&running_pod, None),
+        "running, waiting for /readyz"
+    );
+}
