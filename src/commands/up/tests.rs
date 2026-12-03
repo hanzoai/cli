@@ -1004,10 +1004,10 @@ fn workload_mounts_1gi_memory_dev_shm() {
 #[test]
 fn workload_passes_through_dev_oauth_and_ai_env_vars() {
     let env_map = std::collections::HashMap::from([
-        ("HANZO_DEV_GITHUB_CLIENT_ID", "gh-dev-id"),
-        ("HANZO_DEV_GITHUB_CLIENT_SECRET", "gh-dev-secret"),
-        ("HANZO_DEV_GOOGLE_CLIENT_ID", "goog-dev-id"),
-        ("HANZO_DEV_GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
+        ("GITHUB_CLIENT_ID", "gh-dev-id"),
+        ("GITHUB_CLIENT_SECRET", "gh-dev-secret"),
+        ("GOOGLE_CLIENT_ID", "goog-dev-id"),
+        ("GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
         ("HANZO_API_KEY", "hk-local-dev"),
         ("OPENAI_API_KEY", "sk-openai-dev"),
         ("ANTHROPIC_API_KEY", "sk-ant-dev"),
@@ -1027,10 +1027,10 @@ fn workload_passes_through_dev_oauth_and_ai_env_vars() {
     let y = super::manifest::workload_for_with_env(&b, |k| env_map.get(k).map(|v| (*v).to_string()))
         .unwrap();
     for (k, v) in [
-        ("HANZO_DEV_GITHUB_CLIENT_ID", "gh-dev-id"),
-        ("HANZO_DEV_GITHUB_CLIENT_SECRET", "gh-dev-secret"),
-        ("HANZO_DEV_GOOGLE_CLIENT_ID", "goog-dev-id"),
-        ("HANZO_DEV_GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
+        ("GITHUB_CLIENT_ID", "gh-dev-id"),
+        ("GITHUB_CLIENT_SECRET", "gh-dev-secret"),
+        ("GOOGLE_CLIENT_ID", "goog-dev-id"),
+        ("GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
         ("HANZO_API_KEY", "hk-local-dev"),
         ("OPENAI_API_KEY", "sk-openai-dev"),
         ("ANTHROPIC_API_KEY", "sk-ant-dev"),
@@ -1101,11 +1101,11 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
                 .any(|l| l.eq_ignore_ascii_case("x-org-id: hanzo"));
             let (status, body) = if !authed || !org_ok {
                 ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
-            } else if path == "/v1/kms/secrets/local-dev/HANZO_DEV_GITHUB_CLIENT_ID?env=dev" {
+            } else if path == "/v1/kms/secrets/local-dev/GITHUB_CLIENT_ID?env=dev" {
                 ("200 OK", r#"{"value":"Iv23kms-gh-id"}"#.to_string())
-            } else if path == "/v1/kms/secrets/local-dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=dev" {
+            } else if path == "/v1/kms/secrets/local-dev/GITHUB_CLIENT_SECRET?env=dev" {
                 ("404 Not Found", r#"{"error":"not found"}"#.to_string())
-            } else if path == "/v1/kms/secrets/local-dev/HANZO_DEV_GITHUB_CLIENT_SECRET?env=prod" {
+            } else if path == "/v1/kms/secrets/local-dev/GITHUB_CLIENT_SECRET?env=prod" {
                 ("200 OK", r#"{"value":"kms-gh-secret-default-env"}"#.to_string())
             } else if path == "/v1/kms/secrets/local-dev/GITHUB_APP_ID?env=dev" {
                 ("200 OK", r#"{"value":"6048323"}"#.to_string())
@@ -1122,9 +1122,9 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
 
     let http = reqwest::Client::new();
     let api = format!("http://{addr}");
-    // Shell already sets HANZO_DEV_GOOGLE_CLIENT_ID -> must NOT be overwritten or fetched.
+    // Shell already sets GOOGLE_CLIENT_ID -> must NOT be overwritten or fetched.
     let fetched = super::manifest::fetch_dev_oauth_from_kms_at(&http, &api, "test-tok", |k| {
-        if k == "HANZO_DEV_GOOGLE_CLIENT_ID" {
+        if k == "GOOGLE_CLIENT_ID" {
             Some("shell-google-id".into())
         } else {
             None
@@ -1133,12 +1133,12 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
     .await;
 
     assert_eq!(
-        fetched.get("HANZO_DEV_GITHUB_CLIENT_ID").map(String::as_str),
+        fetched.get("GITHUB_CLIENT_ID").map(String::as_str),
         Some("Iv23kms-gh-id")
     );
     assert_eq!(
         fetched
-            .get("HANZO_DEV_GITHUB_CLIENT_SECRET")
+            .get("GITHUB_CLIENT_SECRET")
             .map(String::as_str),
         Some("kms-gh-secret-default-env")
     );
@@ -1146,7 +1146,7 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
         fetched.get("GITHUB_APP_ID").map(String::as_str),
         Some("6048323")
     );
-    assert!(!fetched.contains_key("HANZO_DEV_GOOGLE_CLIENT_ID"));
+    assert!(!fetched.contains_key("GOOGLE_CLIENT_ID"));
 
     // Fail-open when token is rejected (401).
     let unauthed =
@@ -1171,14 +1171,14 @@ fn workload_defaults_public_localhost_oauth_ids_only_when_secret_present() {
     };
     // Without secrets, NO public dev OAuth IDs are injected.
     let none = super::manifest::workload_for_with_env(&b, |_| None).unwrap();
-    assert!(!none.contains("HANZO_DEV_GITHUB_CLIENT_ID"), "{none}");
-    assert!(!none.contains("HANZO_DEV_GOOGLE_CLIENT_ID"), "{none}");
+    assert!(!none.contains("GITHUB_CLIENT_ID"), "{none}");
+    assert!(!none.contains("GOOGLE_CLIENT_ID"), "{none}");
     assert!(!none.contains("GITHUB_APP_ID"), "{none}");
 
     // With secrets only, public localhost IDs and App ID default cleanly.
     let with_secrets = super::manifest::workload_for_with_env(&b, |k| match k {
-        "HANZO_DEV_GITHUB_CLIENT_SECRET" => Some("secret-gh".into()),
-        "HANZO_DEV_GOOGLE_CLIENT_SECRET" => Some("secret-goog".into()),
+        "GITHUB_CLIENT_SECRET" => Some("secret-gh".into()),
+        "GOOGLE_CLIENT_SECRET" => Some("secret-goog".into()),
         _ => None,
     })
     .unwrap();
