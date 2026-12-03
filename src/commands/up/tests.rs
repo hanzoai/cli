@@ -577,6 +577,17 @@ fn the_state_file_carries_the_phase() {
     write_state(dir.path(), "ready");
     wait_ready_state(dir.path()).unwrap();
 
+    write_state(dir.path(), "runtime-ready");
+    wait_ready_state(dir.path()).unwrap();
+
+    // `hanzo down` keeps the k3s runtime warm with state="stopped" and Cloud scaled to 0;
+    // a subsequent `hanzo up --local` must not hang 300s waiting for state to leave "stopped".
+    write_state(dir.path(), "stopped");
+    wait_ready_state(dir.path()).unwrap();
+
+    write_state(dir.path(), "cloud-starting");
+    wait_ready_state(dir.path()).unwrap();
+
     write_state(dir.path(), "error: no assets");
     let err = wait_ready_state(dir.path()).unwrap_err();
     assert!(err.to_string().contains("no assets"), "{err}");
@@ -975,4 +986,93 @@ fn stop_and_save_in_rescues_instance_rootfs_when_checkpoint_clone_hits_enospc() 
     assert!(steps
         .iter()
         .any(|s| s.contains("saving runtime checkpoint")));
+}
+
+#[test]
+fn workload_mounts_1gi_memory_dev_shm() {
+    let y = workload("ghcr.io/hanzoai/cloud@sha256:c10d");
+    assert!(
+        y.contains("- name: shm\n              mountPath: /dev/shm"),
+        "cloud container must mount /dev/shm:\n{y}"
+    );
+    assert!(
+        y.contains("- name: shm\n          emptyDir:\n            medium: Memory\n            sizeLimit: 1Gi"),
+        "cloud pod must back /dev/shm with a 1Gi Memory emptyDir:\n{y}"
+    );
+}
+
+#[test]
+fn workload_passes_through_dev_oauth_and_ai_env_vars() {
+    let env_map = std::collections::HashMap::from([
+        ("HANZO_DEV_GITHUB_CLIENT_ID", "gh-dev-id"),
+        ("HANZO_DEV_GITHUB_CLIENT_SECRET", "gh-dev-secret"),
+        ("HANZO_DEV_GOOGLE_CLIENT_ID", "goog-dev-id"),
+        ("HANZO_DEV_GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
+        ("HANZO_API_KEY", "hk-local-dev"),
+        ("OPENAI_API_KEY", "sk-openai-dev"),
+        ("ANTHROPIC_API_KEY", "sk-ant-dev"),
+        ("AI_BASE_URL", "http://127.0.0.1:11434/v1"),
+    ]);
+    let b = Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 16384,
+        cloud: CLOUD.to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: None,
+    };
+    let y = super::manifest::workload_for_with_env(&b, |k| env_map.get(k).map(|v| (*v).to_string()))
+        .unwrap();
+    for (k, v) in [
+        ("HANZO_DEV_GITHUB_CLIENT_ID", "gh-dev-id"),
+        ("HANZO_DEV_GITHUB_CLIENT_SECRET", "gh-dev-secret"),
+        ("HANZO_DEV_GOOGLE_CLIENT_ID", "goog-dev-id"),
+        ("HANZO_DEV_GOOGLE_CLIENT_SECRET", "goog-dev-secret"),
+        ("HANZO_API_KEY", "hk-local-dev"),
+        ("OPENAI_API_KEY", "sk-openai-dev"),
+        ("ANTHROPIC_API_KEY", "sk-ant-dev"),
+        ("CLOUD_AI_BASE_URL", "http://127.0.0.1:11434/v1"),
+    ] {
+        let needle = format!("- name: {k}\n              value: \"{v}\"");
+        assert!(y.contains(&needle), "missing {k} in manifest:\n{y}");
+    }
+    assert!(super::manifest::has_dev_env_passthrough(|k| env_map
+        .get(k)
+        .map(|v| (*v).to_string())));
+    assert!(!super::manifest::has_dev_env_passthrough(|_| None));
+}
+
+#[test]
+fn warm_down_then_up_with_local_image_unblocks_and_scales_back_to_one() {
+    // Simulates `make down && make up`:
+    // 1. `hanzo down` keeps the k3s supervisor warm and writes state="stopped".
+    let dir = tempfile::tempdir().unwrap();
+    write_state(dir.path(), "stopped");
+    // 2. `hanzo up --local` (or `hanzo up --cloud hanzo.local/...`) sees the warm
+    //    supervisor and calls `wait_ready_state`, which must return Ok immediately.
+    wait_ready_state(dir.path()).unwrap();
+    // 3. The rendered manifest for the new local image restores replicas: 1, sets
+    //    imagePullPolicy: Never, and mounts 1Gi /dev/shm.
+    let local_boot = Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 16384,
+        cloud: "hanzo.local/hanzo-inc/cloud:b31ce429f78ced94".to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: Some("/tmp/bin/local/image".to_string()),
+    };
+    let y = super::manifest::workload_for_with_env(&local_boot, |_| None).unwrap();
+    assert!(y.contains("replicas: 1"), "{y}");
+    assert!(
+        y.contains("image: hanzo.local/hanzo-inc/cloud:b31ce429f78ced94"),
+        "{y}"
+    );
+    assert!(y.contains("imagePullPolicy: Never"), "{y}");
+    assert!(y.contains("mountPath: /dev/shm"), "{y}");
 }

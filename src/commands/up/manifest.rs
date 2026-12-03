@@ -381,7 +381,41 @@ pub(crate) fn workload(image: &str) -> String {
     .expect("default workload renders")
 }
 
+/// Developer-shell environment variables forwarded into the local `cloud` pod
+/// when set and non-empty (local OAuth dev credentials and AI provider keys).
+pub(crate) const DEV_PASSTHROUGH_ENV: &[&str] = &[
+    "HANZO_DEV_GITHUB_CLIENT_ID",
+    "HANZO_DEV_GITHUB_CLIENT_SECRET",
+    "HANZO_DEV_GOOGLE_CLIENT_ID",
+    "HANZO_DEV_GOOGLE_CLIENT_SECRET",
+    "HANZO_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+];
+
+pub(crate) fn has_dev_env_passthrough(env_lookup: impl Fn(&str) -> Option<String>) -> bool {
+    let non_empty = |k: &str| {
+        env_lookup(k)
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    };
+    non_empty("AI_BASE_URL")
+        || non_empty("CLOUD_AI_BASE_URL")
+        || DEV_PASSTHROUGH_ENV.iter().any(|k| non_empty(k))
+}
+
 pub(crate) fn workload_for(boot: &Boot) -> Result<String> {
+    workload_for_with_env(boot, |k| std::env::var(k).ok())
+}
+
+pub(crate) fn workload_for_with_env(
+    boot: &Boot,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
     let image = &boot.cloud;
     let mut extra_env = String::new();
     extra_env.push_str(&yaml_env_block("IAM_DEV_BOOTSTRAP", "1")?);
@@ -403,13 +437,29 @@ pub(crate) fn workload_for(boot: &Boot) -> Result<String> {
     } else {
         extra_env.push_str(&yaml_env_block("IAM_DEV_HOST_RELATIVE", "1")?);
     }
-    if let Some(v) = boot
+    let ai_base_url = boot
         .ai_base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+        .map(str::to_string)
+        .or_else(|| {
+            env_lookup("CLOUD_AI_BASE_URL")
+                .or_else(|| env_lookup("AI_BASE_URL"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(v) = ai_base_url.as_deref() {
         extra_env.push_str(&yaml_env_block("CLOUD_AI_BASE_URL", v)?);
+    }
+    for name in DEV_PASSTHROUGH_ENV {
+        if let Some(v) = env_lookup(name)
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra_env.push_str(&yaml_env_block(name, v)?);
+        }
     }
     // The pod's share of the node, the bus's share of the disk: budget.rs.
     let budget = budget::plan(boot.memory_mb, boot.disk_mb)?;
@@ -516,6 +566,8 @@ spec:
               mountPath: /var/lib/cloud
             - name: tmp
               mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
             - name: local-ca
               mountPath: {LOCAL_CA_MOUNT}
               readOnly: true
@@ -525,6 +577,10 @@ spec:
             claimName: {DATA_CLAIM}
         - name: tmp
           emptyDir: {{}}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
         - name: local-ca
           secret:
             secretName: {LOCAL_CA_SECRET}

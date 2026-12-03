@@ -169,6 +169,7 @@ pub(crate) async fn up(cfg: &mut Config, boot: Boot, built: Option<Duration>) ->
         .await?;
     kube.apply_workload(&ground_for(&shape), &workload_for(&shape)?)
         .await?;
+    super::write_state(&dir, "cloud-starting");
     kube.rollout("hanzo", "cloud", ROLLOUT)
         .await
         .with_context(|| {

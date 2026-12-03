@@ -577,7 +577,12 @@ pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
     let deadline = Instant::now() + UP_TIMEOUT;
     loop {
         match read_state(dir).as_deref() {
-            Some("ready") | Some("runtime-ready") => return Ok(()),
+            // "stopped" means `hanzo down` scaled Cloud to 0 while keeping the k3s
+            // supervisor warm; "cloud-starting" means k3s is already up while a
+            // rollout is in flight. In all four states the k3s runtime is ready.
+            Some("ready") | Some("runtime-ready") | Some("stopped") | Some("cloud-starting") => {
+                return Ok(())
+            }
             Some(s) if s.starts_with("error") || s.starts_with("down") => {
                 bail!("{s} — see {}", log.display())
             }
