@@ -335,3 +335,37 @@ fn linux_aarch64_and_macos_virtualization_preflight_return_actionable_errors() {
     check_macos_virtualization_host("aarch64", Some(1), Some(true)).unwrap();
     check_macos_virtualization_host("aarch64", Some(1), None).unwrap();
 }
+
+#[test]
+fn proc_stat_dead_detects_zombies_even_with_parens_in_comm() {
+    assert!(is_proc_stat_dead("2037909 (sleep) Z 1 2037908 1 0 -1"));
+    assert!(is_proc_stat_dead("42 (weird (comm) name) Z 1 42"));
+    assert!(is_proc_stat_dead("42 (true) X 1 42"));
+    assert!(is_proc_stat_dead("42 (true) x 1 42"));
+    assert!(!is_proc_stat_dead("2037909 (sleep) S 1 2037908 1 0 -1"));
+    assert!(!is_proc_stat_dead("42 (weird (comm) name) R 1 42"));
+    assert!(!is_proc_stat_dead("malformed"));
+}
+
+#[test]
+fn non_positive_pids_are_never_alive() {
+    assert!(!alive(0));
+    assert!(!alive(-1));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unreaped_zombie_child_is_not_alive() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let still_alive_before_reap = alive(pid);
+    let _ = child.wait();
+    assert!(
+        !still_alive_before_reap,
+        "unreaped zombie pid {pid} must not be reported alive"
+    );
+}
