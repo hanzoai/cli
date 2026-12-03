@@ -476,11 +476,10 @@ pub(crate) fn running_pid() -> Option<i32> {
     alive(pid).then_some(pid)
 }
 
-/// Signal 0 asks "may I signal this pid" without sending anything — the standard
-/// liveness test, and the only way to tell a live daemon from a stale pidfile.
-#[cfg(unix)]
+/// Liveness check shared with `vm::alive` (signal 0 + zombie filtering on Unix,
+/// tasklist on Windows).
 fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+    crate::commands::vm::alive(pid)
 }
 
 #[cfg(windows)]
@@ -496,16 +495,6 @@ pub(crate) fn win_alive(pid: i32) -> bool {
             o.status.success()
                 && String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid}\""))
         })
-}
-
-#[cfg(windows)]
-fn alive(pid: i32) -> bool {
-    win_alive(pid)
-}
-
-#[cfg(all(not(unix), not(windows)))]
-fn alive(_pid: i32) -> bool {
-    false
 }
 
 // ---- `hanzo host <verb>` ------------------------------------------------------

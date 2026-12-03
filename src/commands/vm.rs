@@ -502,11 +502,73 @@ pub(crate) fn remove_instance_dir(vm_pid: u32) {
 
 // ---- the processes ----------------------------------------------------------------
 
-/// Signal 0 — the standard liveness test, and the only way to tell a live
-/// process from a stale pid.
+/// Parse the single-character process state from Linux `/proc/<pid>/stat`.
+/// Format: `<pid> (<comm>) <state> ...` where `<comm>` may contain spaces or
+/// parentheses, so anchor on the last `')'`. `'Z'` (zombie) and `'X'`/`'x'`
+/// (dead) mean the process has exited and is only awaiting reaping.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_proc_stat_dead(stat: &str) -> bool {
+    let Some((_, after_comm)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    matches!(
+        after_comm.trim_start().as_bytes().first().copied(),
+        Some(b'Z' | b'X' | b'x')
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn unix_pid_is_live(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !is_proc_stat_dead(&stat),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            // When `/proc` is mounted, ENOENT/ESRCH means the pid was reaped
+            // between `kill(pid, 0)` and reading `/proc/<pid>/stat`.
+            !Path::new("/proc/self").exists()
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unix_pid_is_live(pid: i32) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if rc == size {
+        return info.pbi_status != libc::SZOMB;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn unix_pid_is_live(_pid: i32) -> bool {
+    true
+}
+
+/// Signal 0 — plus a zombie check so an exited process awaiting reaping (e.g.
+/// an orphaned grandchild under a container PID 1 without an init reaper) is
+/// reported dead rather than alive.
 #[cfg(unix)]
 pub(crate) fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+    if pid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    unix_pid_is_live(pid)
 }
 
 #[cfg(windows)]
