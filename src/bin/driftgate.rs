@@ -222,7 +222,13 @@ const EXCUSED: usize = 0;
 ///
 /// 5 -> 0 on re-pinning @39bc7972da -> @7e2b0e5944: the five o11y routes answer,
 /// and the ceiling is back on the floor.
-const CONTRADICTED: usize = 0;
+///
+/// 0 -> 5 on re-pinning @323dbe6310 (v8.5.1501): five routes claimed by cloud's
+/// live OpenAPI table return 404 against discriminating 404 controls:
+/// `GET /v1/finance/contribution`, `GET /v1/iam/stats`,
+/// `GET /v1/network/mesh/capacity`, `GET /v1/network/mesh/nodes`, and
+/// `GET /v1/provider/github/pulls`.
+const CONTRADICTED: usize = 5;
 
 /// Coordinates the PINNED document declares, the live table does not name, and
 /// the host denies. That is the document running AHEAD of the deploy: cloud's
@@ -254,6 +260,9 @@ const CONTRADICTED: usize = 0;
 /// 0 -> 1 against @86dcaea809: `GET /v1/pricing/enso` (`hanzo pricing enso`),
 /// which the pin declares and api.hanzo.ai's binary predates.
 ///
+/// 1 -> 0 on re-pinning @323dbe6310 (v8.5.1501): nothing the pin declares is
+/// ahead of the deployed binary.
+///
 /// IT USED TO BE CALLED A PHANTOM, and that was false by construction. A phantom
 /// is a command addressing a route NO DOCUMENT claims; every generated coordinate
 /// is claimed by the document it was generated from, and the chain digests refuse
@@ -261,7 +270,7 @@ const CONTRADICTED: usize = 0;
 /// "the deploy has not landed" as "this repo invented a route" points a hard
 /// failure at the wrong owner and buries the real phantom class — the
 /// hand-written literals, which keep the name and keep failing hard.
-const AHEAD: usize = 1;
+const AHEAD: usize = 0;
 
 /// Coordinates whose evidence cannot decide anything, because the prefix that
 /// answers for them answers the same way for a route nobody wrote — a relay door
@@ -317,7 +326,12 @@ const AHEAD: usize = 1;
 /// 70 -> 72 on @8ad1bcbfd (v8.5.1447): two more coordinates sit behind existing
 /// auth-walled prefixes in the re-pinned document (2885 total, 2813 present,
 /// 0 absent, 161 products served). No previously decidable route went blind.
-const UNFALSIFIABLE: usize = 72;
+/// 72 -> 76 on @323dbe6310 (v8.5.1501): four new literal GETs added under
+/// non-404 prefixes — `GET /v1/devices/usage` (`/v1/devices` 401),
+/// `GET /v1/network/publish` (`/v1/network` 401), and `GET /v1/review/reviews`,
+/// `GET /v1/review/sites` (`/v1/review` 503). No previously decidable route
+/// went blind (2960 total, 2879 present, 5 absent, 164 products served).
+const UNFALSIFIABLE: usize = 76;
 
 // ---- the live route table ----------------------------------------------------
 
