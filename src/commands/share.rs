@@ -79,15 +79,11 @@ impl Share {
     }
 }
 
-/// The variable the fabric helper reads its controller address from.
-///
-/// Named for the helper, not for us: ours is the `zrok2` lineage and it reads
-/// `ZROK2_API_ENDPOINT` (`environment/env_v0_4/api.go`). Under any other name the
-/// helper silently keeps its compiled-in default — the PUBLIC zrok service — and
-/// every call goes to a controller that has never heard of this org. That failed
-/// as a share which never announces a url, sixty seconds later, with nothing
-/// naming the cause.
-const CONTROLLER_ENV: &str = "ZROK2_API_ENDPOINT";
+/// The variables the hrok fabric helper reads its controller address from.
+/// Both HROK_API_ENDPOINT (Hanzo's rebranded hrok binary) and ZROK2_API_ENDPOINT
+/// (the upstream zrok2 lineage) are exported so both binaries target our controller.
+const CONTROLLER_ENV: &str = "HROK_API_ENDPOINT";
+const LEGACY_CONTROLLER_ENV: &str = "ZROK2_API_ENDPOINT";
 
 /// What sits behind a share, in OUR words, and the helper's word for it.
 ///
@@ -138,18 +134,18 @@ pub async fn start(
         .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login` first"))?;
     let pr = enable(&api, &tok.access_token, cfg.org.as_deref()).await?;
 
-    // 2. Locate the zrok fabric helper.
-    let zbin = zrok_bin()?;
+    // 2. Locate the hrok fabric helper (falls back to zrok2/zrok during cutover).
+    let hbin = hrok_bin()?;
 
-    match open(&zbin, &pr, &backend, &backend_mode, &name, &owner).await {
+    match open(&hbin, &pr, &backend, &backend_mode, &name, &owner).await {
         // The controller refused this machine's identity, as an environment made against
         // an address that no longer answers is: one fresh environment, one more try.
         Err(e) if refused_sign_in(&format!("{e:#}")) => {
-            let Some(root) = zrok_root().filter(|r| ours(r, &pr.controller)) else {
+            let Some(root) = hrok_root().filter(|r| ours(r, &pr.controller)) else {
                 return Err(e);
             };
-            reset(&zbin, &pr.controller, &root).await?;
-            open(&zbin, &pr, &backend, &backend_mode, &name, &owner).await
+            reset(&hbin, &pr.controller, &root).await?;
+            open(&hbin, &pr, &backend, &backend_mode, &name, &owner).await
         }
         done => done,
     }
@@ -171,6 +167,7 @@ async fn open(
     let out = Command::new(zbin)
         .args(["enable", &pr.account_token])
         .env(CONTROLLER_ENV, &pr.controller)
+        .env(LEGACY_CONTROLLER_ENV, &pr.controller)
         .stdin(Stdio::null())
         .output()
         .await
@@ -200,7 +197,7 @@ async fn open(
             args.push(pr.namespace.clone());
         } else {
             eprintln!(
-                "{} zrok has no --name-selection; sharing without the {} namespace",
+                "{} hrok has no --name-selection; sharing without the {} namespace",
                 "note:".yellow(),
                 pr.namespace
             );
@@ -218,7 +215,7 @@ async fn open(
     // small one.
     if let Some(o) = owner {
         if !supports_flag(zbin, "--oauth-provider").await {
-            bail!("this zrok cannot say who a share is for (--oauth-provider unsupported); refusing to publish an open terminal");
+            bail!("this hrok binary cannot say who a share is for (--oauth-provider unsupported); refusing to publish an open terminal");
         }
         args.extend(owner_args(o));
     }
@@ -228,6 +225,7 @@ async fn open(
     let mut child = Command::new(zbin)
         .args(&args)
         .env(CONTROLLER_ENV, &pr.controller)
+        .env(LEGACY_CONTROLLER_ENV, &pr.controller)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -454,23 +452,25 @@ async fn supports_flag(zbin: &str, flag: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Locate the zrok helper: `HANZO_ZROK_BIN`, then `zrok2` (what zrok 2.x installs
-/// as, ours and upstream's), then `zrok` on `PATH`.
-fn zrok_bin() -> Result<String> {
-    if let Ok(b) = std::env::var("HANZO_ZROK_BIN") {
-        let b = b.trim().to_string();
-        if !b.is_empty() {
-            return Ok(b);
+/// Locate the hrok helper: `HANZO_HROK_BIN` (or `HANZO_ZROK_BIN`), then `hrok`,
+/// `zrok2`, or `zrok` on `PATH`.
+fn hrok_bin() -> Result<String> {
+    for var in ["HANZO_HROK_BIN", "HANZO_ZROK_BIN"] {
+        if let Ok(b) = std::env::var(var) {
+            let b = b.trim().to_string();
+            if !b.is_empty() {
+                return Ok(b);
+            }
         }
     }
-    for name in ["zrok2", "zrok"] {
+    for name in ["hrok", "zrok2", "zrok"] {
         if which(name).is_some() {
             return Ok(name.to_string());
         }
     }
     bail!(
-        "the zrok fabric helper was not found on PATH (as zrok2 or zrok); install it or set \
-         HANZO_ZROK_BIN=/path/to/zrok2"
+        "the hrok fabric helper was not found on PATH (as hrok, zrok2, or zrok); install hrok or set \
+         HANZO_HROK_BIN=/path/to/hrok"
     )
 }
 
@@ -486,9 +486,15 @@ fn which(name: &str) -> Option<String> {
     None
 }
 
-/// zrok's state directory, where `enable` leaves the environment and its identity.
-fn zrok_root() -> Option<std::path::PathBuf> {
-    Some(dirs::home_dir()?.join(".zrok2"))
+/// hrok's state directory, where `enable` leaves the environment and its identity
+/// (prefers ~/.hrok, falls back to ~/.zrok2 during cutover).
+fn hrok_root() -> Option<std::path::PathBuf> {
+    let home = dirs::home_dir()?;
+    let hrok = home.join(".hrok");
+    if hrok.exists() {
+        return Some(hrok);
+    }
+    Some(home.join(".zrok2"))
 }
 
 fn identity_file(root: &std::path::Path) -> std::path::PathBuf {
@@ -518,12 +524,13 @@ fn refused_sign_in(text: &str) -> bool {
 /// state nothing can clear. Only called for an environment that is Hanzo's.
 async fn reset(zbin: &str, controller: &str, root: &std::path::Path) -> Result<()> {
     eprintln!(
-        "{} this machine's zrok environment cannot sign in to Hanzo's controller; enabling it again",
+        "{} this machine's hrok environment cannot sign in to Hanzo's controller; enabling it again",
         "note:".yellow()
     );
     let out = Command::new(zbin)
         .arg("disable")
         .env(CONTROLLER_ENV, controller)
+        .env(LEGACY_CONTROLLER_ENV, controller)
         .stdin(Stdio::null())
         .output()
         .await
