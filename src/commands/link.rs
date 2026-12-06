@@ -56,12 +56,16 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use anyhow::{bail, Context, Result};
 use colored::*;
-use hanzo_gen::event::Status;
+use hanzo_gen::control::{self, Command as CtrlCommand};
+use hanzo_gen::event::{Kind, Status};
 use hanzo_gen::session::SessionClient;
 use hanzo_gen::{context, target, Root};
+use serde_json::json;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
@@ -486,7 +490,48 @@ async fn serve(
         }
     };
 
-    tokio::select! {
+    let stop_poll = Arc::new(AtomicBool::new(false));
+    let mut ctrl_rx = id.map(|sid| control::drain(client.clone(), sid.to_string(), stop_poll.clone()));
+    let remote_stopped = async {
+        let Some(ref mut rx) = ctrl_rx else {
+            return std::future::pending::<()>().await;
+        };
+        let sid = id.unwrap_or_default();
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                CtrlCommand::Stop => return,
+                CtrlCommand::Pause => {
+                    let _ = client.set_status(sid, Status::Paused).await;
+                    let _ = client
+                        .event(
+                            sid,
+                            Kind::Status,
+                            json!({ "type": "progress", "phase": "blocked", "text": "Paused remotely" }),
+                        )
+                        .await;
+                }
+                CtrlCommand::Resume => {
+                    let _ = client.set_status(sid, Status::Running).await;
+                    let _ = client
+                        .event(
+                            sid,
+                            Kind::Status,
+                            json!({ "type": "progress", "phase": "running", "text": "Shell active" }),
+                        )
+                        .await;
+                }
+                CtrlCommand::Message(msg) => {
+                    send_tmux_line(tmux, &msg).await;
+                    let _ = client
+                        .event(sid, Kind::Message, json!({ "role": "user", "text": msg }))
+                        .await;
+                }
+            }
+        }
+        std::future::pending::<()>().await
+    };
+
+    let out = tokio::select! {
         r = held => r,
         // Ctrl-C, a closed terminal window or a `kill` ends a link as surely as
         // exiting the shell does, and it is the ending that went unrecorded: the
@@ -494,6 +539,31 @@ async fn serve(
         // Returning normally also lets ttyd and the tunnel die with their handles
         // rather than being orphaned by a signal.
         _ = stopped() => Ok(()),
+        _ = remote_stopped => Ok(()),
+    };
+    stop_poll.store(true, Ordering::Relaxed);
+    out
+}
+
+async fn send_tmux_line(tmux: &Tmux, text: &str) {
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if !trimmed.is_empty() {
+        if let Some(mut c) = tmux.command() {
+            let _ = c
+                .args(["send-keys", "-t", DEFAULT_SHELL_NAME, "-l", trimmed])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    if let Some(mut c) = tmux.command() {
+        let _ = c
+            .args(["send-keys", "-t", DEFAULT_SHELL_NAME, "Enter"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     }
 }
 
