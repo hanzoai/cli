@@ -138,7 +138,7 @@ pub async fn model_run(cfg: &mut Config, model: &str, prompt_words: Vec<String>)
     let resolved = engine::resolve_model_id(model).to_string();
     let prompt = prompt_words.join(" ").trim().to_string();
     if prompt.is_empty() {
-        return engine::serve(resolved, None, Vec::new()).await;
+        return engine::serve(cfg, resolved, None, Vec::new()).await;
     }
 
     // Try direct local engine (:1234 or :1235) first for lowest-latency local inference
@@ -299,7 +299,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
 
     // 3. Local script file
     if path.is_file() {
-        return run_script_file(path, &args);
+        return run_script_file(cfg, path, &args).await;
     }
 
     // 4. Coding agent harness name (`claude`, `codex`, `cursor`, `agy`, `dev`)
@@ -344,7 +344,20 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
         .await;
     }
 
-    // 5. Fallback: execute workload inside an isolated `hanzo-vm` microVM
+    // 5. Local executable on PATH (`hanzo run make test`, `hanzo run kubectl logs -f deploy/api`)
+    //    — supervised + streamed into Hanzo Cloud with live `/control` (`pause`, `resume`, `stop`, `message`).
+    if !t.contains(':') {
+        if let Ok(bin) = which::which(t) {
+            let title = if args.is_empty() {
+                t.to_string()
+            } else {
+                format!("{t} {}", args.join(" "))
+            };
+            return launch::exec_linked(cfg, "process", &title, &bin, &args, Vec::new()).await;
+        }
+    }
+
+    // 6. Fallback: execute container/image workload inside an isolated `hanzo-vm` microVM
     let mut vm_argv = vec!["run".to_string(), "--allow-net".to_string(), t.to_string()];
     vm_argv.extend(args);
     vm::run(vm_argv).await
@@ -379,7 +392,7 @@ fn looks_like_model_target(target: &str) -> bool {
     false
 }
 
-fn run_script_file(path: &Path, args: &[String]) -> Result<()> {
+async fn run_script_file(cfg: &Config, path: &Path, args: &[String]) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -396,5 +409,10 @@ fn run_script_file(path: &Path, args: &[String]) -> Result<()> {
     };
     argv.extend_from_slice(args);
     let bin = which::which(prog).unwrap_or_else(|_| PathBuf::from(prog));
-    launch::exec(&bin, &argv)
+    let title = if args.is_empty() {
+        path.display().to_string()
+    } else {
+        format!("{} {}", path.display(), args.join(" "))
+    };
+    launch::exec_linked(cfg, "process", &title, &bin, &argv, Vec::new()).await
 }

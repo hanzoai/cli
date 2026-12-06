@@ -86,7 +86,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 model,
                 overlay,
                 passthrough,
-            } => commands::engine::serve(model, overlay, passthrough).await?,
+            } => commands::engine::serve(&config, model, overlay, passthrough).await?,
             EngineCommands::Up => commands::engine::up().await?,
             EngineCommands::Down => commands::engine::down().await?,
             EngineCommands::Status => commands::engine::status().await?,
@@ -101,7 +101,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 model,
                 overlay,
                 passthrough,
-            } => commands::engine::serve(model, overlay, passthrough).await?,
+            } => commands::engine::serve(&config, model, overlay, passthrough).await?,
         },
         Commands::Service { command } => {
             match command.unwrap_or(ServiceCommands::List { json: false }) {
@@ -135,7 +135,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 model,
                 engine_url,
                 force,
-            } => commands::bot::gateway(port, model, engine_url, force).await?,
+            } => commands::bot::gateway(&config, port, model, engine_url, force).await?,
             BotCommands::Ask {
                 message,
                 model,
@@ -151,7 +151,29 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Connect(args) => commands::channels::run_connect(&mut config, args).await?,
         Commands::Post(args) => commands::channels::run_post(&mut config, args).await?,
         Commands::Scan { path } => commands::scan::scan(path).await?,
-        Commands::Serve(args) => commands::serve::run(args, &config).await?,
+        Commands::Serve(args) => {
+            if matches!(args.command, Some(commands::serve::ServeCommand::Build { .. })) {
+                commands::serve::run(args, &config).await?
+            } else {
+                let port = match &args.command {
+                    Some(commands::serve::ServeCommand::Preview { port, .. }) => *port,
+                    _ => args.port,
+                };
+                let dir = match &args.command {
+                    Some(commands::serve::ServeCommand::Preview { dir, .. }) => dir.clone(),
+                    _ => args.dir.clone(),
+                };
+                let title = format!("hanzo serve :{port}");
+                commands::launch::with_session_link(
+                    &config,
+                    "serve",
+                    &title,
+                    dir.as_deref(),
+                    commands::serve::run(args, &config),
+                )
+                .await?
+            }
+        }
         Commands::Build(args) => commands::build::run(&mut config, args).await?,
         Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
         Commands::K8s { args } => commands::k8s::run(args).await?,
@@ -207,7 +229,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
         Commands::Runner { command } => match command {
-            RunnerCommands::Start => commands::runner::start().await?,
+            RunnerCommands::Start => commands::runner::start(&config).await?,
         },
         Commands::Up {
             command,
@@ -338,7 +360,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 commands::dev::session(&mut config, *args, Target::Repo).await?
             }
             Some(SandboxCommands::Exec { vm, cd, command }) => {
-                commands::bot::sandbox_exec(vm, cd, command).await?
+                commands::bot::sandbox_exec(&config, vm, cd, command).await?
             }
             Some(SandboxCommands::Computer {
                 url,

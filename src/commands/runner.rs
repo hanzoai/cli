@@ -10,6 +10,7 @@ use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
 use crate::commands::launch;
+use crate::config::Config;
 
 fn cloud() -> Result<PathBuf> {
     launch::resolve("HANZO_CLOUD_BIN", &["hanzo-cloud", "cloud"]).ok_or_else(|| {
@@ -21,6 +22,14 @@ fn cloud() -> Result<PathBuf> {
 }
 
 /// `hanzo runner start` — register + run this machine as a CI runner.
-pub async fn start() -> Result<()> {
-    launch::exec(&cloud()?, &["runner".to_string()])
+pub async fn start(cfg: &Config) -> Result<()> {
+    launch::exec_linked(
+        cfg,
+        "runner",
+        "hanzo runner start",
+        &cloud()?,
+        &["runner".to_string()],
+        Vec::new(),
+    )
+    .await
 }

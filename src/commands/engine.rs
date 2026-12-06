@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::commands::launch;
+use crate::config::Config;
 
 /// Resolve the engine binary. NOT `hanzo` on PATH — that is THIS CLI; the engine
 /// ships as `hanzo-engine` (or point `HANZO_ENGINE_BIN` at a build of it).
@@ -334,6 +335,7 @@ pub fn list() -> Result<()> {
 
 /// `hanzo engine serve MODEL [--overlay FILE] [-- engine args…]`
 pub async fn serve(
+    cfg: &Config,
     model: String,
     overlay: Option<String>,
     mut passthrough: Vec<String>,
@@ -356,9 +358,10 @@ pub async fn serve(
         passthrough.push("--overlay".to_string());
         passthrough.push(ov.clone());
     }
+    let title = format!("hanzo engine serve {resolved}");
     let mut argv = vec!["serve".to_string(), "-m".to_string(), resolved];
     argv.extend(passthrough);
-    launch::exec(&bin, &argv)
+    launch::exec_linked(cfg, "engine", &title, &bin, &argv, Vec::new()).await
 }
 
 /// `hanzo engine up` — bring up the native bare-metal GPU engine & router

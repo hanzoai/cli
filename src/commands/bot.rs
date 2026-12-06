@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::commands::{engine, launch, vm};
+use crate::config::Config;
 
 /// Locate the local `hanzo-bot` / `bot` runtime binary.
 pub fn bot_bin() -> Option<PathBuf> {
@@ -311,7 +312,13 @@ pub async fn ask(message: String, model: String, engine_url: String, json_out: b
 }
 
 /// `hanzo bot gateway` — run the local HanzoBot WebSocket + Control UI gateway wired to local LLM.
-pub async fn gateway(port: u16, model: String, engine_url: String, force: bool) -> Result<()> {
+pub async fn gateway(
+    cfg: &Config,
+    port: u16,
+    model: String,
+    engine_url: String,
+    force: bool,
+) -> Result<()> {
     let bin = bot_bin().ok_or_else(|| {
         anyhow!("`hanzo-bot` binary not found on PATH (expected `~/.local/bin/hanzo-bot`)")
     })?;
@@ -329,29 +336,25 @@ pub async fn gateway(port: u16, model: String, engine_url: String, force: bool) 
         format!("http://127.0.0.1:{port}/__bot__").underline()
     );
 
-    let mut cmd = Command::new(&bin);
-    cmd.env("BOT_STATE_DIR", &state_dir)
-        .env("BOT_CONFIG_PATH", &cfg_path)
-        .args([
-            "gateway",
-            "--allow-unconfigured",
-            "--auth",
-            "none",
-            "--bind",
-            "loopback",
-            "--port",
-            &port.to_string(),
-        ]);
+    let mut argv = vec![
+        "gateway".to_string(),
+        "--allow-unconfigured".to_string(),
+        "--auth".to_string(),
+        "none".to_string(),
+        "--bind".to_string(),
+        "loopback".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
     if force {
-        cmd.arg("--force");
+        argv.push("--force".to_string());
     }
-    let status = cmd
-        .status()
-        .with_context(|| format!("running {}", bin.display()))?;
-    if !status.success() {
-        bail!("hanzo-bot gateway exited with {status}");
-    }
-    Ok(())
+    let envs = vec![
+        ("BOT_STATE_DIR".to_string(), state_dir.display().to_string()),
+        ("BOT_CONFIG_PATH".to_string(), cfg_path.display().to_string()),
+    ];
+    let title = format!("hanzo bot gateway :{port} ({resolved_model})");
+    launch::exec_linked(cfg, "bot", &title, &bin, &argv, envs).await
 }
 
 /// `hanzo bot browser <ARGS...>` — pass through to HanzoBot's dedicated browser automation CLI.
@@ -430,12 +433,18 @@ pub async fn status(engine_url: String, port: u16) -> Result<()> {
 
 /// `hanzo sandbox exec` — execute a command inside the kernel Seatbelt sandbox (`dev sandbox`)
 /// or inside a hardware-virtualized `hanzo-vm` Linux microVM (`--vm`).
-pub async fn sandbox_exec(use_vm: bool, cd: Option<PathBuf>, command: Vec<String>) -> Result<()> {
+pub async fn sandbox_exec(
+    cfg: &Config,
+    use_vm: bool,
+    cd: Option<PathBuf>,
+    command: Vec<String>,
+) -> Result<()> {
     if command.is_empty() {
         bail!(
             "supply a command to execute inside the sandbox, e.g. `hanzo sandbox exec -- uname -a`"
         );
     }
+    let title = format!("hanzo sandbox exec -- {}", command.join(" "));
     if use_vm {
         let vm_bin = vm::resolve_or_install().await?;
         let mut argv = vec![
@@ -448,7 +457,7 @@ pub async fn sandbox_exec(use_vm: bool, cd: Option<PathBuf>, command: Vec<String
             "--".to_string(),
         ];
         argv.extend(command);
-        return launch::exec(&vm_bin, &argv);
+        return launch::exec_linked(cfg, "sandbox", &title, &vm_bin, &argv, Vec::new()).await;
     }
 
     let dev = dev_bin().ok_or_else(|| {
@@ -461,7 +470,7 @@ pub async fn sandbox_exec(use_vm: bool, cd: Option<PathBuf>, command: Vec<String
     }
     argv.push("--".to_string());
     argv.extend(command);
-    launch::exec(&dev, &argv)
+    launch::exec_linked(cfg, "sandbox", &title, &dev, &argv, Vec::new()).await
 }
 
 /// `hanzo sandbox computer <URL>` — sandboxed headless Chromium computer-use session:
