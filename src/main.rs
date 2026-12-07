@@ -533,6 +533,20 @@ enum Commands {
         template: String,
         name: Option<String>,
     },
+
+    /// Run Freehand minimal-harness evaluations and share/view distributed Hanzo Cloud results
+    #[command(disable_help_flag = true, visible_alias = "fh")]
+    Freehand {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Inspect harness profile, run Freehand evals, or benchmark minimal vs structured mode
+    #[command(disable_help_flag = true)]
+    Harness {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 pub(crate) fn is_broken_pipe(payload: &(dyn std::any::Any + Send)) -> bool {

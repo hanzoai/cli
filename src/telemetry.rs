@@ -165,6 +165,8 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Share { .. } => "share",
         Commands::Shell { .. } => "shell",
         Commands::Init { .. } => "init",
+        Commands::Freehand { .. } => "freehand",
+        Commands::Harness { .. } => "harness",
     }
 }
 
