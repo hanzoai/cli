@@ -33,6 +33,7 @@ pub mod cloud_sessions;
 pub mod daemon;
 pub mod dev;
 pub mod dev_server;
+pub mod freehand;
 pub mod prompt;
 pub mod machines;
 
