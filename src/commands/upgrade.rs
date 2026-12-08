@@ -43,33 +43,69 @@ const INSTALLER_SCRIPT: &str = "https://hanzo.sh/install.sh";
 /// The installer, served at the root of hanzo.sh.
 const INSTALLER: &str = "https://hanzo.sh";
 
+const INSTALLER_RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_millis(1500),
+];
+
+fn is_transient_installer_error(err: &reqwest::Error) -> bool {
+    if err.is_connect() || err.is_timeout() || err.is_request() || err.is_body() {
+        return true;
+    }
+    matches!(
+        err.status().map(|s| s.as_u16()),
+        Some(408 | 429 | 500 | 502 | 503 | 504 | 520..=524)
+    )
+}
+
 /// Fetch the POSIX installer script from the first URL that answers with a `#!`
 /// script. Trying `/install.sh` before `/` avoids breaking when the edge serves
-/// the HTML landing page at `/` without Accept-header negotiation.
+/// the HTML landing page at `/` without Accept-header negotiation. Retries
+/// transient 5xx/429/network errors with backoff before giving up.
 async fn fetch_installer(client: &reqwest::Client, urls: &[&str]) -> Result<String> {
+    fetch_installer_with_delays(client, urls, &INSTALLER_RETRY_DELAYS).await
+}
+
+async fn fetch_installer_with_delays(
+    client: &reqwest::Client,
+    urls: &[&str],
+    retry_delays: &[std::time::Duration],
+) -> Result<String> {
     let mut last_err: Option<anyhow::Error> = None;
     let mut saw_non_installer = false;
     for url in urls {
-        match client
-            .get(*url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-        {
-            Ok(resp) => {
-                let body = resp
-                    .text()
-                    .await
-                    .with_context(|| format!("reading the installer from {url}"))?;
-                if body.starts_with("#!") {
-                    return Ok(body);
+        for attempt in 0..=retry_delays.len() {
+            match client
+                .get(*url)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+            {
+                Ok(resp) => {
+                    let body = resp
+                        .text()
+                        .await
+                        .with_context(|| format!("reading the installer from {url}"))?;
+                    if body.starts_with("#!") {
+                        return Ok(body);
+                    }
+                    saw_non_installer = true;
+                    break;
                 }
-                saw_non_installer = true;
-            }
-            Err(err) => {
-                last_err = Some(
-                    anyhow::Error::from(err).context(format!("fetching the installer from {url}")),
-                );
+                Err(err) => {
+                    let retryable = is_transient_installer_error(&err);
+                    last_err = Some(
+                        anyhow::Error::from(err)
+                            .context(format!("fetching the installer from {url}")),
+                    );
+                    if retryable && attempt < retry_delays.len() {
+                        if !retry_delays[attempt].is_zero() {
+                            tokio::time::sleep(retry_delays[attempt]).await;
+                        }
+                        continue;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -1011,6 +1047,42 @@ ROWS
             "{err}"
         );
 
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn fetch_installer_retries_transient_503_before_succeeding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = if attempt < 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-shellscript\r\nContent-Length: 18\r\nConnection: close\r\n\r\n#!/bin/sh\necho ok\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/install.sh");
+        let got = fetch_installer_with_delays(
+            &client,
+            &[&url],
+            &[std::time::Duration::ZERO, std::time::Duration::ZERO],
+        )
+        .await
+        .unwrap();
+        assert!(got.starts_with("#!/bin/sh"), "{got}");
         let _ = server.await;
     }
 }
