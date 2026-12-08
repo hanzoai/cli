@@ -792,7 +792,7 @@ pub(super) fn memberships_query_ok(query: &[String]) -> bool {
 
 mod dispatch;
 pub use dispatch::dispatch;
-pub(crate) use dispatch::{call, envelope_error, request_id, Seam};
+pub(crate) use dispatch::{auth_hint, call, envelope_error, request_id, Seam};
 #[cfg(test)]
 use dispatch::*;
 

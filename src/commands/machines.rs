@@ -616,6 +616,10 @@ fn expect_ok(reply: Reply, action: &str) -> Result<Value> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| reply.body.to_string());
+    if let Some(hint) = crate::commands::product::auth_hint(reply.status, false, &detail)
+    {
+        bail!("{action} failed ({}): {detail}\n  hint: {hint}", reply.status)
+    }
     bail!("{action} failed ({}): {detail}", reply.status)
 }
 
