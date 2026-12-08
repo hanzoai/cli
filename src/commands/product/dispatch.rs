@@ -93,11 +93,12 @@ pub(super) fn accepted_session(Reply { status, body }: Reply) -> Result<String> 
             Value::String(s) => s.trim().to_string(),
             v => v.to_string(),
         };
+        let hint = auth_hint(status, false, &shown);
         return Err(HttpStatusError {
             path: "/v1/agent/coding".to_string(),
             status,
             detail: shown,
-            hint: None,
+            hint,
         }
         .into());
     }
@@ -330,8 +331,7 @@ pub(crate) async fn call(
         Value::String(s) => s.trim().to_string(),
         v => v.to_string(),
     };
-    let hint =
-        (status == 401 && seam.token.is_empty()).then_some("not signed in; run `hanzo auth login`");
+    let hint = auth_hint(status, seam.token.is_empty(), &shown);
     Err(HttpStatusError {
         path,
         status,
@@ -339,6 +339,32 @@ pub(crate) async fn call(
         hint,
     }
     .into())
+}
+
+/// Actionable auth guidance for 401/403 refusals caused by missing/expired
+/// logins, model-only delegated tokens, or machine tokens on personal routes.
+pub(crate) fn auth_hint(status: u16, token_empty: bool, detail: &str) -> Option<&'static str> {
+    if status == 401 {
+        return Some(if token_empty {
+            "not signed in; run `hanzo auth login`"
+        } else {
+            "session expired or invalid; sign in again with `hanzo auth login`"
+        });
+    }
+    if status == 403 {
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("delegated for model calls only") {
+            return Some(
+                "this token is scoped to model calls only (check HANZO_API_KEY); unset it or sign in with `hanzo auth login`",
+            );
+        }
+        if lower.contains("machine token cannot") || lower.contains("sources belong to a person") {
+            return Some(
+                "this endpoint requires a personal login, not a machine token (check HANZO_API_KEY); unset it or sign in with `hanzo auth login`",
+            );
+        }
+    }
+    None
 }
 
 /// WHERE and WHO, resolved ONCE — the one authenticated route into cloud, held
@@ -825,5 +851,38 @@ pub(super) fn lay(header: &[String], grid: &[Vec<String>], width: usize) -> Stri
         .chain(grid.iter().map(|row| line(row.as_slice())))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod auth_hint_tests {
+    use super::auth_hint;
+
+    #[test]
+    fn gives_actionable_hints_for_401_and_scoped_token_403() {
+        assert_eq!(
+            auth_hint(401, true, "a validated principal is required"),
+            Some("not signed in; run `hanzo auth login`")
+        );
+        assert_eq!(
+            auth_hint(401, false, "a validated principal is required"),
+            Some("session expired or invalid; sign in again with `hanzo auth login`")
+        );
+        assert!(auth_hint(
+            403,
+            false,
+            "this token was delegated for model calls only; it may not reach POST /v1/agent/coding"
+        )
+        .unwrap()
+        .contains("HANZO_API_KEY"));
+        assert!(auth_hint(
+            403,
+            false,
+            "sources belong to a person: a machine token cannot link or read one"
+        )
+        .unwrap()
+        .contains("personal login"));
+        assert_eq!(auth_hint(403, false, "insufficient role"), None);
+        assert_eq!(auth_hint(500, false, "internal error"), None);
+    }
 }
 
