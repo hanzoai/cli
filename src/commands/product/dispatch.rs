@@ -310,6 +310,7 @@ pub(crate) async fn call(
     output: Option<Output>,
 ) -> Result<()> {
     let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
+    let query = resolve_sentinel_project(&seam, &path, query).await?;
     let Reply { status, body: resp } = seam.send(method, &path, &query, body).await?;
 
     if (200..300).contains(&status) {
@@ -339,6 +340,118 @@ pub(crate) async fn call(
         hint,
     }
     .into())
+}
+
+/// The sentinel routes take `project` as the project's UUID, but people name a
+/// project by its slug (`hanzo-cli`) or display name. Resolve a non-UUID value
+/// against the caller's own project list before sending, so `--project cli`
+/// works instead of answering 400 "project is not a valid uuid".
+async fn resolve_sentinel_project(seam: &Seam, path: &str, query: Vec<String>) -> Result<Vec<String>> {
+    if !path.starts_with("/v1/o11y/sentinel/") || path.starts_with("/v1/o11y/sentinel/projects") {
+        return Ok(query);
+    }
+    let Some(wanted) = sentinel_project_to_resolve(&query) else {
+        return Ok(query);
+    };
+    let Reply { status, body } = seam
+        .send(Method::GET, "/v1/o11y/sentinel/projects", &[], None)
+        .await?;
+    if !(200..300).contains(&status) {
+        // Let the original call surface the server's own refusal.
+        return Ok(query);
+    }
+    let id = match_sentinel_project(&body, &wanted)?;
+    Ok(replace_project(query, &id))
+}
+
+/// The `project=` value that needs resolving: present and not already a UUID.
+pub(super) fn sentinel_project_to_resolve(query: &[String]) -> Option<String> {
+    query
+        .iter()
+        .find_map(|q| q.strip_prefix("project="))
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !is_uuid(v))
+        .map(str::to_string)
+}
+
+pub(super) fn is_uuid(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// Find `wanted` by slug, then display name (case-insensitive), in a
+/// `GET /v1/o11y/sentinel/projects` answer (`{data:{items:[...]}}`).
+pub(super) fn match_sentinel_project(body: &Value, wanted: &str) -> Result<String> {
+    let data = body.get("data").unwrap_or(body);
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let field = |it: &Value, k: &str| it.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    for key in ["slug", "name"] {
+        if let Some(it) = items.iter().find(|it| field(it, key).eq_ignore_ascii_case(wanted)) {
+            let id = field(it, "id");
+            if !id.is_empty() {
+                return Ok(id);
+            }
+        }
+    }
+    let known: Vec<String> = items
+        .iter()
+        .map(|it| field(it, "slug"))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let listed = if known.is_empty() {
+        String::new()
+    } else {
+        format!(" (known: {})", known.join(", "))
+    };
+    bail!("no sentinel project named {wanted:?} in your org{listed}")
+}
+
+pub(super) fn replace_project(query: Vec<String>, id: &str) -> Vec<String> {
+    query
+        .into_iter()
+        .map(|q| if q.starts_with("project=") { format!("project={id}") } else { q })
+        .collect()
+}
+
+#[cfg(test)]
+mod sentinel_project_tests {
+    use super::*;
+
+    const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    #[test]
+    fn only_non_uuid_project_values_are_resolved() {
+        assert_eq!(sentinel_project_to_resolve(&["project=hanzo-cli".into()]), Some("hanzo-cli".into()));
+        assert_eq!(sentinel_project_to_resolve(&[format!("project={ID}")]), None);
+        assert_eq!(sentinel_project_to_resolve(&["status=unresolved".into()]), None);
+        assert!(is_uuid(ID));
+        assert!(!is_uuid("hanzo-cli"));
+    }
+
+    #[test]
+    fn matches_by_slug_then_name_and_names_known_projects_otherwise() {
+        let body = json!({"status":"success","data":{"items":[
+            {"id": ID, "slug": "hanzo-cli", "name": "Hanzo CLI"},
+            {"id": "11111111-2222-3333-4444-555555555555", "slug": "cloud", "name": "Cloud"}
+        ]}});
+        assert_eq!(match_sentinel_project(&body, "HANZO-CLI").unwrap(), ID);
+        assert_eq!(match_sentinel_project(&body, "Hanzo CLI").unwrap(), ID);
+        let err = match_sentinel_project(&body, "nope").unwrap_err().to_string();
+        assert!(err.contains("hanzo-cli, cloud"), "{err}");
+        assert_eq!(
+            replace_project(vec!["project=hanzo-cli".into(), "limit=5".into()], ID),
+            vec![format!("project={ID}"), "limit=5".to_string()]
+        );
+    }
 }
 
 /// Actionable auth guidance for 401/403 refusals caused by missing/expired
