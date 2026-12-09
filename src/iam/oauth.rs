@@ -1000,7 +1000,19 @@ const HANZO_MARK: &str = concat!(
     "</svg>"
 );
 
-/// "lux.id" → "Lux ID". hanzo.ai does not use this: that corner says "Hanzo AI".
+/// The canonical lowercase "hanzo" SVG wordmark from hanzo.ai (`viewBox="0 0 2683 722"`),
+/// drawn inline so loopback pages need no webfont to match hanzo.ai pixel-for-pixel.
+const HANZO_WORDMARK: &str = concat!(
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2683 722" style="height:0.722em;width:auto;display:block" fill="currentColor" aria-hidden="true">"##,
+    r#"<path data-glyph="h" d="M0 710V0H150V240Q172 200 211.0 181.0Q250 162 298 162Q388 162 433.5 219.0Q479 276 479 365V710H329V401Q329 341 310.0 311.0Q291 281 248 281Q202 281 176.0 312.5Q150 344 150 405V710Z"/>"#,
+    r#"<path data-glyph="a" d="M709 722Q625 722 573.0 683.5Q521 645 521 576Q521 505 565.5 466.5Q610 428 697 410L870 376Q870 271 779 271Q696 271 681 348L530 341Q545 253 609.5 207.5Q674 162 779 162Q899 162 959.5 219.5Q1020 277 1020 386V569Q1020 592 1027.5 599.5Q1035 607 1050 607H1065V710Q1058 712 1042.5 714.0Q1027 716 1012 716Q971 716 938.5 698.5Q906 681 896 633L894 628Q874 671 826.0 696.5Q778 722 709 722ZM745 619Q801 619 835.5 586.0Q870 553 870 496V470L748 496Q675 510 675 562Q675 619 745 619Z"/>"#,
+    r#"<path data-glyph="n" d="M1109 710V174H1244L1247 263Q1269 208 1311.0 185.0Q1353 162 1406 162Q1493 162 1540.5 217.0Q1588 272 1588 365V710H1438V415Q1438 351 1420.5 316.0Q1403 281 1356 281Q1309 281 1284.0 316.0Q1259 351 1259 415V710Z"/>"#,
+    r#"<path data-glyph="z" d="M1626 710V592L1921 286H1638V174H2101V292L1801 598H2109V710Z"/>"#,
+    r#"<path data-glyph="o" d="M2411 722Q2329 722 2268.0 687.5Q2207 653 2173.0 590.0Q2139 527 2139 442Q2139 357 2173.0 294.5Q2207 232 2268.0 197.0Q2329 162 2411 162Q2493 162 2554.5 197.0Q2616 232 2649.5 294.5Q2683 357 2683 442Q2683 527 2649.5 590.0Q2616 653 2554.5 687.5Q2493 722 2411 722ZM2411 607Q2467 607 2498.0 563.5Q2529 520 2529 442Q2529 364 2498.0 320.5Q2467 277 2411 277Q2355 277 2324.0 320.5Q2293 364 2293 442Q2293 520 2324.0 563.5Q2355 607 2411 607Z"/>"#,
+    "</svg>"
+);
+
+/// "lux.id" → "Lux ID". hanzo.ai / hanzo.id do not use this: that corner renders the canonical `hanzo` wordmark.
 fn id_label(host: &str) -> String {
     let short = host.split('.').next().unwrap_or(host);
     let mut chars = short.chars();
@@ -1010,18 +1022,19 @@ fn id_label(host: &str) -> String {
     }
 }
 
-/// The corner name and footer mark of a loopback page, as hanzo.ai places
-/// them: on hanzo.ai the name is "Hanzo AI" and both open https://hanzo.ai;
-/// another issuer gets its own "<Name> ID" and no mark.
+/// The corner wordmark and footer mark of a loopback page, matching hanzo.ai:
+/// on hanzo.ai / hanzo.id the corner renders the canonical lowercase `hanzo` SVG wordmark
+/// and both open https://hanzo.ai; another issuer gets its own "<Name> ID" and no mark.
 fn chrome(host: &str) -> (String, String) {
-    if host == "hanzo.ai" {
+    if host == "hanzo.ai" || host == "hanzo.id" {
         (
-            "<a href=\"https://hanzo.ai\" style=\"position:absolute;top:24px;left:24px;margin:0;\
-             font-size:19px;font-weight:600;letter-spacing:-0.4px;line-height:1;color:#f4f4f5;\
-             text-decoration:none;cursor:pointer\">Hanzo AI</a>"
-                .to_string(),
             format!(
-                "<a href=\"https://hanzo.ai\" style=\"display:inline-flex;color:inherit;text-decoration:none;cursor:pointer\">{HANZO_MARK}</a>"
+                "<a href=\"https://hanzo.ai\" aria-label=\"hanzo\" data-slot=\"wordmark\" \
+                 style=\"position:absolute;top:24px;left:24px;margin:0;display:inline-flex;align-items:center;\
+                 font-size:28px;line-height:1;color:#f4f4f5;text-decoration:none;cursor:pointer\">{HANZO_WORDMARK}</a>"
+            ),
+            format!(
+                "<a href=\"https://hanzo.ai\" aria-label=\"hanzo\" style=\"display:inline-flex;color:inherit;text-decoration:none;cursor:pointer\">{HANZO_MARK}</a>"
             ),
         )
     } else {
@@ -1915,7 +1928,9 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"), "got: {response}");
         assert!(!response.contains("Location:"), "got: {response}");
         assert!(response.contains("You're signed in"), "got: {response}");
-        assert!(response.contains("Hanzo AI"), "got: {response}");
+        assert!(response.contains("aria-label=\"hanzo\""), "got: {response}");
+        assert!(response.contains("viewBox=\"0 0 2683 722\""), "got: {response}");
+        assert!(!response.contains(">Hanzo AI<"), "got: {response}");
         assert_eq!(
             response.matches("href=\"https://hanzo.ai\"").count(),
             2,
