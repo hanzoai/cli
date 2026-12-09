@@ -22,6 +22,10 @@ jobs:
           TOKEN: ${{ secrets.GH_PAT || github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
           ZIG_VERSION: '0.16.0'
           ZIG_SHA256: '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
           MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
@@ -41,6 +45,13 @@ jobs:
             rm -rf "$zig_tmp"
           fi
           zig version
+
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            cargo install cargo-zigbuild --version 0.23.0 --locked
+          fi
+          if command -v rustup >/dev/null 2>&1; then
+            rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin
+          fi
 
           if [ -d "/home/z/MacOSX11.3.sdk" ]; then
             MACOS_SDK_DIR="/home/z/MacOSX11.3.sdk"
