@@ -13,13 +13,86 @@
 //! hold. Acting as the wrong principal is worse than not acting.
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, StoredIdentity};
 
 use super::identity::{self, Identity, Selector};
 use super::oauth;
 use super::paths::{self, brand_flag};
-use super::token::{self, TokenSet, Vault};
+use super::token::{self, FileVault, TokenSet, Vault};
+
+/// Bounded cooldown after an ambiguous/transient refresh failure (timeout,
+/// connection reset, 5xx) for the exact same refresh token digest. Prevents a
+/// burst of queued waiters from hammering IAM or immediately replaying a token
+/// whose rotation response may have been lost in flight (RFC 9700).
+const TRANSIENT_COOLDOWN_SECS: i64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RefreshOutcomeKind {
+    Transient,
+    Spent,
+}
+
+/// Non-secret coordination metadata stored inside the per-slot refresh lock
+/// file while the exclusive OS lock is held. Keyed by SHA-256 of the refresh
+/// token so a fresh login immediately invalidates any prior outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RefreshOutcome {
+    rt_sha256: String,
+    at: i64,
+    kind: RefreshOutcomeKind,
+    detail: String,
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Deterministic, filesystem-safe per-identity lock tag derived from the vault
+/// key (`{brand}/{owner}/{name}`). Never embeds usernames or secrets.
+fn slot_tag(brand: &str, id: &Identity) -> String {
+    sha256_hex(&token::key(brand, id))[..16].to_string()
+}
+
+fn read_refresh_outcome(guard: &mut crate::config::Lock) -> Option<RefreshOutcome> {
+    let raw = guard.read_payload().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn write_refresh_outcome(guard: &mut crate::config::Lock, outcome: &RefreshOutcome) {
+    if let Ok(bytes) = serde_json::to_vec(outcome) {
+        let _ = guard.write_payload(&bytes);
+    }
+}
+
+fn clear_refresh_outcome(guard: &mut crate::config::Lock) {
+    let _ = guard.write_payload(b"");
+}
+
+fn spent_message(brand: &str, id: &Identity, detail: &str) -> String {
+    let hint = relogin(brand, id);
+    if detail.to_ascii_lowercase().contains("replay") {
+        format!(
+            "the {id} session has ended ({detail} — this refresh token was already rotated or a \
+             prior refresh response was lost); sign in again: {hint}"
+        )
+    } else {
+        format!("the {id} session has ended ({detail}); sign in again: {hint}")
+    }
+}
 
 /// File the identity `tokens` authenticates as, and make it active only when
 /// `activate`: a sign-in adds an account the person did not choose beside the
@@ -49,10 +122,16 @@ pub fn file(cfg: &mut Config, brand: &str, tokens: &TokenSet, activate: bool) ->
 /// surfaced downstream as "X-Org-Id required" rather than "your session ended".
 /// A seam a caller can get wrong is not a seam; there is now nothing to choose.
 pub async fn active_token(cfg: &mut Config, brand: &str) -> Result<Option<(Identity, TokenSet)>> {
+    active_token_on(FileVault::resolve()?, cfg, brand).await
+}
+
+async fn active_token_on(
+    vault: FileVault,
+    cfg: &mut Config,
+    brand: &str,
+) -> Result<Option<(Identity, TokenSet)>> {
     let brand: &str = &realm(cfg, brand)?;
-    // The vault is dropped before the await below: `Vault` is not `Send`, and
-    // holding one across it would make every caller's future un-spawnable.
-    let Some((id, tok)) = active_token_in(&*token::vault()?, cfg, brand)? else {
+    let Some((id, tok)) = active_token_in(&vault, cfg, brand)? else {
         return Ok(None);
     };
     if !expiring(&tok.access_token, now_unix()) {
@@ -66,42 +145,88 @@ pub async fn active_token(cfg: &mut Config, brand: &str) -> Result<Option<(Ident
     ) else {
         return Ok(Some((id, tok)));
     };
-    // SERIALIZE the refresh. IAM rotates single-use refresh tokens and, on replay,
-    // deletes the whole rotation family — so two `hanzo` processes racing here do
-    // not merely duplicate work, they destroy the credential and force a browser
-    // login. `hanzo link` holds a shell for hours while other commands run, which
-    // is exactly that race.
-    //
-    // Re-read AFTER taking the lock: the process that waited is very likely waiting
-    // on the one that just refreshed, and the token on disk is now fresh. Spending
-    // the rt we read BEFORE the lock would be the replay this exists to prevent.
-    // And refresh with what the vault holds NOW, not the credential read before it.
-    let _guard = crate::config::Lock::acquire(&token::lock_subject())?;
-    let (id, tok) = match active_token_in(&*token::vault()?, cfg, brand)? {
+    // SERIALIZE the refresh across processes AND async tasks per identity slot.
+    // IAM enforces RFC 9700 single-use refresh-token rotation and revokes the
+    // whole family on replay, so concurrent callers racing here would destroy
+    // the session. Acquire the blocking OS flock on Tokio's blocking pool so
+    // contending async tasks in the same process (`hanzod`, `hanzo dev`, tests)
+    // never starve executor worker threads or deadlock on single-thread runtimes.
+    let lock_subject = token::refresh_subject_for(vault.path(), &slot_tag(brand, &id));
+    let mut guard = tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
+        .await
+        .context("waiting for refresh lock")??;
+
+    // Re-read BOTH config (for `Adopted::Moved` or concurrent logout) and the
+    // vault AFTER acquiring the lock. If the holder we waited on already rotated
+    // the credential, return the fresh token immediately without touching IAM.
+    // Never fall back to the pre-lock `(id, tok)` — spending it would be a replay.
+    cfg.reload_from_disk()?;
+    let (id, tok) = match active_token_in(&vault, cfg, brand)? {
         Some((id2, tok2)) if !expiring(&tok2.access_token, now_unix()) => {
-            return Ok(Some((id2, tok2)))
+            return Ok(Some((id2, tok2)));
         }
-        Some(held) if held.1.refresh_token.is_some() => held,
-        _ => (id, tok),
+        Some((id2, tok2)) if tok2.refresh_token.is_some() => (id2, tok2),
+        other => return Ok(other),
     };
+
+    let rt = tok
+        .refresh_token
+        .as_deref()
+        .expect("checked refresh_token.is_some() above");
+    let rt_sha256 = sha256_hex(rt);
+    let now = now_unix();
+    if let Some(prev) = read_refresh_outcome(&mut guard).filter(|o| o.rt_sha256 == rt_sha256) {
+        match prev.kind {
+            RefreshOutcomeKind::Spent => {
+                bail!("{}", spent_message(brand, &id, &prev.detail));
+            }
+            RefreshOutcomeKind::Transient
+                if now.saturating_sub(prev.at) < TRANSIENT_COOLDOWN_SECS =>
+            {
+                crate::warn(&format!(
+                    "skipping immediate retry for the {id} credential after a recent refresh \
+                     failure ({}) — sending the held token; `{}` if it is refused",
+                    prev.detail,
+                    relogin(brand, &id)
+                ));
+                return Ok(Some((id, tok)));
+            }
+            RefreshOutcomeKind::Transient => {}
+        }
+    }
+
     let fresh = match oauth::spend(&origin, &tok).await {
         Ok(fresh) => fresh,
         // IAM refused it: the session is over, for this identity and no other.
         Err(e) if e.is::<oauth::Spent>() => {
-            bail!(
-                "the {id} session has ended ({e}); sign in again: {}",
-                relogin(brand, &id)
-            )
+            let detail = e.to_string();
+            write_refresh_outcome(
+                &mut guard,
+                &RefreshOutcome {
+                    rt_sha256,
+                    at: now_unix(),
+                    kind: RefreshOutcomeKind::Spent,
+                    detail: detail.clone(),
+                },
+            );
+            bail!("{}", spent_message(brand, &id, &detail));
         }
         Err(e) => {
-            // IAM did not answer. Still fall back — a caller that would have sent a
-            // spent token still sends it, and this can only improve on the previous
-            // behaviour. But say WHY. The server's refusal is the only message that
-            // names the actual cause; swallowing it leaves the command to fail
-            // somewhere downstream complaining about something else, which is the
-            // whole reason this bug took a day to find rather than a minute.
+            // IAM did not answer (or returned 5xx/timeout). Record a bounded
+            // cooldown for this refresh token digest so queued waiters do not
+            // pile on retries or immediately replay a potentially rotated token.
+            let detail = format!("{e:#}");
+            write_refresh_outcome(
+                &mut guard,
+                &RefreshOutcome {
+                    rt_sha256,
+                    at: now_unix(),
+                    kind: RefreshOutcomeKind::Transient,
+                    detail: detail.clone(),
+                },
+            );
             crate::warn(&format!(
-                "could not refresh the {id} credential ({e:#}) — sending the expired one; \
+                "could not refresh the {id} credential ({detail}) — sending the expired one; \
                  `{}` if it is refused",
                 relogin(brand, &id)
             ));
@@ -111,23 +236,35 @@ pub async fn active_token(cfg: &mut Config, brand: &str) -> Result<Option<(Ident
     let (id, fresh) = match adopted(brand, &id, fresh)? {
         Adopted::Same(fresh) => (id, fresh),
         Adopted::Moved(to, fresh) => {
-            moved_in(&*token::vault()?, cfg, brand, &id, &to, &fresh)?;
+            moved_in(&vault, cfg, brand, &id, &to, &fresh)?;
+            clear_refresh_outcome(&mut guard);
             crate::warn(&format!(
                 "IAM moved {id} to {to}, the org this account now works in — signed in as {to}"
             ));
             return Ok(Some((to, fresh)));
         }
     };
-    if let Err(e) = token::store(&*token::vault()?, brand, &id, &fresh) {
+    if let Err(e) = token::store(&vault, brand, &id, &fresh) {
         // NOT swallowed. IAM rotates on every grant and treats a re-presented
         // refresh token as a replay, revoking the whole family — so the token still
-        // on disk is already dead, and the next run will have to sign in again. Say
-        // so now, or that re-login reads as a security incident nobody caused.
+        // on disk is already dead, and the next run will have to sign in again.
+        // Mark the old refresh token spent so queued waiters do not replay it.
+        write_refresh_outcome(
+            &mut guard,
+            &RefreshOutcome {
+                rt_sha256,
+                at: now_unix(),
+                kind: RefreshOutcomeKind::Spent,
+                detail: format!("rotated credential could not be saved: {e}"),
+            },
+        );
         crate::warn(&format!(
             "could not save the refreshed {id} credential ({e}) — this run is fine, but you \
              will have to run `{}` again",
             relogin(brand, &id)
         ));
+    } else {
+        clear_refresh_outcome(&mut guard);
     }
     Ok(Some((id, fresh)))
 }
@@ -2551,5 +2688,418 @@ mod tests {
             "a synchronous accessor for the active credential hands back whatever is in the \
              keychain, expired or not — that is the bug, whatever it is called"
         );
+    }
+
+    // ---- single-flight refresh concurrency & RFC 9700 replay handling -------
+
+    #[derive(Default)]
+    struct MockIamState {
+        current_rt: String,
+        next_owner: Option<String>,
+        mode: MockIamMode,
+        requests: usize,
+        replays: usize,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    enum MockIamMode {
+        #[default]
+        Rotate,
+        Transient503,
+        SpentReplay,
+    }
+
+    fn refresh_jwt(iss: &str, owner: &str, name: &str, exp: i64, jti: usize) -> String {
+        claims_jwt(&format!(
+            r#"{{"iss":"{iss}","owner":"{owner}","name":"{name}","sub":"u-1","azp":"hanzo-cli","exp":{exp},"jti":"{jti}"}}"#
+        ))
+    }
+
+    async fn spawn_mock_iam(
+        state: std::sync::Arc<std::sync::Mutex<MockIamState>>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let origin_bg = origin.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = std::sync::Arc::clone(&state);
+                let origin = origin_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let mut content_length = None;
+                    let mut header_end = None;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                content_length = headers.lines().find_map(|l| {
+                                    let lower = l.to_ascii_lowercase();
+                                    lower
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                });
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_length.unwrap_or(0) {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /.well-known/") {
+                        let body = format!(
+                            r#"{{"issuer":"{origin}","token_endpoint":"{origin}/v1/iam/oauth/token"}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body = header_end
+                        .map(|e| String::from_utf8_lossy(&buf[e..]).into_owned())
+                        .unwrap_or_default();
+                    let presented = body
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("refresh_token="))
+                        .unwrap_or("")
+                        .to_string();
+
+                    // Hold the response briefly so all concurrent callers genuinely overlap.
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+                    let (status, payload) = {
+                        let mut st = state.lock().unwrap();
+                        st.requests += 1;
+                        match st.mode {
+                            MockIamMode::Transient503 => (
+                                "503 Service Unavailable",
+                                r#"{"error":"temporarily_unavailable"}"#.to_string(),
+                            ),
+                            MockIamMode::SpentReplay => (
+                                "400 Bad Request",
+                                r#"{"error":"invalid_grant","error_description":"refresh token replay detected"}"#.to_string(),
+                            ),
+                            MockIamMode::Rotate => {
+                                if presented == st.current_rt {
+                                    let seq = st.requests;
+                                    let next_rt = format!("rt-{seq}");
+                                    st.current_rt = next_rt.clone();
+                                    let owner =
+                                        st.next_owner.as_deref().unwrap_or("hanzo").to_string();
+                                    let name = if st.next_owner.is_some() {
+                                        "alice"
+                                    } else {
+                                        "z"
+                                    };
+                                    let at = refresh_jwt(
+                                        &origin,
+                                        &owner,
+                                        name,
+                                        now_unix() + 3600,
+                                        seq,
+                                    );
+                                    (
+                                        "200 OK",
+                                        format!(
+                                            r#"{{"access_token":"{at}","token_type":"Bearer","refresh_token":"{next_rt}"}}"#
+                                        ),
+                                    )
+                                } else {
+                                    st.replays += 1;
+                                    (
+                                        "400 Bad Request",
+                                        r#"{"error":"invalid_grant","error_description":"refresh token replay detected"}"#.to_string(),
+                                    )
+                                }
+                            }
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        origin
+    }
+
+    fn seed_refresh_env(
+        dir: &std::path::Path,
+        origin: &str,
+        owner: &str,
+        name: &str,
+        rt: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let cfg_path = dir.join("config.toml");
+        let creds_path = dir.join("credentials");
+        let mut c = Config::default();
+        c.set_path_for_test(cfg_path.clone());
+        c.update(|cfg| {
+            cfg.network.active = Some("mock".into());
+            cfg.network.custom.push(crate::config::StoredNetwork {
+                name: "mock".into(),
+                label: "Mock".into(),
+                network_id: 1337,
+                chain_id: 1337,
+                rpc: "http://127.0.0.1:1".into(),
+                api: "http://127.0.0.1:1".into(),
+                iam: Some(origin.into()),
+                explorer: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let vault = FileVault::at(creds_path.clone());
+        let expired = TokenSet {
+            access_token: refresh_jwt(origin, owner, name, now_unix() - 600, 0),
+            token_type: "Bearer".into(),
+            refresh_token: Some(rt.into()),
+            id_token: None,
+            expires_in: Some(3600),
+            scope: None,
+        };
+        add_in(&vault, &mut c, "hanzo", &expired).unwrap();
+        (cfg_path, creds_path)
+    }
+
+    /// 8 concurrent async callers on a single-threaded Tokio runtime must
+    /// single-flight cleanly (no worker-thread deadlock!) and trigger exactly 1
+    /// HTTP refresh against a single-use rotating token endpoint.
+    #[tokio::test]
+    async fn single_flight_refresh_8_concurrent_callers_single_thread_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockIamState {
+            current_rt: "rt-0".into(),
+            ..MockIamState::default()
+        }));
+        let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
+        let (cfg_path, creds_path) = seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-0");
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cfg_p = cfg_path.clone();
+            let creds_p = creds_path.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut c = Config::load(Some(cfg_p)).unwrap();
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+            }));
+        }
+
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        for t in tasks {
+            let (id, tok) = tokio::time::timeout(std::time::Duration::from_secs(10), t)
+                .await
+                .expect("single-thread runtime must not deadlock on refresh lock")
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(id.to_string(), "hanzo/z");
+            assert_eq!(tok.refresh_token.as_deref(), Some("rt-1"));
+            assert!(!expiring(&tok.access_token, now_unix()));
+            seen_tokens.insert(tok.access_token);
+        }
+        assert_eq!(seen_tokens.len(), 1, "all 8 callers must observe the same rotated token");
+        let st = state.lock().unwrap();
+        assert_eq!(
+            (st.requests, st.replays),
+            (1, 0),
+            "expected exactly 1 refresh request and 0 replays, got ({}, {})",
+            st.requests,
+            st.replays
+        );
+    }
+
+    /// 8 concurrent callers across multiple Tokio worker threads trigger
+    /// exactly 1 HTTP refresh and all 8 succeed with the rotated token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_flight_refresh_8_concurrent_callers_multi_thread_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockIamState {
+            current_rt: "rt-0".into(),
+            ..MockIamState::default()
+        }));
+        let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
+        let (cfg_path, creds_path) = seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-0");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cfg_p = cfg_path.clone();
+            let creds_p = creds_path.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let mut c = Config::load(Some(cfg_p)).unwrap();
+                b.wait().await;
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+            }));
+        }
+
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        for t in tasks {
+            let (id, tok) = t.await.unwrap().unwrap().unwrap();
+            assert_eq!(id.to_string(), "hanzo/z");
+            assert_eq!(tok.refresh_token.as_deref(), Some("rt-1"));
+            assert!(!expiring(&tok.access_token, now_unix()));
+            seen_tokens.insert(tok.access_token);
+        }
+        assert_eq!(seen_tokens.len(), 1);
+        let st = state.lock().unwrap();
+        assert_eq!((st.requests, st.replays), (1, 0));
+    }
+
+    /// When the winning refresher follows `Adopted::Moved` (`hanzo/alice` ->
+    /// `acme/alice`), waiting callers reload config + vault under the lock and
+    /// immediately return `acme/alice` without replaying the consumed token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_flight_refresh_follows_moved_identity_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockIamState {
+            current_rt: "rt-0".into(),
+            next_owner: Some("acme".into()),
+            ..MockIamState::default()
+        }));
+        let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
+        let (cfg_path, creds_path) =
+            seed_refresh_env(dir.path(), &origin, "hanzo", "alice", "rt-0");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let cfg_p = cfg_path.clone();
+            let creds_p = creds_path.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let mut c = Config::load(Some(cfg_p)).unwrap();
+                b.wait().await;
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+            }));
+        }
+
+        for t in tasks {
+            let (id, tok) = t.await.unwrap().unwrap().unwrap();
+            assert_eq!(id.to_string(), "acme/alice");
+            assert_eq!(tok.refresh_token.as_deref(), Some("rt-1"));
+            assert!(!expiring(&tok.access_token, now_unix()));
+        }
+        let st = state.lock().unwrap();
+        assert_eq!((st.requests, st.replays), (1, 0));
+    }
+
+    /// On a transient/ambiguous failure (503 / dropped response), queued
+    /// callers observe the bounded cooldown in the lock file instead of piling
+    /// on 7 immediate retries with the same potentially rotated token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_flight_refresh_bounds_transient_outage_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockIamState {
+            current_rt: "rt-0".into(),
+            mode: MockIamMode::Transient503,
+            ..MockIamState::default()
+        }));
+        let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
+        let (cfg_path, creds_path) = seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-0");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cfg_p = cfg_path.clone();
+            let creds_p = creds_path.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let mut c = Config::load(Some(cfg_p)).unwrap();
+                b.wait().await;
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+            }));
+        }
+
+        for t in tasks {
+            let (id, tok) = t.await.unwrap().unwrap().unwrap();
+            assert_eq!(id.to_string(), "hanzo/z");
+            assert_eq!(tok.refresh_token.as_deref(), Some("rt-0"));
+        }
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.requests, 1,
+            "bounded cooldown must prevent queued callers from hammering IAM during outage"
+        );
+    }
+
+    /// When IAM refuses a refresh token as `Spent` (`400 invalid_grant`),
+    /// queued callers immediately get the clear relogin error without re-sending
+    /// the dead token — and a fresh login with a new refresh token works cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn single_flight_refresh_caches_spent_outcome_and_relogin_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockIamState {
+            current_rt: "rt-fresh".into(),
+            mode: MockIamMode::SpentReplay,
+            ..MockIamState::default()
+        }));
+        let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
+        let (cfg_path, creds_path) =
+            seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-dead");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cfg_p = cfg_path.clone();
+            let creds_p = creds_path.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let mut c = Config::load(Some(cfg_p)).unwrap();
+                b.wait().await;
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+            }));
+        }
+
+        for t in tasks {
+            let err = t.await.unwrap().unwrap_err().to_string();
+            assert!(err.contains("session has ended"), "{err}");
+            assert!(err.contains("hanzo auth login --account hanzo/z"), "{err}");
+            assert!(err.contains("already rotated or a prior refresh response was lost"), "{err}");
+        }
+        assert_eq!(
+            state.lock().unwrap().requests,
+            1,
+            "spent refresh token must not be re-sent by queued callers"
+        );
+
+        // Re-login with a brand new refresh token invalidates the cached spent digest.
+        state.lock().unwrap().mode = MockIamMode::Rotate;
+        let mut c = Config::load(Some(cfg_path.clone())).unwrap();
+        let relogged = TokenSet {
+            access_token: refresh_jwt(&origin, "hanzo", "z", now_unix() - 600, 99),
+            token_type: "Bearer".into(),
+            refresh_token: Some("rt-fresh".into()),
+            id_token: None,
+            expires_in: Some(3600),
+            scope: None,
+        };
+        add_in(&FileVault::at(creds_path.clone()), &mut c, "hanzo", &relogged).unwrap();
+
+        let (id, tok) = active_token_on(FileVault::at(creds_path), &mut c, "hanzo")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id.to_string(), "hanzo/z");
+        assert_eq!(tok.refresh_token.as_deref(), Some("rt-2"));
+        assert!(!expiring(&tok.access_token, now_unix()));
     }
 }
