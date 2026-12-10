@@ -12,6 +12,7 @@ pub mod build;
 pub mod chain;
 pub mod channels;
 pub mod config;
+pub mod console;
 pub mod doctor;
 pub mod engine;
 pub mod graph;

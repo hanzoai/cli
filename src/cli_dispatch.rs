@@ -386,7 +386,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             )
             .await?
         }
-        Commands::Console => commands::up::dashboard()?,
+        Commands::Console(args) => commands::console::run(args).await?,
         Commands::Sandbox { command } => match command {
             Some(SandboxCommands::Run(args)) => {
                 commands::dev::session(&mut config, *args, Target::Repo).await?
