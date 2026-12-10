@@ -867,40 +867,28 @@ fn command_output_trimmed(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn default_hostname() -> String {
-    std::env::var("HOSTNAME")
+    let mut name = std::env::var("HOSTNAME")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            #[cfg(windows)]
-            {
-                std::env::var("COMPUTERNAME")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            }
-            #[cfg(not(windows))]
-            {
-                None
-            }
-        })
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                command_output_trimmed("scutil", &["--get", "LocalHostName"])
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                None
-            }
-        })
-        .or_else(|| command_output_trimmed("hostname", &[]))
+        .filter(|s| !s.is_empty());
+    #[cfg(windows)]
+    if name.is_none() {
+        name = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if name.is_none() {
+        name = std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    #[cfg(target_os = "macos")]
+    if name.is_none() {
+        name = command_output_trimmed("scutil", &["--get", "LocalHostName"]);
+    }
+    name.or_else(|| command_output_trimmed("hostname", &[]))
         .unwrap_or_else(|| "hanzo-machine".to_string())
 }
 
