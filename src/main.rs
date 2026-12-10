@@ -79,7 +79,7 @@ enum Commands {
     ///
     /// A trailing task runs headless (`hanzo dev --claude "fix the failing
     /// test"`); omit it for an interactive session.
-    #[command(verbatim_doc_comment)]
+    #[command(verbatim_doc_comment, visible_alias = "gen")]
     Dev(commands::cloud_sessions::SessionArgs),
 
     /// Execute an application, model, agent or workload

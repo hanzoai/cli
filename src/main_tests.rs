@@ -588,12 +588,15 @@ fn bare_hanzo_and_hanzo_dev_keep_tui_while_explicit_daemon_routes_to_hanzod() {
     // rather than `daemon::run_interactive`, even when `hanzod` is running.
     assert!(!routes(&["hanzo"], true));
     assert!(!routes(&["hanzo", "--model", "zen6"], true));
+    assert!(!routes(&["hanzo", "gen"], true));
+    assert!(!routes(&["hanzo", "gen", "--model", "zen6"], true));
     assert!(!routes(&["hanzo", "dev"], true));
     assert!(!routes(&["hanzo", "dev", "--model", "zen6"], true));
 
     // Explicit `--daemon` always routes to `hanzod`.
     assert!(routes(&["hanzo", "--daemon"], true));
     assert!(routes(&["hanzo", "--daemon"], false));
+    assert!(routes(&["hanzo", "gen", "--daemon"], true));
     assert!(routes(&["hanzo", "dev", "--daemon"], true));
     assert!(routes(&["hanzo", "dev", "--daemon"], false));
 
