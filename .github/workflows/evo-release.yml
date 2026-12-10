@@ -28,44 +28,76 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           ZIG_VERSION: '0.16.0'
           ZIG_SHA256: '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
+          ZIGBUILD_VERSION: '0.23.0'
           MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
           MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
         run: |
           set -euo pipefail
-          export PATH="$HOME/zig:/home/z/zig:$HOME/.cargo/bin:/home/z/.cargo/bin:$HOME/.local/bin:/home/z/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:/home/z/.cargo/bin:$HOME/.local/bin:/home/z/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-          if ! command -v zig >/dev/null 2>&1; then
-            echo "zig not found on PATH; bootstrapping zig ${ZIG_VERSION} into $HOME/zig"
-            zig_tmp="$(mktemp -d)"
-            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "$zig_tmp/zig.tar.xz" \
-              || curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o "$zig_tmp/zig.tar.xz"
-            echo "${ZIG_SHA256}  $zig_tmp/zig.tar.xz" | sha256sum -c -
-            mkdir -p "$HOME/zig"
-            tar -xf "$zig_tmp/zig.tar.xz" -C "$HOME/zig" --strip-components=1
-            rm -rf "$zig_tmp"
-          fi
+          CACHE_ROOT="$HOME/.cache/hanzo-toolchains"
+          mkdir -p "$CACHE_ROOT"
+
+          ZIG_DIR="$CACHE_ROOT/zig-${ZIG_VERSION}-${ZIG_SHA256:0:12}"
+          (
+            flock 9
+            if [ ! -f "$ZIG_DIR/.ready" ]; then
+              echo "bootstrapping zig ${ZIG_VERSION} into $ZIG_DIR"
+              tmp="$(mktemp -d "$CACHE_ROOT/.zig.tmp.XXXXXX")"
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "$tmp/zig.tar.xz" \
+                || curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o "$tmp/zig.tar.xz"
+              echo "${ZIG_SHA256}  $tmp/zig.tar.xz" | sha256sum -c -
+              mkdir -p "$tmp/unpacked"
+              tar -xf "$tmp/zig.tar.xz" -C "$tmp/unpacked" --strip-components=1
+              touch "$tmp/unpacked/.ready"
+              rm -rf "$ZIG_DIR"
+              mv "$tmp/unpacked" "$ZIG_DIR"
+            fi
+          ) 9>"${ZIG_DIR}.lock"
+          export PATH="$ZIG_DIR:$PATH"
           zig version
 
-          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
-            cargo install cargo-zigbuild --version 0.23.0 --locked
-          fi
+          ZIGBUILD_DIR="$CACHE_ROOT/cargo-zigbuild-${ZIGBUILD_VERSION}"
+          (
+            flock 9
+            if [ ! -f "$ZIGBUILD_DIR/.ready" ]; then
+              tmp="$(mktemp -d "$CACHE_ROOT/.zigbuild.tmp.XXXXXX")"
+              trap 'rm -rf "$tmp"' EXIT
+              cargo install --root "$tmp/root" cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
+              touch "$tmp/root/.ready"
+              rm -rf "$ZIGBUILD_DIR"
+              mv "$tmp/root" "$ZIGBUILD_DIR"
+            fi
+          ) 9>"${ZIGBUILD_DIR}.lock"
+          export PATH="$ZIGBUILD_DIR/bin:$PATH"
+          cargo-zigbuild --version
+
           if command -v rustup >/dev/null 2>&1; then
-            rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin
+            (
+              flock 9
+              rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin
+            ) 9>"$CACHE_ROOT/rustup.lock"
           fi
 
-          if [ -d "/home/z/MacOSX11.3.sdk" ]; then
-            MACOS_SDK_DIR="/home/z/MacOSX11.3.sdk"
-          elif [ -d "$HOME/MacOSX11.3.sdk" ]; then
-            MACOS_SDK_DIR="$HOME/MacOSX11.3.sdk"
-          else
-            echo "MacOSX11.3.sdk not found; bootstrapping into $HOME/MacOSX11.3.sdk"
-            sdk_tmp="$(mktemp -d)"
-            curl -fsSL "${MACOS_SDK_URL}" -o "$sdk_tmp/macsdk.tar.xz"
-            echo "${MACOS_SDK_SHA256}  $sdk_tmp/macsdk.tar.xz" | sha256sum -c -
-            tar -xf "$sdk_tmp/macsdk.tar.xz" -C "$HOME"
-            rm -rf "$sdk_tmp"
-            MACOS_SDK_DIR="$HOME/MacOSX11.3.sdk"
-          fi
+          MACOS_SDK_CACHE="$CACHE_ROOT/macos-sdk-${MACOS_SDK_SHA256:0:12}"
+          (
+            flock 9
+            if [ ! -f "$MACOS_SDK_CACHE/.ready" ]; then
+              echo "bootstrapping MacOSX11.3.sdk into $MACOS_SDK_CACHE"
+              tmp="$(mktemp -d "$CACHE_ROOT/.macsdk.tmp.XXXXXX")"
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "${MACOS_SDK_URL}" -o "$tmp/macsdk.tar.xz"
+              echo "${MACOS_SDK_SHA256}  $tmp/macsdk.tar.xz" | sha256sum -c -
+              mkdir -p "$tmp/unpacked"
+              tar -xf "$tmp/macsdk.tar.xz" -C "$tmp/unpacked"
+              test -d "$tmp/unpacked/MacOSX11.3.sdk"
+              touch "$tmp/unpacked/.ready"
+              rm -rf "$MACOS_SDK_CACHE"
+              mv "$tmp/unpacked" "$MACOS_SDK_CACHE"
+            fi
+          ) 9>"${MACOS_SDK_CACHE}.lock"
+          MACOS_SDK_DIR="$MACOS_SDK_CACHE/MacOSX11.3.sdk"
 
           v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
           [ "v$v" = "$TAG" ] || { echo "Tag $TAG != Cargo.toml v$v"; exit 1; }
