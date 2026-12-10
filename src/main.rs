@@ -512,13 +512,13 @@ enum Commands {
         json: bool,
     },
 
-    /// Open the interactive fleet operations console (sandboxes, compute nodes, GPU mesh)
+    /// Open the unified Hanzo operations console (Kubernetes, machines, workloads, models, diagnostics)
     #[command(
         visible_alias = "dashboard",
         visible_alias = "ui",
         visible_alias = "gui"
     )]
-    Console,
+    Console(commands::console::ConsoleArgs),
 
     /// Agent sandboxes & isolated execution environments (`sandbox start`, `stop`, `run`, `ls`)
     #[command(visible_alias = "sbx", alias = "sandboxes")]

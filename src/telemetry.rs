@@ -157,7 +157,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Rollback { .. } => "rollback",
         Commands::Reconcile { .. } => "reconcile",
         Commands::Verify { .. } => "verify",
-        Commands::Console => "console",
+        Commands::Console(_) => "console",
         Commands::Beat => "beat",
         Commands::Sandbox { .. } | Commands::Ls => "sandbox",
         Commands::Load { .. } => "load",
