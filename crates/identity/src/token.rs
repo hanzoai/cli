@@ -121,8 +121,7 @@ impl FileVault {
         &self.path
     }
 
-    /// Point a `FileVault` at an explicit file — the seam a test writes through.
-    #[cfg(test)]
+    /// Point a `FileVault` at an explicit file — used by tests and explicit-path seams.
     pub fn at(path: std::path::PathBuf) -> Self {
         Self { path }
     }
@@ -216,6 +215,16 @@ pub fn lock_subject() -> std::path::PathBuf {
 /// no-self-deadlock property is testable without touching the real data dir.
 pub fn refresh_subject(credentials: &std::path::Path) -> std::path::PathBuf {
     credentials.with_file_name("refresh")
+}
+
+/// Per-identity-slot refresh lock subject beside `credentials`:
+/// `…/refresh-<slot_tag>` (lock file `…/refresh-<slot_tag>.lock`).
+///
+/// Distinct from `credentials.lock` (so vault writes nest cleanly without
+/// self-deadlock) and distinct across identities (so a slow refresh for one
+/// account never stalls another).
+pub fn refresh_subject_for(credentials: &std::path::Path, slot_tag: &str) -> std::path::PathBuf {
+    credentials.with_file_name(format!("refresh-{slot_tag}"))
 }
 
 pub fn key(brand: &str, id: &Identity) -> String {
