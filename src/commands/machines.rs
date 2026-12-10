@@ -654,7 +654,7 @@ pub fn heartbeat_signing_message(
     out
 }
 
-fn machine_key_path() -> Result<PathBuf> {
+pub fn machine_key_path() -> Result<PathBuf> {
     let dir = dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .ok_or_else(|| anyhow!("cannot locate config directory"))?
@@ -662,6 +662,19 @@ fn machine_key_path() -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     // Keep existing on-disk filename so already-linked machines preserve their device key.
     Ok(dir.join("source-key.ed25519"))
+}
+
+/// Deterministic node identifier derived from the machine's Ed25519 public key.
+pub fn node_id_for_public_key(public_key: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(public_key);
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("node-{hex}")
+}
+
+/// Deterministic node identifier for an active machine Ed25519 keypair.
+pub fn node_id(kp: &Ed25519KeyPair) -> String {
+    node_id_for_public_key(kp.public_key().as_ref())
 }
 
 pub fn load_or_create_keypair(path: &Path) -> Result<Ed25519KeyPair> {

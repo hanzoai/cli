@@ -42,6 +42,7 @@ pub mod machines;
 pub mod init;
 pub mod k8s;
 pub mod network;
+pub mod participation;
 pub mod share;
 pub mod shell;
 pub mod vm;
