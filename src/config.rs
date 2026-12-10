@@ -316,6 +316,41 @@ impl Config {
         Ok(out)
     }
 
+    /// Re-read persisted fields from disk when this config is backed by an
+    /// existing file, preserving invocation-scoped overrides (`org`,
+    /// `network.bound`, and any in-memory pinned `active_in` selection whose
+    /// identity is still present on disk).
+    pub fn reload_from_disk(&mut self) -> Result<()> {
+        let path = self.effective_path();
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut fresh = Self::load(Some(path))?;
+        fresh.org = self.org.clone();
+        fresh.network.bound = self.network.bound.clone();
+        if let Some(org) = self.org.as_deref() {
+            for (brand, by_org) in &self.auth.active_in {
+                if let Some(name) = by_org.get(org) {
+                    let still_held = fresh
+                        .auth
+                        .identities
+                        .iter()
+                        .any(|i| i.brand == *brand && i.owner == org && i.name == *name);
+                    if still_held {
+                        fresh
+                            .auth
+                            .active_in
+                            .entry(brand.clone())
+                            .or_default()
+                            .insert(org.to_string(), name.clone());
+                    }
+                }
+            }
+        }
+        *self = fresh;
+        Ok(())
+    }
+
     /// Write the whole config atomically, owner-only. See [`hanzo_gen::private`] —
     /// the ONE way anything in this CLI writes a file it does not want torn or
     /// world-readable.

@@ -447,6 +447,206 @@ pub(crate) enum NetworkCommands {
         #[arg(long)]
         activate: bool,
     },
+    /// Discover this machine's unified cryptographic node identity and hardware/runtime capabilities
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
+    Join {
+        /// Target network name (defaults to the active network)
+        network: Option<String>,
+        /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu)
+        #[arg(long = "class", value_name = "CLASS")]
+        classes: Vec<String>,
+        /// Declared daily availability window in hours
+        #[arg(long)]
+        hours_per_day: Option<f64>,
+        /// Build and sign the admission envelope locally without calling the network API
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Leave a Hanzo decentralized cloud network and optionally revoke this node's Ed25519 keypair
+    Leave {
+        /// Target network name (defaults to the active network)
+        network: Option<String>,
+        /// Skip graceful mining drain on local `hanzod` before leaving
+        #[arg(long)]
+        no_drain: bool,
+        /// Revoke and remove this machine's local Ed25519 device keypair
+        #[arg(long)]
+        revoke_key: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ContributeCommands {
+    /// Inspect current opt-in resource contribution consent, caps, and node capabilities
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable opt-in resource contribution with explicit consent and resource limits
+    #[command(visible_alias = "set", alias = "on", alias = "start")]
+    Enable {
+        /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu-cuda)
+        #[arg(long = "class", value_name = "CLASS")]
+        classes: Vec<String>,
+        /// Maximum CPU cores dedicated to contributed workloads
+        #[arg(long)]
+        max_cpu_cores: Option<usize>,
+        /// Maximum memory in GiB dedicated to contributed workloads
+        #[arg(long)]
+        max_memory_gb: Option<u32>,
+        /// Maximum GPU utilization percentage (1..=100)
+        #[arg(long)]
+        max_gpu_percent: Option<u8>,
+        /// Maximum hours per day to contribute (0 < h <= 24)
+        #[arg(long)]
+        hours_per_day: Option<f64>,
+        /// Optional contribution schedule window (e.g. `off-peak`, `22:00-06:00`, `always`)
+        #[arg(long)]
+        schedule: Option<String>,
+        /// Target network name (defaults to active network)
+        #[arg(long)]
+        network: Option<String>,
+        /// Explicit opt-in consent authorizing local compute contribution
+        #[arg(long, visible_alias = "yes")]
+        consent: bool,
+        /// Fail if local `hanzod` cannot immediately sync the contribution policy
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable resource contribution, revoke consent, and drain active mining workloads
+    #[command(visible_alias = "off", alias = "stop", alias = "revoke")]
+    Disable {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ValidateCommands {
+    /// Start participating as a blockchain validator via local `hanzod` (`hanzo-chain`)
+    Start {
+        /// Target network (`mainnet`, `testnet`, `devnet`; defaults to active network)
+        network: Option<String>,
+        /// Validator commission rate in basis points (0..=10000; e.g. 500 = 5.00%)
+        #[arg(long, default_value_t = 500)]
+        commission_bps: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop local blockchain validator participation on `hanzod`
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show local blockchain validator and chain sync status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign and submit a validator stake intent via local `hanzod` or Hanzo Cloud
+    Stake {
+        /// Stake amount (positive decimal, e.g. `1000` or `2500.5`)
+        #[arg(long)]
+        amount: String,
+        /// Target network (defaults to active network)
+        #[arg(long)]
+        network: Option<String>,
+        /// Validator commission rate in basis points (0..=10000)
+        #[arg(long, default_value_t = 500)]
+        commission_bps: u16,
+        /// Build and verify the Ed25519-signed stake envelope locally without submitting
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MineCommands {
+    /// Start mining AI inference/compute workloads via local `hanzod`
+    Start {
+        /// Optional model to serve while mining
+        #[arg(long)]
+        model: Option<String>,
+        /// Target network name (defaults to active network)
+        #[arg(long)]
+        network: Option<String>,
+        /// Maximum concurrent workloads to accept
+        #[arg(long, default_value_t = 1)]
+        max_concurrency: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop mining AI workloads on local `hanzod`
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show current mining status from local `hanzod`
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProofCommands {
+    /// Generate an Ed25519-signed, metered compute receipt with replay-protected nonce
+    Generate {
+        #[arg(long)]
+        workload_id: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value_t = 0)]
+        input_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        output_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        compute_ms: u64,
+        #[arg(long)]
+        network: Option<String>,
+        /// Optional path to write the signed JSON receipt
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a signed compute receipt's digest, Ed25519 signature, freshness, and replay ledger
+    Verify {
+        /// Path to the JSON receipt file
+        file: PathBuf,
+        /// Maximum receipt age in seconds (0 disables expiry check)
+        #[arg(long, default_value_t = 3600)]
+        max_age_secs: i64,
+        /// Record and enforce single-use `(node_id, nonce)` replay protection
+        #[arg(long, default_value_t = true)]
+        check_replay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show verifiable workload proof status, receipt counts, and replay ledger summary
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect locally recorded metered compute receipts and totals
+    Receipts {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

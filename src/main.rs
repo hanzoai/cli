@@ -79,7 +79,7 @@ enum Commands {
     ///
     /// A trailing task runs headless (`hanzo dev --claude "fix the failing
     /// test"`); omit it for an interactive session.
-    #[command(verbatim_doc_comment)]
+    #[command(verbatim_doc_comment, visible_alias = "gen")]
     Dev(commands::cloud_sessions::SessionArgs),
 
     /// Execute an application, model, agent or workload
@@ -465,6 +465,53 @@ enum Commands {
     /// Upgrade every Hanzo tool (hanzo, mcp, gen, zt) to its current release
     Upgrade { tools: Vec<String> },
 
+    /// Roll back the local runtime to the last blueprint that completed on this machine
+    Rollback {
+        /// Preview the rollback target blueprint without applying changes
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Converge local 3-layer Hanzo infrastructure to match declarative desired state
+    Reconcile {
+        /// Compute and display infrastructure drift without applying changes
+        #[arg(long, visible_alias = "plan")]
+        dry_run: bool,
+        /// Use native Linux host runtime (`k3s` + `containerd`) instead of a microVM
+        #[arg(long)]
+        native: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Verify cryptographic compute receipts, local node provenance, cluster attestation, or release integrity
+    Verify {
+        /// Optional path to a signed compute receipt JSON file to verify
+        file: Option<PathBuf>,
+        /// Download current releases and verify release provenance and checksums
+        #[arg(long, conflicts_with_all = ["file", "attest", "offline"])]
+        releases: bool,
+        /// Verify the running cluster's measurement/attestation
+        #[arg(long, conflicts_with_all = ["file", "releases"])]
+        attest: bool,
+        /// Run offline local provenance and receipt-ledger verification only
+        #[arg(long)]
+        offline: bool,
+        /// Maximum receipt age in seconds when verifying a receipt file (0 disables expiry check)
+        #[arg(long, default_value_t = 3600)]
+        max_age_secs: i64,
+        /// Skip recording the receipt nonce in the local replay ledger
+        #[arg(long)]
+        no_replay: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Open the unified Hanzo operations console (Kubernetes, machines, workloads, models, diagnostics)
     #[command(
         visible_alias = "dashboard",
@@ -492,11 +539,92 @@ enum Commands {
         model: Option<String>,
     },
 
+    /// Discover this machine's unified cryptographic node identity and hardware/runtime capabilities
+    Discover {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Configure opt-in resource contribution limits, schedule, and signed consent
+    Contribute {
+        #[command(subcommand)]
+        command: Option<ContributeCommands>,
+    },
+
+    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
+    Join {
+        /// Target network name (defaults to the active network)
+        network: Option<String>,
+        /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu)
+        #[arg(long = "class", value_name = "CLASS")]
+        classes: Vec<String>,
+        /// Declared daily availability window in hours
+        #[arg(long)]
+        hours_per_day: Option<f64>,
+        /// Build and sign the admission envelope locally without calling the network API
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Gracefully drain and leave a Hanzo decentralized cloud network
+    Leave {
+        /// Target network name (defaults to the active network)
+        network: Option<String>,
+        /// Skip graceful mining drain on local `hanzod` before leaving
+        #[arg(long)]
+        no_drain: bool,
+        /// Revoke and remove this machine's local Ed25519 device keypair
+        #[arg(long)]
+        revoke_key: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Opt in to the chain (`hanzo-chain`, a child of hanzod), or out of it
     #[command(alias = "fabric")]
     Chain {
         #[command(subcommand)]
         command: ChainCommands,
+    },
+
+    /// Participate as a blockchain validator (`start`, `stop`, `status`, `stake`)
+    Validate {
+        #[command(subcommand)]
+        command: ValidateCommands,
+    },
+
+    /// Mine AI inference and compute workloads via `hanzod`
+    Mine {
+        #[command(subcommand)]
+        command: MineCommands,
+    },
+
+    /// Generate, verify, and inspect Ed25519-signed verifiable workload receipts & proofs
+    #[command(visible_alias = "proof")]
+    Prove {
+        #[command(subcommand)]
+        command: ProofCommands,
+    },
+
+    /// Inspect metered workload receipts, rewards, and payout balances
+    Earnings {
+        /// Filter metered workloads by network name
+        #[arg(long)]
+        network: Option<String>,
+        /// Maximum number of recent receipts to include
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Inspect local metered receipts only without querying Hanzo Cloud
+        #[arg(long)]
+        local: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Network selection, local `hanzod` node operations (`status`, `sessions`, `computer`), and sovereign networks

@@ -8,8 +8,9 @@ use crate::commands::lifecycle::{self, resources};
 use crate::{commands, config};
 use crate::{
     first_word, iam, warn, AppCommands, AuthCommands, BotCommands, ChainCommands, Commands,
-    ConfigCommands, EngineCommands, HostCommands, LinkCommands, ModelCommands, NetworkCommands,
-    RunnerCommands, SandboxCommands, ServiceCommands, UpCommands, WalletCommands,
+    ConfigCommands, ContributeCommands, EngineCommands, HostCommands, LinkCommands, MineCommands,
+    ModelCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
+    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
 };
 
 pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
@@ -356,6 +357,35 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         } => commands::doctor::run(&mut config, verify, offline, share).await?,
         Commands::Report { args } => commands::doctor::share_report(&args).await?,
         Commands::Upgrade { tools } => commands::upgrade::run(tools).await?,
+        Commands::Rollback { dry_run, json } => {
+            commands::genesis::rollback(&mut config, dry_run, json).await?
+        }
+        Commands::Reconcile {
+            dry_run,
+            native,
+            json,
+        } => commands::genesis::reconcile(&mut config, dry_run, native, json).await?,
+        Commands::Verify {
+            file,
+            releases,
+            attest,
+            offline,
+            max_age_secs,
+            no_replay,
+            json,
+        } => {
+            commands::genesis::verify(
+                &mut config,
+                file,
+                releases,
+                attest,
+                offline,
+                max_age_secs,
+                !no_replay,
+                json,
+            )
+            .await?
+        }
         Commands::Console(args) => commands::console::run(args).await?,
         Commands::Sandbox { command } => match command {
             Some(SandboxCommands::Run(args)) => {
@@ -392,6 +422,68 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         },
         Commands::Load { node, model } => load_cluster_fleet(&node, model.as_deref()).await?,
         Commands::Ls => commands::status::list_sandboxes(&mut config).await?,
+        Commands::Discover { json } => commands::participation::discover(json)?,
+        Commands::Contribute { command } => {
+            match command.unwrap_or(ContributeCommands::Status { json: false }) {
+                ContributeCommands::Status { json } => commands::genesis::contribute_status(json)?,
+                ContributeCommands::Enable {
+                    classes,
+                    max_cpu_cores,
+                    max_memory_gb,
+                    max_gpu_percent,
+                    hours_per_day,
+                    schedule,
+                    network,
+                    consent,
+                    sync,
+                    json,
+                } => {
+                    commands::genesis::contribute_enable(
+                        &config,
+                        classes,
+                        max_cpu_cores,
+                        max_memory_gb,
+                        max_gpu_percent,
+                        hours_per_day,
+                        schedule,
+                        network,
+                        consent,
+                        sync,
+                        json,
+                    )
+                    .await?
+                }
+                ContributeCommands::Disable { json } => {
+                    commands::genesis::contribute_disable(&config, json).await?
+                }
+            }
+        }
+        Commands::Join {
+            network,
+            classes,
+            hours_per_day,
+            dry_run,
+            json,
+        } => {
+            commands::participation::join(
+                &mut config,
+                network,
+                classes,
+                hours_per_day,
+                dry_run,
+                json,
+            )
+            .await?
+        }
+        Commands::Leave {
+            network,
+            no_drain,
+            revoke_key,
+            json,
+        } => {
+            commands::participation::leave(&mut config, network, !no_drain, revoke_key, json)
+                .await?
+        }
         Commands::Chain { command } => {
             if first_word(std::env::args().skip(1)).as_deref() == Some("fabric") {
                 warn("`hanzo fabric` is now `hanzo chain`; the alias goes away next release");
@@ -402,6 +494,85 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 ChainCommands::Down => commands::chain::down(&config).await?,
             }
         }
+        Commands::Validate { command } => match command {
+            ValidateCommands::Start {
+                network,
+                commission_bps,
+                json,
+            } => commands::genesis::validate_start(&config, network, commission_bps, json).await?,
+            ValidateCommands::Stop { json } => commands::genesis::validate_stop(json).await?,
+            ValidateCommands::Status { json } => {
+                commands::genesis::validate_status(&config, json).await?
+            }
+            ValidateCommands::Stake {
+                amount,
+                network,
+                commission_bps,
+                dry_run,
+                json,
+            } => {
+                commands::genesis::validate_stake(
+                    &mut config,
+                    amount,
+                    network,
+                    commission_bps,
+                    dry_run,
+                    json,
+                )
+                .await?
+            }
+        },
+        Commands::Mine { command } => match command {
+            MineCommands::Start {
+                model,
+                network,
+                max_concurrency,
+                json,
+            } => {
+                commands::participation::mine_start(&config, model, network, max_concurrency, json)
+                    .await?
+            }
+            MineCommands::Stop { json } => commands::participation::mine_stop(json).await?,
+            MineCommands::Status { json } => commands::participation::mine_status(json).await?,
+        },
+        Commands::Prove { command } => match command {
+            ProofCommands::Generate {
+                workload_id,
+                model,
+                input_tokens,
+                output_tokens,
+                compute_ms,
+                network,
+                out,
+                json,
+            } => commands::participation::proof_generate(
+                &config,
+                workload_id,
+                model,
+                input_tokens,
+                output_tokens,
+                compute_ms,
+                network,
+                out,
+                json,
+            )?,
+            ProofCommands::Verify {
+                file,
+                max_age_secs,
+                check_replay,
+                json,
+            } => commands::participation::proof_verify(file, max_age_secs, check_replay, json)?,
+            ProofCommands::Status { json } => commands::participation::proof_status(json)?,
+            ProofCommands::Receipts { limit, json } => {
+                commands::participation::proof_receipts(limit, json)?
+            }
+        },
+        Commands::Earnings {
+            network,
+            limit,
+            local,
+            json,
+        } => commands::genesis::earnings(&mut config, network, limit, local, json).await?,
         Commands::Host { command } => match command {
             HostCommands::Start => commands::host::start(&config).await?,
             HostCommands::Status => commands::host::status(&config).await?,
@@ -477,6 +648,33 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 label,
                 activate,
             )?,
+            NetworkCommands::Discover { json } => commands::participation::discover(json)?,
+            NetworkCommands::Join {
+                network,
+                classes,
+                hours_per_day,
+                dry_run,
+                json,
+            } => {
+                commands::participation::join(
+                    &mut config,
+                    network,
+                    classes,
+                    hours_per_day,
+                    dry_run,
+                    json,
+                )
+                .await?
+            }
+            NetworkCommands::Leave {
+                network,
+                no_drain,
+                revoke_key,
+                json,
+            } => {
+                commands::participation::leave(&mut config, network, !no_drain, revoke_key, json)
+                    .await?
+            }
         },
         Commands::Wallet { command } => match command {
             WalletCommands::Show => commands::wallet::show(&config)?,
