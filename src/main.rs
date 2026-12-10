@@ -465,6 +465,9 @@ enum Commands {
     /// Upgrade every Hanzo tool (hanzo, mcp, gen, zt) to its current release
     Upgrade { tools: Vec<String> },
 
+    /// Roll back the local runtime to the last blueprint that completed on this machine
+    Rollback,
+
     /// Open the interactive fleet operations console (sandboxes, compute nodes, GPU mesh)
     #[command(
         visible_alias = "dashboard",
@@ -493,10 +496,22 @@ enum Commands {
     },
 
     /// Opt in to the chain (`hanzo-chain`, a child of hanzod), or out of it
-    #[command(alias = "fabric")]
+    #[command(alias = "fabric", alias = "validate")]
     Chain {
         #[command(subcommand)]
         command: ChainCommands,
+    },
+
+    /// Mine AI inference and compute workloads via `hanzod`
+    Mine {
+        #[command(subcommand)]
+        command: MineCommands,
+    },
+
+    /// Generate and verify Ed25519-signed metered compute receipts with replay protection
+    Proof {
+        #[command(subcommand)]
+        command: ProofCommands,
     },
 
     /// Network selection, local `hanzod` node operations (`status`, `sessions`, `computer`), and sovereign networks
