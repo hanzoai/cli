@@ -13,7 +13,7 @@ jobs:
   publish:
     name: Cross-build & publish 5 targets (evo x86_64)
     runs-on: [self-hosted, Linux, X64, evo-cli]
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
