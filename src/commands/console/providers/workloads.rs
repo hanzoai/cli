@@ -107,7 +107,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
 
             if comm == "cloud" || args.starts_with("/cloud ") || args == "/cloud" {
                 if let Some(p) = pid {
-                    cloud_pids.push((p, args.clone()));
+                    cloud_pids.push((p, comm.to_string()));
                 }
                 workloads.push(UnifiedWorkload {
                     name: "cloud".to_string(),
@@ -118,7 +118,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                     status: "Running".to_string(),
                     cpu_pct: cpu,
                     mem_pct: mem,
-                    detail: args.chars().take(64).collect(),
+                    detail: format!("process={comm}"),
                     unhealthy: false,
                 });
                 continue;
@@ -163,7 +163,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                     status: "Running".to_string(),
                     cpu_pct: cpu,
                     mem_pct: mem,
-                    detail: args.chars().take(64).collect(),
+                    detail: format!("process={comm}"),
                     unhealthy: cpu > 250.0,
                 });
                 continue;
@@ -181,10 +181,10 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                     host: hostname.clone(),
                     pid,
                     ppid,
-                    status: "Serving".to_string(),
+                    status: "Process present; serving unverified".to_string(),
                     cpu_pct: cpu,
                     mem_pct: mem,
-                    detail: args.chars().take(64).collect(),
+                    detail: format!("process={comm}"),
                     unhealthy: false,
                 });
             }
@@ -203,48 +203,19 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
             cpu_pct: 0.0,
             mem_pct: 0.0,
             detail: if postgres_backends > 50 {
-                "excessive per-plugin pools — consolidate via Wave 2".to_string()
+                "high process count; inspect actual connection ownership".to_string()
             } else {
-                "healthy connection pool".to_string()
+                "process count only; pool health not measured".to_string()
             },
             unhealthy: postgres_backends > 50,
         });
     }
 
-    // 3. Probe local Cloud /v1/health to inspect version/revision and represent embedded plugins
+    // Health version alone cannot establish placement: external overrides are
+    // supported, and the health endpoint may be forwarded from another host.
+    // Until the authenticated runtime census is wired, placement is unverified.
     let (cloud_version, cloud_revision) = probe_local_cloud_health();
-    let is_embedded_release = cloud_version
-        .as_deref()
-        .is_some_and(|v| v.contains("8.5.1501") || v.contains("8.5.150"));
-    let embedded_plugins: Vec<String> = if is_embedded_release && standalone_legacy_plugins.is_empty()
-    {
-        let primary_cloud_pid = cloud_pids.first().map(|(p, _)| *p);
-        for name in EMBEDDED_IN_CLOUD_V851501 {
-            workloads.push(UnifiedWorkload {
-                name: (*name).to_string(),
-                runtime: WorkloadRuntime::EmbeddedPlugin,
-                host: hostname.clone(),
-                pid: primary_cloud_pid,
-                ppid: None,
-                status: "InProcess".to_string(),
-                cpu_pct: 0.0,
-                mem_pct: 0.0,
-                detail: format!(
-                    "shares /cloud PID {} (zero separate process)",
-                    primary_cloud_pid
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "k8s".to_string())
-                ),
-                unhealthy: false,
-            });
-        }
-        EMBEDDED_IN_CLOUD_V851501
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let embedded_plugins: Vec<String> = Vec::new();
 
     // 4. Add Kubernetes Pods into unified workload census
     for pod in k8s_pods {
@@ -267,6 +238,15 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
 
     // 5. Correlated Incident & Anomaly Detection
     let mut anomalies = Vec::new();
+    if cloud_version.is_some() || !cloud_pids.is_empty() {
+        anomalies.push(Anomaly {
+            severity: "INFO",
+            code: "PLUGIN_CENSUS_UNVERIFIED",
+            title: "Embedded plugin placement has not been verified".to_string(),
+            evidence: "Cloud health version and process names do not establish runtime placement".to_string(),
+            remediation: "Read the authenticated runtime plugin census for each Cloud replica".to_string(),
+        });
+    }
     if !standalone_legacy_plugins.is_empty() {
         anomalies.push(Anomaly {
             severity: "WARN",
@@ -292,7 +272,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                 .collect::<Vec<_>>()
                 .join("; "),
             remediation:
-                "Retire host bwrap hanzo-local-cloud.service once k3s cloud pod is Ready".to_string(),
+                "Identify runtime roles, listeners and authoritative data; drain only verified redundant instances after cutover".to_string(),
         });
     }
     if postgres_backends > 50 {
@@ -300,7 +280,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
             severity: "WARN",
             code: "EXCESS_SQL_POOLS",
             title: format!("{postgres_backends} Postgres/hanzo-sql backend processes on {hostname}"),
-            evidence: "Each external plugin process holds an independent SQL connection pool"
+            evidence: "Process-name count only; verify actual pool owners and states with pg_stat_activity"
                 .to_string(),
             remediation:
                 "Consolidate control-plane plugins in-process (hanzo-inc/cloud#1220) and pool via hanzo-sql in k3s"
