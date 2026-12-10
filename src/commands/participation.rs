@@ -86,7 +86,7 @@ pub struct ComputeReceipt {
     pub signature_b64: String,
 }
 
-fn data_dir() -> Result<PathBuf> {
+pub(crate) fn data_dir() -> Result<PathBuf> {
     let dir = dirs::data_local_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
         .ok_or_else(|| anyhow!("cannot locate local data directory"))?
@@ -95,23 +95,38 @@ fn data_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn participation_path() -> Result<PathBuf> {
+pub(crate) fn participation_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("participation.json"))
 }
 
-fn receipts_path() -> Result<PathBuf> {
+pub(crate) fn receipts_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("receipts.jsonl"))
 }
 
-fn replay_ledger_path() -> Result<PathBuf> {
+pub(crate) fn replay_ledger_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("receipt-nonces.json"))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn load_receipts() -> Result<Vec<ComputeReceipt>> {
+    let log_path = receipts_path()?;
+    let mut items = Vec::new();
+    if log_path.is_file() {
+        let content = std::fs::read_to_string(&log_path)
+            .with_context(|| format!("reading receipts ledger {}", log_path.display()))?;
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            let r: ComputeReceipt = serde_json::from_str(line)
+                .with_context(|| format!("parsing receipt line in {}", log_path.display()))?;
+            items.push(r);
+        }
+    }
+    Ok(items)
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_nonce() -> String {
+pub(crate) fn random_nonce() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     hex_lower(&bytes)
@@ -201,6 +216,7 @@ pub fn discover(json_out: bool) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sign_admission(
     kp: &Ed25519KeyPair,
     action: &str,
@@ -396,6 +412,7 @@ pub async fn join(
 pub async fn leave(
     cfg: &mut Config,
     network_name: Option<String>,
+    drain: bool,
     revoke_key: bool,
     json_out: bool,
 ) -> Result<()> {
@@ -407,6 +424,14 @@ pub async fn leave(
     let key_path = machines::machine_key_path()?;
     let kp = machines::load_or_create_keypair(&key_path)?;
     let node_id = machines::node_id(&kp);
+
+    let mut drained = false;
+    if drain {
+        // Gracefully drain active mining workloads on local hanzod if running.
+        if mine_call(Method::DELETE, None).await.is_ok() {
+            drained = true;
+        }
+    }
 
     let mut remote_revoked = false;
     let api = net.api.trim_end_matches('/');
@@ -444,6 +469,7 @@ pub async fn leave(
     let out = json!({
         "node_id": node_id,
         "network": net.name,
+        "drained": drained,
         "remote_revoked": remote_revoked,
         "key_revoked": revoke_key,
     });
@@ -451,10 +477,11 @@ pub async fn leave(
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "{} left {} (node_id={}, key_revoked={})",
+            "{} left {} (node_id={}, drained={}, key_revoked={})",
             "✓".green(),
             net.name.cyan().bold(),
             node_id.cyan(),
+            drained,
             revoke_key
         );
     }
@@ -465,7 +492,7 @@ pub async fn leave(
 // Mining client (`hanzo mine start|stop|status`) — client of `hanzod` /v1/node/mine
 // ---------------------------------------------------------------------------
 
-async fn mine_call(method: Method, body: Option<&Value>) -> Result<Value> {
+pub(crate) async fn mine_call(method: Method, body: Option<&Value>) -> Result<Value> {
     let reply = mine_send(method, body).await?;
     if !(200..300).contains(&reply.status) {
         let why = reply
@@ -518,7 +545,7 @@ pub async fn mine_start(
     let key_path = machines::machine_key_path()?;
     let kp = machines::load_or_create_keypair(&key_path)?;
     let caps = discover_capabilities_with_key(&kp, &["inference".to_string()]);
-    let payload = json!({
+    let mut payload = json!({
         "node_id": caps.node_id,
         "public_key": caps.public_key_b64,
         "network": net.name,
@@ -526,6 +553,17 @@ pub async fn mine_start(
         "max_concurrency": max_concurrency,
         "execution_classes": caps.execution_classes,
     });
+    if let Ok(Some(policy)) = crate::commands::genesis::load_contribution_policy() {
+        if policy.enabled {
+            payload["contribution_limits"] = json!({
+                "max_cpu_cores": policy.max_cpu_cores,
+                "max_memory_gb": policy.max_memory_gb,
+                "max_gpu_percent": policy.max_gpu_percent,
+                "hours_per_day": policy.hours_per_day,
+                "schedule": policy.schedule,
+            });
+        }
+    }
     let resp = mine_call(Method::PUT, Some(&payload)).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -575,6 +613,7 @@ pub async fn mine_status(json_out: bool) -> Result<()> {
 // Cryptographic metered compute receipts & replay-protected verification
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn receipt_preimage(
     version: u32,
     node_id: &str,
@@ -884,6 +923,67 @@ pub fn proof_receipts(limit: usize, json_out: bool) -> Result<()> {
             r.compute_ms
         );
     }
+    Ok(())
+}
+
+pub fn proof_status(json_out: bool) -> Result<()> {
+    let key_path = machines::machine_key_path()?;
+    let kp = machines::load_or_create_keypair(&key_path)?;
+    let caps = discover_capabilities_with_key(&kp, &[]);
+    let items = load_receipts().unwrap_or_default();
+    let total_input: u64 = items.iter().map(|r| r.input_tokens).sum();
+    let total_output: u64 = items.iter().map(|r| r.output_tokens).sum();
+    let total_ms: u64 = items.iter().map(|r| r.compute_ms).sum();
+    let latest_receipt_id = items.last().map(|r| r.receipt_id.clone());
+    let latest_issued_at = items.last().map(|r| r.issued_at_unix);
+
+    let ledger_path = replay_ledger_path()?;
+    let verified_nonces: usize = if ledger_path.is_file() {
+        std::fs::read_to_string(&ledger_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashSet<String>>(&s).ok())
+            .map(|set| set.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let out = json!({
+        "node_id": caps.node_id,
+        "public_key_b64": caps.public_key_b64,
+        "receipt_version": RECEIPT_VERSION,
+        "total_receipts": items.len(),
+        "verified_nonces": verified_nonces,
+        "total_input_tokens": total_input,
+        "total_output_tokens": total_output,
+        "total_compute_ms": total_ms,
+        "latest_receipt_id": latest_receipt_id,
+        "latest_issued_at_unix": latest_issued_at,
+        "hanzod_socket_present": caps.hanzod_socket_present,
+    });
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("{}", "Verifiable Workload Proof Status".bold());
+    println!("  node_id          {}", caps.node_id.cyan().bold());
+    println!("  receipts         {}", items.len());
+    println!("  verified_nonces  {}", verified_nonces);
+    println!("  tokens           {} in / {} out", total_input, total_output);
+    println!("  compute_ms       {}", total_ms);
+    if let Some(id) = latest_receipt_id {
+        println!("  latest_receipt   {}", id.cyan());
+    }
+    println!(
+        "  hanzod           {}",
+        if caps.hanzod_socket_present {
+            "socket present".green().to_string()
+        } else {
+            "not running".dimmed().to_string()
+        }
+    );
     Ok(())
 }
 
