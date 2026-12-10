@@ -154,7 +154,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Doctor { .. } => "doctor",
         Commands::Report { .. } => "report",
         Commands::Upgrade { .. } => "upgrade",
-        Commands::Console => "console",
+        Commands::Console(_) => "console",
         Commands::Beat => "beat",
         Commands::Sandbox { .. } | Commands::Ls => "sandbox",
         Commands::Load { .. } => "load",

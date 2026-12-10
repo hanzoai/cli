@@ -21,15 +21,80 @@ pub(crate) struct KubeClient {
 }
 
 impl KubeClient {
-    pub(crate) fn parse_kubeconfig(yaml: &str) -> Result<KubeAuth> {
+    pub(crate) fn list_kubeconfig_contexts(yaml: &str) -> Vec<String> {
+        let Ok(doc) = serde_norway::from_str::<serde_norway::Value>(yaml) else {
+            return Vec::new();
+        };
+        doc.get("contexts")
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn parse_kubeconfig_context(
+        yaml: &str,
+        requested_context: Option<&str>,
+    ) -> Result<(KubeAuth, String, Option<String>)> {
         let doc: serde_norway::Value =
             serde_norway::from_str(yaml).context("parsing kubeconfig YAML")?;
+
+        let ctx_name = requested_context
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                doc.get("current-context")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
+
+        let selected_ctx = ctx_name.as_deref().and_then(|want| {
+            doc.get("contexts")
+                .and_then(|v| v.as_sequence())
+                .and_then(|seq| {
+                    seq.iter()
+                        .find(|c| c.get("name").and_then(|n| n.as_str()) == Some(want))
+                })
+        });
+
+        if requested_context.is_some() && selected_ctx.is_none() {
+            bail!(
+                "context {:?} not found in kubeconfig",
+                requested_context.unwrap_or_default()
+            );
+        }
+
+        let target_cluster_name = selected_ctx
+            .and_then(|c| c.get("context"))
+            .and_then(|c| c.get("cluster"))
+            .and_then(|v| v.as_str());
+        let target_user_name = selected_ctx
+            .and_then(|c| c.get("context"))
+            .and_then(|c| c.get("user"))
+            .and_then(|v| v.as_str());
+        let default_ns = selected_ctx
+            .and_then(|c| c.get("context"))
+            .and_then(|c| c.get("namespace"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
         let cluster = doc
             .get("clusters")
             .and_then(|v| v.as_sequence())
-            .and_then(|s| s.first())
+            .and_then(|s| {
+                target_cluster_name
+                    .and_then(|want| {
+                        s.iter()
+                            .find(|c| c.get("name").and_then(|n| n.as_str()) == Some(want))
+                    })
+                    .or_else(|| s.first())
+            })
             .and_then(|c| c.get("cluster"))
-            .ok_or_else(|| anyhow!("kubeconfig missing clusters[0].cluster"))?;
+            .ok_or_else(|| anyhow!("kubeconfig missing cluster entry"))?;
         let server = cluster
             .get("server")
             .and_then(|v| v.as_str())
@@ -68,9 +133,16 @@ impl KubeClient {
         let user = doc
             .get("users")
             .and_then(|v| v.as_sequence())
-            .and_then(|s| s.first())
+            .and_then(|s| {
+                target_user_name
+                    .and_then(|want| {
+                        s.iter()
+                            .find(|u| u.get("name").and_then(|n| n.as_str()) == Some(want))
+                    })
+                    .or_else(|| s.first())
+            })
             .and_then(|u| u.get("user"))
-            .ok_or_else(|| anyhow!("kubeconfig missing users[0].user"))?;
+            .ok_or_else(|| anyhow!("kubeconfig missing user entry"))?;
 
         let bearer_token = user
             .get("token")
@@ -95,18 +167,47 @@ impl KubeClient {
                 pem.extend_from_slice(&key_pem);
                 Some(pem)
             }
-            _ if bearer_token.is_some() => None,
-            (None, _) => bail!("kubeconfig missing client-certificate-data"),
-            (_, None) => bail!("kubeconfig missing client-key-data"),
+            _ => match (
+                user.get("client-certificate").and_then(|v| v.as_str()),
+                user.get("client-key").and_then(|v| v.as_str()),
+            ) {
+                (Some(cp), Some(kp)) => {
+                    let mut pem = std::fs::read(cp)
+                        .with_context(|| format!("reading client cert {cp}"))?;
+                    if !pem.ends_with(b"\n") {
+                        pem.push(b'\n');
+                    }
+                    let key_pem = std::fs::read(kp)
+                        .with_context(|| format!("reading client key {kp}"))?;
+                    pem.extend_from_slice(&key_pem);
+                    Some(pem)
+                }
+                _ if bearer_token.is_some() => None,
+                _ => bail!("kubeconfig missing client-certificate-data / token"),
+            },
         };
 
-        Ok(KubeAuth {
-            server,
-            ca_pem,
-            client_pem,
-            bearer_token,
-            insecure_skip_tls,
-        })
+        let resolved_ctx = ctx_name
+            .or_else(|| target_cluster_name.map(String::from))
+            .unwrap_or_else(|| "default".to_string());
+
+        Ok((
+            KubeAuth {
+                server,
+                ca_pem,
+                client_pem,
+                bearer_token,
+                insecure_skip_tls,
+            },
+            resolved_ctx,
+            default_ns,
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn parse_kubeconfig(yaml: &str) -> Result<KubeAuth> {
+        let (auth, _, _) = Self::parse_kubeconfig_context(yaml, None)?;
+        Ok(auth)
     }
 
     pub(crate) fn wrap_kubeconfig_error(path: &Path, err: anyhow::Error) -> anyhow::Error {
@@ -122,16 +223,19 @@ impl KubeClient {
         )
     }
 
-    pub(crate) fn from_kubeconfig(path: &Path) -> Result<Self> {
+    pub(crate) fn from_kubeconfig_context(
+        path: &Path,
+        context_name: Option<&str>,
+    ) -> Result<(Self, String, Option<String>)> {
         let yaml = std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))
             .map_err(|e| Self::wrap_kubeconfig_error(path, e))?;
-        let auth =
-            Self::parse_kubeconfig(&yaml).map_err(|e| Self::wrap_kubeconfig_error(path, e))?;
+        let (auth, resolved_ctx, default_ns) = Self::parse_kubeconfig_context(&yaml, context_name)
+            .map_err(|e| Self::wrap_kubeconfig_error(path, e))?;
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .pool_idle_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15));
+            .timeout(Duration::from_secs(8));
         if auth.insecure_skip_tls {
             builder = builder.danger_accept_invalid_certs(true);
         }
@@ -148,11 +252,103 @@ impl KubeClient {
             builder = builder.identity(identity);
         }
         let http = builder.build().context("building k3s API client")?;
-        Ok(Self {
-            server: auth.server,
-            http,
-            bearer_token: auth.bearer_token,
-        })
+        Ok((
+            Self {
+                server: auth.server,
+                http,
+                bearer_token: auth.bearer_token,
+            },
+            resolved_ctx,
+            default_ns,
+        ))
+    }
+
+    pub(crate) fn from_kubeconfig(path: &Path) -> Result<Self> {
+        let (client, _, _) = Self::from_kubeconfig_context(path, None)?;
+        Ok(client)
+    }
+
+    /// Single bounded GET for interactive console ticks (never tight-retries).
+    pub(crate) async fn get_json_once(&self, path: &str) -> Result<serde_json::Value> {
+        let url = format!("{}{path}", self.server);
+        let resp = self
+            .auth_req(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("HTTP {} on {}: {}", status.as_u16(), path, body.chars().take(240).collect::<String>());
+        }
+        resp.json().await.with_context(|| format!("parsing JSON from {path}"))
+    }
+
+    /// Bounded pod log fetch supporting current (`previous=false`) and previous (`previous=true`) container logs.
+    pub(crate) async fn pod_logs_opts(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        previous: bool,
+        tail_lines: usize,
+    ) -> Result<String> {
+        let mut path = format!(
+            "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={tail_lines}&timestamps=true"
+        );
+        if let Some(c) = container.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&container={c}"));
+        }
+        if previous {
+            path.push_str("&previous=true");
+        }
+        let url = format!("{}{path}", self.server);
+        let resp = self
+            .auth_req(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("fetching logs for {namespace}/{pod}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("HTTP {} fetching logs: {}", status.as_u16(), text.chars().take(240).collect::<String>());
+        }
+        Ok(text)
+    }
+
+    pub(crate) async fn delete_path(&self, path: &str) -> Result<()> {
+        let url = format!("{}{path}", self.server);
+        let resp = self
+            .auth_req(self.http.delete(&url))
+            .send()
+            .await
+            .with_context(|| format!("DELETE {path}"))?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 404 {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("HTTP {} deleting {}: {}", status.as_u16(), path, body.chars().take(240).collect::<String>());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn patch_merge(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+        let url = format!("{}{path}", self.server);
+        let resp = self
+            .auth_req(
+                self.http
+                    .patch(&url)
+                    .header("Content-Type", "application/strategic-merge-patch+json")
+                    .json(body),
+            )
+            .send()
+            .await
+            .with_context(|| format!("PATCH {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("HTTP {} patching {}: {}", status.as_u16(), path, text.chars().take(240).collect::<String>());
+        }
+        Ok(())
     }
 
     fn auth_req(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -877,6 +1073,50 @@ impl KubeClient {
             bail!("k3s POST subjectaccessreviews returned {}", resp.status());
         }
         let v: serde_json::Value = resp.json().await.context("decoding the review")?;
+        Ok(v.pointer("/status/allowed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Whether the currently authenticated kubeconfig caller may perform an action
+    /// (`SelfSubjectAccessReview`), without requiring a hardcoded username.
+    pub(crate) async fn self_allowed(
+        &self,
+        verb: &str,
+        group: &str,
+        resource: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        let mut attrs = serde_json::json!({
+            "verb": verb,
+            "group": group,
+            "resource": resource,
+        });
+        if !namespace.is_empty() {
+            attrs["namespace"] = serde_json::Value::String(namespace.to_string());
+        }
+        let body = serde_json::json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SelfSubjectAccessReview",
+            "spec": { "resourceAttributes": attrs }
+        });
+        let sar_url = format!(
+            "{}/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            self.server
+        );
+        let resp = self
+            .send_resilient(
+                |c| c.http.post(&sar_url).json(&body),
+                "asking the API server about caller RBAC",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            bail!(
+                "k3s POST selfsubjectaccessreviews returned {}",
+                resp.status()
+            );
+        }
+        let v: serde_json::Value = resp.json().await.context("decoding self access review")?;
         Ok(v.pointer("/status/allowed")
             .and_then(|x| x.as_bool())
             .unwrap_or(false))
