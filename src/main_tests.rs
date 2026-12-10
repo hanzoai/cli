@@ -571,3 +571,38 @@ fn expanded_reasoning_effort_flag_parses_on_all_coding_entry_points() {
 
     assert!(Cli::try_parse_from(["hanzo", "--effort", "extreme"]).is_err());
 }
+
+#[test]
+fn bare_hanzo_and_hanzo_dev_keep_tui_while_explicit_daemon_routes_to_hanzod() {
+    let routes = |argv: &[&str], hanzod_available: bool| -> bool {
+        let cli = Cli::try_parse_from(argv).expect("parses");
+        let args = match cli.command {
+            Some(Commands::Dev(a)) => a.dev("hanzo dev").expect("dev resolves"),
+            None => cli.code,
+            _ => panic!("expected coding session for {argv:?}"),
+        };
+        commands::dev::should_route_to_hanzod(&args, Target::Repo, hanzod_available)
+    };
+
+    // Interactive bare `hanzo` and `hanzo dev` must launch the `hanzo-gen` / `hanzo-dev` TUI
+    // rather than `daemon::run_interactive`, even when `hanzod` is running.
+    assert!(!routes(&["hanzo"], true));
+    assert!(!routes(&["hanzo", "--model", "zen6"], true));
+    assert!(!routes(&["hanzo", "dev"], true));
+    assert!(!routes(&["hanzo", "dev", "--model", "zen6"], true));
+
+    // Explicit `--daemon` always routes to `hanzod`.
+    assert!(routes(&["hanzo", "--daemon"], true));
+    assert!(routes(&["hanzo", "--daemon"], false));
+    assert!(routes(&["hanzo", "dev", "--daemon"], true));
+    assert!(routes(&["hanzo", "dev", "--daemon"], false));
+
+    // Legacy explicit `hanzo daemon dev` remains parsed and dispatched to `commands::daemon`.
+    let daemon_cli = Cli::try_parse_from(["hanzo", "daemon", "dev"]).expect("daemon dev parses");
+    assert!(matches!(
+        daemon_cli.command,
+        Some(Commands::Daemon(commands::daemon::DaemonArgs {
+            command: Some(commands::daemon::DaemonCommand::Dev { .. })
+        }))
+    ));
+}
