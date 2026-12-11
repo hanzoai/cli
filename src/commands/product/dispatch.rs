@@ -176,8 +176,13 @@ pub(super) fn named(op: &Op, mut body: Value) -> Value {
 /// connect`'s `token`) through the ONE secret law (`iam::secret`). Because the
 /// field has no flag and no positional, this is the ONLY way a secret enters the
 /// body — it can never come from argv, and a value-bearing argv is a parse error
-/// rather than a matter of discipline. A single op reads stdin exactly once; more
-/// than one secret field is an authoring error we refuse rather than read twice.
+/// rather than a matter of discipline. A single op reads stdin at most once:
+/// when an op declares a single secret field, it is read from stdin/prompt; when
+/// an op declares multiple secret fields (e.g. `POST /v1/iam/applications` with
+/// optional `clientSecret`, `certObj.accessSecret`, etc.), optional secret fields
+/// are left omitted so callers aren't blocked when no secret is required, and the
+/// single-stdin ambiguity error is only raised if more than one secret field is
+/// required.
 ///
 /// A PIPE is read; a TERMINAL is PROMPTED, hidden. It used to read stdin either
 /// way, so a person running this at a terminal typed their credential in the
@@ -185,16 +190,22 @@ pub(super) fn named(op: &Op, mut body: Value) -> Value {
 /// generated command for the same four routes.
 pub(super) fn inject_secret(op: &Op, mut body: Value) -> Result<Value> {
     use crate::iam::secret;
-    let mut secrets = op.fields.iter().filter(|f| f.secret);
-    let Some(f) = secrets.next() else {
-        return Ok(body);
+    let secrets: Vec<&Field> = op.fields.iter().filter(|f| f.secret).collect();
+    let f = match secrets.as_slice() {
+        [] => return Ok(body),
+        [only] => *only,
+        many => {
+            let required: Vec<&Field> = many.iter().copied().filter(|f| f.required).collect();
+            match required.as_slice() {
+                [] => return Ok(body),
+                [only] => *only,
+                _ => anyhow::bail!(
+                    "{} declares more than one secret field — an op reads stdin once",
+                    op.path
+                ),
+            }
+        }
     };
-    if secrets.next().is_some() {
-        anyhow::bail!(
-            "{} declares more than one secret field — an op reads stdin once",
-            op.path
-        );
-    }
     // A secret field has no flag, so `None` is the only question that can be
     // asked: nothing could have carried a literal here for the law to refuse.
     let value = match secret::secret_source(None, secret::stdin_is_tty()) {

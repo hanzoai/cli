@@ -1,11 +1,13 @@
-//! `hanzo dev --serve` — local hot-reloading native Rust web dev server with integrated
+//! `hanzo dev --serve` — local hot-reloading native web dev server with integrated
 //! `/v1/build`, `/v1/chat/completions` local LLM proxy, `/v1/bot/ask` local HanzoBot bridge,
 //! and `/v1/dev/status` live local-stack telemetry.
 //!
-//! By default this server runs our native Rust `serve.rs` engine (`/__hanzo_hmr` SSE with
-//! CSS hot-swap + build-error overlay, native `esbuild`/Rust bundler, SPA history fallback)
-//! with ZERO Vite child process required. Pass `--vite` or configure `dev.command` in
-//! `hanzo.yml` to proxy to an external dev server instead.
+//! By default this server uses Hanzo's native Go `spa dev` binary (`/__gui_hmr` SSE +
+//! embedded esbuild `@hanzo/gui` bundler) when `spa` is available on `PATH` or at
+//! `~/.hanzo/bin/spa`, and otherwise runs our embedded native Rust `serve.rs` engine
+//! (`/__hanzo_hmr` SSE with CSS hot-swap + build-error overlay, SPA history fallback) —
+//! with ZERO mandatory Vite dependency in either path. Pass `--vite` or configure
+//! `dev.command` in `hanzo.yml` to proxy to an external dev server instead.
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
@@ -35,6 +37,7 @@ pub struct WebManifest {
     pub build_cmd: String,
     pub output_dir: String,
     pub has_custom_build_cmd: bool,
+    pub uses_spa_build: bool,
     pub dev_cmd: Option<String>,
     pub dev_port: Option<u16>,
 }
@@ -66,7 +69,9 @@ pub struct BuildReceipt {
 }
 
 enum FrontendMode {
-    /// Native Rust `serve.rs` engine — zero external Vite process.
+    /// Hanzo native Go `spa dev` unified bundler + `/__gui_hmr` SSE server (zero Vite).
+    Spa { port: u16, bin: PathBuf },
+    /// Embedded native Rust `serve.rs` engine fallback (zero Vite, zero external binary).
     Native(NativeDevEngine),
     /// Explicit external fallback (`--vite` or custom `hanzo.yml` `dev.command`).
     ExternalProxy {
@@ -80,6 +85,7 @@ struct ServerState {
     project_dir: PathBuf,
     manifest: WebManifest,
     frontend: FrontendMode,
+    spa_bin: Option<PathBuf>,
     engine_url: String,
     cfg: Config,
     builds: RwLock<HashMap<String, BuildReceipt>>,
@@ -98,9 +104,63 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Parse `hanzo.yml` (`build.*` and optional `dev.*`) when present,
-/// falling back to lockfile-aware defaults (`pnpm` -> `npm`).
+/// Locate Hanzo's native Go `spa` binary (`HANZO_SPA_BIN`, `PATH`, or `~/.hanzo/bin/spa`).
+pub fn find_spa_bin() -> Option<PathBuf> {
+    let env_override = std::env::var("HANZO_SPA_BIN").ok();
+    let home = dirs::home_dir();
+    let path_bin = which::which("spa").ok();
+    find_spa_bin_with(env_override.as_deref(), home.as_deref(), path_bin)
+}
+
+fn find_spa_bin_with(
+    env_override: Option<&str>,
+    home_dir: Option<&Path>,
+    path_bin: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "none" | "off" | "false"
+            )
+        {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        return p.is_file().then_some(p);
+    }
+    if let Some(p) = path_bin {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let bin_name = if cfg!(windows) { "spa.exe" } else { "spa" };
+    let candidate = home_dir?.join(".hanzo").join("bin").join(bin_name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn has_vite_config(project_dir: &Path) -> bool {
+    [
+        "vite.config.ts",
+        "vite.config.js",
+        "vite.config.mts",
+        "vite.config.mjs",
+        "vite.config.cts",
+        "vite.config.cjs",
+    ]
+    .iter()
+    .any(|name| project_dir.join(name).is_file())
+}
+
+/// Parse `hanzo.yml` (`build.*`, `site.*`, and optional `dev.*`) when present,
+/// defaulting to native `spa build` when `hanzo.yml` has `site:` or no Vite config
+/// and `spa` is available, otherwise falling back to lockfile-aware defaults (`pnpm` -> `npm`).
 pub fn load_manifest(project_dir: &Path) -> WebManifest {
+    load_manifest_with_spa(project_dir, find_spa_bin().as_deref())
+}
+
+fn load_manifest_with_spa(project_dir: &Path, spa_bin: Option<&Path>) -> WebManifest {
     let default_pm = if project_dir.join("pnpm-lock.yaml").is_file() {
         "pnpm"
     } else if project_dir.join("bun.lockb").is_file() || project_dir.join("bun.lock").is_file() {
@@ -122,6 +182,7 @@ pub fn load_manifest(project_dir: &Path) -> WebManifest {
     let mut build_cmd = format!("{default_pm} run build");
     let mut output_dir = "dist".to_string();
     let mut has_custom_build_cmd = false;
+    let mut has_site_section = false;
     let mut dev_cmd: Option<String> = None;
     let mut dev_port: Option<u16> = None;
 
@@ -137,6 +198,10 @@ pub fn load_manifest(project_dir: &Path) -> WebManifest {
                 section = match trimmed {
                     "build:" => "build",
                     "dev:" => "dev",
+                    "site:" => {
+                        has_site_section = true;
+                        "site"
+                    }
                     _ => "",
                 };
                 continue;
@@ -153,12 +218,14 @@ pub fn load_manifest(project_dir: &Path) -> WebManifest {
                     continue;
                 }
                 match (section, k.trim()) {
-                    ("build", "install") => install_cmd = val.to_string(),
-                    ("build", "command") => {
+                    ("build", "install") | ("site", "install") => install_cmd = val.to_string(),
+                    ("build", "command") | ("site", "build") => {
                         build_cmd = val.to_string();
                         has_custom_build_cmd = true;
                     }
-                    ("build", "output") => output_dir = val.to_string(),
+                    ("build", "output") | ("site", "output") | ("site", "dir") => {
+                        output_dir = val.to_string()
+                    }
                     ("dev", "command") => dev_cmd = Some(val.to_string()),
                     ("dev", "port") => dev_port = val.parse::<u16>().ok(),
                     _ => {}
@@ -167,11 +234,25 @@ pub fn load_manifest(project_dir: &Path) -> WebManifest {
         }
     }
 
+    let mut uses_spa_build = false;
+    if !has_custom_build_cmd
+        && spa_bin.is_some()
+        && (has_site_section || !has_vite_config(project_dir))
+    {
+        build_cmd = if output_dir == "dist" {
+            "spa build".to_string()
+        } else {
+            format!("spa build --out {output_dir}")
+        };
+        uses_spa_build = true;
+    }
+
     WebManifest {
         install_cmd,
         build_cmd,
         output_dir,
         has_custom_build_cmd,
+        uses_spa_build,
         dev_cmd,
         dev_port,
     }
@@ -321,7 +402,7 @@ fn persist_receipt(project_dir: &Path, receipt: &BuildReceipt) {
 }
 
 fn should_use_native_build(project_dir: &Path, manifest: &WebManifest) -> bool {
-    if manifest.has_custom_build_cmd {
+    if manifest.has_custom_build_cmd || manifest.uses_spa_build {
         return false;
     }
     let Ok(kind) = serve::detect_project(project_dir) else {
@@ -346,8 +427,123 @@ pub fn execute_local_build(
     manifest: &WebManifest,
     build_job_id: String,
 ) -> BuildReceipt {
+    execute_local_build_with_spa(
+        project_dir,
+        manifest,
+        build_job_id,
+        find_spa_bin().as_deref(),
+    )
+}
+
+fn execute_local_build_with_spa(
+    project_dir: &Path,
+    manifest: &WebManifest,
+    build_job_id: String,
+    spa_bin: Option<&Path>,
+) -> BuildReceipt {
     let started_wall = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let started = Instant::now();
+
+    if manifest.uses_spa_build {
+        let bin = spa_bin.unwrap_or_else(|| Path::new("spa"));
+        let output = Command::new(bin)
+            .args([
+                "build",
+                "--root",
+                &project_dir.to_string_lossy(),
+                "--out",
+                &manifest.output_dir,
+            ])
+            .current_dir(project_dir)
+            .output();
+
+        let finished_wall = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        let receipt = match output {
+            Ok(out) => {
+                let mut logs = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.trim().is_empty() {
+                    if !logs.ends_with('\n') && !logs.is_empty() {
+                        logs.push('\n');
+                    }
+                    logs.push_str(&stderr);
+                }
+                if out.status.success() {
+                    let out_path = project_dir.join(&manifest.output_dir);
+                    match hash_output_dir(&out_path) {
+                        Ok((digest, files, bytes)) => BuildReceipt {
+                            build_job_id,
+                            mode: "native-v1-build".to_string(),
+                            status: "succeeded".to_string(),
+                            command: manifest.build_cmd.clone(),
+                            output_dir: manifest.output_dir.clone(),
+                            started_at: started_wall,
+                            finished_at: Some(finished_wall),
+                            duration_ms: Some(duration_ms),
+                            digest: Some(digest),
+                            files: Some(files),
+                            bytes: Some(bytes),
+                            error: None,
+                            logs,
+                        },
+                        Err(err) => BuildReceipt {
+                            build_job_id,
+                            mode: "native-v1-build".to_string(),
+                            status: "failed".to_string(),
+                            command: manifest.build_cmd.clone(),
+                            output_dir: manifest.output_dir.clone(),
+                            started_at: started_wall,
+                            finished_at: Some(finished_wall),
+                            duration_ms: Some(duration_ms),
+                            digest: None,
+                            files: None,
+                            bytes: None,
+                            error: Some(err.to_string()),
+                            logs,
+                        },
+                    }
+                } else {
+                    BuildReceipt {
+                        build_job_id,
+                        mode: "native-v1-build".to_string(),
+                        status: "failed".to_string(),
+                        command: manifest.build_cmd.clone(),
+                        output_dir: manifest.output_dir.clone(),
+                        started_at: started_wall,
+                        finished_at: Some(finished_wall),
+                        duration_ms: Some(duration_ms),
+                        digest: None,
+                        files: None,
+                        bytes: None,
+                        error: Some(format!(
+                            "`{}` exited with {}",
+                            manifest.build_cmd, out.status
+                        )),
+                        logs,
+                    }
+                }
+            }
+            Err(err) => BuildReceipt {
+                build_job_id,
+                mode: "native-v1-build".to_string(),
+                status: "failed".to_string(),
+                command: manifest.build_cmd.clone(),
+                output_dir: manifest.output_dir.clone(),
+                started_at: started_wall,
+                finished_at: Some(finished_wall),
+                duration_ms: Some(duration_ms),
+                digest: None,
+                files: None,
+                bytes: None,
+                error: Some(err.to_string()),
+                logs: String::new(),
+            },
+        };
+        persist_receipt(project_dir, &receipt);
+        return receipt;
+    }
 
     if should_use_native_build(project_dir, manifest) {
         let out_path = project_dir.join(&manifest.output_dir);
@@ -551,6 +747,37 @@ pub fn run_static_build(project_dir: &Path) -> Result<BuildReceipt> {
     Ok(receipt)
 }
 
+fn spawn_spa_dev(
+    spa_bin: &Path,
+    project_dir: &Path,
+    spa_port: u16,
+    output_dir: &str,
+    engine_url: &str,
+) -> Result<Child> {
+    let port_str = spa_port.to_string();
+    let root_str = project_dir.to_string_lossy().into_owned();
+    let mut cmd = Command::new(spa_bin);
+    cmd.args([
+        "dev",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port_str,
+        "--root",
+        &root_str,
+        "--out",
+        output_dir,
+        "--api",
+        engine_url,
+    ]);
+    cmd.current_dir(project_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    cmd.spawn()
+        .with_context(|| format!("spawning native `spa dev` ({})", spa_bin.display()))
+}
+
 fn spawn_vite(project_dir: &Path, vite_port: u16) -> Result<Child> {
     let vite_bin_name = if cfg!(windows) { "vite.cmd" } else { "vite" };
     let local_vite = project_dir
@@ -668,12 +895,22 @@ async fn init_server_state(
     engine_url: String,
     use_vite: bool,
 ) -> Result<(Arc<ServerState>, ChildGuard)> {
+    init_server_state_with_spa(cfg, project_dir, engine_url, use_vite, find_spa_bin()).await
+}
+
+async fn init_server_state_with_spa(
+    cfg: &Config,
+    project_dir: PathBuf,
+    engine_url: String,
+    use_vite: bool,
+    spa_bin: Option<PathBuf>,
+) -> Result<(Arc<ServerState>, ChildGuard)> {
     let project_dir = strip_unc(
         project_dir
             .canonicalize()
             .unwrap_or_else(|_| project_dir.clone()),
     );
-    let manifest = load_manifest(&project_dir);
+    let manifest = load_manifest_with_spa(&project_dir, spa_bin.as_deref());
     ensure_dependencies(&project_dir, &manifest)?;
 
     let (frontend, guard) = if use_vite {
@@ -721,6 +958,32 @@ async fn init_server_state(
             },
             ChildGuard(Some(child)),
         )
+    } else if let Some(ref bin) = spa_bin {
+        let spa_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .context("allocating ephemeral port for native spa dev upstream")?
+            .port();
+        let mut child = spawn_spa_dev(
+            bin,
+            &project_dir,
+            spa_port,
+            &manifest.output_dir,
+            &engine_url,
+        )?;
+        wait_port_ready(
+            spa_port,
+            &mut child,
+            Duration::from_secs(25),
+            "native spa dev server",
+        )
+        .await?;
+        (
+            FrontendMode::Spa {
+                port: spa_port,
+                bin: bin.clone(),
+            },
+            ChildGuard(Some(child)),
+        )
     } else {
         let engine = NativeDevEngine::start(&project_dir)?;
         (FrontendMode::Native(engine), ChildGuard(None))
@@ -734,6 +997,7 @@ async fn init_server_state(
         project_dir: project_dir.clone(),
         manifest,
         frontend,
+        spa_bin,
         engine_url: engine_url.trim_end_matches('/').to_string(),
         cfg: cfg.clone(),
         builds: RwLock::new(HashMap::new()),
@@ -778,6 +1042,12 @@ pub async fn run(
         format!("http://127.0.0.1:{port}").cyan().underline()
     );
     match &state.frontend {
+        FrontendMode::Spa { port: up_port, .. } => {
+            println!(
+                "    {} Native Go spa dev     127.0.0.1:{up_port} (/__gui_hmr SSE, zero Vite)",
+                "•".green()
+            );
+        }
         FrontendMode::Native(engine) => {
             println!(
                 "    {} Native Rust server    {} bundler + {} SSE hot-reload (zero Vite)",
@@ -888,7 +1158,12 @@ async fn trigger_local_build(state: Arc<ServerState>, wait: bool) -> BuildReceip
     let st = Arc::clone(&state);
     let build_id = id.clone();
     let handle = tokio::task::spawn_blocking(move || {
-        execute_local_build(&st.project_dir, &st.manifest, build_id)
+        execute_local_build_with_spa(
+            &st.project_dir,
+            &st.manifest,
+            build_id,
+            st.spa_bin.as_deref(),
+        )
     });
 
     if wait {
@@ -937,6 +1212,7 @@ struct ParsedHead {
     body_offset: usize,
     content_length: usize,
     is_upgrade: bool,
+    is_sse: bool,
 }
 
 fn parse_http_head(buf: &[u8]) -> Option<ParsedHead> {
@@ -955,6 +1231,7 @@ fn parse_http_head(buf: &[u8]) -> Option<ParsedHead> {
     let mut headers = Vec::new();
     let mut content_length = 0usize;
     let mut is_upgrade = false;
+    let mut accepts_sse = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_string();
@@ -965,9 +1242,16 @@ fn parse_http_head(buf: &[u8]) -> Option<ParsedHead> {
             if key.eq_ignore_ascii_case("upgrade") {
                 is_upgrade = true;
             }
+            if key.eq_ignore_ascii_case("accept")
+                && val.to_ascii_lowercase().contains("text/event-stream")
+            {
+                accepts_sse = true;
+            }
             headers.push((key, val));
         }
     }
+
+    let is_sse = accepts_sse || path == "/__gui_hmr" || path == serve::HMR_ENDPOINT;
 
     Some(ParsedHead {
         method,
@@ -978,6 +1262,7 @@ fn parse_http_head(buf: &[u8]) -> Option<ParsedHead> {
         body_offset: header_end + 4,
         content_length,
         is_upgrade,
+        is_sse,
     })
 }
 
@@ -1082,9 +1367,9 @@ async fn handle_conn(mut client: TcpStream, state: Arc<ServerState>) -> Result<(
                     .handle_static(&mut client, &head.path, &head.method, accept_encoding)
                     .await;
             }
-            FrontendMode::ExternalProxy { port, .. } => {
+            FrontendMode::Spa { port, .. } | FrontendMode::ExternalProxy { port, .. } => {
                 let mut upstream = TcpStream::connect(("127.0.0.1", *port)).await?;
-                let to_send = if head.is_upgrade {
+                let to_send = if head.is_upgrade || head.is_sse {
                     buf
                 } else {
                     rewrite_connection_close(&buf, head.body_offset)
@@ -1370,6 +1655,22 @@ async fn collect_stack_status(state: &ServerState) -> Value {
     };
 
     let (server_info, vite_info) = match &state.frontend {
+        FrontendMode::Spa { port, bin } => (
+            json!({
+                "engine": "hanzo-spa",
+                "running": true,
+                "hmr": true,
+                "hmrEndpoint": "/__gui_hmr",
+                "bundler": "spa",
+                "upstreamPort": port,
+                "binary": bin.display().to_string()
+            }),
+            json!({
+                "running": false,
+                "hmr": true,
+                "upstreamPort": Value::Null
+            }),
+        ),
         FrontendMode::Native(engine) => (
             json!({
                 "engine": "hanzo-native",
@@ -1595,17 +1896,129 @@ mod tests {
             b"GET /src/App.tsx HTTP/1.1\r\nHost: localhost:5173\r\nConnection: keep-alive\r\n\r\n";
         let parsed = parse_http_head(req).unwrap();
         assert!(!parsed.is_upgrade);
+        assert!(!parsed.is_sse);
         assert!(!is_integrated_api(&parsed.path));
         let rewritten = rewrite_connection_close(req, parsed.body_offset);
         let text = std::str::from_utf8(&rewritten).unwrap();
         assert!(text.contains("Connection: close\r\n"));
         assert!(!text.contains("keep-alive"));
 
+        let hmr_req = b"GET /__gui_hmr HTTP/1.1\r\nHost: localhost:5173\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n";
+        let parsed_hmr = parse_http_head(hmr_req).unwrap();
+        assert!(parsed_hmr.is_sse);
+        assert!(!is_integrated_api(&parsed_hmr.path));
+
         assert!(is_integrated_api("/v1/build"));
         assert!(is_integrated_api("/v1/build/bld_123"));
         assert!(is_integrated_api("/v1/chat/completions"));
         assert!(is_integrated_api("/v1/dev/status"));
         assert!(is_integrated_api("/v1/bot/ask"));
+    }
+
+    #[test]
+    fn load_manifest_defaults_to_spa_build_for_site_or_no_vite_config_and_respects_overrides() {
+        let fake_spa = PathBuf::from("/usr/local/bin/spa");
+
+        // 1. No Vite config + `spa` available -> defaults to `spa build`.
+        let proj = tempfile::tempdir().unwrap();
+        let m = load_manifest_with_spa(proj.path(), Some(&fake_spa));
+        assert_eq!(m.build_cmd, "spa build");
+        assert!(m.uses_spa_build);
+        assert!(!m.has_custom_build_cmd);
+
+        // 2. `hanzo.yml` with `site:` section (even if `vite.config.ts` exists) -> defaults to `spa build`.
+        let site_proj = tempfile::tempdir().unwrap();
+        std::fs::write(
+            site_proj.path().join("vite.config.ts"),
+            "export default {}\n",
+        )
+        .unwrap();
+        std::fs::write(site_proj.path().join("hanzo.yml"), "site:\n  output: out\n").unwrap();
+        let m_site = load_manifest_with_spa(site_proj.path(), Some(&fake_spa));
+        assert_eq!(m_site.output_dir, "out");
+        assert_eq!(m_site.build_cmd, "spa build --out out");
+        assert!(m_site.uses_spa_build);
+
+        // 3. Explicit `site.build` overrides `spa build`.
+        let site_custom = tempfile::tempdir().unwrap();
+        std::fs::write(
+            site_custom.path().join("hanzo.yml"),
+            "site:\n  build: pnpm run build:docs\n  dir: public_out\n",
+        )
+        .unwrap();
+        let m_site_custom = load_manifest_with_spa(site_custom.path(), Some(&fake_spa));
+        assert_eq!(m_site_custom.build_cmd, "pnpm run build:docs");
+        assert_eq!(m_site_custom.output_dir, "public_out");
+        assert!(m_site_custom.has_custom_build_cmd);
+        assert!(!m_site_custom.uses_spa_build);
+
+        // 4. Explicit `build.command` overrides `spa build`.
+        let build_custom = tempfile::tempdir().unwrap();
+        std::fs::write(
+            build_custom.path().join("hanzo.yml"),
+            "build:\n  command: make web\n",
+        )
+        .unwrap();
+        let m_build_custom = load_manifest_with_spa(build_custom.path(), Some(&fake_spa));
+        assert_eq!(m_build_custom.build_cmd, "make web");
+        assert!(m_build_custom.has_custom_build_cmd);
+        assert!(!m_build_custom.uses_spa_build);
+
+        // 5. Vite config present without `site:` keeps package-manager build default.
+        let vite_proj = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vite_proj.path().join("vite.config.ts"),
+            "export default {}\n",
+        )
+        .unwrap();
+        std::fs::write(vite_proj.path().join("pnpm-lock.yaml"), "").unwrap();
+        let m_vite = load_manifest_with_spa(vite_proj.path(), Some(&fake_spa));
+        assert_eq!(m_vite.build_cmd, "pnpm run build");
+        assert!(!m_vite.uses_spa_build);
+
+        // 6. Without `spa` available, falls back to package-manager default.
+        let m_no_spa = load_manifest_with_spa(proj.path(), None);
+        assert_eq!(m_no_spa.build_cmd, "npm run build");
+        assert!(!m_no_spa.uses_spa_build);
+    }
+
+    #[test]
+    fn resolves_spa_binary_from_env_path_or_hanzo_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_bin = tmp
+            .path()
+            .join(".hanzo")
+            .join("bin")
+            .join(if cfg!(windows) { "spa.exe" } else { "spa" });
+        std::fs::create_dir_all(home_bin.parent().unwrap()).unwrap();
+        std::fs::write(&home_bin, b"#!/bin/sh\n").unwrap();
+
+        let path_bin = tmp.path().join("path-spa");
+        std::fs::write(&path_bin, b"#!/bin/sh\n").unwrap();
+
+        let env_bin = tmp.path().join("env-spa");
+        std::fs::write(&env_bin, b"#!/bin/sh\n").unwrap();
+
+        assert_eq!(
+            find_spa_bin_with(
+                Some(env_bin.to_str().unwrap()),
+                Some(tmp.path()),
+                Some(path_bin.clone())
+            ),
+            Some(env_bin)
+        );
+        assert_eq!(
+            find_spa_bin_with(Some("none"), Some(tmp.path()), Some(path_bin.clone())),
+            None
+        );
+        assert_eq!(
+            find_spa_bin_with(None, Some(tmp.path()), Some(path_bin.clone())),
+            Some(path_bin)
+        );
+        assert_eq!(
+            find_spa_bin_with(None, Some(tmp.path()), None),
+            Some(home_bin)
+        );
     }
 
     #[tokio::test]
@@ -1630,11 +2043,12 @@ mod tests {
         .unwrap();
 
         let cfg = Config::default();
-        let (state, _guard) = init_server_state(
+        let (state, _guard) = init_server_state_with_spa(
             &cfg,
             proj.path().to_path_buf(),
             "http://127.0.0.1:1".to_string(),
             false,
+            None,
         )
         .await
         .expect("native dev server boots without Vite");
@@ -1656,7 +2070,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // 1. Serves HTML with native `/__hanzo_hmr` client and compiled `/assets/main.js`.
         let index_res = client.get(format!("http://{addr}/")).send().await.unwrap();
@@ -1714,6 +2128,165 @@ mod tests {
         let receipt: BuildReceipt = build_res.json().await.unwrap();
         assert_eq!(receipt.status, "succeeded");
         assert_eq!(receipt.mode, "native-v1-build");
+        assert!(receipt
+            .digest
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("sha256:"));
+
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boots_with_native_spa_dev_proxying_hmr_sse_and_v1_build() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::write(proj.path().join("hanzo.yml"), "site:\n  output: dist\n").unwrap();
+
+        let fake_spa = proj.path().join("fake-spa");
+        std::fs::write(
+            &fake_spa,
+            r#"#!/usr/bin/env python3
+import http.server, os, pathlib, socketserver, sys
+
+sub = sys.argv[1]
+args = {}
+i = 2
+while i < len(sys.argv):
+    if sys.argv[i].startswith("--") and i + 1 < len(sys.argv):
+        args[sys.argv[i][2:]] = sys.argv[i + 1]
+        i += 2
+    else:
+        i += 1
+
+if sub == "build":
+    out = pathlib.Path(args.get("root", ".")) / args.get("out", "dist")
+    (out / "assets").mkdir(parents=True, exist_ok=True)
+    (out / "index.html").write_text("<!doctype html><title>SpaBuilt</title>")
+    (out / "assets" / "app.js").write_text("console.log('spa-built');")
+    print("spa build ok")
+    sys.exit(0)
+
+if sub == "dev":
+    port = int(args["port"])
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, fmt, *a):
+            pass
+        def do_GET(self):
+            if self.path == "/__gui_hmr":
+                conn = self.headers.get("Connection", "")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Observed-Connection", conn)
+                self.end_headers()
+                self.wfile.write(b":\n\ndata: reload\n\n")
+                self.wfile.flush()
+                return
+            body = b"<!doctype html><script src=\"/__gui_hmr\"></script>spa-dev-ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer(("127.0.0.1", port), Handler) as srv:
+        srv.serve_forever()
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_spa).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_spa, perms).unwrap();
+
+        let cfg = Config::default();
+        let (state, _guard) = init_server_state_with_spa(
+            &cfg,
+            proj.path().to_path_buf(),
+            "http://127.0.0.1:1".to_string(),
+            false,
+            Some(fake_spa.clone()),
+        )
+        .await
+        .expect("native spa dev server boots without Vite");
+
+        assert!(matches!(state.frontend, FrontendMode::Spa { .. }));
+        assert_eq!(state.manifest.build_cmd, "spa build");
+        assert!(state.manifest.uses_spa_build);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&serve_state);
+                tokio::spawn(async move {
+                    let _ = handle_conn(stream, st).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Proxies HTML from `spa dev`.
+        let index_res = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(index_res.status(), 200);
+        assert!(index_res.text().await.unwrap().contains("spa-dev-ok"));
+
+        // 2. Passes through SSE `/__gui_hmr` without forcing `Connection: close`.
+        let mut sse_sock = TcpStream::connect(addr).await.unwrap();
+        sse_sock
+            .write_all(
+                b"GET /__gui_hmr HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut sse_buf = [0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse_sock.read(&mut sse_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&sse_buf[..n]);
+        assert!(
+            sse_text.contains("Content-Type: text/event-stream"),
+            "{sse_text}"
+        );
+        assert!(
+            sse_text.contains("X-Observed-Connection: keep-alive"),
+            "SSE pass-through must preserve keep-alive header: {sse_text}"
+        );
+
+        // 3. `/v1/dev/status` reports `hanzo-spa` engine, `/__gui_hmr`, and `vite.running == false`.
+        let status_res = client
+            .get(format!("http://{addr}/v1/dev/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), 200);
+        let status_json: Value = status_res.json().await.unwrap();
+        assert_eq!(status_json["server"]["engine"], "hanzo-spa");
+        assert_eq!(status_json["server"]["hmrEndpoint"], "/__gui_hmr");
+        assert_eq!(status_json["server"]["bundler"], "spa");
+        assert_eq!(status_json["vite"]["running"], false);
+
+        // 4. `POST /v1/build?wait=true` runs `spa build` and emits SHA-256 receipt.
+        let build_res = client
+            .post(format!("http://{addr}/v1/build?wait=true"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(build_res.status(), 200);
+        let receipt: BuildReceipt = build_res.json().await.unwrap();
+        assert_eq!(receipt.status, "succeeded");
+        assert_eq!(receipt.mode, "native-v1-build");
+        assert_eq!(receipt.command, "spa build");
+        assert_eq!(receipt.files, Some(2));
         assert!(receipt
             .digest
             .as_deref()
