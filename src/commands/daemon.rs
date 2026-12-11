@@ -15,12 +15,10 @@ use hanzo_client::{Method, Reply};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-use crate::commands::host;
+use crate::commands::{genesis, host, machines, network, participation};
 use crate::commands::product::envelope_error;
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, store};
-
-const HANZOD_HTTP_ADDR: &str = "127.0.0.1:3690";
 
 #[derive(Args, Clone)]
 pub struct DaemonArgs {
@@ -354,26 +352,376 @@ pub async fn run_turn(
     Ok(())
 }
 
+fn read_existing_node_id() -> Option<String> {
+    let dir = dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?
+        .join("hanzo");
+    let key_path = dir.join("source-key.ed25519");
+    if !key_path.is_file() {
+        return None;
+    }
+    let pkcs8 = std::fs::read(&key_path).ok()?;
+    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
+    Some(machines::node_id(&kp))
+}
+
+fn read_local_participation() -> Option<participation::ParticipationRecord> {
+    let path = host::data_dir_path().ok()?.join("participation.json");
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn read_local_contribution() -> Option<genesis::ContributionPolicy> {
+    let path = host::data_dir_path().ok()?.join("contribution.json");
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn read_local_prover_summary() -> (usize, usize, Option<String>) {
+    let Ok(dir) = host::data_dir_path() else {
+        return (0, 0, None);
+    };
+    let receipts_file = dir.join("receipts.jsonl");
+    let mut receipts: Vec<participation::ComputeReceipt> = Vec::new();
+    if receipts_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&receipts_file) {
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(r) = serde_json::from_str::<participation::ComputeReceipt>(line) {
+                    receipts.push(r);
+                }
+            }
+        }
+    }
+    let ledger_file = dir.join("receipt-nonces.json");
+    let verified_nonces = if ledger_file.is_file() {
+        std::fs::read_to_string(&ledger_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<std::collections::HashSet<String>>(&s).ok())
+            .map(|set| set.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let latest_id = receipts.last().map(|r| r.receipt_id.clone());
+    (receipts.len(), verified_nonces, latest_id)
+}
+
+fn build_roles_summary(
+    daemon_running: bool,
+    pid: Option<i32>,
+    daemon_version: Option<&str>,
+    info: Option<&Value>,
+    chain: Option<&Value>,
+) -> Value {
+    let joined = read_local_participation();
+    let contrib = read_local_contribution();
+    let (total_receipts, verified_nonces, latest_receipt_id) = read_local_prover_summary();
+
+    let compute_mining = info
+        .and_then(|v| v.pointer("/sync/compute_mining"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let compute_registered = info
+        .and_then(|v| v.pointer("/sync/compute_registered"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let contrib_enabled = contrib.as_ref().is_some_and(|p| p.enabled);
+    let consent_granted = contrib.as_ref().is_some_and(|p| p.consent_granted);
+    let execution_classes: Vec<String> = contrib
+        .as_ref()
+        .map(|p| p.execution_classes.clone())
+        .or_else(|| joined.as_ref().map(|j| j.execution_classes.clone()))
+        .unwrap_or_default();
+
+    let chain_enabled = chain
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chain_running = chain
+        .and_then(|c| c.get("running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chain_network = chain
+        .and_then(|c| c.get("network"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let chain_version = chain
+        .and_then(|c| c.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    json!({
+        "node_operator": {
+            "active": daemon_running,
+            "daemon_running": daemon_running,
+            "daemon_pid": pid,
+            "daemon_version": daemon_version,
+            "network_joined": joined.is_some(),
+            "joined_network": joined.as_ref().map(|j| j.network.as_str()),
+        },
+        "compute_provider": {
+            "active": contrib_enabled || compute_registered,
+            "contribution_enabled": contrib_enabled,
+            "consent_granted": consent_granted,
+            "compute_mining": compute_mining,
+            "compute_registered": compute_registered,
+            "execution_classes": execution_classes,
+        },
+        "prover": {
+            "active": total_receipts > 0,
+            "total_receipts": total_receipts,
+            "verified_nonces": verified_nonces,
+            "latest_receipt_id": latest_receipt_id,
+        },
+        "consensus_validator": {
+            "active": chain_enabled && chain_running,
+            "enabled": chain_enabled,
+            "running": chain_running,
+            "network": chain_network,
+            "chain_version": chain_version,
+        },
+    })
+}
+
+fn render_not_running_status(
+    net: &crate::config::StoredNetwork,
+    http_addr: &str,
+    socket: Option<&std::path::Path>,
+    stale_socket_detected: bool,
+    stale_socket_cleaned: bool,
+    stale_pid: Option<i32>,
+    as_json: bool,
+) -> Result<()> {
+    let node_id = read_existing_node_id();
+    let roles = build_roles_summary(false, None, None, None, None);
+    let wire = socket.map(|s| format!("zap://{}", s.display()));
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "running": false,
+                "status": "not_running",
+                "pid": null,
+                "wire": wire,
+                "http": format!("http://{http_addr}"),
+                "stale_socket_detected": stale_socket_detected,
+                "stale_socket_cleaned": stale_socket_cleaned,
+                "stale_pid": stale_pid,
+                "network": {
+                    "name": net.name,
+                    "label": net.label,
+                    "network_id": net.network_id,
+                    "chain_id": net.chain_id,
+                },
+                "identity": {
+                    "node_id": node_id,
+                },
+                "roles": roles,
+                "hanzod": null,
+                "dev": null,
+                "catalog": null,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("{} hanzod not running", "○".dimmed());
+    if stale_socket_detected {
+        let action = if stale_socket_cleaned {
+            "detected and cleaned"
+        } else {
+            "detected"
+        };
+        let pid_note = stale_pid
+            .map(|p| format!(" (dead pid {p})"))
+            .unwrap_or_default();
+        println!("  stale     socket {action}{pid_note}");
+    }
+    if let Some(w) = wire {
+        println!("  wire      {w}");
+    }
+    println!("  http      http://{http_addr}");
+    println!(
+        "  network   {} (chain_id={})",
+        net.name.cyan(),
+        net.chain_id
+    );
+    if let Some(nid) = node_id {
+        println!("  node_id   {}", nid.cyan());
+    }
+    println!(
+        "  roles     node_operator=off · compute_provider={} · prover={} · consensus_validator=off",
+        if roles["compute_provider"]["active"].as_bool().unwrap_or(false) {
+            "configured"
+        } else {
+            "off"
+        },
+        if roles["prover"]["active"].as_bool().unwrap_or(false) {
+            "ready"
+        } else {
+            "idle"
+        },
+    );
+    println!(
+        "  hint      {}",
+        "start with `hanzo host start` (read-only status does not auto-start hanzod)".dimmed()
+    );
+    Ok(())
+}
+
 async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let token = bearer(cfg).await?;
-    let info = expect_ok(
-        call(&Method::GET, "/v1/hanzod", &token, None).await?,
-        "hanzod info",
-    )?;
+    let net = network::active(cfg);
+    let http_addr = host::http_addr();
+
+    // Read-only attachment probe: NEVER auto-spawn `hanzod` during `status`.
+    let mut probe = host::probe_daemon(&http_addr).await;
+    let mut stale_socket_detected = false;
+    let mut stale_socket_cleaned = false;
+    let mut stale_pid = None;
+
+    if let host::DaemonProbe::StaleSocket {
+        socket,
+        pid_file,
+        stale_pid: dead_pid,
+    } = probe
+    {
+        stale_socket_detected = true;
+        stale_pid = dead_pid;
+        #[cfg(unix)]
+        let cleaned = host::cleanup_stale_socket(&socket, pid_file.as_deref())?;
+        #[cfg(not(unix))]
+        let cleaned = {
+            let _ = (&socket, &pid_file);
+            false
+        };
+        if cleaned {
+            stale_socket_cleaned = true;
+            return render_not_running_status(
+                &net,
+                &http_addr,
+                Some(&socket),
+                stale_socket_detected,
+                stale_socket_cleaned,
+                stale_pid,
+                as_json,
+            );
+        }
+        // A concurrent daemon bound the socket while we acquired the cleanup
+        // lock; re-probe once and attach to it cleanly.
+        probe = host::probe_daemon(&http_addr).await;
+    }
+
+    let (pid, socket, effective_http) = match probe {
+        host::DaemonProbe::Running {
+            pid,
+            socket,
+            http_addr,
+        } => (pid, socket, http_addr),
+        host::DaemonProbe::NotRunning { socket, http_addr } => {
+            return render_not_running_status(
+                &net,
+                &http_addr,
+                socket.as_deref(),
+                stale_socket_detected,
+                stale_socket_cleaned,
+                stale_pid,
+                as_json,
+            );
+        }
+        host::DaemonProbe::StaleSocket {
+            socket,
+            stale_pid: dead_pid,
+            ..
+        } => {
+            return render_not_running_status(
+                &net,
+                &http_addr,
+                Some(&socket),
+                true,
+                false,
+                dead_pid,
+                as_json,
+            );
+        }
+        host::DaemonProbe::Incompatible { pid, reason, .. } => {
+            let pid_note = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+            bail!(
+                "incompatible hanzod runtime{pid_note}: {reason}\n\
+                 Stop or upgrade the daemon (`hanzo host stop` / `hanzo upgrade hanzod`)."
+            );
+        }
+    };
+
+    let token = bearer(cfg).await.unwrap_or_default();
+    let info_reply = match call_attached(&Method::GET, "/v1/node", &token, None).await? {
+        r if r.status == 404 => call_attached(&Method::GET, "/v1/hanzod", &token, None).await?,
+        r => r,
+    };
+    let info = expect_ok(info_reply, "hanzod info")?;
+    host::validate_daemon_info(&info)?;
+
     let dev = expect_ok(
-        call(&Method::GET, "/v1/dev/health", &token, None).await?,
+        call_attached(&Method::GET, "/v1/dev/health", &token, None).await?,
         "hanzod dev health",
     )?;
-    let catalog = call(&Method::GET, "/v1/engine/catalog", &token, None)
+    let catalog = match call_attached(&Method::GET, "/v1/ai/catalog", &token, None).await {
+        Ok(r) if (200..300).contains(&r.status) => Some(r.body),
+        Ok(r) if r.status == 404 => {
+            call_attached(&Method::GET, "/v1/engine/catalog", &token, None)
+                .await
+                .ok()
+                .filter(|r| (200..300).contains(&r.status))
+                .map(|r| r.body)
+        }
+        _ => None,
+    };
+    let chain = call_attached(&Method::GET, "/v1/chain", &token, None)
         .await
         .ok()
         .filter(|r| (200..300).contains(&r.status))
         .map(|r| r.body);
 
+    let version = info
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let node_id = read_existing_node_id();
+    let roles = build_roles_summary(true, pid, Some(version), Some(&info), chain.as_ref());
+    let wire = socket.as_deref().map(|s| format!("zap://{}", s.display()));
+    let discovery = json!({
+        "mesh_placement": info.get("mesh_placement").cloned().unwrap_or(Value::Null),
+        "sync": info.get("sync").cloned().unwrap_or(Value::Null),
+        "tasks_worker": info.get("tasks_worker").cloned().unwrap_or(Value::Null),
+    });
+
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
+                "running": true,
+                "status": "running",
+                "pid": pid,
+                "wire": wire,
+                "http": format!("http://{effective_http}"),
+                "stale_socket_detected": stale_socket_detected,
+                "stale_socket_cleaned": stale_socket_cleaned,
+                "network": {
+                    "name": net.name,
+                    "label": net.label,
+                    "network_id": net.network_id,
+                    "chain_id": net.chain_id,
+                },
+                "identity": {
+                    "node_id": node_id,
+                },
+                "discovery": discovery,
+                "roles": roles,
                 "hanzod": info,
                 "dev": dev,
                 "catalog": catalog,
@@ -382,10 +730,6 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
         return Ok(());
     }
 
-    let version = info
-        .get("version")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
     let runtime = dev
         .get("runtime")
         .and_then(Value::as_str)
@@ -396,13 +740,47 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let sqlite = dev.get("sqlite_path").and_then(Value::as_str).unwrap_or("");
+    let pid_suffix = pid
+        .map(|p| format!(" · pid {p}"))
+        .unwrap_or_default();
 
-    println!("{} hanzod v{version} ({runtime})", "●".green());
-    #[cfg(unix)]
-    if let Ok(sock) = host::zap_socket() {
-        println!("  wire      zap://{}", sock.display());
+    println!("{} hanzod v{version} ({runtime}){pid_suffix}", "●".green());
+    if let Some(w) = wire {
+        println!("  wire      {w}");
     }
-    println!("  http      http://{HANZOD_HTTP_ADDR}");
+    println!("  http      http://{effective_http}");
+    println!(
+        "  network   {} (chain_id={})",
+        net.name.cyan(),
+        net.chain_id
+    );
+    if let Some(nid) = node_id {
+        println!("  node_id   {}", nid.cyan());
+    }
+    if let Some(mp) = info.get("mesh_placement").and_then(Value::as_object) {
+        let dc = mp.get("datacenter").and_then(Value::as_str).unwrap_or("mesh");
+        let healthy = mp.get("healthy_nodes").and_then(Value::as_u64).unwrap_or(0);
+        let rack = mp.get("self_rack").and_then(Value::as_str).unwrap_or("-");
+        println!("  discovery {dc} · {healthy} healthy peer(s) · rack {rack}");
+    }
+    println!(
+        "  roles     node_operator=on · compute_provider={} · prover={} · consensus_validator={}",
+        if roles["compute_provider"]["active"].as_bool().unwrap_or(false) {
+            "on"
+        } else {
+            "off"
+        },
+        if roles["prover"]["active"].as_bool().unwrap_or(false) {
+            "active"
+        } else {
+            "idle"
+        },
+        if roles["consensus_validator"]["active"].as_bool().unwrap_or(false) {
+            "on"
+        } else {
+            "off"
+        },
+    );
     println!("  sessions  {sessions} total ({active} active)");
     if !sqlite.is_empty() {
         println!("  sqlite    {sqlite}");
@@ -606,17 +984,17 @@ pub(crate) async fn bearer(cfg: &mut Config) -> Result<String> {
 
 /// Read-only probe against a running `hanzod` without auto-spawning it.
 pub(crate) async fn probe_no_spawn(method: &Method, path: &str) -> Option<Reply> {
-    if crate::commands::lifecycle::client::hermetic_test_mode() {
+    if host::hermetic_isolated() {
         return None;
     }
     #[cfg(unix)]
     {
-        let sock = dirs::data_local_dir()?.join("hanzo").join("hanzod.zap.sock");
-        if !sock.exists() {
+        let sock = host::zap_socket().ok()?;
+        if std::fs::symlink_metadata(&sock).is_err() {
             return None;
         }
         tokio::time::timeout(
-            std::time::Duration::from_millis(400),
+            std::time::Duration::from_millis(600),
             crate::zap::send(&sock, method, path, "", None),
         )
         .await
@@ -625,10 +1003,11 @@ pub(crate) async fn probe_no_spawn(method: &Method, path: &str) -> Option<Reply>
     }
     #[cfg(not(unix))]
     {
-        let url = format!("http://{HANZOD_HTTP_ADDR}{path}");
+        let addr = host::http_addr();
+        let url = format!("http://{addr}{path}");
         let req = Request::new(method.clone(), url);
         tokio::time::timeout(
-            std::time::Duration::from_millis(400),
+            std::time::Duration::from_millis(600),
             Http::default().send(req),
         )
         .await
@@ -645,19 +1024,30 @@ pub(crate) async fn probe_dev_health() -> Option<Value> {
         .map(|r| r.body)
 }
 
-/// Probe `hanzod` `/v1/engine/catalog` (spawning `hanzod` if available, else `None`).
+/// Probe `hanzod` `/v1/ai/catalog` (spawning `hanzod` if available, else `None`).
 pub(crate) async fn probe_engine_catalog() -> Option<Value> {
-    let _ = host::ensure(HANZOD_HTTP_ADDR).await;
+    let addr = host::http_addr();
+    let _ = host::ensure(&addr).await;
+    if let Some(body) = probe_no_spawn(&Method::GET, "/v1/ai/catalog")
+        .await
+        .filter(|r| (200..300).contains(&r.status))
+        .map(|r| r.body)
+    {
+        return Some(body);
+    }
     probe_no_spawn(&Method::GET, "/v1/engine/catalog")
         .await
         .filter(|r| (200..300).contains(&r.status))
         .map(|r| r.body)
 }
 
-/// Ensure `hanzod` is running and send a request over native ZAP-HTTP (Unix) or
-/// loopback HTTP (Windows).
-async fn call(method: &Method, path: &str, token: &str, body: Option<Value>) -> Result<Reply> {
-    host::ensure(HANZOD_HTTP_ADDR).await?;
+/// Send a request directly to an already-attached `hanzod` without spawning one.
+async fn call_attached(
+    method: &Method,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> Result<Reply> {
     #[cfg(unix)]
     {
         let sock = host::zap_socket()?;
@@ -665,13 +1055,22 @@ async fn call(method: &Method, path: &str, token: &str, body: Option<Value>) -> 
     }
     #[cfg(not(unix))]
     {
-        let url = format!("http://{HANZOD_HTTP_ADDR}{path}");
+        let addr = host::http_addr();
+        let url = format!("http://{addr}{path}");
         let mut req = Request::new(method.clone(), url).token(token);
         if let Some(b) = body {
             req = req.body(b);
         }
         Ok(Http::default().send(req).await?)
     }
+}
+
+/// Ensure `hanzod` is running and send a request over native ZAP-HTTP (Unix) or
+/// loopback HTTP (Windows).
+async fn call(method: &Method, path: &str, token: &str, body: Option<Value>) -> Result<Reply> {
+    let addr = host::http_addr();
+    host::ensure(&addr).await?;
+    call_attached(method, path, token, body).await
 }
 
 fn expect_ok(reply: Reply, action: &str) -> Result<Value> {

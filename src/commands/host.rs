@@ -19,7 +19,9 @@ use base64::Engine;
 use colored::*;
 use hanzo_client::Method;
 use rand::RngCore;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -27,15 +29,25 @@ use std::time::{Duration, Instant};
 use crate::commands::network;
 use crate::config::Config;
 
+/// Default loopback HTTP address served by `hanzod` (overrideable via `hanzod.json`).
+pub(crate) const HANZOD_HTTP_ADDR: &str = "127.0.0.1:3690";
+
+/// Minimum unified `hanzod` version compatible with this CLI (pre-0.2.6 was the
+/// legacy standalone L1 validator binary).
+const MIN_COMPATIBLE_HANZOD_VERSION: (u64, u64, u64) = (0, 2, 6);
+
+/// Highest `hanzod` major version compatible with this CLI's v1 API / ZAP client.
+const MAX_COMPATIBLE_HANZOD_MAJOR: u64 = 1;
+
 /// How long a freshly started daemon gets to answer `/healthz`.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long hanzod gets to drain its children on SIGTERM.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long to wait on a single `/healthz` probe. Short: the question is only
-/// "is someone already listening", and the answer is local either way.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long to wait on a single `/healthz` probe. Generous enough that a busy
+/// local daemon does not trigger a false negative or duplicate spawn.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Number of trailing non-empty lines from `hanzod.log` included in startup errors.
 const LOG_TAIL_LINES: usize = 8;
@@ -88,11 +100,374 @@ fn local_wire(addr: &str) -> Result<Origin> {
     Ok(Origin::Local(format!("http://{addr}")))
 }
 
-/// The daemon's ZAP socket, `<data>/hanzo/hanzod.zap.sock`. The daemon creates
-/// it 0600; the path is the one thing the two sides agree on.
+/// The daemon's ZAP socket, `<data>/hanzo/hanzod.zap.sock` (or `$HANZO_DATA_DIR/hanzod.zap.sock`).
+/// Read-only path calculation — never creates directories as a side effect.
 #[cfg(unix)]
 pub fn zap_socket() -> Result<PathBuf> {
-    Ok(data_dir()?.join("hanzod.zap.sock"))
+    Ok(data_dir_path()?.join("hanzod.zap.sock"))
+}
+
+/// The daemon's pidfile path (`<data>/hanzo/hanzod.pid`). Read-only.
+pub(crate) fn pid_path() -> Result<PathBuf> {
+    Ok(data_dir_path()?.join("hanzod.pid"))
+}
+
+/// Effective loopback HTTP address for `hanzod` (reads `http_addr` from
+/// `<data>/hanzod.json` if present, matching `hanzod/src/main.rs`).
+pub(crate) fn http_addr() -> String {
+    data_dir_path()
+        .ok()
+        .and_then(|d| std::fs::read(d.join("hanzod.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("http_addr").and_then(Value::as_str).map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| HANZOD_HTTP_ADDR.to_string())
+}
+
+/// True when running under `HANZO_HERMETIC_TEST=1` without an explicit
+/// `HANZO_DATA_DIR` override (so unit/integration tests without a mock daemon
+/// stay isolated from the host machine's real `hanzod`).
+pub(crate) fn hermetic_isolated() -> bool {
+    crate::commands::lifecycle::client::hermetic_test_mode()
+        && std::env::var_os("HANZO_DATA_DIR").is_none()
+}
+
+/// Outcome of a read-only attachment probe against the local `hanzod` runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DaemonProbe {
+    /// A compatible `hanzod` is actively answering `/healthz`.
+    Running {
+        pid: Option<i32>,
+        socket: Option<PathBuf>,
+        http_addr: String,
+    },
+    /// No socket and no live daemon PID exist.
+    NotRunning {
+        socket: Option<PathBuf>,
+        http_addr: String,
+    },
+    /// A leftover socket file exists on disk whose listener refused connections
+    /// and whose recorded PID (if any) is not alive.
+    StaleSocket {
+        socket: PathBuf,
+        pid_file: Option<PathBuf>,
+        stale_pid: Option<i32>,
+    },
+    /// A listener or recorded live PID exists, but it is unresponsive, refused
+    /// connections despite a live PID, or speaks an incompatible wire/protocol.
+    Incompatible {
+        pid: Option<i32>,
+        socket: Option<PathBuf>,
+        reason: String,
+    },
+}
+
+fn read_pid_from_file(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn error_has_io_kind(err: &anyhow::Error, kinds: &[ErrorKind]) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| kinds.contains(&io.kind()))
+    })
+}
+
+/// Read-only probe against `hanzod` in the active data directory. Never spawns
+/// a daemon and never mutates files on disk.
+pub(crate) async fn probe_daemon(addr: &str) -> DaemonProbe {
+    let effective_addr = if addr.trim().is_empty() {
+        http_addr()
+    } else {
+        addr.to_string()
+    };
+    if hermetic_isolated() {
+        return DaemonProbe::NotRunning {
+            #[cfg(unix)]
+            socket: zap_socket().ok(),
+            #[cfg(not(unix))]
+            socket: None,
+            http_addr: effective_addr,
+        };
+    }
+    let Ok(dir) = data_dir_path() else {
+        return DaemonProbe::NotRunning {
+            socket: None,
+            http_addr: effective_addr,
+        };
+    };
+    probe_daemon_in(&dir, &effective_addr).await
+}
+
+/// Probe a `hanzod` instance rooted in `dir` (read-only; never spawns or mutates).
+pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
+    let pid_file = dir.join("hanzod.pid");
+    let raw_pid = read_pid_from_file(&pid_file);
+    let live_pid = raw_pid.filter(|&p| alive(p));
+
+    #[cfg(unix)]
+    {
+        let sock = dir.join("hanzod.zap.sock");
+        let sock_exists = std::fs::symlink_metadata(&sock).is_ok();
+        if !sock_exists {
+            if let Some(pid) = live_pid {
+                return DaemonProbe::Incompatible {
+                    pid: Some(pid),
+                    socket: Some(sock.clone()),
+                    reason: format!(
+                        "recorded hanzod pid {pid} is alive, but its ZAP socket {} is missing",
+                        sock.display()
+                    ),
+                };
+            }
+            return DaemonProbe::NotRunning {
+                socket: Some(sock),
+                http_addr: addr.to_string(),
+            };
+        }
+
+        let probe = crate::zap::send(&sock, &Method::GET, "/healthz", "", None);
+        match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+            Ok(Ok(reply)) if (200..300).contains(&reply.status) => {
+                // Verify the health reply is JSON/null (not an HTML error page or
+                // non-hanzod service answering over ZAP).
+                let ok_shape = matches!(reply.body, Value::Object(_) | Value::Null);
+                if !ok_shape {
+                    return DaemonProbe::Incompatible {
+                        pid: live_pid,
+                        socket: Some(sock.clone()),
+                        reason: format!(
+                            "peer at {} returned unexpected /healthz payload: {}",
+                            sock.display(),
+                            reply.body
+                        ),
+                    };
+                }
+                DaemonProbe::Running {
+                    pid: live_pid,
+                    socket: Some(sock),
+                    http_addr: addr.to_string(),
+                }
+            }
+            Ok(Ok(reply)) => DaemonProbe::Incompatible {
+                pid: live_pid,
+                socket: Some(sock.clone()),
+                reason: format!(
+                    "peer at {} answered /healthz with HTTP {} ({})",
+                    sock.display(),
+                    reply.status,
+                    reply.body
+                ),
+            },
+            Ok(Err(err)) => {
+                // `ConnectionRefused` / `NotFound` / `AddrNotAvailable` on connect
+                // means no listener owns the socket path.
+                let is_dead_socket = error_has_io_kind(
+                    &err,
+                    &[
+                        ErrorKind::ConnectionRefused,
+                        ErrorKind::NotFound,
+                        ErrorKind::AddrNotAvailable,
+                    ],
+                ) && err.to_string().contains("connecting to the local cloud host");
+                if is_dead_socket {
+                    if let Some(pid) = live_pid {
+                        return DaemonProbe::Incompatible {
+                            pid: Some(pid),
+                            socket: Some(sock.clone()),
+                            reason: format!(
+                                "socket {} refused connections while recorded hanzod pid {pid} is still alive",
+                                sock.display()
+                            ),
+                        };
+                    }
+                    return DaemonProbe::StaleSocket {
+                        socket: sock,
+                        pid_file: pid_file.exists().then_some(pid_file),
+                        stale_pid: raw_pid,
+                    };
+                }
+                // Connected to a live listener, but wire framing / ZAP version /
+                // permissions failed -> incompatible runtime (never treat as absent
+                // and never spawn a duplicate).
+                DaemonProbe::Incompatible {
+                    pid: live_pid,
+                    socket: Some(sock.clone()),
+                    reason: format!("incompatible runtime on {}: {err:#}", sock.display()),
+                }
+            }
+            Err(_) => DaemonProbe::Incompatible {
+                pid: live_pid,
+                socket: Some(sock.clone()),
+                reason: format!(
+                    "peer on {} accepted connections but did not answer /healthz within {}ms",
+                    sock.display(),
+                    PROBE_TIMEOUT.as_millis()
+                ),
+            },
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        use hanzo_client::{Http, Request, Transport};
+        let http = Http::default();
+        let url = format!("http://{addr}/healthz");
+        let probe = http.send(Request::new(Method::GET, url));
+        match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+            Ok(Ok(reply)) if (200..300).contains(&reply.status) => DaemonProbe::Running {
+                pid: live_pid,
+                socket: None,
+                http_addr: addr.to_string(),
+            },
+            Ok(Ok(reply)) => DaemonProbe::Incompatible {
+                pid: live_pid,
+                socket: None,
+                reason: format!(
+                    "peer at http://{addr} answered /healthz with HTTP {}",
+                    reply.status
+                ),
+            },
+            Ok(Err(_)) => {
+                if let Some(pid) = live_pid {
+                    DaemonProbe::Incompatible {
+                        pid: Some(pid),
+                        socket: None,
+                        reason: format!(
+                            "recorded hanzod pid {pid} is alive, but http://{addr}/healthz is unreachable"
+                        ),
+                    }
+                } else {
+                    DaemonProbe::NotRunning {
+                        socket: None,
+                        http_addr: addr.to_string(),
+                    }
+                }
+            }
+            Err(_) => DaemonProbe::Incompatible {
+                pid: live_pid,
+                socket: None,
+                reason: format!(
+                    "peer at http://{addr} did not answer /healthz within {}ms",
+                    PROBE_TIMEOUT.as_millis()
+                ),
+            },
+        }
+    }
+}
+
+/// Safely remove a stale Unix socket (and optional stale pidfile) under an
+/// advisory cross-process lock, re-checking inside the lock that no live daemon
+/// bound the socket or owns the pidfile concurrently.
+///
+/// Returns `Ok(true)` if the stale socket was removed (or already removed by a
+/// sibling cleaner), `Ok(false)` if a live daemon now owns the socket/pidfile.
+#[cfg(unix)]
+pub(crate) fn cleanup_stale_socket(socket: &Path, pid_file: Option<&Path>) -> Result<bool> {
+    let _guard = crate::config::Lock::acquire(socket)?;
+    if let Some(pf) = pid_file {
+        if read_pid_from_file(pf).is_some_and(alive) {
+            return Ok(false);
+        }
+    }
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+        return Ok(false);
+    }
+    match std::fs::remove_file(socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("removing stale socket {}", socket.display()));
+        }
+    }
+    if let Some(pf) = pid_file {
+        if !read_pid_from_file(pf).is_some_and(alive) {
+            match std::fs::remove_file(pf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Parse `<major>.<minor>.<patch>` from a version string (with optional leading `v`
+/// and optional pre-release/build suffix).
+pub(crate) fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let ver = raw.trim().trim_start_matches('v');
+    let mut nums = ver.splitn(3, '.');
+    let major = nums.next()?.parse().ok()?;
+    let minor = nums.next()?.parse().ok()?;
+    let patch = nums
+        .next()?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
+/// Validate the metadata returned by `GET /v1/node` (or `/v1/hanzod`) so an
+/// incompatible daemon, legacy validator, or unsupported major version is
+/// surfaced cleanly instead of silently misbehaving.
+pub(crate) fn validate_daemon_info(info: &Value) -> Result<()> {
+    let obj = info.as_object().ok_or_else(|| {
+        anyhow!("incompatible hanzod runtime: /v1/node returned non-object payload")
+    })?;
+    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+        if name != "hanzod" {
+            bail!(
+                "incompatible runtime attached on hanzod socket: expected service `hanzod`, got `{name}`"
+            );
+        }
+    }
+    if let Some(api_ver) = obj.get("api_version").and_then(Value::as_str) {
+        if api_ver != "1" {
+            bail!(
+                "incompatible hanzod API version `{api_ver}` (this CLI requires API v1)"
+            );
+        }
+    }
+    let version = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "incompatible hanzod runtime: daemon did not report a version on /v1/node"
+            )
+        })?;
+    let parsed = parse_semver(version).ok_or_else(|| {
+        anyhow!(
+            "incompatible hanzod runtime: unrecognized version `{version}`"
+        )
+    })?;
+    if parsed < MIN_COMPATIBLE_HANZOD_VERSION {
+        bail!(
+            "incompatible hanzod runtime version `{version}` (minimum supported is {}.{}.{}; \
+             run `hanzo upgrade hanzod`)",
+            MIN_COMPATIBLE_HANZOD_VERSION.0,
+            MIN_COMPATIBLE_HANZOD_VERSION.1,
+            MIN_COMPATIBLE_HANZOD_VERSION.2
+        );
+    }
+    if parsed.0 > MAX_COMPATIBLE_HANZOD_MAJOR {
+        bail!(
+            "incompatible hanzod runtime version `{version}` (major version {} exceeds \
+             supported major <= {}; upgrade `hanzo` CLI with `hanzo upgrade`)",
+            parsed.0,
+            MAX_COMPATIBLE_HANZOD_MAJOR
+        );
+    }
+    if !obj.get("routes").is_some_and(Value::is_array) {
+        bail!(
+            "incompatible hanzod runtime v{version}: missing canonical `routes` table on /v1/node"
+        );
+    }
+    Ok(())
 }
 
 /// The `host:port` to bind when `origin` is loopback, else `None`. The host binds
@@ -116,38 +491,57 @@ fn loopback_addr(origin: &str) -> Option<String> {
 /// True when a host answers `/healthz`. Liveness is the HOST's own route — it
 /// answers while every plugin is still cold — so this asks whether the router is
 /// up, never whether any subsystem is.
-///
-/// Probed over the same wire every other local call uses, so "running" always
-/// means the same thing as "reachable": on unix that is ZAP over the socket, and
-/// a bound TCP port is never what running means; on Windows it is the HTTP view,
-/// because that is the only local wire there.
-#[cfg(unix)]
-async fn healthy(_addr: &str) -> bool {
-    let Ok(sock) = zap_socket() else { return false };
-    let probe = crate::zap::send(&sock, &Method::GET, "/healthz", "", None);
-    matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(r)) if (200..300).contains(&r.status))
-}
-
-#[cfg(not(unix))]
 pub(crate) async fn healthy(addr: &str) -> bool {
-    use hanzo_client::{Http, Request, Transport};
-    let http = Http::default();
-    for path in ["/healthz", "/v1/openapi.json"] {
-        let url = format!("http://{addr}{path}");
-        let probe = http.send(Request::new(Method::GET, url));
-        if matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(r)) if (200..300).contains(&r.status))
-        {
-            return true;
-        }
-    }
-    false
+    matches!(probe_daemon(addr).await, DaemonProbe::Running { .. })
 }
 
-/// Reuse a running daemon, or start one and wait for it to answer.
+/// Reuse a running daemon, or start one under a cross-process single-flight
+/// lock and wait for it to answer. Never double-starts when a daemon is already
+/// serving, starting concurrently, or incompatible.
 pub(crate) async fn ensure(addr: &str) -> Result<()> {
-    if healthy(addr).await {
-        return Ok(()); // already serving — never double-start
+    match probe_daemon(addr).await {
+        DaemonProbe::Running { .. } => return Ok(()),
+        DaemonProbe::Incompatible { reason, .. } => {
+            bail!(
+                "incompatible hanzod runtime: {reason}\n\
+                 Inspect with `hanzo network status` or restart cleanly with `hanzo host stop && hanzo host start`."
+            );
+        }
+        DaemonProbe::NotRunning { .. } | DaemonProbe::StaleSocket { .. } => {}
     }
+
+    // Serialize daemon startup across concurrent CLI invocations so two callers
+    // never race to spawn duplicate `hanzod` processes.
+    let lock_target = data_dir()?.join("hanzod.start");
+    let _lock = tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_target))
+        .await
+        .context("joining hanzod startup lock task")??;
+
+    // Double-check after acquiring the lock: a sibling process may have started
+    // `hanzod` while we waited.
+    match probe_daemon(addr).await {
+        DaemonProbe::Running { .. } => return Ok(()),
+        DaemonProbe::Incompatible { reason, .. } => {
+            bail!(
+                "incompatible hanzod runtime: {reason}\n\
+                 Inspect with `hanzo network status` or restart cleanly with `hanzo host stop && hanzo host start`."
+            );
+        }
+        #[cfg(unix)]
+        DaemonProbe::StaleSocket {
+            socket, pid_file, ..
+        } => {
+            if !cleanup_stale_socket(&socket, pid_file.as_deref())? {
+                if healthy(addr).await {
+                    return Ok(());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        DaemonProbe::StaleSocket { .. } => {}
+        DaemonProbe::NotRunning { .. } => {}
+    }
+
     let bin = binary()?;
     if let Some(detail) = is_legacy_chain_binary(&bin) {
         return Err(legacy_chain_error(&bin, &detail));
@@ -160,6 +554,11 @@ pub(crate) async fn ensure(addr: &str) -> Result<()> {
             return Ok(());
         }
         if let Some(status) = child.try_wait().context("waiting on hanzod")? {
+            // If an externally started daemon won the socket bind race while we
+            // were spawning, attach to it rather than failing.
+            if healthy(addr).await {
+                return Ok(());
+            }
             return Err(format_start_failure(
                 &bin,
                 &log,
@@ -355,16 +754,15 @@ fn binary() -> Result<PathBuf> {
     );
 }
 
-/// Start the daemon detached, logging to the data dir.
+/// Start the daemon detached, appending logs to the data dir so concurrent
+/// readers or prior failures are never truncated away.
 fn spawn(bin: &Path) -> Result<Child> {
-    let log = std::fs::File::create(log_path()?).with_context(|| {
-        format!(
-            "creating {}",
-            log_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        )
-    })?;
+    let lp = log_path()?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lp)
+        .with_context(|| format!("opening {}", lp.display()))?;
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(
@@ -453,11 +851,22 @@ fn retire(dir: &Path, is_shared: fn(&str) -> bool) -> Result<bool> {
     Ok(true)
 }
 
-/// `${XDG_DATA_HOME}/hanzo` — the daemon's socket, pid and log.
-fn data_dir() -> Result<PathBuf> {
-    let dir = dirs::data_local_dir()
+/// `$HANZO_DATA_DIR` or `<data_local_dir>/hanzo` — read-only path matching `hanzod/src/paths.rs`.
+pub(crate) fn data_dir_path() -> Result<PathBuf> {
+    if let Ok(override_dir) = std::env::var("HANZO_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Ok(dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("hanzo");
+        .join("hanzo"))
+}
+
+/// `${XDG_DATA_HOME}/hanzo` (or `$HANZO_DATA_DIR`) — the daemon's socket, pid and log.
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    let dir = data_dir_path()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
@@ -468,11 +877,11 @@ fn log_path() -> Result<PathBuf> {
 
 /// The pid hanzod recorded at start, if the process is still alive (read-only).
 pub(crate) fn running_pid() -> Option<i32> {
-    if crate::commands::lifecycle::client::hermetic_test_mode() {
+    if hermetic_isolated() {
         return None;
     }
-    let path = dirs::data_local_dir()?.join("hanzo").join("hanzod.pid");
-    let pid: i32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    let path = pid_path().ok()?;
+    let pid = read_pid_from_file(&path)?;
     alive(pid).then_some(pid)
 }
 
@@ -519,23 +928,55 @@ pub async fn start(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo host status` — is it up, where, and as which pid.
+/// `hanzo host status` — is it up, where, and as which pid. Read-only (never spawns).
 pub async fn status(cfg: &Config) -> Result<()> {
     let (api, addr) = local_origin(cfg)?;
-    if healthy(&addr).await {
-        match running_pid() {
-            Some(pid) => println!("{} running at {} (pid {pid})", "●".green(), api.cyan()),
-            // Serving, but not by a process this CLI started — a `make run`, a
-            // container, whatever. Reported honestly rather than claimed.
-            None => println!(
-                "{} running at {} (started elsewhere)",
-                "●".green(),
-                api.cyan()
-            ),
+    match probe_daemon(&addr).await {
+        DaemonProbe::Running { pid, .. } => {
+            match pid {
+                Some(pid) => println!("{} running at {} (pid {pid})", "●".green(), api.cyan()),
+                // Serving, but not by a process this CLI started — a `make run`, a
+                // container, whatever. Reported honestly rather than claimed.
+                None => println!(
+                    "{} running at {} (started elsewhere)",
+                    "●".green(),
+                    api.cyan()
+                ),
+            }
+            println!(
+                "  logs {}",
+                data_dir_path()?
+                    .join("hanzod.log")
+                    .display()
+                    .to_string()
+                    .dimmed()
+            );
         }
-        println!("  logs {}", log_path()?.display().to_string().dimmed());
-    } else {
-        println!("{} not running ({})", "○".dimmed(), api.dimmed());
+        DaemonProbe::NotRunning { .. } => {
+            println!("{} not running ({})", "○".dimmed(), api.dimmed());
+        }
+        DaemonProbe::StaleSocket {
+            socket,
+            pid_file,
+            stale_pid,
+        } => {
+            #[cfg(unix)]
+            let cleaned = cleanup_stale_socket(&socket, pid_file.as_deref()).unwrap_or(false);
+            #[cfg(not(unix))]
+            let cleaned = {
+                let _ = (&socket, &pid_file);
+                false
+            };
+            let detail = match (cleaned, stale_pid) {
+                (true, Some(p)) => format!("cleaned stale socket {} (dead pid {p})", socket.display()),
+                (true, None) => format!("cleaned stale socket {}", socket.display()),
+                (false, _) => format!("stale socket at {}", socket.display()),
+            };
+            println!("{} not running ({api} · {detail})", "○".dimmed());
+        }
+        DaemonProbe::Incompatible { reason, .. } => {
+            bail!("incompatible hanzod runtime at {api}: {reason}");
+        }
     }
     Ok(())
 }
@@ -859,5 +1300,78 @@ mod tests {
         std::fs::set_permissions(&fake_daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(is_legacy_chain_binary(&fake_daemon), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_daemon_info_checks_service_version_and_routes() {
+        let valid = serde_json::json!({
+            "name": "hanzod",
+            "version": "0.6.2",
+            "routes": [{ "prefix": "/v1/node", "name": "node", "running": true }]
+        });
+        assert!(validate_daemon_info(&valid).is_ok());
+
+        let legacy = serde_json::json!({
+            "name": "hanzod",
+            "version": "0.2.5",
+            "routes": []
+        });
+        assert!(validate_daemon_info(&legacy)
+            .unwrap_err()
+            .to_string()
+            .contains("minimum supported"));
+
+        let future_major = serde_json::json!({
+            "name": "hanzod",
+            "version": "2.0.0",
+            "routes": []
+        });
+        assert!(validate_daemon_info(&future_major)
+            .unwrap_err()
+            .to_string()
+            .contains("major version"));
+
+        let wrong_service = serde_json::json!({
+            "name": "not-hanzod",
+            "version": "0.6.2",
+            "routes": []
+        });
+        assert!(validate_daemon_info(&wrong_service)
+            .unwrap_err()
+            .to_string()
+            .contains("not-hanzod"));
+
+        let missing_routes = serde_json::json!({
+            "name": "hanzod",
+            "version": "0.6.2"
+        });
+        assert!(validate_daemon_info(&missing_routes)
+            .unwrap_err()
+            .to_string()
+            .contains("routes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_stale_socket_removes_dead_socket_and_preserves_live_listener() {
+        let dir = tempfile::Builder::new()
+            .prefix("hzs-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = dir.path().join("hanzod.zap.sock");
+        let pid_file = dir.path().join("hanzod.pid");
+
+        // Live listener: cleanup must refuse and leave socket untouched.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        assert!(!cleanup_stale_socket(&sock, Some(&pid_file)).unwrap());
+        assert!(std::fs::symlink_metadata(&sock).is_ok());
+
+        // Drop listener and record a dead PID: cleanup removes both safely.
+        drop(listener);
+        std::fs::write(&pid_file, "99999999").unwrap();
+        assert!(cleanup_stale_socket(&sock, Some(&pid_file)).unwrap());
+        assert!(std::fs::symlink_metadata(&sock).is_err());
+        assert!(!pid_file.exists());
     }
 }
