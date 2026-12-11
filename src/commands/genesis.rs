@@ -445,10 +445,7 @@ async fn hanzod_send(
     route: &str,
     body: Option<&Value>,
 ) -> Result<hanzo_client::Reply> {
-    let sock = dirs::data_local_dir()
-        .unwrap_or_default()
-        .join("hanzo")
-        .join("hanzod.zap.sock");
+    let sock = crate::commands::host::zap_socket()?;
     crate::zap::send(&sock, &method, route, "", body)
         .await
         .context("hanzod is not running; start it with `hanzo host start`")
@@ -461,7 +458,8 @@ async fn hanzod_send(
     body: Option<&Value>,
 ) -> Result<hanzo_client::Reply> {
     use hanzo_client::{Http, Request, Transport};
-    let mut req = Request::new(method, format!("http://127.0.0.1:3690{route}"));
+    let addr = crate::commands::host::http_addr();
+    let mut req = Request::new(method, format!("http://{addr}{route}"));
     if let Some(b) = body {
         req = req.body(b.clone());
     }
