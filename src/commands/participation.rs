@@ -87,12 +87,7 @@ pub struct ComputeReceipt {
 }
 
 pub(crate) fn data_dir() -> Result<PathBuf> {
-    let dir = dirs::data_local_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
-        .ok_or_else(|| anyhow!("cannot locate local data directory"))?
-        .join("hanzo");
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    crate::commands::host::data_dir()
 }
 
 pub(crate) fn participation_path() -> Result<PathBuf> {
@@ -173,8 +168,8 @@ pub fn discover_capabilities_with_key(
         .map(|n| n.get())
         .unwrap_or(1);
     #[cfg(unix)]
-    let hanzod_socket_present = dirs::data_local_dir()
-        .map(|d| d.join("hanzo").join("hanzod.zap.sock").exists())
+    let hanzod_socket_present = crate::commands::host::zap_socket()
+        .map(|s| std::os::unix::net::UnixStream::connect(&s).is_ok())
         .unwrap_or(false);
     #[cfg(not(unix))]
     let hanzod_socket_present = false;
@@ -508,10 +503,7 @@ pub(crate) async fn mine_call(method: Method, body: Option<&Value>) -> Result<Va
 
 #[cfg(unix)]
 async fn mine_send(method: Method, body: Option<&Value>) -> Result<hanzo_client::Reply> {
-    let sock = dirs::data_local_dir()
-        .unwrap_or_default()
-        .join("hanzo")
-        .join("hanzod.zap.sock");
+    let sock = crate::commands::host::zap_socket()?;
     crate::zap::send(&sock, &method, "/v1/node/mine", "", body)
         .await
         .context("hanzod is not running; start it with `hanzo host start`")
@@ -520,7 +512,8 @@ async fn mine_send(method: Method, body: Option<&Value>) -> Result<hanzo_client:
 #[cfg(not(unix))]
 async fn mine_send(method: Method, body: Option<&Value>) -> Result<hanzo_client::Reply> {
     use hanzo_client::{Http, Request, Transport};
-    let mut req = Request::new(method, "http://127.0.0.1:3690/v1/node/mine".to_string());
+    let addr = crate::commands::host::http_addr();
+    let mut req = Request::new(method, format!("http://{addr}/v1/node/mine"));
     if let Some(b) = body {
         req = req.body(b.clone());
     }
@@ -594,7 +587,10 @@ pub async fn mine_status(json_out: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
     }
-    let active = resp["active"].as_bool().unwrap_or(false);
+    let active = resp["active"]
+        .as_bool()
+        .or_else(|| resp.pointer("/sync/compute_mining").and_then(Value::as_bool))
+        .unwrap_or(false);
     let mark = if active {
         "mining".green()
     } else {

@@ -630,7 +630,7 @@ pub(crate) enum ProofCommands {
         #[arg(long, default_value_t = 3600)]
         max_age_secs: i64,
         /// Record and enforce single-use `(node_id, nonce)` replay protection
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         check_replay: bool,
         #[arg(long)]
         json: bool,
