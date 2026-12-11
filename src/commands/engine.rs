@@ -18,10 +18,255 @@ fn engine_bin() -> Option<PathBuf> {
     launch::resolve("HANZO_ENGINE_BIN", &["hanzo-engine"])
 }
 
+/// Canonical model registry metadata aligned with `hanzoai/models`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalModelSpec {
+    pub id: &'static str,
+    pub family: &'static str,
+    pub picker_group: &'static str,
+    pub architecture: &'static str,
+    pub revision: &'static str,
+    pub checksum: Option<&'static str>,
+    pub hf_repo: Option<&'static str>,
+    pub license: &'static str,
+    pub capabilities: &'static [&'static str],
+    pub context_length: u32,
+    pub backend_compatibility: &'static [&'static str],
+    pub availability: &'static str,
+    pub deprecated: bool,
+    pub hidden_in_picker: bool,
+}
+
+pub const CANONICAL_FAMILIES: &[&str] = &["Enso", "Kai", "Zen"];
+
+pub const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
+    // 1. Enso
+    CanonicalModelSpec {
+        id: "enso",
+        family: "Enso",
+        picker_group: "intelligence",
+        architecture: "Adaptive-Router",
+        revision: "v1",
+        checksum: None,
+        hf_repo: None,
+        license: "Hanzo-API",
+        capabilities: &["chat", "code", "vision", "media", "routing"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    // 2. Kai
+    CanonicalModelSpec {
+        id: "kai",
+        family: "Kai",
+        picker_group: "intelligence",
+        architecture: "Encoder-PerOption-Scorer",
+        revision: "v1",
+        checksum: None,
+        hf_repo: Some("hanzoai/kai-1"),
+        license: "Hanzo-API",
+        capabilities: &["decision", "choice", "noul", "score"],
+        context_length: 65_536,
+        backend_compatibility: &["hanzo-gateway", "hanzo-decisions"],
+        availability: "remote",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    // 3. Zen · Flagship (35B-A3B)
+    CanonicalModelSpec {
+        id: "zen7",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-35B-A3B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen7"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "reasoning", "tool-use"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    CanonicalModelSpec {
+        id: "zen7-coder",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-35B-A3B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen7-coder"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "agentic-engineering", "tool-use"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    CanonicalModelSpec {
+        id: "zen7-cyber",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-35B-A3B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen7-cyber"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "security", "reasoning"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    // 4. Zen · Edge (Zen 6 Nano 2B/4B/9B)
+    CanonicalModelSpec {
+        id: "zen6-nano-2b",
+        family: "Zen",
+        picker_group: "zen-edge",
+        architecture: "Dense-2B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6-nano-2b"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "local", "edge"],
+        context_length: 128_000,
+        backend_compatibility: &["hanzo-engine", "mlx", "gguf", "ollama", "hanzod"],
+        availability: "downloadable",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    CanonicalModelSpec {
+        id: "zen6-nano-4b",
+        family: "Zen",
+        picker_group: "zen-edge",
+        architecture: "Dense-4B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6-nano-4b"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "local", "edge"],
+        context_length: 128_000,
+        backend_compatibility: &["hanzo-engine", "mlx", "gguf", "ollama", "hanzod"],
+        availability: "downloadable",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    CanonicalModelSpec {
+        id: "zen6-nano-9b",
+        family: "Zen",
+        picker_group: "zen-edge",
+        architecture: "Dense-9B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6-nano-9b"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "reasoning", "local", "edge"],
+        context_length: 128_000,
+        backend_compatibility: &["hanzo-engine", "mlx", "gguf", "ollama", "hanzod"],
+        availability: "downloadable",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    // 5. Pinned historical Zen 6 flagships (hidden from default pickers; never substituted)
+    CanonicalModelSpec {
+        id: "zen6",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-Zen6",
+        revision: "pinned-zen6",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "reasoning"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: true,
+        hidden_in_picker: true,
+    },
+    CanonicalModelSpec {
+        id: "zen6-max",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-Zen6-Max",
+        revision: "pinned-zen6-max",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6-max"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "vision", "reasoning"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: true,
+        hidden_in_picker: true,
+    },
+    CanonicalModelSpec {
+        id: "zen6-coder",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-Zen6-Coder",
+        revision: "pinned-zen6-coder",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6-coder"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: true,
+        hidden_in_picker: true,
+    },
+    CanonicalModelSpec {
+        id: "zen6-flash",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "Dense-Zen6-Flash",
+        revision: "pinned-zen6-flash",
+        checksum: None,
+        hf_repo: Some("zenlm/zen6-flash"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code"],
+        context_length: 128_000,
+        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
+        availability: "remote",
+        deprecated: true,
+        hidden_in_picker: true,
+    },
+];
+
+pub fn picker_models() -> Vec<&'static CanonicalModelSpec> {
+    CANONICAL_MODELS
+        .iter()
+        .filter(|m| !m.hidden_in_picker && !m.deprecated)
+        .collect()
+}
+
+pub fn resolve_canonical_model(input: &str) -> Option<&'static CanonicalModelSpec> {
+    let want = input.trim().to_ascii_lowercase();
+    CANONICAL_MODELS.iter().find(|m| m.id == want)
+}
+
 /// Resolve friendly short names to canonical Hugging Face model IDs while leaving
 /// any explicit `org/model` or local path untouched.
+/// Pinned historical Zen 6 flagship IDs strictly map to their own `zenlm/zen6*` repos
+/// and NEVER silently substitute Zen 7 weights.
 pub fn resolve_model_id(input: &str) -> &str {
     match input.trim() {
+        "zen7" => "zenlm/zen7",
+        "zen7-coder" => "zenlm/zen7-coder",
+        "zen7-cyber" => "zenlm/zen7-cyber",
+        "zen6-nano" | "zen6-nano-4b" => "zenlm/zen6-nano-4b",
+        "zen6-nano-2b" => "zenlm/zen6-nano-2b",
+        "zen6-nano-9b" => "zenlm/zen6-nano-9b",
+        "zen6" => "zenlm/zen6",
+        "zen6-max" => "zenlm/zen6-max",
+        "zen6-coder" => "zenlm/zen6-coder",
+        "zen6-flash" => "zenlm/zen6-flash",
         "zen-nano" | "zen-nano-0.6b" => "zenlm/zen-nano-0.6b",
         "zen-embedding" | "zen-embedding-0.6b" => "zenlm/zen-embedding-0.6B-GGUF",
         "kai" | "kai-1" => "hanzoai/kai-1",
@@ -436,5 +681,45 @@ mod tests {
 
         let found = cached_snapshot(dir.path(), "zenlm/zen-nano-0.6b").expect("snapshot exists");
         assert_eq!(found, snap_dir);
+    }
+
+    #[test]
+    fn canonical_registry_orders_families_alphabetically_and_prevents_silent_substitution() {
+        assert_eq!(CANONICAL_FAMILIES, &["Enso", "Kai", "Zen"]);
+        let picker = picker_models();
+        let mut seen_families = Vec::new();
+        for m in &picker {
+            if seen_families.last() != Some(&m.family) {
+                seen_families.push(m.family);
+            }
+            assert!(!m.architecture.is_empty());
+            assert!(!m.revision.is_empty());
+            assert!(!m.license.is_empty());
+            assert!(!m.capabilities.is_empty());
+            assert!(m.context_length > 0);
+            assert!(!m.backend_compatibility.is_empty());
+            assert!(matches!(m.availability, "downloadable" | "local" | "remote"));
+        }
+        assert_eq!(seen_families, vec!["Enso", "Kai", "Zen"]);
+
+        // Canonical Zen 7 & Zen 6 Nano resolution
+        assert_eq!(resolve_model_id("zen7"), "zenlm/zen7");
+        assert_eq!(resolve_model_id("zen7-coder"), "zenlm/zen7-coder");
+        assert_eq!(resolve_model_id("zen7-cyber"), "zenlm/zen7-cyber");
+        assert_eq!(resolve_model_id("zen6-nano-2b"), "zenlm/zen6-nano-2b");
+        assert_eq!(resolve_model_id("zen6-nano-4b"), "zenlm/zen6-nano-4b");
+        assert_eq!(resolve_model_id("zen6-nano-9b"), "zenlm/zen6-nano-9b");
+
+        // Superseded Zen 6 flagships stay hidden from picker and never silently substitute Zen 7
+        let picker_ids: std::collections::HashSet<&str> = picker.iter().map(|m| m.id).collect();
+        for id in ["zen6", "zen6-max", "zen6-coder", "zen6-flash"] {
+            assert!(!picker_ids.contains(id), "{id} must be hidden from default picker");
+            let spec = resolve_canonical_model(id).expect("pinned historical id must resolve");
+            assert_eq!(spec.id, id);
+            assert!(spec.deprecated && spec.hidden_in_picker);
+            let repo = resolve_model_id(id);
+            assert!(repo.starts_with("zenlm/zen6"), "{id} must keep zen6 weights, got {repo}");
+            assert!(!repo.contains("zen7"), "{id} must never substitute zen7 weights");
+        }
     }
 }
