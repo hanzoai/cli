@@ -675,6 +675,29 @@ pub fn create_signed_receipt(
     }
 }
 
+/// A receipt that failed verification: forged, tampered, stale, or replayed.
+///
+/// It is the verifier's verdict on its input, not a fault in the CLI, so it is
+/// never filed to Sentinel as a `CommandError` (telemetry::should_capture_error).
+/// `hanzo prove verify` still exits non-zero with this message.
+#[derive(Debug)]
+pub struct ReceiptRejected(pub String);
+
+impl std::fmt::Display for ReceiptRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReceiptRejected {}
+
+/// Fail verification with a [`ReceiptRejected`] verdict.
+macro_rules! reject {
+    ($($arg:tt)*) => {
+        return Err(ReceiptRejected(format!($($arg)*)).into())
+    };
+}
+
 pub fn verify_receipt_at(
     receipt: &ComputeReceipt,
     now_unix: i64,
@@ -689,7 +712,7 @@ pub fn verify_receipt_at(
         .context("invalid base64 public_key_b64")?;
     let expected_node_id = machines::node_id_for_public_key(&pub_bytes);
     if expected_node_id != receipt.node_id {
-        bail!(
+        reject!(
             "fraud check failed: node_id {} does not match public key fingerprint {}",
             receipt.node_id,
             expected_node_id
@@ -709,28 +732,32 @@ pub fn verify_receipt_at(
     );
     let expected_sha = hex_lower(&Sha256::digest(preimage.as_bytes()));
     if expected_sha != receipt.payload_sha256 {
-        bail!("fraud check failed: payload_sha256 mismatch (receipt tampered)");
+        reject!("fraud check failed: payload_sha256 mismatch (receipt tampered)");
     }
     let expected_id = format!("rcpt-{}", &expected_sha[..16]);
     if expected_id != receipt.receipt_id {
-        bail!("fraud check failed: receipt_id does not match payload digest");
+        reject!("fraud check failed: receipt_id does not match payload digest");
     }
     let sig_bytes = B64
         .decode(&receipt.signature_b64)
         .context("invalid base64 signature_b64")?;
     UnparsedPublicKey::new(&ED25519, &pub_bytes)
         .verify(receipt.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("fraud check failed: invalid Ed25519 signature"))?;
+        .map_err(|_| {
+            anyhow::Error::from(ReceiptRejected(
+                "fraud check failed: invalid Ed25519 signature".to_string(),
+            ))
+        })?;
 
     if receipt.issued_at_unix > now_unix + MAX_FUTURE_SKEW_SECS {
-        bail!(
+        reject!(
             "freshness check failed: receipt timestamp {} is too far in the future (now={})",
             receipt.issued_at_unix,
             now_unix
         );
     }
     if max_age_secs > 0 && now_unix - receipt.issued_at_unix > max_age_secs {
-        bail!(
+        reject!(
             "freshness check failed: receipt expired ({}s old, max {}s)",
             now_unix - receipt.issued_at_unix,
             max_age_secs
@@ -748,7 +775,7 @@ pub fn verify_receipt_at(
         };
         let replay_key = format!("{}:{}", receipt.node_id, receipt.nonce);
         if !seen.insert(replay_key) {
-            bail!(
+            reject!(
                 "replay check failed: nonce {} already verified for node {}",
                 receipt.nonce,
                 receipt.node_id
