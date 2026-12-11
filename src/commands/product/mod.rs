@@ -805,7 +805,8 @@ mod tests_secrets;
 
 #[cfg(test)]
 mod membership_query_tests {
-    use super::memberships_query_ok;
+    use super::{inject_secret, memberships_query_ok, Field, Op, Ty, OPS};
+    use serde_json::json;
 
     #[test]
     fn exactly_one_question_is_asked() {
@@ -813,5 +814,71 @@ mod membership_query_tests {
         assert!(memberships_query_ok(&["org=hanzo".to_string()]));
         assert!(!memberships_query_ok(&[]));
         assert!(!memberships_query_ok(&["user=z".to_string(), "org=hanzo".to_string()]));
+    }
+
+    #[test]
+    fn multiple_optional_secret_fields_succeed_when_none_are_required() {
+        let app_create = OPS
+            .iter()
+            .find(|o| o.method == "POST" && o.path == "/v1/iam/applications")
+            .expect("POST /v1/iam/applications exists");
+        let secret_fields: Vec<&Field> = app_create.fields.iter().filter(|f| f.secret).collect();
+        assert!(
+            secret_fields.len() > 1,
+            "expected multiple secret fields on /v1/iam/applications"
+        );
+        assert!(
+            secret_fields.iter().all(|f| !f.required),
+            "expected all secret fields on /v1/iam/applications to be optional"
+        );
+
+        let body = json!({ "name": "demo-app", "organization": "hanzo" });
+        let out = inject_secret(app_create, body.clone())
+            .expect("ops with >1 optional secret field must succeed without reading stdin");
+        assert_eq!(out, body);
+
+        // Multiple REQUIRED secret fields must still be refused as ambiguous.
+        static TWO_REQUIRED: &[Field] = &[
+            Field {
+                key: "primarySecret",
+                id: "field.primarySecret",
+                flag: "primary-secret",
+                ty: Ty::Str,
+                required: true,
+                choices: &[],
+                query: false,
+                secret: true,
+                repeat: false,
+            },
+            Field {
+                key: "secondarySecret",
+                id: "field.secondarySecret",
+                flag: "secondary-secret",
+                ty: Ty::Str,
+                required: true,
+                choices: &[],
+                query: false,
+                secret: true,
+                repeat: false,
+            },
+        ];
+        static AMBIGUOUS_OP: Op = Op {
+            product: "iam",
+            nodes: &["test"],
+            verb: "create",
+            method: "POST",
+            path: "/v1/iam/test-ambiguous",
+            params: &[],
+            rest: &[],
+            fields: TWO_REQUIRED,
+            sum: "synthetic ambiguous multi-required-secret op",
+        };
+        let err = inject_secret(&AMBIGUOUS_OP, json!({}))
+            .expect_err("multiple required secret fields must still fail")
+            .to_string();
+        assert!(
+            err.contains("declares more than one secret field"),
+            "unexpected error: {err}"
+        );
     }
 }
