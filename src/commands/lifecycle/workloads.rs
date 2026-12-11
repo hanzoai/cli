@@ -115,7 +115,7 @@ pub async fn model_list(as_json: bool) -> Result<()> {
     }
     if rows.is_empty() {
         println!(
-            "No local models cached in {}. Pull one with `hanzo model pull zenlm/zen-nano-0.6b`.",
+            "No local models cached in {}. Pull one with `hanzo model pull zenlm/zen6-nano-4b`.",
             hub_dir.display()
         );
         return Ok(());
