@@ -191,10 +191,13 @@ pub fn label(command: &Commands) -> &'static str {
 /// - Upstream HTTP status responses (`product::HttpStatusError`, or a formatted
 ///   `-> 4xx/5xx:` / `HTTP 4xx/5xx:` status refusal): 4xx are normal user/auth/
 ///   validation refusals, and 5xx are server/edge faults already alerted server-side.
+/// - A receipt verification verdict (`participation::ReceiptRejected`: forged,
+///   tampered, stale or replayed receipt) — a correct rejection of bad input.
 pub fn should_capture_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if cause.is::<crate::commands::launch::ChildExited>()
             || cause.is::<crate::commands::product::HttpStatusError>()
+            || cause.is::<crate::commands::participation::ReceiptRejected>()
         {
             return false;
         }
@@ -296,6 +299,20 @@ mod tests {
         assert!(!should_capture_error(&anyhow::anyhow!(
             "cloud coding: HTTP 403: forbidden"
         )));
+    }
+
+    #[test]
+    fn skips_receipt_verification_verdicts() {
+        use crate::commands::participation::ReceiptRejected;
+        for msg in [
+            "replay check failed: nonce 923f already verified for node node-4550",
+            "fraud check failed: payload_sha256 mismatch (receipt tampered)",
+            "fraud check failed: invalid Ed25519 signature",
+        ] {
+            let err: anyhow::Error = ReceiptRejected(msg.to_string()).into();
+            assert!(!should_capture_error(&err), "{msg}");
+            assert!(!should_capture_error(&err.context("prove verify")), "{msg}");
+        }
     }
 
     #[test]
