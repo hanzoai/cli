@@ -82,12 +82,18 @@ pub const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
         architecture: "MoE-35B-A3B",
         revision: "main",
         checksum: None,
-        hf_repo: Some("zenlm/zen7"),
+        hf_repo: Some("zenlm/zen7-35b-a3b"),
         license: "Apache-2.0",
-        capabilities: &["chat", "code", "reasoning", "tool-use"],
+        capabilities: &["chat", "code", "reasoning", "tool-use", "vision"],
         context_length: 262_144,
-        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
-        availability: "remote",
+        backend_compatibility: &[
+            "hanzo-engine",
+            "mlx",
+            "gguf",
+            "hanzo-gateway",
+            "openai-compatible",
+        ],
+        availability: "downloadable",
         deprecated: false,
         hidden_in_picker: false,
     },
@@ -257,7 +263,7 @@ pub fn resolve_canonical_model(input: &str) -> Option<&'static CanonicalModelSpe
 /// and NEVER silently substitute Zen 7 weights.
 pub fn resolve_model_id(input: &str) -> &str {
     match input.trim() {
-        "zen7" => "zenlm/zen7",
+        "zen7" => "zenlm/zen7-35b-a3b",
         "zen7-coder" => "zenlm/zen7-coder",
         "zen7-cyber" => "zenlm/zen7-cyber",
         "zen6-nano" | "zen6-nano-4b" => "zenlm/zen6-nano-4b",
@@ -274,6 +280,131 @@ pub fn resolve_model_id(input: &str) -> &str {
         "zen5-coder" | "zen5-coder-32b" => "hanzoai/zen5-coder-32b",
         other => other,
     }
+}
+
+/// One Hugging Face download: a repo and the files to fetch (empty = whole repo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetch {
+    pub repo: &'static str,
+    pub include: Vec<&'static str>,
+}
+
+/// How a local alias is downloaded and served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPlan {
+    pub fetches: Vec<Fetch>,
+    /// GGUF weights live in `fetches[0]`; tokenizer and chat template in `fetches[1]`.
+    pub gguf: Option<Gguf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gguf {
+    /// Weight files in `fetches[0]`, backbone first, then the shared PLE shard.
+    pub files: Vec<&'static str>,
+}
+
+const ZEN7_GGUF_REPO: &str = "zenlm/zen7-35b-a3b-GGUF";
+const ZEN7_BASE_REPO: &str = "zenlm/zen7-35b-a3b";
+const ZEN7_PLE: &str = "Zen7-35B-A3B-PLE-Q8_0.gguf";
+const ZEN7_TOKENIZER: &[&str] = &[
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/chat_template.jinja",
+];
+
+/// Plan for `zen7` and `zen7:<variant>`. `zen7` alone picks MLX 4-bit on Apple Silicon
+/// and GGUF Q4_K_M elsewhere; variants are `mlx-{2,3,4,6,8}bit` and
+/// `gguf-{q2_k,q3_k_m,q4_k_m,q6_k,q8_0}`.
+pub fn local_plan(input: &str, apple_silicon: bool) -> Option<LocalPlan> {
+    let want = input.trim().to_ascii_lowercase();
+    let variant = match want.as_str() {
+        "zen7" if apple_silicon => "mlx-4bit",
+        "zen7" => "gguf-q4_k_m",
+        other => other.strip_prefix("zen7:")?,
+    };
+    if let Some(bits) = variant.strip_prefix("mlx-") {
+        let repo = match bits {
+            "2bit" => "zenlm/zen7-35b-a3b-mlx-2bit",
+            "3bit" => "zenlm/zen7-35b-a3b-mlx-3bit",
+            "4bit" => "zenlm/zen7-35b-a3b-mlx-4bit",
+            "6bit" => "zenlm/zen7-35b-a3b-mlx-6bit",
+            "8bit" => "zenlm/zen7-35b-a3b-mlx-8bit",
+            _ => return None,
+        };
+        return Some(LocalPlan {
+            fetches: vec![Fetch {
+                repo,
+                include: Vec::new(),
+            }],
+            gguf: None,
+        });
+    }
+    let quant = match variant.strip_prefix("gguf-")? {
+        "q2_k" => "Zen7-35B-A3B-Q2_K.gguf",
+        "q3_k_m" => "Zen7-35B-A3B-Q3_K_M.gguf",
+        "q4_k_m" => "Zen7-35B-A3B-Q4_K_M.gguf",
+        "q6_k" => "Zen7-35B-A3B-Q6_K.gguf",
+        "q8_0" => "Zen7-35B-A3B-Q8_0.gguf",
+        _ => return None,
+    };
+    Some(LocalPlan {
+        fetches: vec![
+            Fetch {
+                repo: ZEN7_GGUF_REPO,
+                include: vec![quant, ZEN7_PLE],
+            },
+            Fetch {
+                repo: ZEN7_BASE_REPO,
+                include: ZEN7_TOKENIZER.to_vec(),
+            },
+        ],
+        gguf: Some(Gguf {
+            files: vec![quant, ZEN7_PLE],
+        }),
+    })
+}
+
+fn on_apple_silicon() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
+/// Does `path` match an include pattern (exact, or a trailing `*` prefix)?
+fn included(include: &[&str], path: &str) -> bool {
+    include.is_empty()
+        || include.iter().any(|p| match p.strip_suffix('*') {
+            Some(prefix) => path.starts_with(prefix),
+            None => *p == path,
+        })
+}
+
+/// Engine argv for a GGUF plan, mirroring the production Zen 7 launch.
+fn gguf_argv(
+    weights: &Path,
+    tokenizer: &Path,
+    files: &[&str],
+    passthrough: &[String],
+) -> Vec<String> {
+    let mut argv = vec!["serve".to_string()];
+    argv.extend(passthrough.iter().cloned());
+    argv.extend([
+        "-c".into(),
+        tokenizer
+            .join("tokenizer-compat/chat_template.jinja")
+            .display()
+            .to_string(),
+        "text".into(),
+        "--format".into(),
+        "gguf".into(),
+        "-m".into(),
+        weights.display().to_string(),
+        "-f".into(),
+        files.join(";"),
+        "-t".into(),
+        tokenizer
+            .join("tokenizer-compat/tokenizer.json")
+            .display()
+            .to_string(),
+    ]);
+    argv
 }
 
 /// Locate the local Hugging Face Hub cache directory (`$HF_HUB_CACHE`, `$HF_HOME/hub`,
@@ -323,7 +454,7 @@ pub fn cached_snapshot(hub_dir: &Path, repo_id: &str) -> Option<PathBuf> {
 /// Native pure-Rust Hugging Face Hub downloader when `hf` / `huggingface-cli` is
 /// not installed on PATH. Writes into `models--<org>--<repo>/snapshots/<sha>/` +
 /// `refs/main` so `hanzo-engine` (`hf-hub`) loads the cached snapshot offline.
-async fn pull_native_hf(repo_id: &str, hub_dir: &Path) -> Result<PathBuf> {
+async fn pull_native_hf(repo_id: &str, include: &[&str], hub_dir: &Path) -> Result<PathBuf> {
     if !repo_id.contains('/') {
         bail!(
             "model `{repo_id}` must be `<org>/<model>` (for example `zenlm/zen-nano-0.6b`) or a known alias (`zen-nano`)"
@@ -378,6 +509,7 @@ async fn pull_native_hf(repo_id: &str, hub_dir: &Path) -> Result<PathBuf> {
         .iter()
         .filter_map(|s| s["rfilename"].as_str())
         .filter(|f| !f.starts_with(".git"))
+        .filter(|f| included(include, f))
         .collect();
 
     if files.is_empty() {
@@ -453,6 +585,16 @@ async fn pull_native_hf(repo_id: &str, hub_dir: &Path) -> Result<PathBuf> {
 /// `hanzo pull MODEL` / `hanzo engine pull MODEL` / `hanzo sandbox pull MODEL` —
 /// download model weights to the local Hugging Face Hub cache (or target node).
 pub async fn pull(model: &str, node: &str) -> Result<()> {
+    if let Some(plan) = local_plan(model, on_apple_silicon()) {
+        for f in &plan.fetches {
+            fetch(f.repo, &f.include, node).await?;
+        }
+        println!(
+            "  Run locally:  {}",
+            format!("hanzo model run {model}").cyan()
+        );
+        return Ok(());
+    }
     let resolved = resolve_model_id(model);
     if resolved != model {
         println!(
@@ -462,7 +604,15 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
             resolved.cyan().bold()
         );
     }
+    fetch(resolved, &[], node).await?;
+    println!(
+        "  Serve locally on :1234:  {}",
+        format!("hanzo engine serve {resolved}").cyan()
+    );
+    Ok(())
+}
 
+async fn fetch(resolved: &str, include: &[&str], node: &str) -> Result<()> {
     let hub_dir = hf_hub_dir();
     println!(
         "{} Pulling `{}` to {} (target: {})...",
@@ -477,22 +627,21 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
         .unwrap_or(false);
 
     let used_cli = if !force_native {
-        if let Ok(hf_bin) = which::which("hf") {
-            let status = std::process::Command::new(hf_bin)
-                .args(["download", resolved])
-                .status()
-                .context("running `hf download`")?;
-            if !status.success() {
-                bail!("`hf download {resolved}` exited with {status}");
+        let tool = which::which("hf").or_else(|_| which::which("huggingface-cli"));
+        if let Ok(bin) = tool {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.args(["download", resolved]);
+            for i in include {
+                cmd.args(["--include", i]);
             }
-            true
-        } else if let Ok(hf_cli) = which::which("huggingface-cli") {
-            let status = std::process::Command::new(hf_cli)
-                .args(["download", resolved])
+            let status = cmd
                 .status()
-                .context("running `huggingface-cli download`")?;
+                .with_context(|| format!("running `{}`", bin.display()))?;
             if !status.success() {
-                bail!("`huggingface-cli download {resolved}` exited with {status}");
+                bail!(
+                    "`{} download {resolved}` exited with {status}",
+                    bin.display()
+                );
             }
             true
         } else {
@@ -505,7 +654,7 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
     let snap = if used_cli {
         cached_snapshot(&hub_dir, resolved).unwrap_or_else(|| repo_cache_dir(&hub_dir, resolved))
     } else {
-        pull_native_hf(resolved, &hub_dir).await?
+        pull_native_hf(resolved, include, &hub_dir).await?
     };
 
     println!(
@@ -513,10 +662,6 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
         "✓".green().bold(),
         resolved.bold(),
         snap.display()
-    );
-    println!(
-        "  Serve locally on :1234:  {}",
-        format!("hanzo engine serve {resolved}").cyan()
     );
     Ok(())
 }
@@ -592,6 +737,49 @@ pub async fn serve(
              here — CI/CD does)."
         )
     })?;
+    if let Some(plan) = local_plan(&model, on_apple_silicon()) {
+        for f in &plan.fetches {
+            if cached_snapshot(&hf_hub_dir(), f.repo).is_none() {
+                fetch(f.repo, &f.include, "local").await?;
+            }
+        }
+        let snap = |repo: &str| {
+            cached_snapshot(&hf_hub_dir(), repo).ok_or_else(|| {
+                anyhow!("`{repo}` is not in the local cache; run `hanzo model pull {model}`")
+            })
+        };
+        let (argv, resolved) = match &plan.gguf {
+            Some(g) => (
+                gguf_argv(
+                    &snap(plan.fetches[0].repo)?,
+                    &snap(plan.fetches[1].repo)?,
+                    &g.files,
+                    &passthrough,
+                ),
+                plan.fetches[0].repo.to_string(),
+            ),
+            None => {
+                let repo = plan.fetches[0].repo.to_string();
+                let mut a = vec!["serve".to_string(), "-m".to_string(), repo.clone()];
+                a.extend(passthrough);
+                (a, repo)
+            }
+        };
+        println!(
+            "{} serving {} on a local /v1 chat-completions endpoint",
+            "→".cyan(),
+            resolved.cyan().bold()
+        );
+        return launch::exec_linked(
+            cfg,
+            "engine",
+            &format!("hanzo engine serve {resolved}"),
+            &bin,
+            &argv,
+            Vec::new(),
+        )
+        .await;
+    }
     let resolved = resolve_model_id(&model).to_string();
     println!(
         "{} serving {} on a local /v1 chat-completions endpoint",
@@ -698,12 +886,15 @@ mod tests {
             assert!(!m.capabilities.is_empty());
             assert!(m.context_length > 0);
             assert!(!m.backend_compatibility.is_empty());
-            assert!(matches!(m.availability, "downloadable" | "local" | "remote"));
+            assert!(matches!(
+                m.availability,
+                "downloadable" | "local" | "remote"
+            ));
         }
         assert_eq!(seen_families, vec!["Enso", "Kai", "Zen"]);
 
         // Canonical Zen 7 & Zen 6 Nano resolution
-        assert_eq!(resolve_model_id("zen7"), "zenlm/zen7");
+        assert_eq!(resolve_model_id("zen7"), "zenlm/zen7-35b-a3b");
         assert_eq!(resolve_model_id("zen7-coder"), "zenlm/zen7-coder");
         assert_eq!(resolve_model_id("zen7-cyber"), "zenlm/zen7-cyber");
         assert_eq!(resolve_model_id("zen6-nano-2b"), "zenlm/zen6-nano-2b");
@@ -713,13 +904,77 @@ mod tests {
         // Superseded Zen 6 flagships stay hidden from picker and never silently substitute Zen 7
         let picker_ids: std::collections::HashSet<&str> = picker.iter().map(|m| m.id).collect();
         for id in ["zen6", "zen6-max", "zen6-coder", "zen6-flash"] {
-            assert!(!picker_ids.contains(id), "{id} must be hidden from default picker");
+            assert!(
+                !picker_ids.contains(id),
+                "{id} must be hidden from default picker"
+            );
             let spec = resolve_canonical_model(id).expect("pinned historical id must resolve");
             assert_eq!(spec.id, id);
             assert!(spec.deprecated && spec.hidden_in_picker);
             let repo = resolve_model_id(id);
-            assert!(repo.starts_with("zenlm/zen6"), "{id} must keep zen6 weights, got {repo}");
-            assert!(!repo.contains("zen7"), "{id} must never substitute zen7 weights");
+            assert!(
+                repo.starts_with("zenlm/zen6"),
+                "{id} must keep zen6 weights, got {repo}"
+            );
+            assert!(
+                !repo.contains("zen7"),
+                "{id} must never substitute zen7 weights"
+            );
         }
+    }
+
+    #[test]
+    fn zen7_plans_pick_the_right_weights_per_platform() {
+        let mac = local_plan("zen7", true).unwrap();
+        assert_eq!(mac.fetches.len(), 1);
+        assert_eq!(mac.fetches[0].repo, "zenlm/zen7-35b-a3b-mlx-4bit");
+        assert!(mac.gguf.is_none());
+
+        let other = local_plan("zen7", false).unwrap();
+        assert_eq!(other.fetches[0].repo, "zenlm/zen7-35b-a3b-GGUF");
+        assert_eq!(
+            other.fetches[0].include,
+            vec!["Zen7-35B-A3B-Q4_K_M.gguf", "Zen7-35B-A3B-PLE-Q8_0.gguf"]
+        );
+        assert_eq!(other.fetches[1].repo, "zenlm/zen7-35b-a3b");
+
+        let q8 = local_plan("zen7:gguf-q8_0", true).unwrap();
+        assert_eq!(q8.gguf.unwrap().files[0], "Zen7-35B-A3B-Q8_0.gguf");
+        assert_eq!(
+            local_plan("ZEN7:mlx-8bit", false).unwrap().fetches[0].repo,
+            "zenlm/zen7-35b-a3b-mlx-8bit"
+        );
+        assert!(local_plan("zen7:gguf-q9", true).is_none());
+        assert!(local_plan("zen7-coder", true).is_none());
+        assert!(local_plan("zen6", true).is_none());
+    }
+
+    #[test]
+    fn include_filter_never_pulls_the_whole_repo_by_accident() {
+        assert!(included(&[], "anything"));
+        assert!(included(&["a.gguf"], "a.gguf"));
+        assert!(!included(&["a.gguf"], "b.gguf"));
+        assert!(included(
+            &["tokenizer-compat/*"],
+            "tokenizer-compat/tokenizer.json"
+        ));
+        assert!(!included(
+            &["tokenizer-compat/*"],
+            "model-00001.safetensors"
+        ));
+    }
+
+    #[test]
+    fn gguf_argv_matches_the_production_launch() {
+        let argv = gguf_argv(
+            Path::new("/w"),
+            Path::new("/t"),
+            &["Q4.gguf", "PLE.gguf"],
+            &["--port".to_string(), "36900".to_string()],
+        );
+        assert_eq!(
+            argv.join(" "),
+            "serve --port 36900 -c /t/tokenizer-compat/chat_template.jinja text --format gguf -m /w -f Q4.gguf;PLE.gguf -t /t/tokenizer-compat/tokenizer.json"
+        );
     }
 }
