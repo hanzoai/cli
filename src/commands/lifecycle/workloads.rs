@@ -87,7 +87,11 @@ pub async fn model_list(as_json: bool) -> Result<()> {
             .and_then(Value::as_array)
         {
             for m in arr {
-                if let Some(id) = m.get("id").or_else(|| m.get("name")).and_then(Value::as_str) {
+                if let Some(id) = m
+                    .get("id")
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+                {
                     if hanzo_gen::enso::is_hidden_enso_model(id) {
                         continue;
                     }
@@ -138,7 +142,13 @@ pub async fn model_run(cfg: &mut Config, model: &str, prompt_words: Vec<String>)
     let resolved = engine::resolve_model_id(model).to_string();
     let prompt = prompt_words.join(" ").trim().to_string();
     if prompt.is_empty() {
-        return engine::serve(cfg, resolved, None, Vec::new()).await;
+        // Aliases with a local plan (zen7) keep their name so the engine gets quantized weights.
+        let target = if engine::local_plan(model, true).is_some() {
+            model.to_string()
+        } else {
+            resolved
+        };
+        return engine::serve(cfg, target, None, Vec::new()).await;
     }
 
     // Try direct local engine (:1234 or :1235) first for lowest-latency local inference
@@ -403,7 +413,8 @@ async fn run_script_file(cfg: &Config, path: &Path, args: &[String]) -> Result<(
         "js" | "mjs" | "cjs" => ("node", vec![path.display().to_string()]),
         "sh" => ("sh", vec![path.display().to_string()]),
         _ => (
-            path.to_str().ok_or_else(|| anyhow!("non-utf8 script path"))?,
+            path.to_str()
+                .ok_or_else(|| anyhow!("non-utf8 script path"))?,
             Vec::new(),
         ),
     };
