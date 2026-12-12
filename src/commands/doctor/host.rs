@@ -403,6 +403,19 @@ pub(crate) fn diagnose_runtime_sockets(candidates: &[SocketCandidate]) -> Vec<Di
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    /// Parallel unit tests in this binary spawn subprocesses (`Command::new`).
+    /// On Linux, `SOCK_CLOEXEC` closes inherited listener fds on `execve`, not
+    /// `fork`, so a listener can stay accepting for a few milliseconds after
+    /// `drop(listener)` if another test forked concurrently. Wait briefly until
+    /// the kernel finishes tearing down the listener before asserting `WARN`.
+    fn wait_until_closed(mut is_closed: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn kubeconfig_validation_distinguishes_malformed_stale_and_reachable() {
@@ -429,7 +442,8 @@ mod tests {
         assert!(line_incomplete.detail.contains("missing"));
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let live_port = listener.local_addr().unwrap().port();
+        let live_addr = listener.local_addr().unwrap();
+        let live_port = live_addr.port();
         let healthy = dir.path().join("healthy.yaml");
         std::fs::write(
             &healthy,
@@ -443,6 +457,7 @@ mod tests {
         assert!(line_ok.detail.contains(&live_port.to_string()));
 
         drop(listener);
+        wait_until_closed(|| TcpStream::connect_timeout(&live_addr, Duration::from_millis(50)).is_err());
         let stale = dir.path().join("stale.yaml");
         std::fs::write(
             &stale,
@@ -463,8 +478,10 @@ mod tests {
         let busy_port = busy.local_addr().unwrap().port();
 
         let free_probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let free_port = free_probe.local_addr().unwrap().port();
+        let free_addr = free_probe.local_addr().unwrap();
+        let free_port = free_addr.port();
         drop(free_probe);
+        wait_until_closed(|| TcpStream::connect_timeout(&free_addr, Duration::from_millis(50)).is_err());
 
         let unowned = diagnose_port_collisions(
             &[(busy_port, "Test Service"), (free_port, "Free Service")],
@@ -536,6 +553,7 @@ mod tests {
             // Drop listener while leaving the socket path and a live PID on disk:
             // ECONNREFUSED must still warn instead of reporting a false OK.
             drop(listener);
+            wait_until_closed(|| std::os::unix::net::UnixStream::connect(&live_sock).is_err());
             let refused_out = diagnose_runtime_sockets(&[SocketCandidate {
                 label: "hanzo-up control".into(),
                 socket_path: live_sock,
