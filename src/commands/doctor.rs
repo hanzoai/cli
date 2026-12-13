@@ -184,7 +184,7 @@ pub async fn run(
     } else {
         let checked = tokio::time::timeout(Duration::from_secs(15), async {
             let seam = Seam::open(cfg, crate::iam::paths::DEFAULT_BRAND).await?;
-            seam.send(Method::GET, "/v1/usage/summary", &[], None).await
+            seam.send(Method::GET, "/v1/billing/balance", &[], None).await
         })
         .await;
         match checked {
@@ -192,7 +192,7 @@ pub async fn run(
                 if reply.status == 200
                     && reply
                         .body
-                        .pointer("/scope/org")
+                        .pointer("/account")
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|org| !org.is_empty()) =>
             {
@@ -369,6 +369,15 @@ fn check_machine_link_alignment(cfg: &Config) -> Vec<String> {
     ];
     let mut combined_tail = String::new();
     for path in &log_candidates {
+        // A log nobody has written to lately says nothing about the present.
+        let fresh = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(3600));
+        if !fresh {
+            continue;
+        }
         if let Ok(raw) = std::fs::read_to_string(path) {
             let start = raw.len().saturating_sub(4096);
             combined_tail.push_str(&raw[start..]);
