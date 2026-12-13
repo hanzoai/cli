@@ -39,7 +39,7 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Act as this org instead of your own
-    #[arg(long = "as", value_name = "ORG", global = true)]
+    #[arg(long = "as", value_name = "ORG", global = true, overrides_with = "org")]
     org: Option<String>,
 
     /// Increase logging verbosity
