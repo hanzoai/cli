@@ -73,7 +73,8 @@ pub enum ConsoleSubcommand {
     /// Stream/fetch container logs (`--previous` for prior container)
     Logs {
         pod: String,
-        #[arg(short = 'c', long)]
+        // No short: `-c` is the global `--config` on every subcommand.
+        #[arg(long)]
         container: Option<String>,
         #[arg(short = 'p', long)]
         previous: bool,
