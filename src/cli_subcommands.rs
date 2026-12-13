@@ -404,6 +404,47 @@ pub(crate) enum NetworkCommands {
     Use {
         name: String,
     },
+    /// Join Hanzo Network (`--mainnet`, `--testnet`, `--devnet`, or `--local`)
+    Join {
+        #[arg(long)]
+        mainnet: bool,
+        #[arg(long)]
+        testnet: bool,
+        #[arg(long)]
+        devnet: bool,
+        #[arg(long)]
+        local: bool,
+        #[arg(long, value_name = "NAME")]
+        network: Option<String>,
+        #[arg(long, value_name = "PCT")]
+        max_gpu_util: Option<f64>,
+        #[arg(long)]
+        when_idle_only: Option<bool>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show local node hardware resources, resident models, and GPU weaving limits
+    Resources {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show queued and active workloads across local `hanzod` and the network
+    Workloads {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show verified AI/SI protocol reward status and rules
+    Earnings {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Claim eligible on-chain AI/SI protocol rewards (fails closed if unlaunched)
+    Claim {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show local `hanzod` version, native Dev runtime health, routes, and catalog
     Status {
         /// Emit raw JSON
@@ -514,4 +555,28 @@ pub(crate) enum WalletCommands {
         address: String,
     },
     List,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DaoCommands {
+    /// List governance proposals and on-chain DAO status
+    Proposals {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cast a governance vote (`for`, `against`, `abstain`)
+    Vote {
+        proposal_id: String,
+        choice: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delegate DAO voting power to a 20-byte hex EVM address (`0x...`)
+    Delegate {
+        address: String,
+        #[arg(long)]
+        json: bool,
+    },
 }

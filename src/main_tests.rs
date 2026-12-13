@@ -505,6 +505,15 @@ fn link_speaks_the_network_from_this_machine() {
     assert!(parse(&["hanzo", "net", "status"]).is_ok());
     assert!(parse(&["hanzo", "network", "sessions"]).is_ok());
     assert!(parse(&["hanzo", "net", "computer", "info"]).is_ok());
+    assert!(parse(&["hanzo", "network", "join", "--mainnet"]).is_ok());
+    assert!(parse(&["hanzo", "network", "join", "--testnet", "--max-gpu-util", "70"]).is_ok());
+    assert!(parse(&["hanzo", "network", "resources"]).is_ok());
+    assert!(parse(&["hanzo", "network", "workloads"]).is_ok());
+    assert!(parse(&["hanzo", "network", "earnings"]).is_ok());
+    assert!(parse(&["hanzo", "network", "claim", "--dry-run"]).is_ok());
+    assert!(parse(&["hanzo", "dao", "proposals"]).is_ok());
+    assert!(parse(&["hanzo", "dao", "vote", "prop-1", "for"]).is_ok());
+    assert!(parse(&["hanzo", "dao", "delegate", "0x1111111111111111111111111111111111111111"]).is_ok());
     assert!(
         Cli::command()
             .find_subcommand("daemon")

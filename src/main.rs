@@ -499,11 +499,17 @@ enum Commands {
         command: ChainCommands,
     },
 
-    /// Network selection, local `hanzod` node operations (`status`, `sessions`, `computer`), and sovereign networks
+    /// Network selection, joining, resources/workloads, and local `hanzod` operations
     #[command(visible_alias = "net")]
     Network {
         #[command(subcommand)]
         command: NetworkCommands,
+    },
+
+    /// Hanzo Network DAO governance (`proposals`, `vote`, `delegate`)
+    Dao {
+        #[command(subcommand)]
+        command: DaoCommands,
     },
 
     /// The local cloud host — every cloud command, served from a checkout

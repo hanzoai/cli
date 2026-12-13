@@ -8,7 +8,8 @@ use crate::commands::lifecycle::{self, resources};
 use crate::{commands, config};
 use crate::{
     first_word, iam, warn, AppCommands, AuthCommands, BotCommands, ChainCommands, Commands,
-    ConfigCommands, EngineCommands, HostCommands, LinkCommands, ModelCommands, NetworkCommands,
+    ConfigCommands, DaoCommands, EngineCommands, HostCommands, LinkCommands, ModelCommands,
+    NetworkCommands,
     RunnerCommands, SandboxCommands, ServiceCommands, UpCommands, WalletCommands,
 };
 
@@ -392,6 +393,43 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             NetworkCommands::List => commands::network::list(&config)?,
             NetworkCommands::Current => commands::network::current(&config)?,
             NetworkCommands::Use { name } => commands::network::use_network(&mut config, name)?,
+            NetworkCommands::Join {
+                mainnet,
+                testnet,
+                devnet,
+                local,
+                network,
+                max_gpu_util,
+                when_idle_only,
+                json,
+            } => {
+                commands::network::join(
+                    &mut config,
+                    commands::network::JoinOpts {
+                        mainnet,
+                        testnet,
+                        devnet,
+                        local,
+                        network,
+                        max_gpu_util,
+                        when_idle_only,
+                        json,
+                    },
+                )
+                .await?
+            }
+            NetworkCommands::Resources { json } => {
+                commands::network::resources(&config, json).await?
+            }
+            NetworkCommands::Workloads { json } => {
+                commands::network::workloads(&mut config, json).await?
+            }
+            NetworkCommands::Earnings { json } => {
+                commands::network::earnings(&mut config, json).await?
+            }
+            NetworkCommands::Claim { dry_run, json } => {
+                commands::network::claim(&config, dry_run, json).await?
+            }
             NetworkCommands::Status { json } => {
                 commands::daemon::run(
                     &mut config,
@@ -453,6 +491,18 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 label,
                 activate,
             )?,
+        },
+        Commands::Dao { command } => match command {
+            DaoCommands::Proposals { json } => commands::dao::proposals(&mut config, json).await?,
+            DaoCommands::Vote {
+                proposal_id,
+                choice,
+                reason,
+                json,
+            } => commands::dao::vote(&mut config, proposal_id, choice, reason, json).await?,
+            DaoCommands::Delegate { address, json } => {
+                commands::dao::delegate(&mut config, address, json).await?
+            }
         },
         Commands::Wallet { command } => match command {
             WalletCommands::Show => commands::wallet::show(&config)?,
