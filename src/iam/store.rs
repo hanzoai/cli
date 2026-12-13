@@ -835,7 +835,29 @@ pub(crate) fn active_token_in(
         );
     }
     issued(brand, &tokens.access_token)?;
+    if let Some(org) = cfg.org.as_deref() {
+        selection(&id, org, &identity::orgs(&tokens.access_token))?;
+    }
     Ok(Some((id, tokens)))
+}
+
+/// Refuses an `--as <org>` selection the server would silently discard, so the
+/// answer names the identity and the org instead of arriving as a 403 about
+/// whichever org the call fell back to. A selection is honoured for an org the
+/// token's signed membership set names, and for any org when the identity is the
+/// platform's own (owner `admin`, the SuperAdmin predicate); this only explains.
+fn selection(id: &Identity, org: &str, orgs: &[String]) -> Result<()> {
+    // A token that names no membership set (minted before IAM signed one) says
+    // nothing either way, so it is not the CLI's place to refuse.
+    if orgs.is_empty() || org == id.owner || id.owner == "admin" || orgs.iter().any(|o| o == org) {
+        return Ok(());
+    }
+    bail!(
+        "{id} is not a member of org {org}, so `--as {org}` would be ignored by the server \
+         (it acts in: {}). Sign in as an identity in {org} with `hanzo --as {org} auth login`, \
+         or use one that belongs to it",
+        orgs.join(", ")
+    )
 }
 
 pub(crate) fn token_for_in(
@@ -1089,6 +1111,33 @@ fn toggle_target(cfg: &Config, brand: &str) -> Result<Identity> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_selection_the_server_would_discard_is_refused_by_name() {
+        let held = |s: &str| match s.parse::<Selector>().unwrap() {
+            Selector::Exact(i) => i,
+            _ => unreachable!(),
+        };
+        let id = held("hanzo/z");
+        assert!(selection(&id, "zoo", &[]).is_ok(), "no signed set: not ours to refuse");
+        assert!(selection(&id, "hanzo", &["hanzo".into()]).is_ok(), "own org");
+        assert!(
+            selection(&id, "lux", &["hanzo".into(), "lux".into()]).is_ok(),
+            "named by the signed orgs"
+        );
+        let err = selection(&id, "zoo", &["hanzo".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("hanzo/z is not a member of org zoo")
+                && err.contains("hanzo --as zoo auth login"),
+            "{err}"
+        );
+        assert!(
+            selection(&held("admin/z"), "zoo", &["admin".into()]).is_ok(),
+            "SuperAdmin selects any org"
+        );
+    }
+
     use super::*;
     use crate::iam::identity::testjwt::{claims_jwt, jwt};
     use crate::iam::token::memvault::MemVault;

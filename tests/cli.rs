@@ -946,3 +946,17 @@ fn up_ca_generates_local_root_ca_and_prints_env_without_touching_keychains() {
     assert!(v.get("keyPath").is_none());
     assert!(v.get("keyPem").is_none());
 }
+
+/// `--as` is one global, so naming it twice is the later word, not a parse error:
+/// `hanzo --as admin kms secrets list --as lux` acts in lux.
+#[test]
+fn a_repeated_as_is_overridden_not_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.toml");
+    hanzo()
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--as", "admin", "auth", "list", "--as", "lux"])
+        .assert()
+        .stderr(predicate::str::contains("cannot be used multiple times").not());
+}
