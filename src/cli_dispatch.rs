@@ -107,6 +107,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 passthrough,
             } => commands::engine::serve(&config, model, overlay, passthrough).await?,
         },
+        Commands::Weights { command } => commands::weights::run(command).await?,
         Commands::Service { command } => {
             match command.unwrap_or(ServiceCommands::List { json: false }) {
                 ServiceCommands::Start { name } => {

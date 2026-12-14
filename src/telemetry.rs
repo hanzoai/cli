@@ -179,6 +179,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Init { .. } => "init",
         Commands::Freehand { .. } => "freehand",
         Commands::Harness { .. } => "harness",
+        Commands::Weights { .. } => "weights",
     }
 }
 
