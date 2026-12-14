@@ -37,6 +37,7 @@ use crate::commands::{launch, network};
 use crate::config::Config;
 use crate::iam::{paths, store};
 
+pub const RECEIPT_SCHEMA_VERSION: &str = "hanzo.open_science.receipt.v1";
 const DEFAULT_LOOPBACK_ENGINE_URL: &str = "http://127.0.0.1:36900";
 const DEFAULT_HANZOD_URL: &str = "http://127.0.0.1:3690";
 const Z_95: f64 = 1.959_963_984_540_054;
@@ -147,8 +148,8 @@ pub struct StudySpec {
     pub benchmark: String,
     pub split: String,
     pub max_tokens: u32,
-    pub prompt_digest: String,
-    pub dataset_digest: String,
+    pub prompt_digest: Option<String>,
+    pub dataset_digest: Option<String>,
     pub harness_required: bool,
     pub source: String,
 }
@@ -188,7 +189,8 @@ pub struct EvalSample {
     pub prompt_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<u64>,
-    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub response: String,
@@ -198,6 +200,8 @@ pub struct EvalSample {
 pub struct EvalMetrics {
     pub questions: usize,
     pub answered: usize,
+    pub graded: usize,
+    pub grading_status: String,
     pub completion: String,
     pub n: usize,
     pub passed: usize,
@@ -230,6 +234,7 @@ pub struct SubmissionReceipt {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
+    pub schema_version: String,
     pub run_id: String,
     pub model: String,
     pub study: StudySpec,
@@ -363,12 +368,17 @@ fn sha256_prefixed(input: &str) -> String {
 }
 
 /// Deterministic per-item grader — NEVER treats non-empty output as correct.
-pub fn grade_item(item: &HarnessItem, response: &str) -> bool {
+/// Returns `None` when the item is ungraded (`grader == "none"` or empty `expected_answer`),
+/// ensuring perf-only / ungraded items are explicitly recorded as `ungraded`, never `passed`.
+pub fn grade_item(item: &HarnessItem, response: &str) -> Option<bool> {
+    if item.grader.eq_ignore_ascii_case("none") || item.expected_answer.trim().is_empty() {
+        return None;
+    }
     let trimmed = response.trim();
     if trimmed.is_empty() {
-        return false;
+        return Some(false);
     }
-    match item.grader.as_str() {
+    let verdict = match item.grader.as_str() {
         "numbers_csv" => {
             let expected: Vec<&str> = item
                 .expected_answer
@@ -386,10 +396,10 @@ pub fn grade_item(item: &HarnessItem, response: &str) -> bool {
         }
         "json_status_count" => {
             let Some(start) = trimmed.find('{') else {
-                return false;
+                return Some(false);
             };
             let Some(end) = trimmed.rfind('}') else {
-                return false;
+                return Some(false);
             };
             serde_json::from_str::<Value>(&trimmed[start..=end])
                 .ok()
@@ -402,7 +412,8 @@ pub fn grade_item(item: &HarnessItem, response: &str) -> bool {
             let needle = item.expected_answer.trim();
             !needle.is_empty() && trimmed.contains(needle)
         }
-    }
+    };
+    Some(verdict)
 }
 
 fn quick_perf_items() -> Vec<HarnessItem> {
@@ -581,16 +592,25 @@ async fn inspect_local_artifact(
     }
 }
 
-fn try_local_engine_binary(model: &str, study_id: &str) -> Option<(Vec<EvalSample>, ObservedArtifact, Option<String>)> {
-    let bin = launch::resolve("HANZO_ENGINE_BIN", &["hanzo-engine"])?;
-    let out = StdCommand::new(&bin)
-        .args(["eval", "--model", model, "--study", study_id, "--json"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
+#[derive(Debug, Clone)]
+pub struct ParsedEngineReceipt {
+    pub samples: Vec<EvalSample>,
+    pub model_id: Option<String>,
+    pub quantization: Option<String>,
+    pub context_length: Option<u64>,
+    pub model_sha256: Option<String>,
+    pub tokenizer_sha256: Option<String>,
+    pub adapter_sha256: Option<String>,
+    pub engine_revision: Option<String>,
+    pub harness_commit: Option<String>,
+    pub dataset_digest: Option<String>,
+    pub prompt_digest: Option<String>,
+    pub questions: usize,
+}
+
+/// Parse the canonical shared Engine verification receipt (`hanzo.open_science.receipt.v1`),
+/// shared identically between `hanzo-engine eval --json`, `hanzoai/cli`, and `hanzo-inc/app`.
+pub fn parse_engine_eval_receipt(parsed: &Value, study_id: &str) -> Option<ParsedEngineReceipt> {
     let arr = parsed.get("samples").and_then(Value::as_array)?;
     if arr.is_empty() {
         return None;
@@ -626,7 +646,8 @@ fn try_local_engine_binary(model: &str, study_id: &str) -> Option<(Vec<EvalSampl
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0),
-            passed: item.get("passed").and_then(Value::as_bool).unwrap_or(false),
+            // Preserve None for ungraded / perf-only items — never default to passed=true/false.
+            passed: item.get("passed").and_then(Value::as_bool),
             error: item
                 .get("error")
                 .and_then(Value::as_str)
@@ -638,42 +659,93 @@ fn try_local_engine_binary(model: &str, study_id: &str) -> Option<(Vec<EvalSampl
                 .to_string(),
         });
     }
-    let art = ObservedArtifact {
+    let prov = parsed.get("provenance").unwrap_or(parsed);
+    let valid_sha = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_sha256_digest(s))
+            .map(ToString::to_string)
+    };
+    let questions = parsed
+        .get("questions")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .filter(|&v| v > 0)
+        .unwrap_or(samples.len());
+    Some(ParsedEngineReceipt {
+        samples,
         model_id: parsed
             .get("model")
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        quantization: parsed
+        quantization: prov
             .get("quantization")
+            .or_else(|| parsed.get("quantization"))
             .and_then(Value::as_str)
             .map(ToString::to_string),
-        context_length: parsed.get("context_length").and_then(Value::as_u64),
-        model_sha256: parsed
-            .get("model_sha256")
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_sha256_digest(s))
-            .map(ToString::to_string),
-        tokenizer_sha256: parsed
-            .get("tokenizer_sha256")
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_sha256_digest(s))
-            .map(ToString::to_string),
-        adapter_sha256: parsed
+        context_length: prov
+            .get("context_length")
+            .or_else(|| parsed.get("context_length"))
+            .and_then(Value::as_u64),
+        model_sha256: valid_sha(prov, "model_sha256"),
+        tokenizer_sha256: valid_sha(prov, "tokenizer_sha256"),
+        adapter_sha256: prov
             .get("adapter_sha256")
             .and_then(Value::as_str)
             .filter(|s| *s == "none" || is_valid_sha256_digest(s))
             .map(ToString::to_string),
-        engine_revision: parsed
+        engine_revision: prov
             .get("engine_revision")
+            .or_else(|| parsed.get("engine_revision"))
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string),
-    };
-    let harness_commit = parsed
-        .get("harness_commit")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string);
-    Some((samples, art, harness_commit))
+        harness_commit: prov
+            .get("harness_commit")
+            .or_else(|| parsed.get("harness_commit"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        dataset_digest: valid_sha(prov, "dataset_digest").or_else(|| valid_sha(parsed, "dataset_digest")),
+        prompt_digest: valid_sha(prov, "prompt_digest").or_else(|| valid_sha(parsed, "prompt_digest")),
+        questions,
+    })
+}
+
+fn try_local_engine_binary(
+    model: &str,
+    study_id: &str,
+    engine_url: &reqwest::Url,
+) -> Option<ParsedEngineReceipt> {
+    let bin = launch::resolve("HANZO_ENGINE_BIN", &["hanzo-engine"])?;
+    // Enforce offline isolation on the native subprocess: strip proxy & API-key env vars
+    // and bind strictly to the validated loopback URL.
+    let out = StdCommand::new(&bin)
+        .args([
+            "eval",
+            "--model",
+            model,
+            "--study",
+            study_id,
+            "--engine-url",
+            engine_url.as_str(),
+            "--json",
+        ])
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HANZO_API_KEY")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
+    parse_engine_eval_receipt(&parsed, study_id)
 }
 
 async fn run_loopback_item(
@@ -713,7 +785,7 @@ async fn run_loopback_item(
                     total_ms: t0.elapsed().as_millis().max(1) as u64,
                     prompt_tokens: None,
                     completion_tokens: None,
-                    passed: false,
+                    passed: None,
                     error: Some(e.to_string()),
                     response: String::new(),
                 },
@@ -743,7 +815,7 @@ async fn run_loopback_item(
                 total_ms: t0.elapsed().as_millis().max(1) as u64,
                 prompt_tokens: None,
                 completion_tokens: None,
-                passed: false,
+                passed: None,
                 error: Some(format!(
                     "loopback-only violation: local engine attempted HTTP {status} redirect"
                 )),
@@ -766,12 +838,113 @@ async fn run_loopback_item(
                 total_ms: t0.elapsed().as_millis().max(1) as u64,
                 prompt_tokens: None,
                 completion_tokens: None,
-                passed: false,
+                passed: None,
                 error: Some(format!("HTTP {status}: {body}")),
                 response: String::new(),
             },
             engine_rev,
             None,
+        );
+    }
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        let mut resp = resp;
+        let mut buf = String::new();
+        let mut content = String::new();
+        let mut ttft_ms: Option<u64> = None;
+        let mut observed_model: Option<String> = None;
+        let mut prompt_tokens: Option<u64> = None;
+        let mut completion_tokens: Option<u64> = None;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<Value>(data) {
+                    if observed_model.is_none() {
+                        observed_model = ev
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
+                    if let Some(delta) = ev
+                        .pointer("/choices/0/delta/content")
+                        .and_then(Value::as_str)
+                    {
+                        if !delta.is_empty() {
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(t0.elapsed().as_millis().max(1) as u64);
+                            }
+                            content.push_str(delta);
+                        }
+                    }
+                    if let Some(pt) = ev
+                        .pointer("/usage/prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                    {
+                        prompt_tokens = Some(pt);
+                    }
+                    if let Some(ct) = ev
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                    {
+                        completion_tokens = Some(ct);
+                    }
+                }
+            }
+        }
+        let total_ms = t0.elapsed().as_millis().max(1) as u64;
+        let prefill_tok_per_sec = match (prompt_tokens, ttft_ms) {
+            (Some(pt), Some(ms)) if ms > 0 => {
+                Some(((pt as f64 / (ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+            }
+            _ => None,
+        };
+        let decode_tok_per_sec = completion_tokens.and_then(|ct| {
+            let window_ms = match ttft_ms {
+                Some(t) if total_ms > t => (total_ms - t) as f64,
+                _ => total_ms as f64,
+            };
+            if window_ms > 0.0 {
+                Some(((ct as f64 / (window_ms / 1000.0)) * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        });
+        let passed = grade_item(item, &content);
+        return (
+            EvalSample {
+                item_id: item.id.clone(),
+                expected_answer: item.expected_answer.clone(),
+                decode_tok_per_sec,
+                prefill_tok_per_sec,
+                ttft_ms,
+                total_ms,
+                prompt_tokens,
+                completion_tokens,
+                passed,
+                error: None,
+                response: content,
+            },
+            engine_rev,
+            observed_model,
         );
     }
 
@@ -788,7 +961,7 @@ async fn run_loopback_item(
                     total_ms: t0.elapsed().as_millis().max(1) as u64,
                     prompt_tokens: None,
                     completion_tokens: None,
-                    passed: false,
+                    passed: None,
                     error: Some(format!("invalid JSON from local engine: {e}")),
                     response: String::new(),
                 },
@@ -945,8 +1118,8 @@ pub async fn execute_eval(
             benchmark: m.benchmark.clone(),
             split: m.split.clone(),
             max_tokens: m.max_tokens,
-            prompt_digest: m.prompt_digest.clone(),
-            dataset_digest: m.dataset_digest.clone(),
+            prompt_digest: Some(m.prompt_digest.clone()),
+            dataset_digest: Some(m.dataset_digest.clone()),
             harness_required: true,
             source: "harness-manifest".to_string(),
         };
@@ -958,26 +1131,32 @@ pub async fn execute_eval(
                 "study `{study_id}` requires a revision-pinned `--manifest <FILE>` (refusing to run a smoke probe under `{study_id}`)"
             );
         }
-        let Some((bin_samples, bin_art, bin_commit)) = try_local_engine_binary(model, study_id)
-        else {
+        let Some(rec) = try_local_engine_binary(model, study_id, &engine_url) else {
             bail!(
                 "study `{study_id}` requires a revision-pinned `--manifest <FILE>` or local `hanzo-engine eval` harness"
             );
         };
         let hardware = detect_hardware();
         let now = Utc::now().to_rfc3339();
-        let prompt_digest = sha256_prefixed(&serde_json::to_string(&bin_samples)?);
-        let dataset_digest = prompt_digest.clone();
         let study = StudySpec {
             id: study_id.to_string(),
             title: study_id.to_string(),
             benchmark: study_id.to_string(),
             split: "all".to_string(),
             max_tokens: 256,
-            prompt_digest,
-            dataset_digest,
+            prompt_digest: rec.prompt_digest,
+            dataset_digest: rec.dataset_digest,
             harness_required: true,
             source: "hanzo-engine-eval".to_string(),
+        };
+        let bin_art = ObservedArtifact {
+            model_id: rec.model_id,
+            quantization: rec.quantization,
+            context_length: rec.context_length,
+            model_sha256: rec.model_sha256,
+            tokenizer_sha256: rec.tokenizer_sha256,
+            adapter_sha256: rec.adapter_sha256,
+            engine_revision: rec.engine_revision,
         };
         return finalize_report(
             args,
@@ -989,10 +1168,10 @@ pub async fn execute_eval(
             hardware,
             now.clone(),
             now,
-            bin_samples.len(),
-            bin_samples,
+            rec.questions,
+            rec.samples,
             bin_art,
-            bin_commit,
+            rec.harness_commit,
         )
         .await;
     } else {
@@ -1015,8 +1194,8 @@ pub async fn execute_eval(
             benchmark: "zen7-quick-perf".to_string(),
             split: "smoke-3".to_string(),
             max_tokens: 128,
-            prompt_digest,
-            dataset_digest,
+            prompt_digest: Some(prompt_digest),
+            dataset_digest: Some(dataset_digest),
             harness_required: false,
             source: "builtin-quick".to_string(),
         };
@@ -1088,14 +1267,22 @@ async fn finalize_report(
 ) -> Result<EvalReport> {
     let succeeded: Vec<&EvalSample> = samples.iter().filter(|s| s.error.is_none()).collect();
     let answered = succeeded.len();
-    let passed = succeeded.iter().filter(|s| s.passed).count();
+    let graded = succeeded.iter().filter(|s| s.passed.is_some()).count();
+    let passed = succeeded.iter().filter(|s| s.passed == Some(true)).count();
+    let grading_status = if graded == 0 {
+        "ungraded".to_string()
+    } else if graded == answered {
+        "graded".to_string()
+    } else {
+        "partial".to_string()
+    };
     let completion = if answered == questions && questions > 0 {
         "complete".to_string()
     } else {
         "partial".to_string()
     };
-    let pass_rate = if answered > 0 {
-        Some((passed as f64) / (answered as f64))
+    let pass_rate = if graded > 0 {
+        Some((passed as f64) / (graded as f64))
     } else {
         None
     };
@@ -1127,11 +1314,13 @@ async fn finalize_report(
     let metrics = EvalMetrics {
         questions,
         answered,
+        graded,
+        grading_status,
         completion,
         n: answered,
         passed,
         pass_rate,
-        pass_rate_ci: wilson_interval(passed, answered),
+        pass_rate_ci: wilson_interval(passed, graded),
         decode_tok_per_sec: mean_f64(&decode_vals),
         decode_tok_per_sec_ci: sample_mean_interval(&decode_vals),
         prefill_tok_per_sec: mean_f64(&prefill_vals),
@@ -1177,6 +1366,7 @@ async fn finalize_report(
     );
 
     let mut report = EvalReport {
+        schema_version: RECEIPT_SCHEMA_VERSION.to_string(),
         run_id,
         model: observed_model,
         study,
@@ -1226,6 +1416,16 @@ async fn submit_report(
         && report.metrics.answered == report.metrics.questions
         && report.metrics.questions > 0;
     let provenance_verified = has_verified_provenance(&report.provenance);
+    let dataset_verified = report
+        .study
+        .dataset_digest
+        .as_deref()
+        .is_some_and(is_valid_sha256_digest)
+        && report
+            .study
+            .prompt_digest
+            .as_deref()
+            .is_some_and(is_valid_sha256_digest);
 
     let publish_blocked_reason = if public {
         if !is_complete {
@@ -1233,9 +1433,9 @@ async fn submit_report(
                 "partial run ({}/{}) cannot be published as verified",
                 report.metrics.answered, report.metrics.questions
             ))
-        } else if !provenance_verified {
+        } else if !provenance_verified || !dataset_verified {
             Some(
-                "missing verified cryptographic artifact provenance (model/tokenizer/engine/harness); staying private"
+                "missing verified cryptographic artifact/dataset provenance (model/tokenizer/dataset/engine/harness); staying private"
                     .to_string(),
             )
         } else {
@@ -1247,6 +1447,11 @@ async fn submit_report(
     let can_publish = public && publish_blocked_reason.is_none();
 
     let mut notes_map = serde_json::Map::new();
+    notes_map.insert("schema_version".to_string(), json!(report.schema_version));
+    notes_map.insert(
+        "grading_status".to_string(),
+        json!(report.metrics.grading_status),
+    );
     notes_map.insert(
         "hardware".to_string(),
         json!(format!("{} ({})", report.hardware.gpu, report.hardware.backend)),
@@ -1287,7 +1492,7 @@ async fn submit_report(
             "value": pr,
             "lo": lo,
             "hi": hi,
-            "n": report.metrics.answered,
+            "n": report.metrics.graded,
             "of": report.metrics.questions,
         }));
     }
@@ -1342,8 +1547,8 @@ async fn submit_report(
             "temperature": 0.0,
             "max_tokens": report.study.max_tokens,
             "prompt": report.study.id,
-            "prompt_digest": report.study.prompt_digest,
-            "dataset_digest": report.study.dataset_digest,
+            "prompt_digest": report.study.prompt_digest.clone().unwrap_or_default(),
+            "dataset_digest": report.study.dataset_digest.clone().unwrap_or_default(),
             "store_digest": report.provenance.model_sha256.clone().unwrap_or_default(),
             "facts_digest": report.provenance.tokenizer_sha256.clone().unwrap_or_default(),
             "commit": report.provenance.harness_commit.clone().unwrap_or_default(),
@@ -1417,6 +1622,8 @@ async fn submit_report(
             },
             "tags": ["open-science", report.study.id, report.model],
             "meta": {
+                "schema_version": report.schema_version,
+                "grading_status": report.metrics.grading_status,
                 "hardware": report.hardware.gpu,
                 "completion": report.metrics.completion,
                 "raw_digest": report.provenance.raw_digest,
@@ -1541,22 +1748,30 @@ pub fn format_report(report: &EvalReport) -> String {
     ));
 
     let pass_line = match (report.metrics.pass_rate, &report.metrics.pass_rate_ci) {
-        (Some(pr), Some(ci)) if report.metrics.n > 1 => format!(
+        (Some(pr), Some(ci)) if report.metrics.graded > 1 => format!(
             "{:.1}% (n={} · 95% Wilson CI [{:.1}%, {:.1}%])",
             pr * 100.0,
-            report.metrics.n,
+            report.metrics.graded,
             ci.lo * 100.0,
             ci.hi * 100.0
         ),
-        (Some(pr), _) => format!("{:.1}% (n={})", pr * 100.0, report.metrics.n),
+        (Some(pr), _) => format!("{:.1}% (n={})", pr * 100.0, report.metrics.graded),
+        (None, _) if report.metrics.grading_status == "ungraded" => {
+            "ungraded (perf-only)".to_string()
+        }
         (None, _) => "unmeasured".to_string(),
     };
+    let perf_n = report
+        .raw_samples
+        .iter()
+        .filter(|s| s.error.is_none() && s.decode_tok_per_sec.is_some())
+        .count();
     let perf_line = match (report.metrics.decode_tok_per_sec, &report.metrics.decode_tok_per_sec_ci) {
-        (Some(tps), Some(ci)) if report.metrics.n > 1 => format!(
+        (Some(tps), Some(ci)) if perf_n > 1 => format!(
             "{:.1} tok/s (n={} · 95% CI [{:.1}, {:.1}])",
-            tps, report.metrics.n, ci.lo, ci.hi
+            tps, perf_n, ci.lo, ci.hi
         ),
-        (Some(tps), _) => format!("{:.1} tok/s (n={})", tps, report.metrics.n),
+        (Some(tps), _) => format!("{:.1} tok/s (n={})", tps, perf_n),
         (None, _) => "unmeasured".to_string(),
     };
     out.push_str(&format!("  pass_rate   {pass_line}\n"));
@@ -2015,5 +2230,139 @@ mod tests {
             assert_eq!(paths, vec!["/v1/research/runs", "/v1/research/experiments"]);
             assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(2));
         }
+    }
+
+    #[tokio::test]
+    async fn sse_streaming_measures_real_ttft_and_ungraded_items_report_perf_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    if req_head.starts_with("GET /v1/models") {
+                        let body = json!({"data": [{"id": "zen7"}]}).to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(http.as_bytes()).await;
+                        return;
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Hanzo-Engine-Version: v1.7.110\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    let c1 = "data: {\"model\":\"zen7\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n";
+                    let _ = stream.write_all(c1.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    let c2 = "data: {\"model\":\"zen7\",\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n";
+                    let _ = stream.write_all(c2.as_bytes()).await;
+                });
+            }
+        });
+        let engine_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("perf-only.json");
+        let manifest = HarnessManifest {
+            study_id: "zen7-perf-only".to_string(),
+            benchmark: "zen7-perf-only".to_string(),
+            split: "perf".to_string(),
+            harness_commit: "deadbeef12345678".to_string(),
+            dataset_digest: VALID_DATA_SHA.to_string(),
+            prompt_digest: VALID_DATA_SHA.to_string(),
+            max_tokens: 64,
+            items: vec![
+                HarnessItem {
+                    id: "perf-1".to_string(),
+                    prompt: "Write a short greeting.".to_string(),
+                    expected_answer: String::new(),
+                    grader: "none".to_string(),
+                },
+                HarnessItem {
+                    id: "perf-2".to_string(),
+                    prompt: "Write another greeting.".to_string(),
+                    expected_answer: String::new(),
+                    grader: "none".to_string(),
+                },
+            ],
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        let mut args = base_args();
+        args.manifest = Some(manifest_path);
+        let report = execute_eval(&args, &engine_url, None, None, false)
+            .await
+            .expect("SSE perf-only eval succeeds");
+
+        assert_eq!(report.schema_version, RECEIPT_SCHEMA_VERSION);
+        assert_eq!(report.metrics.questions, 2);
+        assert_eq!(report.metrics.answered, 2);
+        assert_eq!(report.metrics.graded, 0);
+        assert_eq!(report.metrics.grading_status, "ungraded");
+        assert_eq!(report.metrics.passed, 0);
+        assert!(report.metrics.pass_rate.is_none());
+        assert!(report.metrics.pass_rate_ci.is_none());
+        assert!(report.raw_samples.iter().all(|s| s.passed.is_none()));
+        assert!(report.raw_samples.iter().all(|s| s.response == "hello world"));
+        // Real measured SSE TTFT & token throughput present
+        assert!(report.metrics.ttft_ms.is_some());
+        assert!(report.metrics.decode_tok_per_sec.is_some());
+        assert!(report.metrics.prefill_tok_per_sec.is_some());
+        assert!(format_report(&report).contains("ungraded (perf-only)"));
+    }
+
+    #[test]
+    fn canonical_engine_eval_receipt_v1_preserves_provenance_and_rejects_fake_hashes() {
+        let receipt = json!({
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "model": "zen7",
+            "questions": 2,
+            "provenance": {
+                "quantization": "MLX 4-bit",
+                "context_length": 131072,
+                "model_sha256": VALID_MODEL_SHA,
+                "tokenizer_sha256": "sha256:deadbeef12345678000000000000000000000000000000000000000000000000",
+                "adapter_sha256": "none",
+                "engine_revision": "v1.7.110",
+                "harness_commit": "abcdef123456",
+                "dataset_digest": VALID_DATA_SHA,
+                "prompt_digest": VALID_DATA_SHA
+            },
+            "samples": [
+                {
+                    "item_id": "q1",
+                    "expected_answer": "391",
+                    "response": "391",
+                    "passed": true,
+                    "ttft_ms": 22,
+                    "total_ms": 110,
+                    "prompt_tokens": 12,
+                    "completion_tokens": 8,
+                    "decode_tok_per_sec": 90.9
+                },
+                {
+                    "item_id": "q2",
+                    "expected_answer": "",
+                    "response": "perf sample",
+                    "passed": null,
+                    "total_ms": 95
+                }
+            ]
+        });
+
+        let parsed = parse_engine_eval_receipt(&receipt, "zen7-sovereign-qualification")
+            .expect("valid receipt parses");
+        assert_eq!(parsed.questions, 2);
+        assert_eq!(parsed.model_sha256.as_deref(), Some(VALID_MODEL_SHA));
+        // Fake zero-padded 32-bit hash MUST be rejected
+        assert!(parsed.tokenizer_sha256.is_none());
+        assert_eq!(parsed.dataset_digest.as_deref(), Some(VALID_DATA_SHA));
+        assert_eq!(parsed.prompt_digest.as_deref(), Some(VALID_DATA_SHA));
+        assert_eq!(parsed.samples[0].passed, Some(true));
+        assert_eq!(parsed.samples[1].passed, None);
     }
 }
