@@ -302,8 +302,12 @@ supervise`. Three things are worth knowing:
 
 **`hanzo console` opens on Compute** (`commands/up/compute.rs`), an htop for the
 estate: this machine's CPU bar + load, MEMORY (unified or RAM+VRAM), SWAP, DISK,
-GPU util/temp/power, network and disk rates, serving, then EVERY machine the person
-has linked, online or not. ONE data model on both surfaces: a machine's `spec` +
+GPU util/temp/power, network and disk rates, serving; a `cores` grid of one bar per
+core (`Metrics.cores`, /proc/stat `cpuN` diffs, Linux only); history charts for CPU,
+memory, swap (when the machine has any), GPU util+temp or CPU temp, decode (when it
+serves); then EVERY machine the person has linked, online or not, in a list that
+scrolls under the charts (the charts never give way to a long list; `↑ n more` /
+`↓ n more` mark the rest). ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
 same heartbeat platform.hanzo.ai `/platform/computers` draws), the rest of the links

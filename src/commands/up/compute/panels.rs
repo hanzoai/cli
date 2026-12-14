@@ -9,55 +9,63 @@ use ratatui::{
 };
 
 use super::{
-    age, cpu_temp_color, dim, gpu_name, gpu_temp_color, load_color, mem_pct, now, panel, tokens,
-    val, Board, History, Reading, Unit, ACCENT, DIM,
+    age, cpu_temp_color, dim, gpu_name, gpu_temp_color, load_color, mem_pct, now, panel,
+    swap_pct, tokens, val, Board, History, Reading, Unit, ACCENT, DIM,
 };
 
 /// The history row: sparkDash's area charts over everything kept, newest at the
-/// right edge. A machine without a GPU charts its CPU instead.
+/// right edge. CPU and memory always; swap when the machine has any; GPU util and
+/// temperature when it has one, else CPU temperature; decode when it serves.
 pub(super) fn render_charts(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
     let m = &u.metrics;
     let pct = |v: Option<f64>| v.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".into());
     let deg = |v: Option<f64>| v.map(|v| format!("{v:.0}°C")).unwrap_or_else(|| "—".into());
     let gpu = !u.spec.gpus.is_empty();
-    let cells: [(String, &VecDeque<f64>, Option<f64>, Color); 4] = [
-        if gpu {
-            (
-                format!(" GPU util  {} ", pct(Some(m.gpu_util * 100.0))),
-                &h.gpu,
-                Some(100.0),
-                load_color(m.gpu_util * 100.0),
-            )
-        } else {
-            (
-                format!(" CPU util  {} ", pct(m.cpu_util.map(|c| c * 100.0))),
-                &h.cpu,
-                Some(100.0),
-                ACCENT,
-            )
-        },
-        if gpu {
-            (
-                format!(" GPU temp  {} ", deg(m.gpu_temp)),
-                &h.gpu_temp,
-                Some(100.0),
-                m.gpu_temp.map(gpu_temp_color).unwrap_or(DIM),
-            )
-        } else {
-            (
-                format!(" CPU temp  {} ", deg(m.cpu_temp)),
-                &h.cpu_temp,
-                Some(100.0),
-                m.cpu_temp.map(cpu_temp_color).unwrap_or(DIM),
-            )
-        },
+    let mut cells: Vec<(String, &VecDeque<f64>, Option<f64>, Color)> = vec![
+        (
+            format!(" CPU util  {} ", pct(m.cpu_util.map(|c| c * 100.0))),
+            &h.cpu,
+            Some(100.0),
+            m.cpu_util.map(|c| load_color(c * 100.0)).unwrap_or(DIM),
+        ),
         (
             format!(" memory  {} ", pct(mem_pct(&u.spec, m))),
             &h.mem,
             Some(100.0),
             mem_pct(&u.spec, m).map(load_color).unwrap_or(DIM),
         ),
-        (
+    ];
+    if swap_pct(m).is_some() {
+        cells.push((
+            format!(" swap  {} ", pct(swap_pct(m))),
+            &h.swap,
+            Some(100.0),
+            swap_pct(m).map(load_color).unwrap_or(DIM),
+        ));
+    }
+    if gpu {
+        cells.push((
+            format!(" GPU util  {} ", pct(Some(m.gpu_util * 100.0))),
+            &h.gpu,
+            Some(100.0),
+            load_color(m.gpu_util * 100.0),
+        ));
+        cells.push((
+            format!(" GPU temp  {} ", deg(m.gpu_temp)),
+            &h.gpu_temp,
+            Some(100.0),
+            m.gpu_temp.map(gpu_temp_color).unwrap_or(DIM),
+        ));
+    } else {
+        cells.push((
+            format!(" CPU temp  {} ", deg(m.cpu_temp)),
+            &h.cpu_temp,
+            Some(100.0),
+            m.cpu_temp.map(cpu_temp_color).unwrap_or(DIM),
+        ));
+    }
+    if m.model.is_some() || !h.decode.is_empty() {
+        cells.push((
             format!(
                 " decode  {} ",
                 m.decode
@@ -67,11 +75,12 @@ pub(super) fn render_charts(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
             &h.decode,
             None,
             ACCENT,
-        ),
-    ];
+        ));
+    }
+    let n = cells.len() as u32;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Ratio(1, 4); 4])
+        .constraints(vec![Constraint::Ratio(1, n); n as usize])
         .split(area);
     for (i, (title, series, max, color)) in cells.into_iter().enumerate() {
         let block = panel(title);
@@ -141,7 +150,14 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .add_modifier(Modifier::BOLD),
     ));
     let mut lines = vec![head];
-    for (i, u) in units.iter().enumerate() {
+    // Rows past the panel scroll: the window slides so the selection stays on it.
+    let room = area.height.saturating_sub(3) as usize;
+    let fit = if units.len() > room { room.saturating_sub(2) } else { room }.max(1);
+    let first = board.selected.saturating_sub(fit - 1).min(units.len().saturating_sub(fit));
+    if first > 0 {
+        lines.push(Line::from(dim(format!("  ↑ {first} more"))));
+    }
+    for (i, u) in units.iter().enumerate().skip(first).take(fit) {
         let m = &u.metrics;
         let fresh = u.local || u.online;
         let dot = if i == board.selected {
@@ -154,10 +170,10 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         } else {
             dim("○ ")
         };
-        let os = if u.spec.os.is_empty() {
-            "—".to_string()
-        } else {
-            format!("{}/{}", u.spec.os, u.spec.arch)
+        let os = match (u.spec.os.is_empty(), u.spec.arch.is_empty()) {
+            (true, _) => "—".to_string(),
+            (false, true) => u.spec.os.clone(),
+            (false, false) => format!("{}/{}", u.spec.os, u.spec.arch),
         };
         let os: String = os.chars().take(13).collect();
         // A reading carries a load; a linked machine without one reads `—`.
@@ -212,6 +228,10 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                 .add_modifier(Modifier::BOLD);
         }
         lines.push(Line::from(vec![dot, Span::styled(text, style)]));
+    }
+    let rest = units.len().saturating_sub(first + fit);
+    if rest > 0 {
+        lines.push(Line::from(dim(format!("  ↓ {rest} more"))));
     }
     match (&board.fleet, &board.links) {
         (Reading::Pending, _) | (_, Reading::Pending) => {

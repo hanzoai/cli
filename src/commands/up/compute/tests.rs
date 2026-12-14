@@ -24,6 +24,7 @@ fn spark_machine() -> Machine {
             swap_total: Some(8192 * 1048576),
             gpu_util: 0.15,
             cpu_util: Some(0.56),
+            cores: Some((0..20).map(|i| i as f64 / 20.0).collect()),
             cpu_temp: Some(80.3),
             gpu_temp: Some(54.0),
             gpu_power: Some(16.5),
@@ -261,8 +262,41 @@ fn renders_the_home_page() {
         "zero trust",
         "hanzo/z",
         "GPU util",
+        "CPU util  56%",
+        "memory  74%",
+        "swap  6%",
+        "cores · 20",
+        "19[",
         "decode  41.2 tok/s",
     ] {
         assert!(text.contains(want), "missing {want:?}");
     }
+}
+
+#[test]
+fn a_long_machine_list_scrolls_under_the_charts() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let links = (0..30)
+        .map(|i| linked(&format!("src_{i}"), &format!("box{i:02}"), "offline", "linux", "x64", "2026-12-01T00:00:00Z"))
+        .collect();
+    b.apply(Update::Linked(Ok(links)));
+    for _ in 0..20 {
+        b.next();
+    }
+    let mut term = Terminal::new(TestBackend::new(136, 40)).unwrap();
+    term.draw(|f| render(f, f.area(), &b)).unwrap();
+    let text: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("CPU util"), "the charts stay on a 40-row terminal");
+    assert!(text.contains("box19"), "the selected row is on the page");
+    assert!(text.contains("↑ ") && text.contains("↓ "), "rows scroll both ways: {text}");
 }
