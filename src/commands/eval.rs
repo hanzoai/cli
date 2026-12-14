@@ -33,10 +33,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::commands::{launch, network};
+use crate::commands::{launch, network, receipt};
 use crate::config::Config;
 use crate::iam::{paths, store};
 
+// Identifies this command's own run report. The Engine receipt is `hanzo.verification-receipt/1` (see `receipt`).
 pub const RECEIPT_SCHEMA_VERSION: &str = "hanzo.open_science.receipt.v1";
 const DEFAULT_LOOPBACK_ENGINE_URL: &str = "http://127.0.0.1:36900";
 const DEFAULT_HANZOD_URL: &str = "http://127.0.0.1:3690";
@@ -608,107 +609,46 @@ pub struct ParsedEngineReceipt {
     pub questions: usize,
 }
 
-/// Parse the canonical shared Engine verification receipt (`hanzo.open_science.receipt.v1`),
-/// shared identically between `hanzo-engine eval --json`, `hanzoai/cli`, and `hanzo-inc/app`.
-pub fn parse_engine_eval_receipt(parsed: &Value, study_id: &str) -> Option<ParsedEngineReceipt> {
-    let arr = parsed.get("samples").and_then(Value::as_array)?;
-    if arr.is_empty() {
-        return None;
-    }
-    let mut samples = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        samples.push(EvalSample {
-            item_id: item
-                .get("item_id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("{study_id}-{i}")),
-            expected_answer: item
-                .get("expected_answer")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            decode_tok_per_sec: item
-                .get("decode_tok_per_sec")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0),
-            prefill_tok_per_sec: item
-                .get("prefill_tok_per_sec")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0),
-            ttft_ms: item.get("ttft_ms").and_then(Value::as_u64).filter(|&v| v > 0),
-            total_ms: item.get("total_ms").and_then(Value::as_u64).unwrap_or(1),
-            prompt_tokens: item
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0),
-            completion_tokens: item
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0),
-            // Preserve None for ungraded / perf-only items — never default to passed=true/false.
-            passed: item.get("passed").and_then(Value::as_bool),
-            error: item
-                .get("error")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            response: item
-                .get("response")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        });
-    }
-    let prov = parsed.get("provenance").unwrap_or(parsed);
-    let valid_sha = |obj: &Value, key: &str| {
-        obj.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_sha256_digest(s))
-            .map(ToString::to_string)
+/// Read the Engine's `hanzo.verification-receipt/1` (see `receipt`). Only a receipt whose own digest was
+/// recomputed and matched qualifies; a migrated legacy receipt reads fine but is unverified, so it is refused here.
+/// Throughput is derived from the receipt's own tokens and phase times, never invented.
+pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<ParsedEngineReceipt> {
+    let ev = receipt::read(parsed).ok().filter(|e| e.verified)?;
+    let per_sec = |tokens: Option<u64>, us: Option<u64>| match (tokens, us) {
+        (Some(t), Some(us)) if t > 0 && us > 0 => Some(((t as f64 / (us as f64 / 1e6)) * 10.0).round() / 10.0),
+        _ => None,
     };
-    let questions = parsed
-        .get("questions")
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .filter(|&v| v > 0)
-        .unwrap_or(samples.len());
+    let ms = |us: u64| us.div_ceil(1000);
+    let samples = ev
+        .items
+        .iter()
+        .map(|i| EvalSample {
+            item_id: i.id.clone(),
+            expected_answer: String::new(),
+            decode_tok_per_sec: per_sec(i.completion_tokens, i.decode_us),
+            prefill_tok_per_sec: per_sec(i.prompt_tokens, i.prefill_us),
+            ttft_ms: i.ttft_us.map(ms),
+            total_ms: ms(i.total_us),
+            prompt_tokens: i.prompt_tokens,
+            completion_tokens: i.completion_tokens,
+            passed: i.correct,
+            error: None,
+            response: String::new(),
+        })
+        .collect::<Vec<_>>();
     Some(ParsedEngineReceipt {
+        questions: samples.len(),
         samples,
-        model_id: parsed
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        quantization: prov
-            .get("quantization")
-            .or_else(|| parsed.get("quantization"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        context_length: prov
-            .get("context_length")
-            .or_else(|| parsed.get("context_length"))
-            .and_then(Value::as_u64),
-        model_sha256: valid_sha(prov, "model_sha256"),
-        tokenizer_sha256: valid_sha(prov, "tokenizer_sha256"),
-        adapter_sha256: prov
-            .get("adapter_sha256")
-            .and_then(Value::as_str)
-            .filter(|s| *s == "none" || is_valid_sha256_digest(s))
-            .map(ToString::to_string),
-        engine_revision: prov
-            .get("engine_revision")
-            .or_else(|| parsed.get("engine_revision"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string),
-        harness_commit: prov
-            .get("harness_commit")
-            .or_else(|| parsed.get("harness_commit"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string),
-        dataset_digest: valid_sha(prov, "dataset_digest").or_else(|| valid_sha(parsed, "dataset_digest")),
-        prompt_digest: valid_sha(prov, "prompt_digest").or_else(|| valid_sha(parsed, "prompt_digest")),
-        questions,
+        model_id: Some(ev.model_id),
+        quantization: ev.quantization,
+        context_length: ev.context_length,
+        model_sha256: ev.weights_sha256,
+        tokenizer_sha256: ev.tokenizer_sha256,
+        adapter_sha256: None,
+        engine_revision: ev.engine_revision,
+        harness_commit: None,
+        dataset_digest: ev.dataset_sha256,
+        prompt_digest: None,
     })
 }
 
@@ -2315,54 +2255,36 @@ mod tests {
         assert!(format_report(&report).contains("ungraded (perf-only)"));
     }
 
-    #[test]
-    fn canonical_engine_eval_receipt_v1_preserves_provenance_and_rejects_fake_hashes() {
-        let receipt = json!({
-            "schema_version": RECEIPT_SCHEMA_VERSION,
-            "model": "zen7",
-            "questions": 2,
-            "provenance": {
-                "quantization": "MLX 4-bit",
-                "context_length": 131072,
-                "model_sha256": VALID_MODEL_SHA,
-                "tokenizer_sha256": "sha256:deadbeef12345678000000000000000000000000000000000000000000000000",
-                "adapter_sha256": "none",
-                "engine_revision": "v1.7.110",
-                "harness_commit": "abcdef123456",
-                "dataset_digest": VALID_DATA_SHA,
-                "prompt_digest": VALID_DATA_SHA
-            },
-            "samples": [
-                {
-                    "item_id": "q1",
-                    "expected_answer": "391",
-                    "response": "391",
-                    "passed": true,
-                    "ttft_ms": 22,
-                    "total_ms": 110,
-                    "prompt_tokens": 12,
-                    "completion_tokens": 8,
-                    "decode_tok_per_sec": 90.9
-                },
-                {
-                    "item_id": "q2",
-                    "expected_answer": "",
-                    "response": "perf sample",
-                    "passed": null,
-                    "total_ms": 95
-                }
-            ]
-        });
+    fn fixture(name: &str) -> Value {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/receipt").join(name);
+        serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    }
 
-        let parsed = parse_engine_eval_receipt(&receipt, "zen7-sovereign-qualification")
-            .expect("valid receipt parses");
-        assert_eq!(parsed.questions, 2);
-        assert_eq!(parsed.model_sha256.as_deref(), Some(VALID_MODEL_SHA));
-        // Fake zero-padded 32-bit hash MUST be rejected
-        assert!(parsed.tokenizer_sha256.is_none());
-        assert_eq!(parsed.dataset_digest.as_deref(), Some(VALID_DATA_SHA));
-        assert_eq!(parsed.prompt_digest.as_deref(), Some(VALID_DATA_SHA));
-        assert_eq!(parsed.samples[0].passed, Some(true));
-        assert_eq!(parsed.samples[1].passed, None);
+    #[test]
+    fn engine_receipt_maps_measured_values_and_keeps_missing_ones_missing() {
+        let graded = parse_engine_eval_receipt(&fixture("p-graded.json"), "s").expect("verified receipt parses");
+        assert_eq!(graded.questions, 2);
+        assert_eq!(graded.samples[0].ttft_ms, Some(100));
+        assert_eq!(graded.samples[0].total_ms, 500);
+        assert_eq!(graded.samples[0].passed, Some(true));
+        assert_eq!(graded.samples[1].passed, Some(false));
+        assert!(graded.model_sha256.is_some() && graded.tokenizer_sha256.is_some());
+        assert!(graded.dataset_digest.is_some());
+        // 40 completion tokens over 400 ms of decode
+        assert_eq!(graded.samples[0].decode_tok_per_sec, Some(100.0));
+
+        let ungraded = parse_engine_eval_receipt(&fixture("p-ungraded.json"), "s").unwrap();
+        assert!(ungraded.model_sha256.is_none());
+        assert_eq!(ungraded.samples[0].ttft_ms, None);
+        assert_eq!(ungraded.samples[0].decode_tok_per_sec, None);
+        assert!(ungraded.samples.iter().all(|s| s.passed.is_none()));
+    }
+
+    #[test]
+    fn unverified_and_invalid_receipts_never_qualify() {
+        assert!(parse_engine_eval_receipt(&fixture("p-legacy-cli-v1.json"), "s").is_none());
+        for bad in ["n-tampered-total.json", "n-digest-label.json", "n-schema-unknown-version.json"] {
+            assert!(parse_engine_eval_receipt(&fixture(bad), "s").is_none(), "{bad}");
+        }
     }
 }
