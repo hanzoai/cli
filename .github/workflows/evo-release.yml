@@ -1,4 +1,7 @@
-# Self-hosted multi-platform release builder on `evo` (cross-builds all 5 targets via Zig).
+# Multi-platform release builder: any linux-amd64 self-hosted runner cross-builds
+# all 5 targets via Zig. Every toolchain (zig, rust, cargo-zigbuild, macOS SDK) is
+# bootstrapped into $HOME/.cache/hanzo-toolchains by the job itself, so the runner
+# needs only curl, tar, xz, jq and flock.
 name: Release Matrix (evo)
 
 on:
@@ -58,13 +61,51 @@ jobs:
           export PATH="$ZIG_DIR:$PATH"
           zig version
 
+          # Zig is the C toolchain for every target, the host's build scripts
+          # included: a runner with no cc gets one that is zig.
+          if ! command -v cc >/dev/null 2>&1; then
+            mkdir -p "$CACHE_ROOT/bin"
+            printf '#!/bin/sh\nexec "%s/zig" cc "$@"\n' "$ZIG_DIR" > "$CACHE_ROOT/bin/cc"
+            printf '#!/bin/sh\nexec "%s/zig" c++ "$@"\n' "$ZIG_DIR" > "$CACHE_ROOT/bin/c++"
+            chmod +x "$CACHE_ROOT/bin/cc" "$CACHE_ROOT/bin/c++"
+            export PATH="$CACHE_ROOT/bin:$PATH"
+          fi
+
+          # Rust comes with the job, not the runner: any linux-amd64 runner with
+          # curl can build a release. A runner that already has rustup keeps it.
+          if ! command -v rustup >/dev/null 2>&1; then
+            export RUSTUP_HOME="$CACHE_ROOT/rustup" CARGO_HOME="$CACHE_ROOT/cargo"
+            (
+              flock 9
+              if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+                echo "bootstrapping rust stable into $CARGO_HOME"
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              fi
+            ) 9>"$CACHE_ROOT/rustup.lock"
+            export PATH="$CARGO_HOME/bin:$PATH"
+          fi
+          (
+            flock 9
+            rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin
+          ) 9>"$CACHE_ROOT/rustup.lock"
+          cargo --version
+
+          # cargo-zigbuild from its release binary; compiled only when that is unusable.
           ZIGBUILD_DIR="$CACHE_ROOT/cargo-zigbuild-${ZIGBUILD_VERSION}"
           (
             flock 9
             if [ ! -f "$ZIGBUILD_DIR/.ready" ]; then
               tmp="$(mktemp -d "$CACHE_ROOT/.zigbuild.tmp.XXXXXX")"
               trap 'rm -rf "$tmp"' EXIT
-              cargo install --root "$tmp/root" cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
+              mkdir -p "$tmp/root/bin"
+              if curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -o "$tmp/zigbuild.tar.xz" \
+                 && tar -xf "$tmp/zigbuild.tar.xz" -C "$tmp/root/bin" --strip-components=1 "cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild" \
+                 && "$tmp/root/bin/cargo-zigbuild" --version; then
+                echo "cargo-zigbuild from the release binary"
+              else
+                rm -rf "$tmp/root"
+                cargo install --root "$tmp/root" cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
+              fi
               touch "$tmp/root/.ready"
               rm -rf "$ZIGBUILD_DIR"
               mv "$tmp/root" "$ZIGBUILD_DIR"
@@ -72,13 +113,6 @@ jobs:
           ) 9>"${ZIGBUILD_DIR}.lock"
           export PATH="$ZIGBUILD_DIR/bin:$PATH"
           cargo-zigbuild --version
-
-          if command -v rustup >/dev/null 2>&1; then
-            (
-              flock 9
-              rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin
-            ) 9>"$CACHE_ROOT/rustup.lock"
-          fi
 
           MACOS_SDK_CACHE="$CACHE_ROOT/macos-sdk-${MACOS_SDK_SHA256:0:12}"
           (
