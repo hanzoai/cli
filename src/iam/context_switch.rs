@@ -185,6 +185,7 @@ fn save_default_org(cfg: &mut Config, brand: &str, next: Option<String>) -> Resu
             Ok(())
         })?;
         cfg.org = next;
+        cfg.org_from = None;
     }
     Ok(())
 }

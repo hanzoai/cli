@@ -369,3 +369,20 @@ fn unreaped_zombie_child_is_not_alive() {
         "unreaped zombie pid {pid} must not be reported alive"
     );
 }
+
+#[test]
+fn a_failed_create_says_what_it_printed_last() {
+    let tail = vec![
+        "pulling base".to_string(),
+        "  ".to_string(),
+        "error: no space left on device".to_string(),
+    ];
+    assert_eq!(
+        create_failure("exit status: 1", &tail),
+        "checkpoint create failed (exit status: 1): pulling base | error: no space left on device"
+    );
+    assert_eq!(
+        create_failure("exit status: 1", &[]),
+        "checkpoint create failed (exit status: 1) and printed nothing on stderr"
+    );
+}
