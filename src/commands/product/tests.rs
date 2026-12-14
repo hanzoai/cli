@@ -223,6 +223,35 @@ fn op_params_are_unique_and_not_reserved() {
     }
 }
 
+/// A catch-all value written with a leading slash is refused with the spelling
+/// that works; an empty, `.` or `..` segment anywhere is still refused.
+#[test]
+fn a_leading_slash_on_a_catch_all_names_the_path_to_use() {
+    let t = "/v1/kms/secrets/{secret}";
+    let fill = |v: &str| fill_path(t, &["secret"], Some("acme"), &[v.to_string()]);
+    let err = fill("/backup/AGE_IDENTITY").unwrap_err().to_string();
+    assert!(
+        err.contains("paths here are written without it: \"backup/AGE_IDENTITY\""),
+        "{err}"
+    );
+    assert_eq!(
+        fill("backup/AGE_IDENTITY").unwrap(),
+        "/v1/kms/secrets/backup/AGE_IDENTITY"
+    );
+    for bad in [
+        "//backup/x",
+        "backup//x",
+        "backup/x/",
+        "/",
+        "",
+        "/../x",
+        "a/./b",
+        "a/../b",
+    ] {
+        assert!(fill(bad).is_err(), "{bad:?} must be refused");
+    }
+}
+
 // ---- scope elision: the CLI never asks for (or sends) an org -----------------
 
 /// The tenant scope mechanism: an `orgs/{org}` segment binds to `owner`, never a

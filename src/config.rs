@@ -27,6 +27,10 @@ pub struct Config {
     /// file on disk.
     #[serde(skip)]
     pub org: Option<String>,
+    /// Where `org` came from for this invocation (`--as`, `default_org` in the
+    /// config file, or `HANZO_ORG`), so a refusal names the setting to change.
+    #[serde(skip)]
+    pub org_from: Option<&'static str>,
     /// The default org to act in when --as is omitted. Persisted in config.
     #[serde(default)]
     pub default_org: Option<String>,
@@ -308,6 +312,7 @@ impl Config {
         let _lock = Lock::acquire(&path)?;
         let mut fresh = Self::load(Some(path.clone()))?;
         fresh.org = self.org.clone();
+        fresh.org_from = self.org_from;
         fresh.network.bound = self.network.bound.clone();
         let out = f(&mut fresh)?;
         fresh.write_atomic(&path)?;
@@ -327,6 +332,7 @@ impl Config {
         }
         let mut fresh = Self::load(Some(path))?;
         fresh.org = self.org.clone();
+        fresh.org_from = self.org_from;
         fresh.network.bound = self.network.bound.clone();
         if let Some(org) = self.org.as_deref() {
             for (brand, by_org) in &self.auth.active_in {
@@ -373,6 +379,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             org: None,
+            org_from: None,
             default_org: None,
             auth: AuthState::default(),
             sdk_paths: SdkPaths::default(),

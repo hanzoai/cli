@@ -636,14 +636,21 @@ pub fn within(cfg: &Config, brand: &str) -> Result<Option<Identity>> {
     if id.owner == org {
         return Ok(Some(id));
     }
+    // Name where the org came from when it was not typed: a `default_org` or
+    // `HANZO_ORG` naming a GitHub org (`luxfi`) rather than the Hanzo org (`lux`)
+    // reads as the CLI inventing it otherwise (hanzo-inc/cloud#1288).
+    let from = match cfg.org_from {
+        Some(src) if src != "--as" => format!(" ({org} is set by {src})"),
+        _ => String::new(),
+    };
     match list(cfg, brand).iter().filter(|i| i.owner == org).count() {
         0 => bail!(
-            "you hold no {brand} identity in {org}; `hanzo --as {org} auth login{}` signs one in \
+            "you hold no {brand} identity in {org}{from}; `hanzo --as {org} auth login{}` signs one in \
              (without --as you are {id})",
             brand_flag(brand)
         ),
         n => bail!(
-            "you hold {n} {brand} identities in {org} and none is active; `hanzo auth use <owner/name>` \
+            "you hold {n} {brand} identities in {org}{from} and none is active; `hanzo auth use <owner/name>` \
              picks one (without --as you are {id})"
         ),
     }
@@ -666,6 +673,7 @@ pub fn pin(cfg: &mut Config, brand: &str) -> Result<()> {
         bail!("you hold no {brand} identity {id}; `hanzo auth list` lists them");
     }
     cfg.org = Some(id.owner.clone());
+    cfg.org_from = None;
     set_active_in(cfg, brand, &id);
     Ok(())
 }
@@ -1561,6 +1569,24 @@ mod tests {
         assert_eq!(within(&c, "hanzo").unwrap(), Some(ident(ORG)));
         c.org = None;
         assert_eq!(within(&c, "hanzo").unwrap(), None);
+    }
+
+    /// An org nobody typed (`default_org`, `HANZO_ORG`) is named with its source
+    /// in the refusal; a typed `--as` adds nothing.
+    #[test]
+    fn a_refused_org_names_the_setting_that_chose_it() {
+        let (v, mut c) = (MemVault::new(), cfg());
+        add_in(&v, &mut c, "hanzo", &tokens(&jwt("hanzo", "z"))).unwrap();
+        c.org = Some("luxfi".into());
+        c.org_from = Some("HANZO_ORG");
+        let err = within(&c, "hanzo").unwrap_err().to_string();
+        assert!(
+            err.contains("no hanzo identity in luxfi (luxfi is set by HANZO_ORG)"),
+            "{err}"
+        );
+        c.org_from = Some("--as");
+        let err = within(&c, "hanzo").unwrap_err().to_string();
+        assert!(err.contains("no hanzo identity in luxfi;"), "{err}");
     }
 
     /// The token every command sends obeys the same rule: `--as` an org holding

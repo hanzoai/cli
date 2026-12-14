@@ -416,14 +416,56 @@ pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result
         return Ok(());
     }
     println!("{} creating the {name} checkpoint (once)…", "→".cyan());
-    let status = Command::new(bin)
+    let mut child = Command::new(bin)
         .args(checkpoint_args(name, install))
-        .status()
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .with_context(|| format!("running {} checkpoint create", bin.display()))?;
+    // stderr is still shown as it comes; its last lines also ride in the error,
+    // so a report says why the create failed, not only its exit status
+    // (hanzo-inc/cloud#1296).
+    let tail = child.stderr.take().map(tee_tail);
+    let status = child
+        .wait()
+        .with_context(|| format!("running {} checkpoint create", bin.display()))?;
+    let tail = tail.and_then(|t| t.join().ok()).unwrap_or_default();
     if !status.success() {
-        bail!("checkpoint create failed ({status})");
+        bail!("{}", create_failure(status, &tail));
     }
     Ok(())
+}
+
+/// How many of the child's last stderr lines a failure carries.
+const TAIL_LINES: usize = 8;
+
+/// Copy `from` to our stderr line by line, keeping the last [`TAIL_LINES`].
+fn tee_tail(from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let mut kept = std::collections::VecDeque::with_capacity(TAIL_LINES);
+        for line in std::io::BufReader::new(from).lines().map_while(Result::ok) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+            if kept.len() == TAIL_LINES {
+                kept.pop_front();
+            }
+            kept.push_back(line);
+        }
+        kept.into_iter().collect()
+    })
+}
+
+/// The error for a failed `checkpoint create`: its status, then what it said last.
+fn create_failure(status: impl std::fmt::Display, tail: &[String]) -> String {
+    let said: Vec<&str> = tail
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if said.is_empty() {
+        format!("checkpoint create failed ({status}) and printed nothing on stderr")
+    } else {
+        format!("checkpoint create failed ({status}): {}", said.join(" | "))
+    }
 }
 
 /// The one-time checkpoint: `install` run in the base image, the disk saved as

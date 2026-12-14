@@ -274,7 +274,21 @@ pub(super) fn fill_path(
 /// rather than a `%2F`-mangled one the backend 404s. `.`/`..`/empty segments are
 /// refused BEFORE a URL exists, so a value can never `../../` its way onto another
 /// org's route — the same protection the flat case gets for free from `%2F`.
+///
+/// A leading `/` is refused with the spelling to use instead. KMS paths are often
+/// written `/backup/AGE_IDENTITY` (a chart's `secretsPath: /backup`), and the
+/// bare "invalid path segment \"\"" left the person guessing
+/// (hanzo-inc/cloud#1309). It is not dropped silently: KMS stores a leading-slash
+/// path where a read without one does not find it.
 pub(super) fn enc_path(s: &str) -> Result<String> {
+    if let Some(rel) = s.strip_prefix('/') {
+        if !rel
+            .split('/')
+            .any(|g| g.is_empty() || g == "." || g == "..")
+        {
+            bail!("{s:?} starts with `/`; paths here are written without it: {rel:?}");
+        }
+    }
     let mut out = String::with_capacity(s.len());
     for (i, seg) in s.split('/').enumerate() {
         if seg.is_empty() || seg == "." || seg == ".." {
