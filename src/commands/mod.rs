@@ -30,6 +30,7 @@ pub mod status;
 pub mod up;
 pub mod upgrade;
 pub mod version;
+pub mod weights;
 
 // The one coding/agent orchestrator, behind `hanzo dev` and `hanzo desktop`.
 pub mod cloud_sessions;
