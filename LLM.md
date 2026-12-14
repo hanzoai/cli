@@ -1650,3 +1650,7 @@ PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `u
 - The apply lock covers the apply only: it is dropped before the dashboard opens.
 - `LocalOs` and the `env_up` ordering have no test of their own (they need a runtime). The state
   machine they drive is tested through a fake world.
+
+## Engine evidence receipt
+
+`src/commands/receipt.rs` reads the Engine's `hanzo.verification-receipt/1` (integer us, null when unmeasured, canonical-JSON digest) and migrates the legacy `hanzo.open_science.receipt.v1` as unverified. It is a mirror of hanzoai/engine `hanzo-receipt`; `tests/fixtures/receipt/` is that crate's fixture set, pinned by the manifest sha256 in the test. `eval` qualifies only on a verified receipt. `EvalReport.schema_version` still labels the CLI's own run report with the legacy id; renaming it touches what `--submit` publishes, so it is a separate decision.

@@ -3,6 +3,7 @@ pub mod host;
 pub mod launch;
 pub mod link;
 pub mod product;
+pub mod receipt;
 pub mod term;
 
 // Resource-noun commands — the primary `hanzo <resource> <verb>` tree.
