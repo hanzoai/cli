@@ -7,7 +7,9 @@ use crate::commands::console::providers::kubernetes::{
 use crate::commands::console::providers::workloads::{collect_census, CensusSnapshot};
 use crate::commands::up::compute;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -83,8 +85,16 @@ enum InputMode {
     Normal,
     Command(String),
     Filter(String),
-    Modal { title: String, body: String, scroll: u16 },
-    ConfirmDelete { kind: ResourceKind, ns: String, name: String },
+    Modal {
+        title: String,
+        body: String,
+        scroll: u16,
+    },
+    ConfirmDelete {
+        kind: ResourceKind,
+        ns: String,
+        name: String,
+    },
 }
 
 pub struct ConsoleConfig {
@@ -128,6 +138,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     stdout.execute(EnterAlternateScreen)?;
+    stdout.execute(EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -215,7 +226,14 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
         })?;
 
         if event::poll(Duration::from_millis(120))? {
-            if let Event::Key(key) = event::read()? {
+            let ev = event::read()?;
+            if let Event::Mouse(m) = &ev {
+                if active_tab == ViewTab::Overview && matches!(mode, InputMode::Normal) {
+                    let s = terminal.size()?;
+                    compute_board.mouse(*m, frame(Rect::new(0, 0, s.width, s.height))[1]);
+                }
+            }
+            if let Event::Key(key) = ev {
                 match &mut mode {
                     InputMode::Modal { scroll, .. } => match key.code {
                         KeyCode::Esc | KeyCode::Char('q') => mode = InputMode::Normal,
@@ -302,8 +320,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         if key.code == KeyCode::Char('d')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
-                            if let Some(sel) =
-                                table_state.selected().and_then(|i| filtered.get(i))
+                            if let Some(sel) = table_state.selected().and_then(|i| filtered.get(i))
                             {
                                 mode = InputMode::ConfirmDelete {
                                     kind: sel.kind,
@@ -350,14 +367,26 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                     next_refresh = Instant::now();
                                 }
                             }
+                            KeyCode::Char('+') | KeyCode::Char('=')
+                                if active_tab == ViewTab::Overview =>
+                            {
+                                compute_board.grow(1);
+                            }
+                            KeyCode::Char('-') if active_tab == ViewTab::Overview => {
+                                compute_board.grow(-1);
+                            }
+                            KeyCode::Char('<') if active_tab == ViewTab::Overview => {
+                                compute_board.widen(4);
+                            }
+                            KeyCode::Char('>') if active_tab == ViewTab::Overview => {
+                                compute_board.widen(-4);
+                            }
                             KeyCode::Down | KeyCode::Char('j')
                                 if active_tab == ViewTab::Overview =>
                             {
                                 compute_board.next();
                             }
-                            KeyCode::Up | KeyCode::Char('k')
-                                if active_tab == ViewTab::Overview =>
-                            {
+                            KeyCode::Up | KeyCode::Char('k') if active_tab == ViewTab::Overview => {
                                 compute_board.previous();
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
@@ -380,10 +409,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 if let Some(sel) =
                                     table_state.selected().and_then(|i| filtered.get(i))
                                 {
-                                    match kube
-                                        .describe(sel.kind, &sel.namespace, &sel.name)
-                                        .await
-                                    {
+                                    match kube.describe(sel.kind, &sel.namespace, &sel.name).await {
                                         Ok(body) => {
                                             mode = InputMode::Modal {
                                                 title: format!(
@@ -402,10 +428,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 if let Some(sel) =
                                     table_state.selected().and_then(|i| filtered.get(i))
                                 {
-                                    match kube
-                                        .get_yaml(sel.kind, &sel.namespace, &sel.name)
-                                        .await
-                                    {
+                                    match kube.get_yaml(sel.kind, &sel.namespace, &sel.name).await {
                                         Ok(body) => {
                                             mode = InputMode::Modal {
                                                 title: format!(
@@ -522,6 +545,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     };
 
     disable_raw_mode()?;
+    terminal.backend_mut().execute(DisableMouseCapture)?;
     terminal.backend_mut().execute(LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     res
@@ -534,6 +558,7 @@ fn run_interactive_kubectl(
     args: &[&str],
 ) -> String {
     let _ = disable_raw_mode();
+    let _ = terminal.backend_mut().execute(DisableMouseCapture);
     let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
@@ -549,6 +574,7 @@ fn run_interactive_kubectl(
 
     let _ = enable_raw_mode();
     let _ = terminal.backend_mut().execute(EnterAlternateScreen);
+    let _ = terminal.backend_mut().execute(EnableMouseCapture);
     let _ = terminal.clear();
 
     match status {
@@ -598,7 +624,10 @@ async fn handle_palette_command(
                     kube.available_contexts.join("\n")
                 };
                 *mode = InputMode::Modal {
-                    title: format!("Kubernetes Contexts (active: {}) — use `:ctx <name>`", kube.context_name),
+                    title: format!(
+                        "Kubernetes Contexts (active: {}) — use `:ctx <name>`",
+                        kube.context_name
+                    ),
                     body: list,
                     scroll: 0,
                 };
@@ -616,7 +645,10 @@ async fn handle_palette_command(
     }
     if head == "processes" {
         *active_tab = ViewTab::Services;
-        return Some(format!("Process census: {} unified workloads", census.workloads.len()));
+        return Some(format!(
+            "Process census: {} unified workloads",
+            census.workloads.len()
+        ));
     }
     if head == "sql" || head == "replication" {
         *active_tab = ViewTab::Storage;
@@ -661,8 +693,18 @@ async fn handle_palette_command(
         let dup_lines: Vec<String> = census
             .anomalies
             .iter()
-            .filter(|a| matches!(a.code, "LEGACY_EXTERNAL_PLUGIN" | "DUPLICATE_CLOUD_RUNTIME" | "EXCESS_SQL_POOLS"))
-            .map(|a| format!("[{}] {}\n  Evidence: {}\n  Fix:      {}\n", a.severity, a.title, a.evidence, a.remediation))
+            .filter(|a| {
+                matches!(
+                    a.code,
+                    "LEGACY_EXTERNAL_PLUGIN" | "DUPLICATE_CLOUD_RUNTIME" | "EXCESS_SQL_POOLS"
+                )
+            })
+            .map(|a| {
+                format!(
+                    "[{}] {}\n  Evidence: {}\n  Fix:      {}\n",
+                    a.severity, a.title, a.evidence, a.remediation
+                )
+            })
             .collect();
         *mode = InputMode::Modal {
             title: "Duplicate Runtimes & Excess Pools (:duplicates)".to_string(),
@@ -706,7 +748,8 @@ async fn handle_palette_command(
     if head == "diagnose" || head == "explain" || head == "ask" {
         let mut lines = Vec::new();
         if census.anomalies.is_empty() {
-            lines.push("No active anomalies detected across Kubernetes or host census.".to_string());
+            lines
+                .push("No active anomalies detected across Kubernetes or host census.".to_string());
         } else {
             for (i, a) in census.anomalies.iter().enumerate() {
                 lines.push(format!(
@@ -730,8 +773,15 @@ async fn handle_palette_command(
     if head == "xray" {
         let mut lines = Vec::new();
         for p in pods.iter().take(40) {
-            let owner = if p.owner.is_empty() { "Standalone" } else { &p.owner };
-            lines.push(format!("{}/{} -> {} [{}]", p.namespace, p.name, owner, p.status));
+            let owner = if p.owner.is_empty() {
+                "Standalone"
+            } else {
+                &p.owner
+            };
+            lines.push(format!(
+                "{}/{} -> {} [{}]",
+                p.namespace, p.name, owner, p.status
+            ));
         }
         *mode = InputMode::Modal {
             title: "Resource Dependency Tree (:xray)".to_string(),
@@ -752,6 +802,18 @@ async fn handle_palette_command(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Header, body, footer.
+fn frame(area: Rect) -> std::rc::Rc<[Rect]> {
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(2),
+        ])
+        .split(area)
+}
+
 fn draw_ui(
     f: &mut ratatui::Frame,
     active_tab: ViewTab,
@@ -768,39 +830,48 @@ fn draw_ui(
     mode: &InputMode,
     table_state: &mut TableState,
 ) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(2),
-        ])
-        .split(f.area());
+    let chunks = frame(f.area());
 
     // Header: monochrome Hanzo identity + cluster status + 9 primary views
     let health_label = match &kube.health {
         ClusterHealth::Connected => Span::styled("● LIVE", Style::default().fg(Color::Green)),
-        ClusterHealth::Unauthorized(_) => Span::styled("● RBAC", Style::default().fg(Color::Yellow)),
-        ClusterHealth::Degraded(_) => Span::styled("● DEGRADED", Style::default().fg(Color::Yellow)),
+        ClusterHealth::Unauthorized(_) => {
+            Span::styled("● RBAC", Style::default().fg(Color::Yellow))
+        }
+        ClusterHealth::Degraded(_) => {
+            Span::styled("● DEGRADED", Style::default().fg(Color::Yellow))
+        }
         ClusterHealth::Offline(_) => Span::styled("● OFFLINE", Style::default().fg(Color::Red)),
     };
     let ns_label = active_ns.unwrap_or("all");
     let mut tab_spans = vec![
-        Span::styled(" hanzo console ", Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " hanzo console ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw(" "),
         health_label,
         Span::raw(format!("  ctx:{}  ns:{}  ", kube.context_name, ns_label)),
     ];
     for tab in ViewTab::ALL {
         let style = if tab == active_tab {
-            Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::DarkGray)
         };
         tab_spans.push(Span::styled(format!(" {} ", tab.title()), style));
     }
-    let header = Paragraph::new(Line::from(tab_spans))
-        .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::DarkGray)));
+    let header = Paragraph::new(Line::from(tab_spans)).block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     f.render_widget(header, chunks[0]);
 
     // Main body per active view
@@ -831,9 +902,27 @@ fn draw_ui(
             let linked = compute_board.units();
             let online = linked.iter().filter(|u| u.online).count();
 
-            render_card(f, cards[0], "Nodes", &format!("{ready_nodes}/{} Ready", nodes.len()), &census.hostname);
-            render_card(f, cards[1], "Machines", &format!("{online}/{} online", linked.len()), "linked · 1 Overview");
-            render_card(f, cards[2], "Workloads", &format!("{} shown", rows.len()), &format!("{unhealthy} attention"));
+            render_card(
+                f,
+                cards[0],
+                "Nodes",
+                &format!("{ready_nodes}/{} Ready", nodes.len()),
+                &census.hostname,
+            );
+            render_card(
+                f,
+                cards[1],
+                "Machines",
+                &format!("{online}/{} online", linked.len()),
+                "linked · 1 Overview",
+            );
+            render_card(
+                f,
+                cards[2],
+                "Workloads",
+                &format!("{} shown", rows.len()),
+                &format!("{unhealthy} attention"),
+            );
             render_card(
                 f,
                 cards[3],
@@ -847,7 +936,15 @@ fn draw_ui(
                 .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
                 .split(split[1]);
             let node_refs: Vec<&ResourceRow> = nodes.iter().collect();
-            render_k8s_table(f, lower[0], ResourceKind::Nodes, ns_label, filter_text, &node_refs, table_state);
+            render_k8s_table(
+                f,
+                lower[0],
+                ResourceKind::Nodes,
+                ns_label,
+                filter_text,
+                &node_refs,
+                table_state,
+            );
             render_anomalies_panel(f, lower[1], census);
         }
         ViewTab::Services => {
@@ -856,7 +953,10 @@ fn draw_ui(
             let wrows: Vec<Row> = census
                 .workloads
                 .iter()
-                .filter(|w| w.runtime != crate::commands::console::providers::workloads::WorkloadRuntime::Pod)
+                .filter(|w| {
+                    w.runtime
+                        != crate::commands::console::providers::workloads::WorkloadRuntime::Pod
+                })
                 .map(|w| {
                     let style = if w.unhealthy {
                         Style::default().fg(Color::Yellow)
@@ -888,7 +988,11 @@ fn draw_ui(
                 ],
             )
             .header(header)
-            .block(Block::default().title(" Unified Services & Cloud Plugin Census (Embedded vs External) ").borders(Borders::ALL));
+            .block(
+                Block::default()
+                    .title(" Unified Services & Cloud Plugin Census (Embedded vs External) ")
+                    .borders(Borders::ALL),
+            );
             f.render_widget(t, chunks[1]);
         }
         ViewTab::Models => {
@@ -901,16 +1005,32 @@ fn draw_ui(
             let body = if inf.is_empty() {
                 "No local inference worker processes detected on this host.\nUse `hanzo link` / `hanzod` to inspect MLX/Enso/Zen peers on ra, isis, evo, dgx.".to_string()
             } else {
-                format!("Active Inference Runtimes on {}:\n\n{}", census.hostname, inf.join("\n"))
+                format!(
+                    "Active Inference Runtimes on {}:\n\n{}",
+                    census.hostname,
+                    inf.join("\n")
+                )
             };
             let p = Paragraph::new(body)
-                .block(Block::default().title(" Models & Inference Runtimes ").borders(Borders::ALL))
+                .block(
+                    Block::default()
+                        .title(" Models & Inference Runtimes ")
+                        .borders(Borders::ALL),
+                )
                 .wrap(Wrap { trim: false });
             f.render_widget(p, chunks[1]);
         }
         ViewTab::Events => {
             let ev_refs: Vec<&ResourceRow> = events.iter().collect();
-            render_k8s_table(f, chunks[1], ResourceKind::Events, ns_label, filter_text, &ev_refs, table_state);
+            render_k8s_table(
+                f,
+                chunks[1],
+                ResourceKind::Events,
+                ns_label,
+                filter_text,
+                &ev_refs,
+                table_state,
+            );
         }
         ViewTab::Usage => {
             let body = format!(
@@ -923,12 +1043,24 @@ fn draw_ui(
                 census.workloads.len(),
             );
             let p = Paragraph::new(body)
-                .block(Block::default().title(" Usage, Efficiency & Runtime Consolidation ").borders(Borders::ALL))
+                .block(
+                    Block::default()
+                        .title(" Usage, Efficiency & Runtime Consolidation ")
+                        .borders(Borders::ALL),
+                )
                 .wrap(Wrap { trim: false });
             f.render_widget(p, chunks[1]);
         }
         ViewTab::Workloads | ViewTab::Network | ViewTab::Storage => {
-            render_k8s_table(f, chunks[1], active_kind, ns_label, filter_text, rows, table_state);
+            render_k8s_table(
+                f,
+                chunks[1],
+                active_kind,
+                ns_label,
+                filter_text,
+                rows,
+                table_state,
+            );
         }
     }
 
@@ -937,7 +1069,7 @@ fn draw_ui(
         InputMode::Command(buf) => format!(":{buf}_"),
         InputMode::Filter(buf) => format!("/{buf}_"),
         _ if active_tab == ViewTab::Overview => format!(
-            " j/k Machine  1-9 Views  : Command  ? Help  |  {status_msg}"
+            " j/k Machine  +/- Charts  </> Side  drag borders  1-9 Views  : Command  ? Help  |  {status_msg}"
         ),
         _ => format!(
             " : Command  / Filter  0 AllNS  Enter/d Describe  y YAML  l/L Logs  s Shell  r Restart  ^D Delete  ? Help  |  {status_msg}"
@@ -945,12 +1077,20 @@ fn draw_ui(
     };
     let footer = Paragraph::new(footer_text)
         .style(Style::default().fg(Color::Gray))
-        .block(Block::default().borders(Borders::TOP).border_style(Style::default().fg(Color::DarkGray)));
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
     f.render_widget(footer, chunks[2]);
 
     // Overlay modals
     match mode {
-        InputMode::Modal { title, body, scroll } => {
+        InputMode::Modal {
+            title,
+            body,
+            scroll,
+        } => {
             let area = centered_rect(86, 82, f.area());
             f.render_widget(Clear, area);
             let modal = Paragraph::new(body.as_str())
@@ -988,7 +1128,12 @@ fn draw_ui(
 
 fn render_card(f: &mut ratatui::Frame, area: Rect, title: &str, big: &str, sub: &str) {
     let text = vec![
-        Line::from(Span::styled(big, Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            big,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
         Line::from(Span::styled(sub, Style::default().fg(Color::DarkGray))),
     ];
     let p = Paragraph::new(text).block(
@@ -1009,8 +1154,21 @@ fn render_k8s_table(
     rows: &[&ResourceRow],
     state: &mut TableState,
 ) {
-    let header = Row::new(["NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE/IP", "AGE", "DETAIL"])
-        .style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
+    let header = Row::new([
+        "NAMESPACE",
+        "NAME",
+        "READY",
+        "STATUS",
+        "RESTARTS",
+        "NODE/IP",
+        "AGE",
+        "DETAIL",
+    ])
+    .style(
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
     let items: Vec<Row> = rows
         .iter()
         .map(|r| {
@@ -1035,7 +1193,13 @@ fn render_k8s_table(
     let title = if filter_text.is_empty() {
         format!(" {}({}) [{}] ", kind.title(), ns_label, rows.len())
     } else {
-        format!(" {}({}) [{}] /{} ", kind.title(), ns_label, rows.len(), filter_text)
+        format!(
+            " {}({}) [{}] /{} ",
+            kind.title(),
+            ns_label,
+            rows.len(),
+            filter_text
+        )
     };
     let table = Table::new(
         items,
@@ -1058,18 +1222,28 @@ fn render_k8s_table(
 
 fn render_anomalies_panel(f: &mut ratatui::Frame, area: Rect, census: &CensusSnapshot) {
     let body = if census.anomalies.is_empty() {
-        "All checks nominal.\nNo duplicate runtimes, port conflicts, or unhealthy pods detected.".to_string()
+        "All checks nominal.\nNo duplicate runtimes, port conflicts, or unhealthy pods detected."
+            .to_string()
     } else {
         census
             .anomalies
             .iter()
             .take(8)
-            .map(|a| format!("[{}] {}\n  {}\n  -> {}\n", a.severity, a.title, a.evidence, a.remediation))
+            .map(|a| {
+                format!(
+                    "[{}] {}\n  {}\n  -> {}\n",
+                    a.severity, a.title, a.evidence, a.remediation
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
     let p = Paragraph::new(body)
-        .block(Block::default().title(" Correlated Incidents (:diagnose) ").borders(Borders::ALL))
+        .block(
+            Block::default()
+                .title(" Correlated Incidents (:diagnose) ")
+                .borders(Borders::ALL),
+        )
         .wrap(Wrap { trim: false });
     f.render_widget(p, area);
 }
