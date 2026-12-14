@@ -15,6 +15,7 @@ pub mod config;
 pub mod console;
 pub mod doctor;
 pub mod engine;
+pub mod eval;
 pub mod graph;
 pub mod lifecycle;
 pub mod man;
