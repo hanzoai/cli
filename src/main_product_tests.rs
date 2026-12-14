@@ -186,18 +186,15 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
             "hanzo",
             "eval",
             "zen7",
-            "--study",
-            "zen7-sovereign-qualification",
             "--submit",
             "--public",
             "--share-raw",
         ])
-        .expect("`hanzo eval` with study/submit/public/share-raw parses");
+        .expect("`hanzo eval` with submit/public/share-raw parses");
     assert!(commands::product::resolve(&hand, &m).is_none());
     let Some(Commands::Eval(args)) = Cli::from_arg_matches(&m).unwrap().command else {
         panic!("expected local Eval")
     };
-    assert_eq!(args.study.as_deref(), Some("zen7-sovereign-qualification"));
     assert!(args.submit);
     assert!(args.public);
     assert!(args.share_raw);
