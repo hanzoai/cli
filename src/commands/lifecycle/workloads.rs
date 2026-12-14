@@ -335,6 +335,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
                 brand: crate::iam::paths::DEFAULT_BRAND.to_string(),
                 theme: None,
                 model: None,
+                learn: false,
                 effort: None,
                 profile: None,
                 positional: (!args.is_empty()).then(|| args.join(" ")),

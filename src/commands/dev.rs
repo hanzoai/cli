@@ -224,6 +224,7 @@ pub(crate) fn should_route_to_hanzod(
         || args.local.ask
         || args.local.no_mcp
         || args.local.project_mcp
+        || args.local.learn
         || args.local.theme.is_some()
         || args.local.profile.is_some()
         || !args.local.passthrough.is_empty()
@@ -331,6 +332,13 @@ pub async fn session(config: &mut Config, args: SessionArgs, target: Target) -> 
             .is_none()
     {
         opts.effort = configured_effort;
+    }
+    if opts.learn {
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Err(e) = hanzo_gen::learning::ProjectLearning::init(&cwd, true) {
+                hanzo_gen::warn(&format!("project learning initialization skipped: {e}"));
+            }
+        }
     }
     if target == Target::Desktop {
         // The browser/computer tools ARE how an agent drives a desktop, so this

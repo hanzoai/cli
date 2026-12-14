@@ -609,3 +609,77 @@ fn bare_hanzo_and_hanzo_dev_keep_tui_while_explicit_daemon_routes_to_hanzod() {
         }))
     ));
 }
+
+#[test]
+fn dev_learn_and_weights_subcommands_parse_cleanly() {
+    use hanzo_gen::learning::cli::WeightsSubcommand;
+
+    // `hanzo dev --learn` forwards `--learn` into Gen's Options and stays on Gen (never hanzod).
+    let cli = Cli::try_parse_from(["hanzo", "dev", "--model", "zen7", "--learn", "fix tests"])
+        .expect("hanzo dev --learn parses");
+    let Some(Commands::Dev(args)) = cli.command else {
+        panic!("expected dev");
+    };
+    assert!(args.local.learn);
+    assert_eq!(args.local.model.as_deref(), Some("zen7"));
+    assert!(!commands::dev::should_route_to_hanzod(&args, Target::Repo, true));
+    let opts = args.dev("hanzo dev").unwrap().into_options(root()).unwrap();
+    assert!(opts.learn);
+
+    // Every `hanzo weights` verb parses with its documented flags.
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "weights", "status"]).unwrap().command,
+        Some(Commands::Weights { command: WeightsSubcommand::Status { .. } })
+    ));
+    let learn = Cli::try_parse_from([
+        "hanzo", "weights", "learn", "Use Zen 7 weights", "--agent", "developer", "--scope", "agent",
+    ])
+    .expect("weights learn parses");
+    assert!(matches!(
+        learn.command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::Learn { ref fact, ref agent, ref scope, .. }
+        }) if fact == "Use Zen 7 weights" && agent.as_deref() == Some("developer") && scope.as_deref() == Some("agent")
+    ));
+    let compile = Cli::try_parse_from([
+        "hanzo", "weights", "compile", "--engine-url", "http://127.0.0.1:1234", "--agent", "reviewer",
+    ])
+    .expect("weights compile parses");
+    assert!(matches!(
+        compile.command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::Compile { ref engine_url, ref agent, .. }
+        }) if engine_url.as_deref() == Some("http://127.0.0.1:1234") && agent.as_deref() == Some("reviewer")
+    ));
+    let eval = Cli::try_parse_from(["hanzo", "weights", "eval", "--rev", "rev-0001-abcd1234"])
+        .expect("weights eval parses");
+    assert!(matches!(
+        eval.command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::Eval { ref rev, .. }
+        }) if rev.as_deref() == Some("rev-0001-abcd1234")
+    ));
+    let promote = Cli::try_parse_from([
+        "hanzo", "weights", "promote", "--rev", "rev-0001-abcd1234", "--force",
+    ])
+    .expect("weights promote parses");
+    assert!(matches!(
+        promote.command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::Promote { ref rev, force: true, .. }
+        }) if rev.as_deref() == Some("rev-0001-abcd1234")
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "weights", "history"]).unwrap().command,
+        Some(Commands::Weights { command: WeightsSubcommand::History { .. } })
+    ));
+    let rollback = Cli::try_parse_from(["hanzo", "weights", "rollback", "rev-0001-abcd1234"])
+        .expect("weights rollback parses");
+    assert!(matches!(
+        rollback.command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::Rollback { ref rev, .. }
+        }) if rev.as_deref() == Some("rev-0001-abcd1234")
+    ));
+}
+

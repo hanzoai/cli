@@ -199,6 +199,12 @@ enum Commands {
         command: ModelCommands,
     },
 
+    /// Manage continuous project-local Zen 7 weights (`.hanzo/weights/` & `.hanzo/memory/`)
+    Weights {
+        #[command(subcommand)]
+        command: hanzo_gen::learning::cli::WeightsSubcommand,
+    },
+
     /// Start, stop, restart, and inspect local Hanzo platform services (`cloud`, `engine`, `analytics`, `insights`)
     #[command(visible_alias = "services", alias = "svc")]
     Service {
