@@ -789,11 +789,16 @@ async fn run() -> Result<()> {
     }
 
     let mut config = config::Config::load(matches.get_one::<PathBuf>("config").cloned())?;
-    config.org = matches
-        .get_one::<String>("org")
-        .cloned()
-        .or_else(|| config.default_org.clone())
-        .or_else(|| std::env::var("HANZO_ORG").ok());
+    (config.org, config.org_from) = match (
+        matches.get_one::<String>("org").cloned(),
+        config.default_org.clone(),
+        std::env::var("HANZO_ORG").ok(),
+    ) {
+        (Some(org), _, _) => (Some(org), Some("--as")),
+        (None, Some(org), _) => (Some(org), Some("default_org in the config file")),
+        (None, None, Some(org)) => (Some(org), Some("HANZO_ORG")),
+        (None, None, None) => (None, None),
+    };
     config.network.bound = Some(commands::network::active(&config).name);
     let telemetry = if matches
         .subcommand_matches("doctor")
