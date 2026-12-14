@@ -13,10 +13,11 @@
 //! temperature, memory, decode and prefill tokens/s. A reading nobody gave is
 //! `—`, never 0.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -179,7 +180,93 @@ pub struct Board {
     pub api: String,
     pub history: HashMap<String, History>,
     pub selected: usize,
+    pub panes: Panes,
     rx: Option<Receiver<Update>>,
+}
+
+/// What the person has sized by hand: chart rows and the side column's share
+/// of the width. Dragging a border or pressing +/- and </> changes them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panes {
+    pub charts: u16,
+    pub side: u16,
+    drag: Option<Handle>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Handle {
+    Charts,
+    Side,
+}
+
+impl Default for Panes {
+    fn default() -> Self {
+        Panes {
+            charts: CHART_ROWS,
+            side: SIDE_PCT,
+            drag: None,
+        }
+    }
+}
+
+/// Sparkline rows per chart: four, the height of a block of core bars.
+const CHART_ROWS: u16 = 4;
+/// Side column's share of the width.
+const SIDE_PCT: u16 = 32;
+
+/// Where the page's parts land for an area and a board.
+pub struct Grid {
+    pub unit: Rect,
+    pub cores: Rect,
+    pub charts: Rect,
+    pub machines: Rect,
+    pub side: Rect,
+    pub per_row: usize,
+}
+
+pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
+    let cores = units
+        .get(board.selected)
+        .and_then(|u| u.metrics.cores.as_ref())
+        .map(|c| c.len())
+        .unwrap_or(0);
+    let per_row = (area.width.saturating_sub(2) as usize / CORE_CELL).max(1);
+    let cores_h = if cores == 0 {
+        0
+    } else {
+        cores.div_ceil(per_row) as u16 + 2
+    };
+    // The charts keep their sized height; the table takes what is left and
+    // scrolls. On a short terminal the charts shrink, then vanish.
+    let room = area.height.saturating_sub(9 + cores_h + 5);
+    let charts_h = match (board.panes.charts + 2).min(room) {
+        h if h < 4 => 0,
+        h => h,
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(9),
+            Constraint::Length(cores_h),
+            Constraint::Length(charts_h),
+            Constraint::Min(5),
+        ])
+        .split(area);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(100 - board.panes.side),
+            Constraint::Percentage(board.panes.side),
+        ])
+        .split(rows[3]);
+    Grid {
+        unit: rows[0],
+        cores: rows[1],
+        charts: rows[2],
+        machines: cols[0],
+        side: cols[1],
+        per_row,
+    }
 }
 
 impl Board {
@@ -353,33 +440,63 @@ impl Board {
         let mut links: HashMap<String, &Linked> = HashMap::new();
         for l in &self.linked {
             let key = l.name.to_lowercase();
-            if links
-                .get(&key)
-                .is_none_or(|n| linked_at(n) < linked_at(l))
-            {
+            if links.get(&key).is_none_or(|n| linked_at(n) < linked_at(l)) {
                 links.insert(key, l);
+            }
+        }
+        // A link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on
+        // that host, not a machine: it folds into the host's row and keeps it
+        // online, or stands in for a host that has no row of its own.
+        let mut seats: HashMap<String, (bool, Option<i64>, &Linked)> = HashMap::new();
+        let mut machines = Vec::new();
+        for (key, l) in links {
+            match seat(&key) {
+                Some(host) => {
+                    let s = seats.entry(host.to_string()).or_insert((false, None, l));
+                    s.0 |= l.state == "online";
+                    s.1 = s.1.max(linked_at(l));
+                }
+                None => machines.push(l),
+            }
+        }
+        for u in rest.iter_mut() {
+            if let Some((online, at, _)) = seats.get(&u.label.to_lowercase()) {
+                u.online |= *online;
+                u.at = u.at.max(*at);
+            }
+        }
+        let hosts: HashSet<String> = std::iter::once(self.host.to_lowercase())
+            .chain(rest.iter().map(|u| u.label.to_lowercase()))
+            .chain(machines.iter().map(|l| l.name.to_lowercase()))
+            .collect();
+        for (host, (_, _, l)) in &seats {
+            if !hosts.contains(host) {
+                machines.push(l);
             }
         }
         let on_page = |name: &str| {
             let name = name.to_lowercase();
-            self.host.to_lowercase() == name
-                || rest.iter().any(|u| u.label.to_lowercase() == name)
+            self.host.to_lowercase() == name || rest.iter().any(|u| u.label.to_lowercase() == name)
         };
-        let mut more: Vec<Unit> = links
-            .into_values()
+        let mut more: Vec<Unit> = machines
+            .into_iter()
             .filter(|l| !on_page(&l.name))
-            .map(|l| Unit {
-                key: l.id.clone(),
-                label: l.name.clone(),
-                local: false,
-                online: l.state == "online",
-                at: linked_at(l),
-                spec: Spec {
-                    os: l.os.clone(),
-                    arch: l.arch.clone(),
-                    ..Default::default()
-                },
-                metrics: Metrics::default(),
+            .map(|l| {
+                let label = seat(&l.name).unwrap_or(&l.name).to_string();
+                let seat = seats.get(&label.to_lowercase());
+                Unit {
+                    key: l.id.clone(),
+                    label,
+                    local: false,
+                    online: l.state == "online" || seat.is_some_and(|s| s.0),
+                    at: linked_at(l).max(seat.and_then(|s| s.1)),
+                    spec: Spec {
+                        os: l.os.clone(),
+                        arch: l.arch.clone(),
+                        ..Default::default()
+                    },
+                    metrics: Metrics::default(),
+                }
             })
             .collect();
         rest.append(&mut more);
@@ -414,6 +531,53 @@ impl Board {
             self.selected = (self.selected + n - 1) % n;
         }
     }
+
+    /// Chart rows, by keyboard: `+` and `-`.
+    pub fn grow(&mut self, rows: i16) {
+        self.panes.charts = (self.panes.charts as i16 + rows).clamp(2, 16) as u16;
+    }
+
+    /// Side column share, by keyboard: `<` widens it, `>` narrows it.
+    pub fn widen(&mut self, pct: i16) {
+        self.panes.side = (self.panes.side as i16 + pct).clamp(15, 60) as u16;
+    }
+
+    /// Drag the border under the charts to resize them and the border left of
+    /// the side column to widen it; the wheel walks the machine list.
+    pub fn mouse(&mut self, m: MouseEvent, area: Rect) {
+        let units = self.units();
+        let g = grid(area, self, &units);
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let under_charts = g.charts.height > 0
+                    && (g.charts.bottom().saturating_sub(1)..=g.machines.y).contains(&y);
+                let beside =
+                    y >= g.machines.y && (g.side.x.saturating_sub(1)..=g.side.x).contains(&x);
+                self.panes.drag = if under_charts {
+                    Some(Handle::Charts)
+                } else if beside {
+                    Some(Handle::Side)
+                } else {
+                    None
+                };
+            }
+            MouseEventKind::Drag(MouseButton::Left) => match self.panes.drag {
+                Some(Handle::Charts) => {
+                    self.panes.charts = (y as i16 - g.charts.y as i16 - 1).clamp(2, 16) as u16;
+                }
+                Some(Handle::Side) => {
+                    let right = area.right().saturating_sub(x) as u32;
+                    self.panes.side = (right * 100 / area.width.max(1) as u32).clamp(15, 60) as u16;
+                }
+                None => {}
+            },
+            MouseEventKind::Up(_) => self.panes.drag = None,
+            MouseEventKind::ScrollDown => self.next(),
+            MouseEventKind::ScrollUp => self.previous(),
+            _ => {}
+        }
+    }
 }
 
 /// When a target's reading was taken, from the server-stamped `metricsAt`.
@@ -425,6 +589,12 @@ fn seen(t: &Target) -> Option<i64> {
 }
 
 /// When a linked machine was last seen, from the server-stamped `last_seen`.
+/// The host a daemon's seat belongs to: `evo-hanzod` → `evo`, `ra-queue` → `ra`.
+fn seat(name: &str) -> Option<&str> {
+    let (host, role) = name.rsplit_once('-')?;
+    matches!(role, "hanzod" | "queue").then_some(host)
+}
+
 fn linked_at(l: &Linked) -> Option<i64> {
     l.last_seen
         .as_deref()
@@ -678,60 +848,29 @@ fn none() -> Span<'static> {
 
 pub fn render(f: &mut Frame, area: Rect, board: &Board) {
     let units = board.units();
-    let selected = units.get(board.selected);
-    // htop's core grid: one cell per core, as many per row as fit.
-    let cores = selected
-        .and_then(|u| u.metrics.cores.as_ref())
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let per_row = (area.width.saturating_sub(2) as usize / CORE_CELL).max(1);
-    let grid = if cores == 0 {
-        0
-    } else {
-        cores.div_ceil(per_row) as u16 + 2
-    };
-    // The table keeps a row per machine and scrolls past what fits; the charts
-    // take what is left, 7 to 16 rows, and only vanish on a very short terminal.
-    let table = (units.len() as u16 + 4).clamp(6, 14);
-    let charts = match area.height.saturating_sub(9 + grid + table) {
-        h if h < 7 => 0,
-        h => h.min(12),
-    };
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(9),
-            Constraint::Length(grid),
-            Constraint::Length(charts),
-            Constraint::Min(5),
-        ])
-        .split(area);
-    match selected {
+    let g = grid(area, board, &units);
+    match units.get(board.selected) {
         Some(u) => {
             let empty = History::default();
             let h = board.history.get(&u.key).unwrap_or(&empty);
-            render_unit(f, rows[0], u, h);
-            if let Some(c) = u.metrics.cores.as_ref().filter(|_| grid > 0) {
-                render_cores(f, rows[1], c, per_row);
+            render_unit(f, g.unit, u, h);
+            if let Some(c) = u.metrics.cores.as_ref().filter(|_| g.cores.height > 0) {
+                render_cores(f, g.cores, c, g.per_row);
             }
-            if charts > 0 {
-                render_charts(f, rows[2], u, h);
+            if g.charts.height > 0 {
+                render_charts(f, g.charts, u, h);
             }
         }
         None => {
             let block = panel(" this machine ".into());
             f.render_widget(
                 Paragraph::new(dim("  reading this machine…")).block(block),
-                rows[0],
+                g.unit,
             );
         }
     }
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-        .split(rows[3]);
-    render_machines(f, cols[0], board, &units);
-    render_side(f, cols[1], board);
+    render_machines(f, g.machines, board, &units);
+    render_side(f, g.side, board);
 }
 
 /// Width of one core cell in the grid: `31[████████░░░░ 67%] `.

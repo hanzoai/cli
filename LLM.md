@@ -305,14 +305,23 @@ estate: this machine's CPU bar + load, MEMORY (unified or RAM+VRAM), SWAP, DISK,
 GPU util/temp/power, network and disk rates, serving; a `cores` grid of one bar per
 core (`Metrics.cores`, /proc/stat `cpuN` diffs, Linux only); history charts for CPU,
 memory, swap (when the machine has any), GPU util+temp or CPU temp, decode (when it
-serves); then EVERY machine the person has linked, online or not, in a list that
-scrolls under the charts (the charts never give way to a long list; `↑ n more` /
-`↓ n more` mark the rest). ONE data model on both surfaces: a machine's `spec` +
+serves) — four sparkline rows each, the height of a block of core bars; then EVERY
+machine the person has linked, online or not, in a list that scrolls under the charts
+(the charts never give way to a long list; `↑ n more` / `↓ n more` mark the rest).
+The page is sized by hand, not by hover: drag the border under the charts to resize
+them (2–16 rows) and the border left of the side column to widen it (15–60%); `+`/`-`
+and `<`/`>` do the same from the keyboard; the wheel walks the machines. `grid()` is
+the ONE layout function, used by the renderer and the mouse handler alike, so a hit
+test never disagrees with what was drawn. ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
 same heartbeat platform.hanzo.ai `/platform/computers` draws), the rest of the links
 from `GET /v1/machines` (`/v1/devices` is a subset; a link carries no reading, so its
-row is os/arch + last seen and `—` elsewhere; one row per name, newest link wins),
+row is os/arch + last seen and `—` elsewhere; one row per name, newest link wins; a
+link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on a host: it folds
+into the host's row and keeps it online, or stands in for a host with no row of its
+own, labelled by the host — a stopgap until hanzod heartbeats under the host's own
+machine id),
 networks from `GET /v1/network`, accounts from the local identity store. `2 Machines`
 is the k3s cluster (nodes, workloads, census). The heartbeat (`target::beat`) holds
 ONE `Sampler`, so every beat after the first carries rates over its 30s window. The

@@ -112,12 +112,47 @@ fn linked_machines_join_the_page_once_each() {
     )])));
     b.apply(Update::Linked(Ok(vec![
         // This machine and a target: already on the page, not repeated.
-        linked("src_1", "dgx", "online", "linux", "arm64", "2026-12-13T07:00:00Z"),
-        linked("src_2", "EVO", "offline", "linux", "amd64", "2026-12-13T04:00:00Z"),
+        linked(
+            "src_1",
+            "dgx",
+            "online",
+            "linux",
+            "arm64",
+            "2026-12-13T07:00:00Z",
+        ),
+        linked(
+            "src_2",
+            "EVO",
+            "offline",
+            "linux",
+            "amd64",
+            "2026-12-13T04:00:00Z",
+        ),
         // Two installs of one laptop: the newest link is its row.
-        linked("src_3", "isis", "offline", "darwin", "arm64", "2026-12-03T02:33:56Z"),
-        linked("src_4", "isis", "offline", "darwin", "arm64", "2026-12-10T02:33:56Z"),
-        linked("src_5", "ra", "online", "darwin", "arm64", "2026-12-13T07:00:00Z"),
+        linked(
+            "src_3",
+            "isis",
+            "offline",
+            "darwin",
+            "arm64",
+            "2026-12-03T02:33:56Z",
+        ),
+        linked(
+            "src_4",
+            "isis",
+            "offline",
+            "darwin",
+            "arm64",
+            "2026-12-10T02:33:56Z",
+        ),
+        linked(
+            "src_5",
+            "ra",
+            "online",
+            "darwin",
+            "arm64",
+            "2026-12-13T07:00:00Z",
+        ),
     ])));
     let units = b.units();
     let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
@@ -128,9 +163,16 @@ fn linked_machines_join_the_page_once_each() {
     );
     let isis = units.iter().find(|u| u.label == "isis").unwrap();
     assert_eq!(isis.key, "src_4", "the newest link stands for the machine");
-    assert_eq!((isis.spec.os.as_str(), isis.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(
+        (isis.spec.os.as_str(), isis.spec.arch.as_str()),
+        ("darwin", "arm64")
+    );
     assert!(!isis.online && isis.at.is_some());
-    assert_eq!(isis.metrics, Metrics::default(), "a link carries no reading");
+    assert_eq!(
+        isis.metrics,
+        Metrics::default(),
+        "a link carries no reading"
+    );
 }
 
 #[test]
@@ -281,7 +323,16 @@ fn a_long_machine_list_scrolls_under_the_charts() {
     };
     b.apply(Update::Local(Box::new(spark_machine())));
     let links = (0..30)
-        .map(|i| linked(&format!("src_{i}"), &format!("box{i:02}"), "offline", "linux", "x64", "2026-12-01T00:00:00Z"))
+        .map(|i| {
+            linked(
+                &format!("src_{i}"),
+                &format!("box{i:02}"),
+                "offline",
+                "linux",
+                "x64",
+                "2026-12-01T00:00:00Z",
+            )
+        })
         .collect();
     b.apply(Update::Linked(Ok(links)));
     for _ in 0..20 {
@@ -296,7 +347,185 @@ fn a_long_machine_list_scrolls_under_the_charts() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(text.contains("CPU util"), "the charts stay on a 40-row terminal");
+    assert!(
+        text.contains("CPU util"),
+        "the charts stay on a 40-row terminal"
+    );
     assert!(text.contains("box19"), "the selected row is on the page");
-    assert!(text.contains("↑ ") && text.contains("↓ "), "rows scroll both ways: {text}");
+    assert!(
+        text.contains("↑ ") && text.contains("↓ "),
+        "rows scroll both ways: {text}"
+    );
+}
+
+#[test]
+fn a_seat_folds_into_its_host() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "offline",
+        "2026-12-13T07:00:00Z",
+    )])));
+    b.apply(Update::Linked(Ok(vec![
+        // hanzod seats: services on a host, folded into the host's row.
+        linked(
+            "dgx-hanzod",
+            "dgx-hanzod",
+            "online",
+            "linux",
+            "",
+            "2026-12-14T07:00:00Z",
+        ),
+        linked(
+            "evo-hanzod",
+            "evo-hanzod",
+            "online",
+            "linux",
+            "",
+            "2026-12-14T07:00:00Z",
+        ),
+        linked(
+            "src_isis",
+            "isis",
+            "offline",
+            "darwin",
+            "arm64",
+            "2026-12-10T02:33:56Z",
+        ),
+        linked(
+            "isis-hanzod",
+            "isis-hanzod",
+            "online",
+            "darwin",
+            "",
+            "2026-12-14T07:00:00Z",
+        ),
+        linked(
+            "src_ra",
+            "ra",
+            "online",
+            "darwin",
+            "arm64",
+            "2026-12-14T07:00:00Z",
+        ),
+        linked(
+            "ra-queue",
+            "ra-queue",
+            "offline",
+            "darwin",
+            "",
+            "2026-12-01T00:00:00Z",
+        ),
+        // No `van` or `evo-win` row of their own: the seat stands in for the host.
+        linked(
+            "van-hanzod",
+            "van-hanzod",
+            "online",
+            "linux",
+            "",
+            "2026-12-14T07:00:00Z",
+        ),
+        linked(
+            "evo-win-hanzod",
+            "evo-win-hanzod",
+            "offline",
+            "windows",
+            "",
+            "2026-12-01T00:00:00Z",
+        ),
+        // A dash in a name is not a seat.
+        linked(
+            "src_ku",
+            "denis-ku128",
+            "offline",
+            "linux",
+            "",
+            "2026-12-01T00:00:00Z",
+        ),
+    ])));
+    let units = b.units();
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(
+        names,
+        ["dgx", "evo", "isis", "ra", "van", "denis-ku128", "evo-win"]
+    );
+    let van = units.iter().find(|u| u.label == "van").unwrap();
+    assert!(van.online);
+    assert_eq!(van.key, "van-hanzod");
+    let evo = units.iter().find(|u| u.label == "evo").unwrap();
+    assert!(evo.online, "a live seat keeps its host online");
+    let isis = units.iter().find(|u| u.label == "isis").unwrap();
+    assert!(isis.online);
+    assert_eq!(isis.key, "src_isis", "the machine row stands, not the seat");
+    assert_eq!(isis.spec.arch, "arm64");
+}
+
+#[test]
+fn charts_hold_four_rows_and_resize_by_drag() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let area = Rect::new(0, 3, 200, 60);
+    let g = grid(area, &b, &b.units());
+    assert_eq!(g.charts.height, 6, "four sparkline rows inside the border");
+    assert_eq!(g.side.width * 100 / area.width, 32);
+    let m = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: crossterm::event::KeyModifiers::empty(),
+    };
+    // Grab the border under the charts and pull it down three rows.
+    b.mouse(
+        m(MouseEventKind::Down(MouseButton::Left), 10, g.machines.y),
+        area,
+    );
+    b.mouse(
+        m(
+            MouseEventKind::Drag(MouseButton::Left),
+            10,
+            g.machines.y + 3,
+        ),
+        area,
+    );
+    b.mouse(
+        m(MouseEventKind::Up(MouseButton::Left), 10, g.machines.y + 3),
+        area,
+    );
+    let g = grid(area, &b, &b.units());
+    assert_eq!(g.charts.height, 10);
+    // Grab the side column's border and drag it to the middle.
+    b.mouse(
+        m(
+            MouseEventKind::Down(MouseButton::Left),
+            g.side.x,
+            g.machines.y + 2,
+        ),
+        area,
+    );
+    b.mouse(
+        m(
+            MouseEventKind::Drag(MouseButton::Left),
+            100,
+            g.machines.y + 2,
+        ),
+        area,
+    );
+    assert_eq!(b.panes.side, 50);
+    // Keys do the same, within bounds.
+    b.grow(-10);
+    assert_eq!(b.panes.charts, 2);
+    b.widen(40);
+    assert_eq!(b.panes.side, 60);
+    // Too short a terminal: charts give way before the table does.
+    let short = grid(Rect::new(0, 3, 200, 18), &b, &b.units());
+    assert_eq!(short.charts.height, 0);
+    assert!(short.machines.height >= 5);
 }
