@@ -3,10 +3,11 @@
 //! One data model for every machine on the page. This machine is read locally
 //! every two seconds by a [`Sampler`]; its siblings are the org's run-targets
 //! (`GET /v1/agent/targets`), each carrying the SAME `spec` + `metrics` its own
-//! heartbeat sent — the rows platform.hanzo.ai draws. Networks are the org's
-//! zero-trust overlay (`GET /v1/network`); accounts are the identities this CLI
-//! holds. While the console is open the machine beats, so it is on the platform
-//! too.
+//! heartbeat sent — the rows platform.hanzo.ai draws — and every other machine
+//! the person has linked (`GET /v1/machines`), which has no reading but is on
+//! the page, online or not. Networks are the org's zero-trust overlay
+//! (`GET /v1/network`); accounts are the identities this CLI holds. While the
+//! console is open the machine beats, so it is on the platform too.
 //!
 //! Graphs follow sparkDash: the last 30 samples, GPU util and temperature, CPU
 //! temperature, memory, decode and prefill tokens/s. A reading nobody gave is
@@ -75,10 +76,25 @@ pub struct Network {
     pub nodes: i64,
 }
 
+/// One linked machine as `GET /v1/machines` answers it: a device the person
+/// linked, whether or not it beats as a run-target.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Linked {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub state: String,
+    pub os: String,
+    pub arch: String,
+    pub last_seen: Option<String>,
+}
+
 /// What the background reader sends the page.
 pub enum Update {
     Local(Box<Machine>),
     Fleet(Result<Vec<Target>, String>),
+    Linked(Result<Vec<Linked>, String>),
     Networks(Result<Vec<Network>, String>),
     Accounts {
         active: Option<String>,
@@ -152,6 +168,8 @@ pub struct Board {
     pub local: Option<Machine>,
     pub targets: Vec<Target>,
     pub fleet: Reading,
+    pub linked: Vec<Linked>,
+    pub links: Reading,
     pub networks: Vec<Network>,
     pub net: Reading,
     pub account: Option<String>,
@@ -208,7 +226,9 @@ impl Board {
                     {
                         break;
                     }
-                    if tx.send(Update::Fleet(fleet(&mut cfg).await)).is_err() {
+                    if tx.send(Update::Fleet(fleet(&mut cfg).await)).is_err()
+                        || tx.send(Update::Linked(linked(&mut cfg).await)).is_err()
+                    {
                         break;
                     }
                     tokio::time::sleep(FLEET).await;
@@ -258,6 +278,11 @@ impl Board {
                 self.fleet = Reading::Ok;
             }
             Update::Fleet(Err(e)) => self.fleet = Reading::Failed(e),
+            Update::Linked(Ok(l)) => {
+                self.linked = l;
+                self.links = Reading::Ok;
+            }
+            Update::Linked(Err(e)) => self.links = Reading::Failed(e),
             Update::Networks(Ok(n)) => {
                 self.networks = n;
                 self.net = Reading::Ok;
@@ -273,7 +298,8 @@ impl Board {
     }
 
     /// Every machine, this one first: its own live reading stands in for its
-    /// target row, then the online siblings, GPU machines before the rest.
+    /// target row, then the online siblings, GPU machines before the rest. A
+    /// linked machine that is not a target is on the page too, with no reading.
     pub fn units(&self) -> Vec<Unit> {
         let mut out = Vec::new();
         let mine = self.targets.iter().find(|t| t.host == self.host);
@@ -320,6 +346,41 @@ impl Board {
                 metrics: t.metrics.clone(),
             })
             .collect();
+        // One row per linked name; a machine linked from several installs keeps
+        // its newest link.
+        let mut links: HashMap<String, &Linked> = HashMap::new();
+        for l in &self.linked {
+            let key = l.name.to_lowercase();
+            if links
+                .get(&key)
+                .is_none_or(|n| linked_at(n) < linked_at(l))
+            {
+                links.insert(key, l);
+            }
+        }
+        let on_page = |name: &str| {
+            let name = name.to_lowercase();
+            self.host.to_lowercase() == name
+                || rest.iter().any(|u| u.label.to_lowercase() == name)
+        };
+        let mut more: Vec<Unit> = links
+            .into_values()
+            .filter(|l| !on_page(&l.name))
+            .map(|l| Unit {
+                key: l.id.clone(),
+                label: l.name.clone(),
+                local: false,
+                online: l.state == "online",
+                at: linked_at(l),
+                spec: Spec {
+                    os: l.os.clone(),
+                    arch: l.arch.clone(),
+                    ..Default::default()
+                },
+                metrics: Metrics::default(),
+            })
+            .collect();
+        rest.append(&mut more);
         rest.sort_by(|a, b| {
             (
                 !a.online,
@@ -359,6 +420,22 @@ fn seen(t: &Target) -> Option<i64> {
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.timestamp())
+}
+
+/// When a linked machine was last seen, from the server-stamped `last_seen`.
+fn linked_at(l: &Linked) -> Option<i64> {
+    l.last_seen
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+}
+
+async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
+    let rows = read(cfg, "/v1/machines", "machines").await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
 }
 
 async fn fleet(cfg: &mut Config) -> Result<Vec<Target>, String> {
@@ -716,12 +793,15 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
     match m.cpu_util {
         Some(c) => {
             let pct = c * 100.0;
-            cpu.push(dim("util "));
-            cpu.push(val(format!("{pct:>3.0}%"), load_color(pct)));
+            cpu.push(Span::styled(
+                bar(pct / 100.0, 14),
+                Style::default().fg(load_color(pct)),
+            ));
+            cpu.push(val(format!(" {pct:>3.0}%"), load_color(pct)));
         }
         None => cpu.push(none()),
     }
-    cpu.push(dim(format!("   load {:.1}", m.load1)));
+    cpu.push(dim(format!("  load {:.1}", m.load1)));
     if s.cpus > 0 {
         cpu.push(dim(format!(" / {}", s.cpus)));
     }
@@ -807,6 +887,18 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
         right.push(Line::from(vec![label("MEMORY"), none()]));
         right.push(Line::from(""));
     }
+    right.push(match (m.swap_used, m.swap_total) {
+        (Some(used), Some(total)) if total > 0 => {
+            let pct = used_frac(used, total) * 100.0;
+            Line::from(vec![
+                label("SWAP"),
+                Span::styled(bar(pct / 100.0, 14), Style::default().fg(load_color(pct))),
+                val(format!(" {pct:.0}%"), load_color(pct)),
+                dim(format!("  {} / {}", gib(used), gib(total))),
+            ])
+        }
+        _ => Line::from(vec![label("SWAP"), none()]),
+    });
     match (m.disk_used, m.disk_total) {
         (Some(used), Some(total)) if total > 0 => {
             let pct = used_frac(used, total) * 100.0;

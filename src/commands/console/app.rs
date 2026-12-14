@@ -158,7 +158,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             if let Ok(n) = kube.list(ResourceKind::Nodes, None).await {
                 node_rows_cache = n;
             }
-            if active_tab == ViewTab::Events || active_tab == ViewTab::Overview {
+            if active_tab == ViewTab::Events || active_tab == ViewTab::Machines {
                 if let Ok(ev) = kube.list(ResourceKind::Events, ns_ref).await {
                     event_rows_cache = ev;
                 }
@@ -349,6 +349,16 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                     }
                                     next_refresh = Instant::now();
                                 }
+                            }
+                            KeyCode::Down | KeyCode::Char('j')
+                                if active_tab == ViewTab::Overview =>
+                            {
+                                compute_board.next();
+                            }
+                            KeyCode::Up | KeyCode::Char('k')
+                                if active_tab == ViewTab::Overview =>
+                            {
+                                compute_board.previous();
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
                                 if !filtered.is_empty() {
@@ -795,7 +805,12 @@ fn draw_ui(
 
     // Main body per active view
     match active_tab {
-        ViewTab::Overview => {
+        // The landing page: this machine read every two seconds — CPU, memory,
+        // swap, GPU, disk, network, serving — then every machine the person has
+        // linked or that beats for the org, with the reading each one sent.
+        ViewTab::Overview => compute::render(f, chunks[1], compute_board),
+        // The cluster: its nodes, what runs on them, and what the census found.
+        ViewTab::Machines => {
             let split = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(6), Constraint::Min(6)])
@@ -813,28 +828,12 @@ fn draw_ui(
 
             let ready_nodes = nodes.iter().filter(|n| !n.unhealthy).count();
             let unhealthy = rows.iter().filter(|r| r.unhealthy).count();
-            let units = compute_board.units();
-            let local_unit = units.iter().find(|u| u.local).or_else(|| units.first());
-            let gpu_line = match local_unit {
-                Some(u) => format!(
-                    "{}°C  {:.0}% util",
-                    u.metrics.gpu_temp.map(|t| format!("{t:.0}")).unwrap_or_else(|| "-".into()),
-                    u.metrics.gpu_util * 100.0,
-                ),
-                None => "—".to_string(),
-            };
-            let cpu_sub = match local_unit {
-                Some(u) => format!(
-                    "CPU {}%  RAM {}",
-                    u.metrics.cpu_util.map(|c| format!("{:.0}", c * 100.0)).unwrap_or_else(|| "-".into()),
-                    compute::gib(u.metrics.mem_used),
-                ),
-                None => "sampling...".to_string(),
-            };
+            let linked = compute_board.units();
+            let online = linked.iter().filter(|u| u.online).count();
 
-            render_card(f, cards[0], "Machines", &format!("{ready_nodes}/{} Ready", nodes.len()), &census.hostname);
-            render_card(f, cards[1], "Workloads", &format!("{} shown", rows.len()), &format!("{unhealthy} attention"));
-            render_card(f, cards[2], "Local GPU / CPU", &gpu_line, &cpu_sub);
+            render_card(f, cards[0], "Nodes", &format!("{ready_nodes}/{} Ready", nodes.len()), &census.hostname);
+            render_card(f, cards[1], "Machines", &format!("{online}/{} online", linked.len()), "linked · 1 Overview");
+            render_card(f, cards[2], "Workloads", &format!("{} shown", rows.len()), &format!("{unhealthy} attention"));
             render_card(
                 f,
                 cards[3],
@@ -847,39 +846,9 @@ fn draw_ui(
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
                 .split(split[1]);
-            render_k8s_table(f, lower[0], active_kind, ns_label, filter_text, rows, table_state);
+            let node_refs: Vec<&ResourceRow> = nodes.iter().collect();
+            render_k8s_table(f, lower[0], ResourceKind::Nodes, ns_label, filter_text, &node_refs, table_state);
             render_anomalies_panel(f, lower[1], census);
-        }
-        ViewTab::Machines => {
-            let units = compute_board.units();
-            let local_summary = match units.iter().find(|u| u.local).or_else(|| units.first()) {
-                Some(u) => format!(
-                    "Host:       {} ({})\nCPU Util:   {}%\nMemory:     {} / {}\nGPU Util:   {:.1}%\nGPU Temp:   {}°C",
-                    census.hostname,
-                    u.spec.arch,
-                    u.metrics.cpu_util.map(|c| format!("{:.1}", c * 100.0)).unwrap_or_else(|| "-".into()),
-                    compute::gib(u.metrics.mem_used),
-                    compute::gib(u.spec.memory),
-                    u.metrics.gpu_util * 100.0,
-                    u.metrics.gpu_temp.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
-                ),
-                None => format!("Host:       {}\n(sampling local telemetry...)", census.hostname),
-            };
-            let text = format!(
-                "{local_summary}\nQuasar 2380:{}\nKine 2379:  {}\n\nCluster Nodes ({}):\n{}",
-                if census.quasar_port_2380_open { " OPEN" } else { " CLOSED" },
-                if census.kine_port_2379_open { " OPEN" } else { " CLOSED" },
-                nodes.len(),
-                nodes
-                    .iter()
-                    .map(|n| format!("  {:<12} {:<10} {:<8} {:<16} age={}", n.name, n.status, n.node, n.detail, n.age))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            let p = Paragraph::new(text)
-                .block(Block::default().title(" Machines & Host Telemetry ").borders(Borders::ALL))
-                .wrap(Wrap { trim: false });
-            f.render_widget(p, chunks[1]);
         }
         ViewTab::Services => {
             let header = Row::new(["NAME", "RUNTIME", "HOST", "PID", "STATUS", "CPU%", "DETAIL"])
@@ -967,6 +936,9 @@ fn draw_ui(
     let footer_text = match mode {
         InputMode::Command(buf) => format!(":{buf}_"),
         InputMode::Filter(buf) => format!("/{buf}_"),
+        _ if active_tab == ViewTab::Overview => format!(
+            " j/k Machine  1-9 Views  : Command  ? Help  |  {status_msg}"
+        ),
         _ => format!(
             " : Command  / Filter  0 AllNS  Enter/d Describe  y YAML  l/L Logs  s Shell  r Restart  ^D Delete  ? Help  |  {status_msg}"
         ),

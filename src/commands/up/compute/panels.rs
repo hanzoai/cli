@@ -109,27 +109,32 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     let block = panel(title);
     // The model column goes first when the panel is narrow, then the GPU name shrinks.
     let inner = area.width.saturating_sub(2) as usize;
-    let wide = inner >= 93;
-    let gw = if inner >= 71 || wide { 18 } else { 12 };
+    let wide = inner >= 112;
+    let gw = if inner >= 90 || wide { 18 } else { 12 };
     let row = |name: &str,
+               os: &str,
+               load: &str,
+               mem: &str,
                gpu: &str,
                util: &str,
                temp: &str,
-               mem: &str,
                tps: &str,
                model: &str,
                when: &str| {
-        let mut s = format!("{name:<14}{gpu:<gw$}{util:>6}{temp:>7}{mem:>6}{tps:>9}");
+        let mut s =
+            format!("{name:<14}{os:<14}{load:>6}{mem:>6}  {gpu:<gw$}{util:>6}{temp:>7}{tps:>9}");
         if wide {
             s.push_str(&format!("  {model:<22}"));
         }
-        s.push_str(&format!("{when:>5}"));
+        s.push_str(&format!("{when:>6}"));
         s
     };
     let head = Line::from(Span::styled(
         format!(
             "  {}",
-            row("MACHINE", "GPU", "UTIL", "TEMP", "MEM", "TOK/S", "MODEL", "SEEN")
+            row(
+                "MACHINE", "OS", "LOAD", "MEM", "GPU", "UTIL", "TEMP", "TOK/S", "MODEL", "SEEN"
+            )
         ),
         Style::default()
             .fg(Color::DarkGray)
@@ -148,6 +153,18 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             Span::styled("● ", Style::default().fg(Color::Green))
         } else {
             dim("○ ")
+        };
+        let os = if u.spec.os.is_empty() {
+            "—".to_string()
+        } else {
+            format!("{}/{}", u.spec.os, u.spec.arch)
+        };
+        let os: String = os.chars().take(13).collect();
+        // A reading carries a load; a linked machine without one reads `—`.
+        let load = if fresh && (u.local || m.load1 > 0.0 || m.mem_used > 0) {
+            format!("{:.1}", m.load1)
+        } else {
+            "—".into()
         };
         let util = if u.spec.gpus.is_empty() || !fresh {
             "—".into()
@@ -182,8 +199,12 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             u.at.map(|a| age(now() - a)).unwrap_or_else(|| "—".into())
         };
         let name: String = u.label.chars().take(13).collect();
-        let gpu: String = gpu_name(&u.spec).chars().take(gw - 1).collect();
-        let text = row(&name, &gpu, &util, &temp, &mem, &tps, &model, &when);
+        let gpu: String = if u.spec.gpus.is_empty() {
+            "—".into()
+        } else {
+            gpu_name(&u.spec).chars().take(gw - 1).collect()
+        };
+        let text = row(&name, &os, &load, &mem, &gpu, &util, &temp, &tps, &model, &when);
         let mut style = Style::default().fg(if fresh { Color::White } else { Color::DarkGray });
         if i == board.selected {
             style = style
@@ -192,16 +213,20 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         }
         lines.push(Line::from(vec![dot, Span::styled(text, style)]));
     }
-    match &board.fleet {
-        Reading::Pending => lines.push(Line::from(dim("  reading the org's machines…"))),
-        Reading::Failed(e) => lines.push(Line::from(vec![
+    match (&board.fleet, &board.links) {
+        (Reading::Pending, _) | (_, Reading::Pending) => {
+            lines.push(Line::from(dim("  reading the org's machines…")))
+        }
+        (Reading::Failed(e), _) | (_, Reading::Failed(e)) => lines.push(Line::from(vec![
             Span::styled("  cloud: ", Style::default().fg(Color::Yellow)),
             dim(e.clone()),
         ])),
-        Reading::Ok if board.targets.is_empty() => lines.push(Line::from(dim(
-            "  no other machines linked — `hanzo link` on one",
-        ))),
-        Reading::Ok => {}
+        (Reading::Ok, Reading::Ok) if board.targets.is_empty() && board.linked.is_empty() => {
+            lines.push(Line::from(dim(
+                "  no other machines linked — `hanzo machines link` on one",
+            )))
+        }
+        (Reading::Ok, Reading::Ok) => {}
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
