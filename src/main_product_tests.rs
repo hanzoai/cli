@@ -161,3 +161,72 @@ fn local_mcp_commands_parse_while_absorbing_cloud_mcp_create() {
     };
     assert_eq!(op.path, "/v1/mcp");
 }
+
+#[test]
+fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
+
+    let m = merged
+        .clone()
+        .try_get_matches_from(["hanzo", "eval", "zen7"])
+        .expect("`hanzo eval zen7` parses");
+    assert!(commands::product::resolve(&hand, &m).is_none());
+    let Some(Commands::Eval(args)) = Cli::from_arg_matches(&m).unwrap().command else {
+        panic!("expected local Eval")
+    };
+    assert_eq!(args.model, "zen7");
+    assert!(!args.submit);
+    assert!(!args.public);
+    assert!(!args.share_raw);
+
+    let m = merged
+        .clone()
+        .try_get_matches_from([
+            "hanzo",
+            "eval",
+            "zen7",
+            "--study",
+            "zen7-sovereign-qualification",
+            "--submit",
+            "--public",
+            "--share-raw",
+        ])
+        .expect("`hanzo eval` with study/submit/public/share-raw parses");
+    assert!(commands::product::resolve(&hand, &m).is_none());
+    let Some(Commands::Eval(args)) = Cli::from_arg_matches(&m).unwrap().command else {
+        panic!("expected local Eval")
+    };
+    assert_eq!(args.study.as_deref(), Some("zen7-sovereign-qualification"));
+    assert!(args.submit);
+    assert!(args.public);
+    assert!(args.share_raw);
+
+    // --public and --share-raw require --submit
+    assert!(merged
+        .clone()
+        .try_get_matches_from(["hanzo", "eval", "zen7", "--public"])
+        .is_err());
+    assert!(merged
+        .clone()
+        .try_get_matches_from(["hanzo", "eval", "zen7", "--share-raw"])
+        .is_err());
+
+    // Absorbed cloud `/v1/eval/*` subcommands remain reachable
+    for (argv, expected) in [
+        (["hanzo", "eval", "datasets", "list"].as_slice(), "/v1/eval/datasets"),
+        (["hanzo", "eval", "traces"].as_slice(), "/v1/eval/traces"),
+        (["hanzo", "eval", "metrics"].as_slice(), "/v1/eval/metrics"),
+    ] {
+        let cloud = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        let Some(commands::product::Resolved::Leaf { op, .. }) =
+            commands::product::resolve(&hand, &cloud)
+        else {
+            panic!("{argv:?} must resolve to cloud eval op")
+        };
+        assert_eq!(op.path, expected, "{argv:?}");
+    }
+}
