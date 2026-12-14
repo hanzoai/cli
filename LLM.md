@@ -300,27 +300,33 @@ supervise`. Three things are worth knowing:
 - local cloud: `hanzo host start|status|stop` (see "Where cloud RUNS")
 - the whole cloud, one screen: `hanzo status` (see below)
 
-**`hanzo console` opens on Compute** (`commands/up/compute.rs`), sparkDash's DGX
-Spark board in a terminal. ONE data model on both surfaces: a machine's `spec` +
+**`hanzo console` opens on Compute** (`commands/up/compute.rs`), an htop for the
+estate: this machine's CPU bar + load, MEMORY (unified or RAM+VRAM), SWAP, DISK,
+GPU util/temp/power, network and disk rates, serving, then EVERY machine the person
+has linked, online or not. ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
-same heartbeat platform.hanzo.ai `/platform/computers` draws, history from
-`GET /v1/compute/fleet/samples?unit=`), networks from `GET /v1/network`, accounts
-from the local identity store. The heartbeat (`target::beat`) holds ONE `Sampler`,
-so every beat after the first carries rates over its 30s window. The console beats
-while open, so the machine it runs on is on the platform too. **A beat that found
-no server counters is a gap in the reading, never a measurement of zero tok/s**, and
-it must not advance the window: discovery rides on `nvidia-smi compute-apps`, which
-takes 1.0-1.3s on a saturated GPU and hits its 2s timeout there, returning no pids
-(`gpu_apps` `unwrap_or_default`). Committing that tick as `prev` left the next good
-reading with nothing to diff against, so rates went to zero on ALTERNATING ticks and
-the board read as idle while 6 streams served 155 tok/s. `Sampler` therefore
-remembers the last ports it found (extending, never replacing — a server that moved
-is still seen) and `commit` advances the window only on a reading that carried
-counters. `—` renders an absent rate, never `0.0`. Model serving is found,
-not configured: the listeners of whatever holds the GPU (nvidia compute-app pids and
-their parents) plus :8000/:30000, read as vLLM or SGLang Prometheus. Cloud reads run
-on their own task with a 10s ceiling: a slow API never stalls the local board.
+same heartbeat platform.hanzo.ai `/platform/computers` draws), the rest of the links
+from `GET /v1/machines` (`/v1/devices` is a subset; a link carries no reading, so its
+row is os/arch + last seen and `—` elsewhere; one row per name, newest link wins),
+networks from `GET /v1/network`, accounts from the local identity store. `2 Machines`
+is the k3s cluster (nodes, workloads, census). The heartbeat (`target::beat`) holds
+ONE `Sampler`, so every beat after the first carries rates over its 30s window. The
+console beats while open, so the machine it runs on is on the platform too. **A beat
+that found no server counters is a gap in the reading, never a measurement of zero
+tok/s**: discovery rides on `nvidia-smi compute-apps`, which takes 1.0-1.3s on a
+saturated GPU and hits its 2s timeout there, returning no pids (`gpu_apps`
+`unwrap_or_default`). `Sampler` therefore remembers the last ports it found
+(extending, never replacing — a server that moved is still seen), and a blank scrape
+carries the servers' last counters forward, each `Serve` stamped with its own
+`Instant`, so the next decode rate spans the real interval. The host counters
+(/proc) are read every tick and ALWAYS advance the window: a machine with no model
+server at all still gets CPU util, disk and net rates (gen < 0.2.5 kept the window
+only on a server scrape, so such a machine read `—` for CPU forever). `—` renders an
+absent rate, never `0.0`. Model serving is found, not configured: the listeners of
+whatever holds the GPU (nvidia compute-app pids and their parents) plus
+:8000/:30000, read as vLLM or SGLang Prometheus. Cloud reads run on their own task
+with a 10s ceiling: a slow API never stalls the local board.
 
 **Savings: what a session used, read three ways and never added together**
 (`gen:src/savings.rs` shared, the meter read in `commands/savings.rs`; `gen:src/summary.rs` the end-of-session block;

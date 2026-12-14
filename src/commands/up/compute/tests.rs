@@ -20,6 +20,8 @@ fn spark_machine() -> Machine {
             load1: 3.2,
             mem_used: 92096 * 1048576,
             mem_free: 32514 * 1048576,
+            swap_used: Some(512 * 1048576),
+            swap_total: Some(8192 * 1048576),
             gpu_util: 0.15,
             cpu_util: Some(0.56),
             cpu_temp: Some(80.3),
@@ -84,6 +86,50 @@ fn this_machine_leads_and_replaces_its_own_target() {
         units[2].key, "tgt_old",
         "a re-registered host shows its newest target"
     );
+}
+
+fn linked(id: &str, name: &str, state: &str, os: &str, arch: &str, seen: &str) -> Linked {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "name": name, "kind": "desktop", "state": state, "os": os, "arch": arch,
+        "version": "8.5.1511", "last_seen": seen, "linked_at": "2026-12-01T00:00:00Z"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn linked_machines_join_the_page_once_each() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-13T07:00:00Z",
+    )])));
+    b.apply(Update::Linked(Ok(vec![
+        // This machine and a target: already on the page, not repeated.
+        linked("src_1", "dgx", "online", "linux", "arm64", "2026-12-13T07:00:00Z"),
+        linked("src_2", "EVO", "offline", "linux", "amd64", "2026-12-13T04:00:00Z"),
+        // Two installs of one laptop: the newest link is its row.
+        linked("src_3", "isis", "offline", "darwin", "arm64", "2026-12-03T02:33:56Z"),
+        linked("src_4", "isis", "offline", "darwin", "arm64", "2026-12-10T02:33:56Z"),
+        linked("src_5", "ra", "online", "darwin", "arm64", "2026-12-13T07:00:00Z"),
+    ])));
+    let units = b.units();
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(
+        names,
+        ["dgx", "evo", "ra", "isis"],
+        "local, then online (GPU first), then offline; linked names fold onto targets"
+    );
+    let isis = units.iter().find(|u| u.label == "isis").unwrap();
+    assert_eq!(isis.key, "src_4", "the newest link stands for the machine");
+    assert_eq!((isis.spec.os.as_str(), isis.spec.arch.as_str()), ("darwin", "arm64"));
+    assert!(!isis.online && isis.at.is_some());
+    assert_eq!(isis.metrics, Metrics::default(), "a link carries no reading");
 }
 
 #[test]
@@ -171,6 +217,14 @@ fn renders_the_home_page() {
         "offline",
         "2026-09-08T04:51:59Z",
     )])));
+    b.apply(Update::Linked(Ok(vec![linked(
+        "src_isis",
+        "isis",
+        "offline",
+        "darwin",
+        "arm64",
+        "2026-12-03T02:33:56Z",
+    )])));
     b.apply(Update::Networks(Ok(vec![])));
     b.apply(Update::Accounts {
         active: Some("hanzo/z".into()),
@@ -197,6 +251,12 @@ fn renders_the_home_page() {
         "kv 12.0%",
         "evo",
         "RTX 4090",
+        "SWAP",
+        "0.5 GiB / 8.0 GiB",
+        "linux/amd64",
+        "isis",
+        "darwin/arm64",
+        "LOAD",
         "machines · hanzo/z",
         "zero trust",
         "hanzo/z",
