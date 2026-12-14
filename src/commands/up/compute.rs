@@ -125,6 +125,7 @@ pub struct History {
     pub gpu_temp: VecDeque<f64>,
     pub cpu_temp: VecDeque<f64>,
     pub mem: VecDeque<f64>,
+    pub swap: VecDeque<f64>,
     pub decode: VecDeque<f64>,
     pub prefill: VecDeque<f64>,
 }
@@ -147,6 +148,7 @@ impl History {
         put(&mut self.gpu_temp, m.gpu_temp);
         put(&mut self.cpu_temp, m.cpu_temp);
         put(&mut self.mem, mem_pct(spec, m));
+        put(&mut self.swap, swap_pct(m));
         put(&mut self.decode, m.decode);
         put(&mut self.prefill, m.prefill);
     }
@@ -474,6 +476,14 @@ fn mem_pct(spec: &Spec, m: &Metrics) -> Option<f64> {
     (spec.memory > 0 && m.mem_used > 0).then(|| m.mem_used as f64 * 100.0 / spec.memory as f64)
 }
 
+/// Swap in use as a percentage, when the machine has any.
+fn swap_pct(m: &Metrics) -> Option<f64> {
+    match (m.swap_used, m.swap_total) {
+        (Some(used), Some(total)) if total > 0 => Some(used as f64 * 100.0 / total as f64),
+        _ => None,
+    }
+}
+
 /// Whether the GPU shares system memory: it has GPUs and no dedicated VRAM.
 pub fn unified(spec: &Spec, m: &Metrics) -> bool {
     !spec.gpus.is_empty() && m.gpu_mem_total.is_none()
@@ -668,27 +678,44 @@ fn none() -> Span<'static> {
 
 pub fn render(f: &mut Frame, area: Rect, board: &Board) {
     let units = board.units();
-    // The table keeps a row per machine; the charts take what is left, 7 to 16 rows.
-    let table = units.len() as u16 + 4;
-    let charts = match area.height.saturating_sub(9 + table.max(6)) {
+    let selected = units.get(board.selected);
+    // htop's core grid: one cell per core, as many per row as fit.
+    let cores = selected
+        .and_then(|u| u.metrics.cores.as_ref())
+        .map(|c| c.len())
+        .unwrap_or(0);
+    let per_row = (area.width.saturating_sub(2) as usize / CORE_CELL).max(1);
+    let grid = if cores == 0 {
+        0
+    } else {
+        cores.div_ceil(per_row) as u16 + 2
+    };
+    // The table keeps a row per machine and scrolls past what fits; the charts
+    // take what is left, 7 to 16 rows, and only vanish on a very short terminal.
+    let table = (units.len() as u16 + 4).clamp(6, 14);
+    let charts = match area.height.saturating_sub(9 + grid + table) {
         h if h < 7 => 0,
-        h => h.min(16),
+        h => h.min(12),
     };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(9),
+            Constraint::Length(grid),
             Constraint::Length(charts),
             Constraint::Min(5),
         ])
         .split(area);
-    match units.get(board.selected) {
+    match selected {
         Some(u) => {
             let empty = History::default();
             let h = board.history.get(&u.key).unwrap_or(&empty);
             render_unit(f, rows[0], u, h);
+            if let Some(c) = u.metrics.cores.as_ref().filter(|_| grid > 0) {
+                render_cores(f, rows[1], c, per_row);
+            }
             if charts > 0 {
-                render_charts(f, rows[1], u, h);
+                render_charts(f, rows[2], u, h);
             }
         }
         None => {
@@ -702,9 +729,38 @@ pub fn render(f: &mut Frame, area: Rect, board: &Board) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-        .split(rows[2]);
+        .split(rows[3]);
     render_machines(f, cols[0], board, &units);
     render_side(f, cols[1], board);
+}
+
+/// Width of one core cell in the grid: `31[████████░░░░ 67%] `.
+const CORE_CELL: usize = 24;
+
+/// htop's per-core bars, `per_row` to a line, each coloured by its own load.
+fn render_cores(f: &mut Frame, area: Rect, cores: &[f64], per_row: usize) {
+    let block = panel(format!(" cores · {} ", cores.len()));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let lines: Vec<Line> = cores
+        .chunks(per_row)
+        .enumerate()
+        .map(|(row, chunk)| {
+            let mut spans = Vec::new();
+            for (j, busy) in chunk.iter().enumerate() {
+                let pct = busy * 100.0;
+                spans.push(dim(format!("{:>2}[", row * per_row + j)));
+                spans.push(Span::styled(
+                    bar(*busy, CORE_CELL - 9),
+                    Style::default().fg(load_color(pct)),
+                ));
+                spans.push(val(format!("{pct:>3.0}%"), load_color(pct)));
+                spans.push(dim("] "));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn panel(title: String) -> Block<'static> {
