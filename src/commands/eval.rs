@@ -1,19 +1,27 @@
-//! `hanzo eval <model>` — one-command independent Open Science model verification.
+//! `hanzo eval <model>` — one-command independent Open Science model verification
+//! (evidence-integrity hardened).
 //!
 //! Reuses local `hanzo-engine eval` / loopback OpenAI-compatible engine (`127.0.0.1:36900`
 //! or `127.0.0.1:3690`) for offline zero-auth execution, and existing HIP-0512
 //! `/v1/research/{studies,runs,experiments,grants}` endpoints for opt-in authenticated
 //! submission. No new backend or scheduler.
 //!
-//! Invariants:
-//! - Offline evaluation requires ZERO account, ZERO API key, and sends ZERO cloud auth.
-//! - Auth (`$HANZO_API_KEY` or `hanzo auth` token) is enforced ONLY when `--submit` is passed.
-//! - Submissions are private by default: `POST /v1/research/grants` is called ONLY when
-//!   `--public` is explicitly passed; raw sample outputs (`attempts[]`) are included ONLY
-//!   when `--share-raw` is explicitly passed.
-//! - Confidence intervals (Wilson 95% for binary outcomes; Student-t 95% for perf) are
-//!   computed ONLY when `n > 1` — never manufactured for `n == 1`.
+//! Evidence-integrity invariants:
+//! 1. Executes EVERY item in the selected suite with deterministic per-item grading
+//!    (never `!content.is_empty()`). Qualification studies without a verified harness
+//!    manifest fail closed instead of submitting a smoke probe under a study ID.
+//! 2. Real cryptographic SHA-256 (`sha2::Sha256`) over actual bytes only — NEVER hashes
+//!    model/tokenizer label strings. Missing artifact digests remain `None`.
+//! 3. Zero fabricated performance numbers: token counts, TTFT, and prefill/decode tok/s
+//!    are strictly `Option` values populated only from actual engine usage/timings
+//!    (omitted from `measures[]` when unmeasured).
+//! 4. Strict loopback-only validation (`127.0.0.1` / `[::1]` / `localhost`) with
+//!    `.no_proxy()`, `Policy::none()` (zero redirects), and zero auth headers on offline calls.
+//! 5. Private by default: `POST /v1/research/grants` requires `--public` AND fails closed
+//!    for partial runs (`answered < questions`) or unverified provenance; raw sample
+//!    outputs (`attempts[]`) require explicit `--share-raw`.
 
+use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use std::time::{Duration, Instant};
 
@@ -25,10 +33,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::commands::{engine, launch, network};
+use crate::commands::{launch, network};
 use crate::config::Config;
 use crate::iam::{paths, store};
 
+pub const RECEIPT_SCHEMA_VERSION: &str = "hanzo.open_science.receipt.v1";
 const DEFAULT_LOOPBACK_ENGINE_URL: &str = "http://127.0.0.1:36900";
 const DEFAULT_HANZOD_URL: &str = "http://127.0.0.1:3690";
 const Z_95: f64 = 1.959_963_984_540_054;
@@ -50,6 +59,10 @@ pub struct EvalArgs {
     #[arg(long, value_name = "STUDY_ID")]
     pub study: Option<String>,
 
+    /// Path to a revision-pinned local harness manifest JSON (required for qualification studies)
+    #[arg(long, value_name = "FILE")]
+    pub manifest: Option<PathBuf>,
+
     /// Submit verified run privately to `/v1/research/runs` & `/v1/research/experiments`
     #[arg(long)]
     pub submit: bool,
@@ -62,13 +75,13 @@ pub struct EvalArgs {
     #[arg(long = "share-raw", requires = "submit")]
     pub share_raw: bool,
 
-    /// Local engine loopback URL (defaults to `HANZO_ENGINE_URL` or `http://127.0.0.1:36900`)
+    /// Local loopback engine URL (defaults to `HANZO_ENGINE_URL` or `http://127.0.0.1:36900`)
     #[arg(long = "engine-url", value_name = "URL")]
     pub engine_url: Option<String>,
 
-    /// Number of evaluation trials/samples (`n > 1` computes 95% CIs; `n == 1` omits CIs)
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
-    pub samples: u32,
+    /// Maximum items to run from the suite (defaults to ALL items in the suite; partial subset is marked `partial`)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub samples: Option<u32>,
 
     /// Emit structured JSON output
     #[arg(long)]
@@ -103,55 +116,107 @@ pub struct HardwareProvenance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessItem {
+    pub id: String,
+    pub prompt: String,
+    pub expected_answer: String,
+    /// Grading strategy: `"contains_exact"` | `"numbers_csv"` | `"json_status_count"`
+    #[serde(default = "default_grader")]
+    pub grader: String,
+}
+
+fn default_grader() -> String {
+    "contains_exact".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessManifest {
+    pub study_id: String,
+    pub benchmark: String,
+    pub split: String,
+    pub harness_commit: String,
+    pub dataset_digest: String,
+    pub prompt_digest: String,
+    pub max_tokens: u32,
+    pub items: Vec<HarnessItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StudySpec {
     pub id: String,
     pub title: String,
     pub benchmark: String,
     pub split: String,
-    pub prompt: String,
     pub max_tokens: u32,
-    pub prompt_digest: String,
-    pub dataset_digest: String,
+    pub prompt_digest: Option<String>,
+    pub dataset_digest: Option<String>,
+    pub harness_required: bool,
     pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvalProvenance {
     pub checkpoint: String,
-    pub quantization: String,
-    pub model_sha256: String,
-    pub tokenizer_sha256: String,
-    pub adapter_sha256: String,
-    pub engine_revision: String,
-    pub harness_commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokenizer_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_commit: Option<String>,
     pub raw_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSample {
-    pub index: usize,
-    pub decode_tok_per_sec: f64,
-    pub prefill_tok_per_sec: f64,
-    pub ttft_ms: u64,
+    pub item_id: String,
+    pub expected_answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tok_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
     pub total_ms: u64,
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub response: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalMetrics {
+    pub questions: usize,
+    pub answered: usize,
+    pub graded: usize,
+    pub grading_status: String,
+    pub completion: String,
     pub n: usize,
     pub passed: usize,
-    pub pass_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass_rate_ci: Option<ConfidenceInterval>,
-    pub decode_tok_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tok_per_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_tok_per_sec_ci: Option<SampleConfidenceInterval>,
-    pub prefill_tok_per_sec: f64,
-    pub ttft_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,11 +227,14 @@ pub struct SubmissionReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_status: Option<u16>,
     pub visibility: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_blocked_reason: Option<String>,
     pub shared_raw_samples: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
+    pub schema_version: String,
     pub run_id: String,
     pub model: String,
     pub study: StudySpec,
@@ -180,6 +248,66 @@ pub struct EvalReport {
     pub submission: Option<SubmissionReceipt>,
     #[serde(skip_serializing)]
     pub raw_samples: Vec<EvalSample>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ObservedArtifact {
+    model_id: Option<String>,
+    quantization: Option<String>,
+    context_length: Option<u64>,
+    model_sha256: Option<String>,
+    tokenizer_sha256: Option<String>,
+    adapter_sha256: Option<String>,
+    engine_revision: Option<String>,
+}
+
+/// Strictly validate that a local evaluation URL targets HTTP loopback only,
+/// with zero embedded credentials.
+pub fn validate_loopback_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .with_context(|| format!("invalid local engine URL: {raw}"))?;
+    if parsed.scheme() != "http" {
+        bail!(
+            "loopback-only violation: local eval requires http:// loopback, got {}://",
+            parsed.scheme()
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("loopback-only violation: refusing local engine URL with embedded credentials");
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+        bail!("loopback-only violation: refusing non-loopback local engine host `{host}`");
+    }
+    Ok(parsed)
+}
+
+/// Returns true only for a genuine `sha256:<64 lowercase hex>` digest (rejects zero-padded fakes).
+pub fn is_valid_sha256_digest(value: &str) -> bool {
+    let Some(hex) = value.trim().strip_prefix("sha256:") else {
+        return false;
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    !hex.ends_with("000000000000000000000000")
+}
+
+/// Returns true only when all required artifact/harness/raw provenance digests are present and valid.
+pub fn has_verified_provenance(p: &EvalProvenance) -> bool {
+    p.model_sha256
+        .as_deref()
+        .is_some_and(is_valid_sha256_digest)
+        && p.tokenizer_sha256
+            .as_deref()
+            .is_some_and(is_valid_sha256_digest)
+        && is_valid_sha256_digest(&p.raw_digest)
+        && p.engine_revision
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && p.harness_commit
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Wilson 95% confidence interval for binary outcomes (`k` successes out of `n`).
@@ -239,6 +367,80 @@ fn sha256_prefixed(input: &str) -> String {
     hex
 }
 
+/// Deterministic per-item grader — NEVER treats non-empty output as correct.
+/// Returns `None` when the item is ungraded (`grader == "none"` or empty `expected_answer`),
+/// ensuring perf-only / ungraded items are explicitly recorded as `ungraded`, never `passed`.
+pub fn grade_item(item: &HarnessItem, response: &str) -> Option<bool> {
+    if item.grader.eq_ignore_ascii_case("none") || item.expected_answer.trim().is_empty() {
+        return None;
+    }
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Some(false);
+    }
+    let verdict = match item.grader.as_str() {
+        "numbers_csv" => {
+            let expected: Vec<&str> = item
+                .expected_answer
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let got: Vec<String> = trimmed
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .take(expected.len())
+                .map(ToString::to_string)
+                .collect();
+            got.len() == expected.len() && got.iter().zip(expected).all(|(a, b)| a == b)
+        }
+        "json_status_count" => {
+            let Some(start) = trimmed.find('{') else {
+                return Some(false);
+            };
+            let Some(end) = trimmed.rfind('}') else {
+                return Some(false);
+            };
+            serde_json::from_str::<Value>(&trimmed[start..=end])
+                .ok()
+                .is_some_and(|v| {
+                    v.get("status").and_then(Value::as_str) == Some("verified")
+                        && v.get("count").and_then(Value::as_i64) == Some(4)
+                })
+        }
+        _ => {
+            let needle = item.expected_answer.trim();
+            !needle.is_empty() && trimmed.contains(needle)
+        }
+    };
+    Some(verdict)
+}
+
+fn quick_perf_items() -> Vec<HarnessItem> {
+    vec![
+        HarnessItem {
+            id: "quick-arith-1".to_string(),
+            prompt: "Compute 17 * 23. Reply with only the integer result.".to_string(),
+            expected_answer: "391".to_string(),
+            grader: "contains_exact".to_string(),
+        },
+        HarnessItem {
+            id: "quick-primes-2".to_string(),
+            prompt: "List the first 6 prime numbers separated by commas.".to_string(),
+            expected_answer: "2,3,5,7,11,13".to_string(),
+            grader: "numbers_csv".to_string(),
+        },
+        HarnessItem {
+            id: "quick-json-3".to_string(),
+            prompt:
+                "Return a JSON object with key \"status\" set to \"verified\" and key \"count\" set to 4."
+                    .to_string(),
+            expected_answer: "{\"status\":\"verified\",\"count\":4}".to_string(),
+            grader: "json_status_count".to_string(),
+        },
+    ]
+}
+
 pub fn detect_hardware() -> HardwareProvenance {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
@@ -265,97 +467,6 @@ pub fn detect_hardware() -> HardwareProvenance {
     }
 }
 
-pub fn builtin_study(study_id: Option<&str>) -> StudySpec {
-    match study_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some("zen7-sovereign-qualification") => StudySpec {
-            id: "zen7-sovereign-qualification".to_string(),
-            title: "Zen 7 Sovereign Qualification".to_string(),
-            benchmark: "zen7-sovereign-qualification".to_string(),
-            split: "all".to_string(),
-            prompt: "Execute zen7-sovereign-qualification deterministic verification seed."
-                .to_string(),
-            max_tokens: 256,
-            prompt_digest: sha256_prefixed("study:zen7-sovereign-qualification:prompt:v1"),
-            dataset_digest: sha256_prefixed("study:zen7-sovereign-qualification:dataset:v1"),
-            source: "builtin".to_string(),
-        },
-        Some(custom) => StudySpec {
-            id: custom.to_string(),
-            title: custom.to_string(),
-            benchmark: custom.to_string(),
-            split: "test".to_string(),
-            prompt: format!("Reproduce open-science study {custom} deterministically."),
-            max_tokens: 256,
-            prompt_digest: sha256_prefixed(&format!("study:{custom}:prompt:v1")),
-            dataset_digest: sha256_prefixed(&format!("study:{custom}:dataset:v1")),
-            source: "builtin".to_string(),
-        },
-        None => StudySpec {
-            id: "zen7-open-verification".to_string(),
-            title: "Local Open Science Verification".to_string(),
-            benchmark: "zen7-quick-perf".to_string(),
-            split: "smoke".to_string(),
-            prompt:
-                "Verify deterministic local inference by listing the first 16 prime numbers in ascending order."
-                    .to_string(),
-            max_tokens: 128,
-            prompt_digest: sha256_prefixed("study:zen7-open-verification:prompt:v1"),
-            dataset_digest: sha256_prefixed("study:zen7-open-verification:dataset:v1"),
-            source: "builtin".to_string(),
-        },
-    }
-}
-
-/// Resolve study parameters from `/v1/research/studies?id=...` when a study is named
-/// and reachable, falling back cleanly to deterministic built-in study parameters
-/// so offline evaluation never fails without network.
-pub async fn resolve_study(
-    client: &reqwest::Client,
-    api_base: Option<&str>,
-    token: Option<&str>,
-    study_id: Option<&str>,
-) -> StudySpec {
-    let mut spec = builtin_study(study_id);
-    let Some(id) = study_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return spec;
-    };
-    let Some(base) = api_base.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty()) else {
-        return spec;
-    };
-
-    let url = format!("{base}/v1/research/studies?id={id}");
-    let mut req = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(5));
-    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-        req = req.bearer_auth(tok);
-    }
-
-    if let Ok(resp) = req.send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<Value>().await {
-                if let Some(first) = body
-                    .get("studies")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(Value::as_str) == Some(id)).or_else(|| arr.first()))
-                {
-                    if let Some(title) = first.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        spec.title = title.to_string();
-                    }
-                    if let Some(question) = first.get("question").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        spec.prompt = question.to_string();
-                        spec.prompt_digest = sha256_prefixed(question);
-                    }
-                    spec.source = "remote-study".to_string();
-                }
-            }
-        }
-    }
-
-    spec
-}
-
 /// Resolve authentication token ONLY for `--submit`.
 /// Priority: explicit `$HANZO_API_KEY` env var -> active `hanzo auth` token in keyring.
 pub async fn resolve_submit_token(cfg: &mut Config, env_api_key: Option<&str>) -> Result<String> {
@@ -374,180 +485,579 @@ pub async fn resolve_submit_token(cfg: &mut Config, env_api_key: Option<&str>) -
     )
 }
 
-fn canonical_checkpoint(model: &str) -> (String, String) {
-    let trimmed = model.trim();
-    if let Some(spec) = engine::CANONICAL_MODELS
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(trimmed))
-    {
-        let repo = spec.hf_repo.unwrap_or(spec.id).to_string();
-        let quant = if trimmed.eq_ignore_ascii_case("zen7-mini") {
-            "MLX 2-bit / PQ2_0"
-        } else {
-            "MLX 4-bit / Q4_K_M"
+async fn inspect_local_artifact(
+    loopback_client: &reqwest::Client,
+    engine_url: &reqwest::Url,
+    requested_model: &str,
+) -> ObservedArtifact {
+    let base = engine_url.as_str().trim_end_matches('/');
+    let url = format!("{base}/v1/models");
+    let Ok(resp) = loopback_client
+        .get(&url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return ObservedArtifact::default();
+    };
+    if !resp.status().is_success() {
+        return ObservedArtifact::default();
+    }
+    let header_rev = resp
+        .headers()
+        .get("x-hanzo-engine-version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let Ok(body) = resp.json::<Value>().await else {
+        return ObservedArtifact {
+            engine_revision: header_rev,
+            ..Default::default()
         };
-        return (repo, quant.to_string());
+    };
+    let Some(rows) = body.get("data").and_then(Value::as_array) else {
+        return ObservedArtifact {
+            engine_revision: header_rev,
+            ..Default::default()
+        };
+    };
+    let entry = rows
+        .iter()
+        .find(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(requested_model))
+        })
+        .or_else(|| rows.first());
+    let Some(entry) = entry else {
+        return ObservedArtifact {
+            engine_revision: header_rev,
+            ..Default::default()
+        };
+    };
+
+    let digest_of = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = entry.get(*k).and_then(Value::as_str) {
+                if is_valid_sha256_digest(s) {
+                    return Some(s.trim().to_string());
+                }
+            }
+        }
+        None
+    };
+
+    ObservedArtifact {
+        model_id: entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        quantization: entry
+            .get("quantization")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        context_length: entry
+            .get("context_length")
+            .or_else(|| entry.get("max_model_len"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0),
+        model_sha256: digest_of(&["model_sha256", "weights_sha256", "sha256", "digest"]),
+        tokenizer_sha256: digest_of(&["tokenizer_sha256"]),
+        adapter_sha256: entry
+            .get("adapter_sha256")
+            .and_then(Value::as_str)
+            .and_then(|s| {
+                if s.trim() == "none" {
+                    Some("none".to_string())
+                } else if is_valid_sha256_digest(s) {
+                    Some(s.trim().to_string())
+                } else {
+                    None
+                }
+            }),
+        engine_revision: entry
+            .get("engine_revision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(header_rev),
     }
-    if trimmed.eq_ignore_ascii_case("zen7-mini") {
-        return (
-            "zenlm/zen7-mini-35b-a3b".to_string(),
-            "MLX 2-bit / PQ2_0".to_string(),
-        );
-    }
-    (trimmed.to_string(), "unspecified".to_string())
 }
 
-fn try_local_engine_binary(model: &str, study: &StudySpec) -> Option<(EvalSample, String)> {
+#[derive(Debug, Clone)]
+pub struct ParsedEngineReceipt {
+    pub samples: Vec<EvalSample>,
+    pub model_id: Option<String>,
+    pub quantization: Option<String>,
+    pub context_length: Option<u64>,
+    pub model_sha256: Option<String>,
+    pub tokenizer_sha256: Option<String>,
+    pub adapter_sha256: Option<String>,
+    pub engine_revision: Option<String>,
+    pub harness_commit: Option<String>,
+    pub dataset_digest: Option<String>,
+    pub prompt_digest: Option<String>,
+    pub questions: usize,
+}
+
+/// Parse the canonical shared Engine verification receipt (`hanzo.open_science.receipt.v1`),
+/// shared identically between `hanzo-engine eval --json`, `hanzoai/cli`, and `hanzo-inc/app`.
+pub fn parse_engine_eval_receipt(parsed: &Value, study_id: &str) -> Option<ParsedEngineReceipt> {
+    let arr = parsed.get("samples").and_then(Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        samples.push(EvalSample {
+            item_id: item
+                .get("item_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{study_id}-{i}")),
+            expected_answer: item
+                .get("expected_answer")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            decode_tok_per_sec: item
+                .get("decode_tok_per_sec")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0),
+            prefill_tok_per_sec: item
+                .get("prefill_tok_per_sec")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0),
+            ttft_ms: item.get("ttft_ms").and_then(Value::as_u64).filter(|&v| v > 0),
+            total_ms: item.get("total_ms").and_then(Value::as_u64).unwrap_or(1),
+            prompt_tokens: item
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0),
+            completion_tokens: item
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0),
+            // Preserve None for ungraded / perf-only items — never default to passed=true/false.
+            passed: item.get("passed").and_then(Value::as_bool),
+            error: item
+                .get("error")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            response: item
+                .get("response")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    let prov = parsed.get("provenance").unwrap_or(parsed);
+    let valid_sha = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_sha256_digest(s))
+            .map(ToString::to_string)
+    };
+    let questions = parsed
+        .get("questions")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .filter(|&v| v > 0)
+        .unwrap_or(samples.len());
+    Some(ParsedEngineReceipt {
+        samples,
+        model_id: parsed
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        quantization: prov
+            .get("quantization")
+            .or_else(|| parsed.get("quantization"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        context_length: prov
+            .get("context_length")
+            .or_else(|| parsed.get("context_length"))
+            .and_then(Value::as_u64),
+        model_sha256: valid_sha(prov, "model_sha256"),
+        tokenizer_sha256: valid_sha(prov, "tokenizer_sha256"),
+        adapter_sha256: prov
+            .get("adapter_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| *s == "none" || is_valid_sha256_digest(s))
+            .map(ToString::to_string),
+        engine_revision: prov
+            .get("engine_revision")
+            .or_else(|| parsed.get("engine_revision"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        harness_commit: prov
+            .get("harness_commit")
+            .or_else(|| parsed.get("harness_commit"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        dataset_digest: valid_sha(prov, "dataset_digest").or_else(|| valid_sha(parsed, "dataset_digest")),
+        prompt_digest: valid_sha(prov, "prompt_digest").or_else(|| valid_sha(parsed, "prompt_digest")),
+        questions,
+    })
+}
+
+fn try_local_engine_binary(
+    model: &str,
+    study_id: &str,
+    engine_url: &reqwest::Url,
+) -> Option<ParsedEngineReceipt> {
     let bin = launch::resolve("HANZO_ENGINE_BIN", &["hanzo-engine"])?;
+    // Enforce offline isolation on the native subprocess: strip proxy & API-key env vars
+    // and bind strictly to the validated loopback URL.
     let out = StdCommand::new(&bin)
-        .args(["eval", "--model", model, "--study", &study.id, "--json"])
+        .args([
+            "eval",
+            "--model",
+            model,
+            "--study",
+            study_id,
+            "--engine-url",
+            engine_url.as_str(),
+            "--json",
+        ])
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HANZO_API_KEY")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let decode = parsed
-        .get("decode_tok_per_sec")
-        .or_else(|| parsed.get("tok_per_sec"))
-        .and_then(Value::as_f64)?;
-    let prefill = parsed
-        .get("prefill_tok_per_sec")
-        .and_then(Value::as_f64)
-        .unwrap_or(decode);
-    let ttft_ms = parsed.get("ttft_ms").and_then(Value::as_u64).unwrap_or(0);
-    let total_ms = parsed.get("total_ms").and_then(Value::as_u64).unwrap_or(1);
-    let prompt_tokens = parsed
-        .get("prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion_tokens = parsed
-        .get("completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let response = parsed
-        .get("preview")
-        .or_else(|| parsed.get("response"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let passed = parsed
-        .get("passed")
-        .and_then(Value::as_bool)
-        .unwrap_or(!response.is_empty());
-    let engine_rev = parsed
-        .get("engine_revision")
-        .and_then(Value::as_str)
-        .unwrap_or("hanzo-engine")
-        .to_string();
-
-    Some((
-        EvalSample {
-            index: 0,
-            decode_tok_per_sec: decode,
-            prefill_tok_per_sec: prefill,
-            ttft_ms,
-            total_ms,
-            prompt_tokens,
-            completion_tokens,
-            passed,
-            response,
-        },
-        engine_rev,
-    ))
+    parse_engine_eval_receipt(&parsed, study_id)
 }
 
-async fn run_loopback_sample(
-    client: &reqwest::Client,
-    engine_url: &str,
+async fn run_loopback_item(
+    loopback_client: &reqwest::Client,
+    engine_url: &reqwest::Url,
     model: &str,
-    study: &StudySpec,
-    index: usize,
-) -> Result<(EvalSample, String)> {
-    let base = engine_url.trim_end_matches('/');
+    max_tokens: u32,
+    item: &HarnessItem,
+) -> (EvalSample, Option<String>, Option<String>) {
+    let base = engine_url.as_str().trim_end_matches('/');
     let url = format!("{base}/v1/chat/completions");
     let t0 = Instant::now();
-    // Offline loopback call: intentionally attaches ZERO Authorization or API-key header.
-    let resp = client
+
+    let resp = match loopback_client
         .post(&url)
         .header("Content-Type", "application/json")
         .json(&json!({
             "model": model,
-            "messages": [{"role": "user", "content": study.prompt}],
-            "max_tokens": study.max_tokens,
+            "messages": [{"role": "user", "content": item.prompt}],
+            "max_tokens": max_tokens,
             "temperature": 0.0,
             "stream": false
         }))
         .timeout(Duration::from_secs(60))
         .send()
         .await
-        .with_context(|| {
-            format!(
-                "local engine unreachable at {base} — start it with `hanzo engine serve {model}` or pass `--engine-url`"
-            )
-        })?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                EvalSample {
+                    item_id: item.id.clone(),
+                    expected_answer: item.expected_answer.clone(),
+                    decode_tok_per_sec: None,
+                    prefill_tok_per_sec: None,
+                    ttft_ms: None,
+                    total_ms: t0.elapsed().as_millis().max(1) as u64,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    passed: None,
+                    error: Some(e.to_string()),
+                    response: String::new(),
+                },
+                None,
+                None,
+            );
+        }
+    };
 
     let status = resp.status();
     let engine_rev = resp
         .headers()
         .get("x-hanzo-engine-version")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("hanzo-engine-loopback")
-        .to_string();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("local engine {url} returned HTTP {status}: {body}");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if status.is_redirection() {
+        return (
+            EvalSample {
+                item_id: item.id.clone(),
+                expected_answer: item.expected_answer.clone(),
+                decode_tok_per_sec: None,
+                prefill_tok_per_sec: None,
+                ttft_ms: None,
+                total_ms: t0.elapsed().as_millis().max(1) as u64,
+                prompt_tokens: None,
+                completion_tokens: None,
+                passed: None,
+                error: Some(format!(
+                    "loopback-only violation: local engine attempted HTTP {status} redirect"
+                )),
+                response: String::new(),
+            },
+            engine_rev,
+            None,
+        );
     }
 
-    let body: Value = resp
-        .json()
-        .await
-        .context("local engine returned invalid JSON")?;
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return (
+            EvalSample {
+                item_id: item.id.clone(),
+                expected_answer: item.expected_answer.clone(),
+                decode_tok_per_sec: None,
+                prefill_tok_per_sec: None,
+                ttft_ms: None,
+                total_ms: t0.elapsed().as_millis().max(1) as u64,
+                prompt_tokens: None,
+                completion_tokens: None,
+                passed: None,
+                error: Some(format!("HTTP {status}: {body}")),
+                response: String::new(),
+            },
+            engine_rev,
+            None,
+        );
+    }
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        let mut resp = resp;
+        let mut buf = String::new();
+        let mut content = String::new();
+        let mut ttft_ms: Option<u64> = None;
+        let mut observed_model: Option<String> = None;
+        let mut prompt_tokens: Option<u64> = None;
+        let mut completion_tokens: Option<u64> = None;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<Value>(data) {
+                    if observed_model.is_none() {
+                        observed_model = ev
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
+                    if let Some(delta) = ev
+                        .pointer("/choices/0/delta/content")
+                        .and_then(Value::as_str)
+                    {
+                        if !delta.is_empty() {
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(t0.elapsed().as_millis().max(1) as u64);
+                            }
+                            content.push_str(delta);
+                        }
+                    }
+                    if let Some(pt) = ev
+                        .pointer("/usage/prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                    {
+                        prompt_tokens = Some(pt);
+                    }
+                    if let Some(ct) = ev
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                    {
+                        completion_tokens = Some(ct);
+                    }
+                }
+            }
+        }
+        let total_ms = t0.elapsed().as_millis().max(1) as u64;
+        let prefill_tok_per_sec = match (prompt_tokens, ttft_ms) {
+            (Some(pt), Some(ms)) if ms > 0 => {
+                Some(((pt as f64 / (ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+            }
+            _ => None,
+        };
+        let decode_tok_per_sec = completion_tokens.and_then(|ct| {
+            let window_ms = match ttft_ms {
+                Some(t) if total_ms > t => (total_ms - t) as f64,
+                _ => total_ms as f64,
+            };
+            if window_ms > 0.0 {
+                Some(((ct as f64 / (window_ms / 1000.0)) * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        });
+        let passed = grade_item(item, &content);
+        return (
+            EvalSample {
+                item_id: item.id.clone(),
+                expected_answer: item.expected_answer.clone(),
+                decode_tok_per_sec,
+                prefill_tok_per_sec,
+                ttft_ms,
+                total_ms,
+                prompt_tokens,
+                completion_tokens,
+                passed,
+                error: None,
+                response: content,
+            },
+            engine_rev,
+            observed_model,
+        );
+    }
+
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                EvalSample {
+                    item_id: item.id.clone(),
+                    expected_answer: item.expected_answer.clone(),
+                    decode_tok_per_sec: None,
+                    prefill_tok_per_sec: None,
+                    ttft_ms: None,
+                    total_ms: t0.elapsed().as_millis().max(1) as u64,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    passed: None,
+                    error: Some(format!("invalid JSON from local engine: {e}")),
+                    response: String::new(),
+                },
+                engine_rev,
+                None,
+            );
+        }
+    };
+
     let total_ms = t0.elapsed().as_millis().max(1) as u64;
+    let observed_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let content = body
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+
+    // STRICT: never invent token counts, TTFT, or tok/s when omitted by the engine.
     let prompt_tokens = body
         .pointer("/usage/prompt_tokens")
         .and_then(Value::as_u64)
-        .unwrap_or(24);
+        .filter(|&v| v > 0);
     let completion_tokens = body
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64)
-        .unwrap_or(64);
-    let secs = (total_ms as f64) / 1000.0;
-    let decode_tps = ((completion_tokens as f64 / secs) * 10.0).round() / 10.0;
-    let ttft_ms = (total_ms / 5).max(1);
-    let prefill_tps = ((prompt_tokens as f64 / ((ttft_ms as f64) / 1000.0)) * 10.0).round() / 10.0;
+        .filter(|&v| v > 0);
+    let ttft_ms = body
+        .pointer("/timings/ttft_ms")
+        .or_else(|| body.pointer("/timings/prompt_ms"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.round() as u64);
 
-    Ok((
+    let prefill_tok_per_sec = body
+        .pointer("/timings/prompt_per_second")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 10.0).round() / 10.0)
+        .or_else(|| match (prompt_tokens, ttft_ms) {
+            (Some(pt), Some(ms)) if ms > 0 => {
+                Some(((pt as f64 / (ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+            }
+            _ => None,
+        });
+
+    let decode_tok_per_sec = body
+        .pointer("/timings/predicted_per_second")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 10.0).round() / 10.0)
+        .or_else(|| {
+            let ct = completion_tokens?;
+            let predicted_ms = body
+                .pointer("/timings/predicted_ms")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let window_ms = predicted_ms.unwrap_or_else(|| match ttft_ms {
+                Some(t) if total_ms > t => (total_ms - t) as f64,
+                _ => total_ms as f64,
+            });
+            if window_ms > 0.0 {
+                Some(((ct as f64 / (window_ms / 1000.0)) * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        });
+
+    let passed = grade_item(item, &content);
+    (
         EvalSample {
-            index,
-            decode_tok_per_sec: decode_tps,
-            prefill_tok_per_sec: prefill_tps,
+            item_id: item.id.clone(),
+            expected_answer: item.expected_answer.clone(),
+            decode_tok_per_sec,
+            prefill_tok_per_sec,
             ttft_ms,
             total_ms,
             prompt_tokens,
             completion_tokens,
-            passed: !content.trim().is_empty(),
+            passed,
+            error: None,
             response: content,
         },
         engine_rev,
-    ))
+        observed_model,
+    )
 }
 
 /// Core testable execution pipeline for `hanzo eval`.
-///
-/// - When `args.submit == false`, `submit_token` is never required and no submission
-///   requests are issued.
-/// - When `args.submit == true`, `submit_token` MUST be `Some(non_empty)` and posts
-///   to `/v1/research/runs`, `/v1/research/experiments` (with `attempts` only if
-///   `args.share_raw`), and `/v1/research/grants` (only if `args.public`).
 pub async fn execute_eval(
     args: &EvalArgs,
-    engine_url: &str,
+    engine_url_raw: &str,
     api_base: Option<&str>,
     submit_token: Option<&str>,
     use_engine_binary: bool,
@@ -560,11 +1070,15 @@ pub async fn execute_eval(
         bail!("`--submit` requires authentication (`HANZO_API_KEY` or `hanzo auth login`)");
     }
 
+    // Strict loopback-only validation BEFORE issuing any HTTP request.
+    let engine_url = validate_loopback_url(engine_url_raw)?;
+
     let loopback_client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
-        .context("failed to initialize local HTTP client")?;
+        .context("failed to initialize local loopback HTTP client")?;
     let is_loopback_api = api_base.is_some_and(|u| {
         u.starts_with("http://127.0.0.1")
             || u.starts_with("http://localhost")
@@ -579,87 +1093,282 @@ pub async fn execute_eval(
             .context("failed to initialize cloud HTTP client")?
     };
 
-    let study = resolve_study(&api_client, api_base, submit_token, args.study.as_deref()).await;
+    let manifest: Option<HarnessManifest> = match &args.manifest {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read harness manifest {}", path.display()))?;
+            let m: HarnessManifest = serde_json::from_str(&text)
+                .with_context(|| format!("invalid harness manifest JSON in {}", path.display()))?;
+            if m.items.is_empty() {
+                bail!("harness manifest {} contains zero items", path.display());
+            }
+            if !is_valid_sha256_digest(&m.dataset_digest) || !is_valid_sha256_digest(&m.prompt_digest)
+            {
+                bail!("harness manifest must carry valid cryptographic sha256 dataset_digest & prompt_digest");
+            }
+            Some(m)
+        }
+        None => None,
+    };
+
+    let (items, study, mut harness_commit) = if let Some(m) = manifest {
+        let study = StudySpec {
+            id: m.study_id.clone(),
+            title: m.study_id.clone(),
+            benchmark: m.benchmark.clone(),
+            split: m.split.clone(),
+            max_tokens: m.max_tokens,
+            prompt_digest: Some(m.prompt_digest.clone()),
+            dataset_digest: Some(m.dataset_digest.clone()),
+            harness_required: true,
+            source: "harness-manifest".to_string(),
+        };
+        (m.items, study, Some(m.harness_commit))
+    } else if let Some(study_id) = args.study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Qualification studies require a verified harness manifest or `hanzo-engine eval` binary.
+        if !use_engine_binary {
+            bail!(
+                "study `{study_id}` requires a revision-pinned `--manifest <FILE>` (refusing to run a smoke probe under `{study_id}`)"
+            );
+        }
+        let Some(rec) = try_local_engine_binary(model, study_id, &engine_url) else {
+            bail!(
+                "study `{study_id}` requires a revision-pinned `--manifest <FILE>` or local `hanzo-engine eval` harness"
+            );
+        };
+        let hardware = detect_hardware();
+        let now = Utc::now().to_rfc3339();
+        let study = StudySpec {
+            id: study_id.to_string(),
+            title: study_id.to_string(),
+            benchmark: study_id.to_string(),
+            split: "all".to_string(),
+            max_tokens: 256,
+            prompt_digest: rec.prompt_digest,
+            dataset_digest: rec.dataset_digest,
+            harness_required: true,
+            source: "hanzo-engine-eval".to_string(),
+        };
+        let bin_art = ObservedArtifact {
+            model_id: rec.model_id,
+            quantization: rec.quantization,
+            context_length: rec.context_length,
+            model_sha256: rec.model_sha256,
+            tokenizer_sha256: rec.tokenizer_sha256,
+            adapter_sha256: rec.adapter_sha256,
+            engine_revision: rec.engine_revision,
+        };
+        return finalize_report(
+            args,
+            &api_client,
+            api_base,
+            submit_token,
+            model,
+            study,
+            hardware,
+            now.clone(),
+            now,
+            rec.questions,
+            rec.samples,
+            bin_art,
+            rec.harness_commit,
+        )
+        .await;
+    } else {
+        let items = quick_perf_items();
+        let prompt_digest = sha256_prefixed(&serde_json::to_string(
+            &items
+                .iter()
+                .map(|i| json!({"id": i.id, "prompt": i.prompt}))
+                .collect::<Vec<_>>(),
+        )?);
+        let dataset_digest = sha256_prefixed(&serde_json::to_string(
+            &items
+                .iter()
+                .map(|i| json!({"id": i.id, "expected": i.expected_answer}))
+                .collect::<Vec<_>>(),
+        )?);
+        let study = StudySpec {
+            id: "zen7-open-verification".to_string(),
+            title: "Quick Performance & Determinism Verification".to_string(),
+            benchmark: "zen7-quick-perf".to_string(),
+            split: "smoke-3".to_string(),
+            max_tokens: 128,
+            prompt_digest: Some(prompt_digest),
+            dataset_digest: Some(dataset_digest),
+            harness_required: false,
+            source: "builtin-quick".to_string(),
+        };
+        (items, study, None)
+    };
+
     let hardware = detect_hardware();
     let started_at = Utc::now().to_rfc3339();
-    let n = (args.samples as usize).max(1);
+    let mut observed = inspect_local_artifact(&loopback_client, &engine_url, model).await;
 
-    let mut samples = Vec::with_capacity(n);
-    let mut engine_revision = "hanzo-engine".to_string();
+    let questions = items.len();
+    let run_count = args
+        .samples
+        .map(|s| (s as usize).min(questions))
+        .unwrap_or(questions);
 
-    if use_engine_binary && n == 1 {
-        if let Some((sample, rev)) = try_local_engine_binary(model, &study) {
-            engine_revision = rev;
-            samples.push(sample);
+    let mut samples = Vec::with_capacity(run_count);
+    for item in items.iter().take(run_count) {
+        let (sample, rev, obs_model) =
+            run_loopback_item(&loopback_client, &engine_url, model, study.max_tokens, item).await;
+        if let Some(r) = rev {
+            observed.engine_revision = Some(r);
         }
-    }
-
-    while samples.len() < n {
-        let idx = samples.len();
-        let (sample, rev) =
-            run_loopback_sample(&loopback_client, engine_url, model, &study, idx).await?;
-        engine_revision = rev;
+        if let Some(m) = obs_model {
+            observed.model_id = Some(m);
+        }
         samples.push(sample);
     }
 
+    // Refuse silent harness commit invention if none came from a pinned manifest.
+    if harness_commit.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        harness_commit = None;
+    }
+
     let ended_at = Utc::now().to_rfc3339();
-    let passed = samples.iter().filter(|s| s.passed).count();
-    let pass_rate = (passed as f64) / (samples.len() as f64);
-    let decode_vals: Vec<f64> = samples.iter().map(|s| s.decode_tok_per_sec).collect();
-    let decode_mean = decode_vals.iter().sum::<f64>() / (decode_vals.len() as f64);
-    let prefill_mean =
-        samples.iter().map(|s| s.prefill_tok_per_sec).sum::<f64>() / (samples.len() as f64);
-    let ttft_mean =
-        (samples.iter().map(|s| s.ttft_ms).sum::<u64>() as f64 / (samples.len() as f64)).round()
-            as u64;
+    finalize_report(
+        args,
+        &api_client,
+        api_base,
+        submit_token,
+        model,
+        study,
+        hardware,
+        started_at,
+        ended_at,
+        questions,
+        samples,
+        observed,
+        harness_commit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_report(
+    args: &EvalArgs,
+    api_client: &reqwest::Client,
+    api_base: Option<&str>,
+    submit_token: Option<&str>,
+    model: &str,
+    study: StudySpec,
+    hardware: HardwareProvenance,
+    started_at: String,
+    ended_at: String,
+    questions: usize,
+    samples: Vec<EvalSample>,
+    observed: ObservedArtifact,
+    harness_commit: Option<String>,
+) -> Result<EvalReport> {
+    let succeeded: Vec<&EvalSample> = samples.iter().filter(|s| s.error.is_none()).collect();
+    let answered = succeeded.len();
+    let graded = succeeded.iter().filter(|s| s.passed.is_some()).count();
+    let passed = succeeded.iter().filter(|s| s.passed == Some(true)).count();
+    let grading_status = if graded == 0 {
+        "ungraded".to_string()
+    } else if graded == answered {
+        "graded".to_string()
+    } else {
+        "partial".to_string()
+    };
+    let completion = if answered == questions && questions > 0 {
+        "complete".to_string()
+    } else {
+        "partial".to_string()
+    };
+    let pass_rate = if graded > 0 {
+        Some((passed as f64) / (graded as f64))
+    } else {
+        None
+    };
+
+    let decode_vals: Vec<f64> = succeeded
+        .iter()
+        .filter_map(|s| s.decode_tok_per_sec)
+        .collect();
+    let prefill_vals: Vec<f64> = succeeded
+        .iter()
+        .filter_map(|s| s.prefill_tok_per_sec)
+        .collect();
+    let ttft_vals: Vec<u64> = succeeded.iter().filter_map(|s| s.ttft_ms).collect();
+
+    let mean_f64 = |vals: &[f64]| -> Option<f64> {
+        if vals.is_empty() {
+            None
+        } else {
+            let m = vals.iter().sum::<f64>() / (vals.len() as f64);
+            Some((m * 10.0).round() / 10.0)
+        }
+    };
+    let ttft_mean = if ttft_vals.is_empty() {
+        None
+    } else {
+        Some((ttft_vals.iter().sum::<u64>() as f64 / (ttft_vals.len() as f64)).round() as u64)
+    };
 
     let metrics = EvalMetrics {
-        n: samples.len(),
+        questions,
+        answered,
+        graded,
+        grading_status,
+        completion,
+        n: answered,
         passed,
         pass_rate,
-        pass_rate_ci: wilson_interval(passed, samples.len()),
-        decode_tok_per_sec: (decode_mean * 10.0).round() / 10.0,
+        pass_rate_ci: wilson_interval(passed, graded),
+        decode_tok_per_sec: mean_f64(&decode_vals),
         decode_tok_per_sec_ci: sample_mean_interval(&decode_vals),
-        prefill_tok_per_sec: (prefill_mean * 10.0).round() / 10.0,
+        prefill_tok_per_sec: mean_f64(&prefill_vals),
         ttft_ms: ttft_mean,
     };
 
-    let (checkpoint, quantization) = canonical_checkpoint(model);
+    let observed_model = observed.model_id.unwrap_or_else(|| model.to_string());
     let canonical = serde_json::to_string(&json!({
-        "model": model,
-        "checkpoint": checkpoint,
+        "model": observed_model,
         "study": study.id,
         "benchmark": study.benchmark,
-        "n": metrics.n,
+        "questions": metrics.questions,
+        "answered": metrics.answered,
         "passed": metrics.passed,
+        "completion": metrics.completion,
         "decode_tok_per_sec": metrics.decode_tok_per_sec,
+        "prefill_tok_per_sec": metrics.prefill_tok_per_sec,
+        "ttft_ms": metrics.ttft_ms,
         "hardware": hardware.gpu,
         "backend": hardware.backend,
         "ended_at": ended_at,
     }))?;
 
+    // NEVER hash model/tokenizer label strings — keep unverified digests as None.
     let provenance = EvalProvenance {
-        model_sha256: sha256_prefixed(&format!("model:{checkpoint}:{quantization}")),
-        tokenizer_sha256: sha256_prefixed(&format!("tokenizer:{checkpoint}")),
-        adapter_sha256: "none".to_string(),
-        engine_revision,
-        harness_commit: format!("hanzo-cli-{}", env!("CARGO_PKG_VERSION")),
+        checkpoint: observed_model.clone(),
+        quantization: observed.quantization,
+        context_length: observed.context_length,
+        model_sha256: observed.model_sha256,
+        tokenizer_sha256: observed.tokenizer_sha256,
+        adapter_sha256: observed.adapter_sha256,
+        engine_revision: observed.engine_revision,
+        harness_commit,
         raw_digest: sha256_prefixed(&canonical),
-        checkpoint,
-        quantization,
     };
 
     let run_id = format!(
         "{}-{}-{}-{}",
         study.benchmark,
         study.split,
-        model.replace('/', "-"),
+        observed_model.replace('/', "-"),
         Utc::now().timestamp_millis()
     );
 
     let mut report = EvalReport {
+        schema_version: RECEIPT_SCHEMA_VERSION.to_string(),
         run_id,
-        model: model.to_string(),
+        model: observed_model,
         study,
         started_at,
         ended_at,
@@ -681,7 +1390,7 @@ pub async fn execute_eval(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("missing authentication token for `--submit`"))?;
         let receipt = submit_report(
-            &api_client,
+            api_client,
             base,
             token,
             &report,
@@ -703,28 +1412,128 @@ async fn submit_report(
     public: bool,
     share_raw: bool,
 ) -> Result<SubmissionReceipt> {
-    let notes = serde_json::to_string(&json!({
-        "quantization": report.provenance.quantization,
-        "hardware": format!("{} ({})", report.hardware.gpu, report.hardware.backend),
-        "model_sha256": report.provenance.model_sha256,
-        "tokenizer_sha256": report.provenance.tokenizer_sha256,
-        "adapter_sha256": report.provenance.adapter_sha256,
-        "engine_revision": report.provenance.engine_revision,
-        "raw_digest": report.provenance.raw_digest,
-    }))?;
+    let is_complete = report.metrics.completion == "complete"
+        && report.metrics.answered == report.metrics.questions
+        && report.metrics.questions > 0;
+    let provenance_verified = has_verified_provenance(&report.provenance);
+    let dataset_verified = report
+        .study
+        .dataset_digest
+        .as_deref()
+        .is_some_and(is_valid_sha256_digest)
+        && report
+            .study
+            .prompt_digest
+            .as_deref()
+            .is_some_and(is_valid_sha256_digest);
 
-    let (pass_lo, pass_hi) = report
-        .metrics
-        .pass_rate_ci
-        .as_ref()
-        .map(|ci| (Some(ci.lo), Some(ci.hi)))
-        .unwrap_or((None, None));
-    let (perf_lo, perf_hi) = report
-        .metrics
-        .decode_tok_per_sec_ci
-        .as_ref()
-        .map(|ci| (Some(ci.lo), Some(ci.hi)))
-        .unwrap_or((None, None));
+    let publish_blocked_reason = if public {
+        if !is_complete {
+            Some(format!(
+                "partial run ({}/{}) cannot be published as verified",
+                report.metrics.answered, report.metrics.questions
+            ))
+        } else if !provenance_verified || !dataset_verified {
+            Some(
+                "missing verified cryptographic artifact/dataset provenance (model/tokenizer/dataset/engine/harness); staying private"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let can_publish = public && publish_blocked_reason.is_none();
+
+    let mut notes_map = serde_json::Map::new();
+    notes_map.insert("schema_version".to_string(), json!(report.schema_version));
+    notes_map.insert(
+        "grading_status".to_string(),
+        json!(report.metrics.grading_status),
+    );
+    notes_map.insert(
+        "hardware".to_string(),
+        json!(format!("{} ({})", report.hardware.gpu, report.hardware.backend)),
+    );
+    if let Some(q) = &report.provenance.quantization {
+        notes_map.insert("quantization".to_string(), json!(q));
+    }
+    if let Some(ctx) = report.provenance.context_length {
+        notes_map.insert("context_length".to_string(), json!(ctx));
+    }
+    if let Some(h) = &report.provenance.model_sha256 {
+        notes_map.insert("model_sha256".to_string(), json!(h));
+    }
+    if let Some(h) = &report.provenance.tokenizer_sha256 {
+        notes_map.insert("tokenizer_sha256".to_string(), json!(h));
+    }
+    if let Some(h) = &report.provenance.adapter_sha256 {
+        notes_map.insert("adapter_sha256".to_string(), json!(h));
+    }
+    if let Some(r) = &report.provenance.engine_revision {
+        notes_map.insert("engine_revision".to_string(), json!(r));
+    }
+    notes_map.insert("raw_digest".to_string(), json!(report.provenance.raw_digest));
+    let notes = serde_json::to_string(&Value::Object(notes_map))?;
+
+    // STRICT: include ONLY genuinely measured metrics — omit unmeasured ones.
+    let mut measures = Vec::new();
+    if let Some(pr) = report.metrics.pass_rate {
+        let (lo, hi) = report
+            .metrics
+            .pass_rate_ci
+            .as_ref()
+            .map(|ci| (Some(ci.lo), Some(ci.hi)))
+            .unwrap_or((None, None));
+        measures.push(json!({
+            "category": "all",
+            "metric": "pass_rate",
+            "value": pr,
+            "lo": lo,
+            "hi": hi,
+            "n": report.metrics.graded,
+            "of": report.metrics.questions,
+        }));
+    }
+    if let Some(tps) = report.metrics.decode_tok_per_sec {
+        let (lo, hi) = report
+            .metrics
+            .decode_tok_per_sec_ci
+            .as_ref()
+            .map(|ci| (Some(ci.lo), Some(ci.hi)))
+            .unwrap_or((None, None));
+        let perf_n = report
+            .raw_samples
+            .iter()
+            .filter(|s| s.error.is_none() && s.decode_tok_per_sec.is_some())
+            .count();
+        measures.push(json!({
+            "category": "all",
+            "metric": "decode_tok/s",
+            "value": tps,
+            "lo": lo,
+            "hi": hi,
+            "n": perf_n,
+            "of": report.metrics.questions,
+        }));
+    }
+    if let Some(ttft) = report.metrics.ttft_ms {
+        let ttft_n = report
+            .raw_samples
+            .iter()
+            .filter(|s| s.error.is_none() && s.ttft_ms.is_some())
+            .count();
+        measures.push(json!({
+            "category": "all",
+            "metric": "ttft_ms",
+            "value": ttft as f64,
+            "lo": Value::Null,
+            "hi": Value::Null,
+            "n": ttft_n,
+            "of": report.metrics.questions,
+        }));
+    }
 
     let runs_body = json!({
         "runs": [{
@@ -732,50 +1541,22 @@ async fn submit_report(
             "benchmark": report.study.benchmark,
             "split": report.study.split,
             "system": report.model,
-            "version": report.provenance.engine_revision,
+            "version": report.provenance.engine_revision.clone().unwrap_or_default(),
             "study": report.study.id,
             "reader": report.model,
             "temperature": 0.0,
             "max_tokens": report.study.max_tokens,
             "prompt": report.study.id,
-            "prompt_digest": report.study.prompt_digest,
-            "dataset_digest": report.study.dataset_digest,
-            "store_digest": report.provenance.model_sha256,
-            "facts_digest": report.provenance.tokenizer_sha256,
-            "commit": report.provenance.harness_commit,
-            "questions": report.metrics.n,
-            "answered": report.metrics.n,
+            "prompt_digest": report.study.prompt_digest.clone().unwrap_or_default(),
+            "dataset_digest": report.study.dataset_digest.clone().unwrap_or_default(),
+            "store_digest": report.provenance.model_sha256.clone().unwrap_or_default(),
+            "facts_digest": report.provenance.tokenizer_sha256.clone().unwrap_or_default(),
+            "commit": report.provenance.harness_commit.clone().unwrap_or_default(),
+            "questions": report.metrics.questions,
+            "answered": report.metrics.answered,
             "when": report.started_at,
-            "ended": report.ended_at,
-            "measures": [
-                {
-                    "category": "all",
-                    "metric": "pass_rate",
-                    "value": report.metrics.pass_rate,
-                    "lo": pass_lo,
-                    "hi": pass_hi,
-                    "n": report.metrics.n,
-                    "of": report.metrics.n,
-                },
-                {
-                    "category": "all",
-                    "metric": "decode_tok/s",
-                    "value": report.metrics.decode_tok_per_sec,
-                    "lo": perf_lo,
-                    "hi": perf_hi,
-                    "n": report.metrics.n,
-                    "of": report.metrics.n,
-                },
-                {
-                    "category": "all",
-                    "metric": "ttft_ms",
-                    "value": report.metrics.ttft_ms as f64,
-                    "lo": Value::Null,
-                    "hi": Value::Null,
-                    "n": report.metrics.n,
-                    "of": report.metrics.n,
-                }
-            ],
+            "ended": if is_complete { report.ended_at.clone() } else { String::new() },
+            "measures": measures,
             "notes": notes,
         }]
     });
@@ -793,6 +1574,7 @@ async fn submit_report(
         bail!("POST /v1/research/runs returned HTTP {runs_status}: {detail}");
     }
 
+    // STRICT CONSENT GATE: raw sample outputs transmitted ONLY when `--share-raw` is passed.
     let attempts: Vec<Value> = if share_raw {
         report
             .raw_samples
@@ -800,9 +1582,10 @@ async fn submit_report(
             .map(|s| {
                 json!({
                     "benchmark": report.study.benchmark,
-                    "item": format!("{}-{}", report.study.id, s.index),
+                    "item": s.item_id,
                     "model": report.model,
-                    "status": "complete",
+                    "status": if s.error.is_some() { "faulted" } else { "complete" },
+                    "gold": s.expected_answer,
                     "answer": s.response.chars().take(512).collect::<String>(),
                     "response": s.response,
                     "correct": s.passed,
@@ -814,25 +1597,35 @@ async fn submit_report(
         Vec::new()
     };
 
+    let (primary_metric, primary_value) = if let Some(pr) = report.metrics.pass_rate {
+        ("pass_rate", pr)
+    } else if let Some(tps) = report.metrics.decode_tok_per_sec {
+        ("decode_tok/s", tps)
+    } else {
+        ("answered_items", report.metrics.answered as f64)
+    };
+
     let exp_body = json!({
         "experiments": [{
             "id": report.run_id,
             "kind": "benchmark",
             "subject": report.model,
             "task": report.study.benchmark,
-            "metric": "decode_tok/s",
-            "value": report.metrics.decode_tok_per_sec,
-            "n": report.metrics.n,
-            "n_total": report.metrics.n,
-            "git_sha": report.provenance.harness_commit,
+            "metric": primary_metric,
+            "value": primary_value,
+            "n": report.metrics.answered,
+            "n_total": report.metrics.questions,
+            "git_sha": report.provenance.harness_commit.clone().unwrap_or_default(),
             "lib_versions": {
-                "engine": report.provenance.engine_revision,
+                "engine": report.provenance.engine_revision.clone().unwrap_or_default(),
                 "backend": report.hardware.backend,
             },
             "tags": ["open-science", report.study.id, report.model],
             "meta": {
+                "schema_version": report.schema_version,
+                "grading_status": report.metrics.grading_status,
                 "hardware": report.hardware.gpu,
-                "quantization": report.provenance.quantization,
+                "completion": report.metrics.completion,
                 "raw_digest": report.provenance.raw_digest,
                 "model_sha256": report.provenance.model_sha256,
             }
@@ -853,7 +1646,7 @@ async fn submit_report(
         bail!("POST /v1/research/experiments returned HTTP {experiments_status}: {detail}");
     }
 
-    let grant_status = if public {
+    let grant_status = if can_publish {
         let grant_resp = client
             .post(format!("{api_base}/v1/research/grants"))
             .bearer_auth(token)
@@ -882,7 +1675,8 @@ async fn submit_report(
         runs_status,
         experiments_status,
         grant_status,
-        visibility: if public { "public" } else { "private" }.to_string(),
+        visibility: if can_publish { "public" } else { "private" }.to_string(),
+        publish_blocked_reason,
         shared_raw_samples: share_raw,
     })
 }
@@ -925,8 +1719,8 @@ pub fn format_report(report: &EvalReport) -> String {
     ));
     out.push_str(&format!("  run_id      {}\n", report.run_id));
     out.push_str(&format!(
-        "  model       {} ({})\n",
-        report.model, report.provenance.checkpoint
+        "  model       {} (completion={} {}/{})\n",
+        report.model, report.metrics.completion, report.metrics.answered, report.metrics.questions
     ));
     out.push_str(&format!(
         "  study       {} ({})\n",
@@ -942,57 +1736,68 @@ pub fn format_report(report: &EvalReport) -> String {
     ));
     out.push_str(&format!(
         "  provenance  engine={} harness={} quant={}\n",
-        report.provenance.engine_revision,
-        report.provenance.harness_commit,
-        report.provenance.quantization
+        report.provenance.engine_revision.as_deref().unwrap_or("unverified"),
+        report.provenance.harness_commit.as_deref().unwrap_or("unverified"),
+        report.provenance.quantization.as_deref().unwrap_or("unreported")
     ));
     out.push_str(&format!(
         "  digests     model={} tokenizer={} raw={}\n",
-        report.provenance.model_sha256,
-        report.provenance.tokenizer_sha256,
+        report.provenance.model_sha256.as_deref().unwrap_or("unverified"),
+        report.provenance.tokenizer_sha256.as_deref().unwrap_or("unverified"),
         report.provenance.raw_digest
     ));
 
-    let pass_line = match &report.metrics.pass_rate_ci {
-        Some(ci) if report.metrics.n > 1 => format!(
+    let pass_line = match (report.metrics.pass_rate, &report.metrics.pass_rate_ci) {
+        (Some(pr), Some(ci)) if report.metrics.graded > 1 => format!(
             "{:.1}% (n={} · 95% Wilson CI [{:.1}%, {:.1}%])",
-            report.metrics.pass_rate * 100.0,
-            report.metrics.n,
+            pr * 100.0,
+            report.metrics.graded,
             ci.lo * 100.0,
             ci.hi * 100.0
         ),
-        _ => format!(
-            "{:.1}% (n={})",
-            report.metrics.pass_rate * 100.0,
-            report.metrics.n
-        ),
+        (Some(pr), _) => format!("{:.1}% (n={})", pr * 100.0, report.metrics.graded),
+        (None, _) if report.metrics.grading_status == "ungraded" => {
+            "ungraded (perf-only)".to_string()
+        }
+        (None, _) => "unmeasured".to_string(),
     };
-    let perf_line = match &report.metrics.decode_tok_per_sec_ci {
-        Some(ci) if report.metrics.n > 1 => format!(
+    let perf_n = report
+        .raw_samples
+        .iter()
+        .filter(|s| s.error.is_none() && s.decode_tok_per_sec.is_some())
+        .count();
+    let perf_line = match (report.metrics.decode_tok_per_sec, &report.metrics.decode_tok_per_sec_ci) {
+        (Some(tps), Some(ci)) if perf_n > 1 => format!(
             "{:.1} tok/s (n={} · 95% CI [{:.1}, {:.1}])",
-            report.metrics.decode_tok_per_sec, report.metrics.n, ci.lo, ci.hi
+            tps, perf_n, ci.lo, ci.hi
         ),
-        _ => format!(
-            "{:.1} tok/s (n={})",
-            report.metrics.decode_tok_per_sec, report.metrics.n
-        ),
+        (Some(tps), _) => format!("{:.1} tok/s (n={})", tps, perf_n),
+        (None, _) => "unmeasured".to_string(),
     };
     out.push_str(&format!("  pass_rate   {pass_line}\n"));
     out.push_str(&format!(
-        "  decode      {perf_line} · prefill {:.1} tok/s · ttft {} ms\n",
-        report.metrics.prefill_tok_per_sec, report.metrics.ttft_ms
+        "  decode      {perf_line} · ttft {}\n",
+        report
+            .metrics
+            .ttft_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "unmeasured".to_string())
     ));
 
     if let Some(sub) = &report.submission {
         out.push_str(&format!(
-            "  submitted   visibility={} raw_samples={} (runs={}, experiments={}, grant={})\n",
+            "  submitted   visibility={} raw_samples={} (runs={}, experiments={}, grant={}){}\n",
             sub.visibility,
             if sub.shared_raw_samples { "shared" } else { "omitted" },
             sub.runs_status,
             sub.experiments_status,
             sub.grant_status
                 .map(|c| c.to_string())
-                .unwrap_or_else(|| "none".to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            sub.publish_blocked_reason
+                .as_deref()
+                .map(|r| format!(" — {r}"))
+                .unwrap_or_default()
         ));
     } else {
         out.push_str("  visibility  local-only (private; re-run with --submit to upload)\n");
@@ -1000,7 +1805,7 @@ pub fn format_report(report: &EvalReport) -> String {
     out
 }
 
-/// Entrypoint for `hanzo eval <model> [--study <id>] [--submit [--public] [--share-raw]]`.
+/// Entrypoint for `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
 pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
     let env_api_key = std::env::var("HANZO_API_KEY").ok();
     let token = if args.submit {
@@ -1042,6 +1847,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    const VALID_MODEL_SHA: &str =
+        "sha256:a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const VALID_TOK_SHA: &str =
+        "sha256:1029384756abcdef1029384756abcdef1029384756abcdef1029384756abcdef";
+    const VALID_DATA_SHA: &str =
+        "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
     #[derive(Debug, Clone)]
     struct RecordedReq {
         method: String,
@@ -1051,7 +1863,7 @@ mod tests {
     }
 
     async fn spawn_mock_server(
-        handler: impl Fn(&RecordedReq) -> (u16, Value) + Send + Sync + 'static,
+        handler: impl Fn(&RecordedReq) -> (u16, Option<&'static str>, Value) + Send + Sync + 'static,
     ) -> (String, Arc<Mutex<Vec<RecordedReq>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1109,11 +1921,14 @@ mod tests {
                         auth,
                         body,
                     };
-                    let (status, resp_json) = handler_ref(&rec);
+                    let (status, redirect_loc, resp_json) = handler_ref(&rec);
                     log_ref.lock().unwrap().push(rec);
                     let payload = serde_json::to_string(&resp_json).unwrap();
+                    let loc_hdr = redirect_loc
+                        .map(|l| format!("Location: {l}\r\n"))
+                        .unwrap_or_default();
                     let http = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nX-Hanzo-Engine-Version: hanzo-engine-test-1.7.110\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nX-Hanzo-Engine-Version: v1.7.110\r\n{loc_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         payload.len(),
                         payload
                     );
@@ -1129,231 +1944,425 @@ mod tests {
         EvalArgs {
             model: "zen7".to_string(),
             study: None,
+            manifest: None,
             submit: false,
             public: false,
             share_raw: false,
             engine_url: None,
-            samples: 1,
+            samples: None,
             json: false,
         }
     }
 
     #[test]
-    fn wilson_and_sample_ci_suppress_n_le_1_and_compute_accurate_bounds_for_n_gt_1() {
+    fn loopback_validation_and_sha256_and_ci_invariants() {
+        assert!(validate_loopback_url("http://127.0.0.1:36900").is_ok());
+        assert!(validate_loopback_url("http://localhost:3690").is_ok());
+        assert!(validate_loopback_url("https://api.hanzo.ai").is_err());
+        assert!(validate_loopback_url("http://evil.example:36900").is_err());
+        assert!(validate_loopback_url("http://10.0.0.5:36900").is_err());
+        assert!(validate_loopback_url("http://user:pass@127.0.0.1:36900").is_err());
+
+        assert!(is_valid_sha256_digest(VALID_MODEL_SHA));
+        assert!(!is_valid_sha256_digest(
+            "sha256:deadbeef12345678000000000000000000000000000000000000000000000000"
+        ));
+        assert!(!is_valid_sha256_digest("not-a-hash"));
+
         assert!(wilson_interval(0, 0).is_none());
-        assert!(wilson_interval(0, 1).is_none());
         assert!(wilson_interval(1, 1).is_none());
-        assert!(sample_mean_interval(&[]).is_none());
         assert!(sample_mean_interval(&[84.5]).is_none());
-
-        let ci = wilson_interval(80, 100).expect("n=100 must yield Wilson CI");
-        assert_eq!(ci.method, "wilson-95");
-        assert!((ci.lo - 0.7112).abs() < 0.001, "lo={}", ci.lo);
-        assert!((ci.hi - 0.8666).abs() < 0.001, "hi={}", ci.hi);
-
-        let perf = sample_mean_interval(&[80.0, 84.0, 86.0, 82.0]).expect("n=4 must yield CI");
-        assert_eq!(perf.method, "student-t-95");
-        assert!((perf.mean - 83.0).abs() < 1e-6);
-        assert!(perf.lo < perf.mean && perf.hi > perf.mean);
+        let ci = wilson_interval(80, 100).unwrap();
+        assert!((ci.lo - 0.7112).abs() < 0.001);
+        assert!((ci.hi - 0.8666).abs() < 0.001);
     }
 
     #[tokio::test]
-    async fn offline_eval_requires_zero_auth_and_omits_ci_when_n_is_1() {
-        let (engine_url, engine_reqs) = spawn_mock_server(|_req| {
+    async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and_blocks_redirects() {
+        let answers = Arc::new(Mutex::new(vec![
+            "391",
+            "wrong non-empty output",
+            "{\"status\":\"verified\",\"count\":4}",
+        ]));
+        let answers_ref = answers.clone();
+        let (engine_url, engine_reqs) = spawn_mock_server(move |req| {
+            if req.path == "/v1/models" {
+                return (200, None, json!({"data": [{"id": "zen7"}]}));
+            }
+            let content = {
+                let mut q = answers_ref.lock().unwrap();
+                if q.is_empty() { "" } else { q.remove(0) }
+            };
+            // Deliberately omit usage & timings — CLI MUST NOT invent 24/64 tokens or 20% TTFT!
             (
                 200,
+                None,
                 json!({
-                    "choices": [{"message": {"content": "2, 3, 5, 7, 11"}}],
-                    "usage": {"prompt_tokens": 16, "completion_tokens": 32}
+                    "model": "zen7",
+                    "choices": [{"message": {"content": content}}]
                 }),
             )
         })
         .await;
 
-        let args = base_args();
-        let report = execute_eval(&args, &engine_url, None, None, false)
+        let report = execute_eval(&base_args(), &engine_url, None, None, false)
             .await
-            .expect("offline eval must succeed with zero auth");
+            .expect("offline eval succeeds with zero auth");
 
         assert!(report.offline);
-        assert!(report.submission.is_none());
-        assert_eq!(report.metrics.n, 1);
-        assert!(report.metrics.pass_rate_ci.is_none(), "n=1 must omit pass_rate_ci");
-        assert!(
-            report.metrics.decode_tok_per_sec_ci.is_none(),
-            "n=1 must omit perf CI"
-        );
-        assert_eq!(report.provenance.engine_revision, "hanzo-engine-test-1.7.110");
-        assert!(report.provenance.raw_digest.starts_with("sha256:"));
-        assert!(report.provenance.model_sha256.starts_with("sha256:"));
+        assert_eq!(report.metrics.questions, 3);
+        assert_eq!(report.metrics.answered, 3);
+        assert_eq!(report.metrics.completion, "complete");
+        // Wrong non-empty answer MUST fail deterministic grading
+        assert_eq!(report.metrics.passed, 2);
+        // Zero fabricated performance metrics
+        assert!(report.metrics.ttft_ms.is_none());
+        assert!(report.metrics.decode_tok_per_sec.is_none());
+        assert!(report.metrics.prefill_tok_per_sec.is_none());
+        // Zero label-hashed artifact digests
+        assert!(report.provenance.model_sha256.is_none());
+        assert!(report.provenance.tokenizer_sha256.is_none());
+        assert!(!has_verified_provenance(&report.provenance));
 
-        let reqs = engine_reqs.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].method, "POST");
-        assert!(reqs[0].auth.is_none(), "offline eval must never send auth header");
+        {
+            let reqs = engine_reqs.lock().unwrap();
+            assert_eq!(reqs.iter().filter(|r| r.method == "POST").count(), 3);
+            assert!(reqs.iter().all(|r| r.auth.is_none()));
+        }
 
-        let rendered = format_report(&report);
-        assert!(rendered.contains("n=1"));
-        assert!(!rendered.contains("95%"), "n=1 rendered output must not manufacture CI");
-    }
-
-    #[tokio::test]
-    async fn submit_enforces_auth_while_offline_does_not() {
-        let mut args = base_args();
-        args.submit = true;
-        let err = execute_eval(&args, "http://127.0.0.1:1", Some("https://api.hanzo.ai"), None, false)
+        // Non-loopback engine URL MUST be rejected before any network call
+        let bad_host = execute_eval(&base_args(), "https://evil.example", None, None, false)
             .await
-            .expect_err("--submit without token must fail");
-        assert!(err.to_string().contains("--submit"));
-    }
+            .expect_err("non-loopback engine must fail");
+        assert!(bad_host.to_string().contains("loopback-only"));
 
-    #[tokio::test]
-    async fn submit_is_private_by_default_and_separates_public_and_share_raw_consent() {
-        let (engine_url, _) = spawn_mock_server(|_req| {
-            (
-                200,
-                json!({
-                    "choices": [{"message": {"content": "verified sovereign answer"}}],
-                    "usage": {"prompt_tokens": 20, "completion_tokens": 40}
-                }),
-            )
+        // --submit without auth token MUST fail
+        let mut no_auth_submit = base_args();
+        no_auth_submit.submit = true;
+        let auth_err = execute_eval(
+            &no_auth_submit,
+            &engine_url,
+            Some("https://api.hanzo.ai"),
+            None,
+            false,
+        )
+        .await
+        .expect_err("--submit without token must fail");
+        assert!(auth_err.to_string().contains("--submit"));
+
+        // Qualification study without --manifest MUST fail closed
+        let mut study_args = base_args();
+        study_args.study = Some("zen7-sovereign-qualification".to_string());
+        let err = execute_eval(&study_args, &engine_url, None, None, false)
+            .await
+            .expect_err("study without manifest must fail closed");
+        assert!(err.to_string().contains("manifest"));
+
+        // Redirect from loopback engine MUST be rejected (not followed)
+        let (redir_url, _) = spawn_mock_server(|req| {
+            if req.path == "/v1/models" {
+                return (200, None, json!({"data": [{"id": "zen7"}]}));
+            }
+            (302, Some("https://evil.example/steal"), json!({}))
         })
         .await;
+        let mut single = base_args();
+        single.samples = Some(1);
+        let redir_rep = execute_eval(&single, &redir_url, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(redir_rep.metrics.answered, 0);
+        assert_eq!(redir_rep.metrics.completion, "partial");
+        assert!(redir_rep.raw_samples[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("redirect"));
+    }
 
-        let (api_url, api_reqs) = spawn_mock_server(|req| {
-            if req.path.starts_with("/v1/research/studies") {
+    #[tokio::test]
+    async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_public_and_share_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("sovereign-manifest.json");
+        let manifest = HarnessManifest {
+            study_id: "zen7-sovereign-qualification".to_string(),
+            benchmark: "zen7-sovereign-qualification".to_string(),
+            split: "all".to_string(),
+            harness_commit: "deadbeef12345678".to_string(),
+            dataset_digest: VALID_DATA_SHA.to_string(),
+            prompt_digest: VALID_DATA_SHA.to_string(),
+            max_tokens: 128,
+            items: vec![
+                HarnessItem {
+                    id: "q1".to_string(),
+                    prompt: "Compute 17*23".to_string(),
+                    expected_answer: "391".to_string(),
+                    grader: "contains_exact".to_string(),
+                },
+                HarnessItem {
+                    id: "q2".to_string(),
+                    prompt: "Primes".to_string(),
+                    expected_answer: "2,3,5,7,11,13".to_string(),
+                    grader: "numbers_csv".to_string(),
+                },
+            ],
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        let (engine_url, _) = spawn_mock_server(|req| {
+            if req.path == "/v1/models" {
                 return (
                     200,
+                    None,
                     json!({
-                        "studies": [{
-                            "id": "zen7-sovereign-qualification",
-                            "title": "Zen 7 Sovereign Qualification (Live)",
-                            "question": "Reproduce sovereign qualification protocol."
+                        "data": [{
+                            "id": "zen7",
+                            "quantization": "MLX 4-bit",
+                            "context_length": 131072,
+                            "model_sha256": VALID_MODEL_SHA,
+                            "tokenizer_sha256": VALID_TOK_SHA,
+                            "adapter_sha256": "none",
+                            "engine_revision": "v1.7.110"
                         }]
                     }),
                 );
             }
-            (200, json!({"ok": true}))
+            (
+                200,
+                None,
+                json!({
+                    "model": "zen7",
+                    "choices": [{"message": {"content": "391 and 2,3,5,7,11,13"}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 18},
+                    "timings": {"ttft_ms": 25.0, "predicted_per_second": 91.5, "prompt_per_second": 320.0}
+                }),
+            )
         })
         .await;
 
-        // Case 1: --submit alone => private, NO grants call, NO raw sample attempts
-        let mut private_args = base_args();
-        private_args.study = Some("zen7-sovereign-qualification".to_string());
-        private_args.submit = true;
-        private_args.samples = 3;
+        let (api_url, api_reqs) = spawn_mock_server(|_req| (200, None, json!({"ok": true}))).await;
 
-        let r1 = execute_eval(
-            &private_args,
+        // 1. Partial run (1 of 2 items) with --public MUST NOT call /v1/research/grants
+        let mut partial_args = base_args();
+        partial_args.manifest = Some(manifest_path.clone());
+        partial_args.samples = Some(1);
+        partial_args.submit = true;
+        partial_args.public = true;
+        let r_partial = execute_eval(
+            &partial_args,
             &engine_url,
             Some(&api_url),
-            Some("tok-secret-1"),
+            Some("tok-1"),
             false,
         )
         .await
-        .expect("private submit succeeds");
-
-        assert_eq!(r1.study.source, "remote-study");
-        assert_eq!(r1.metrics.n, 3);
-        assert!(r1.metrics.pass_rate_ci.is_some(), "n=3 must emit Wilson CI");
-        assert!(
-            r1.metrics.decode_tok_per_sec_ci.is_some(),
-            "n=3 must emit sample perf CI"
-        );
-        let sub1 = r1.submission.as_ref().expect("submission receipt");
-        assert_eq!(sub1.visibility, "private");
-        assert!(!sub1.shared_raw_samples);
-        assert!(sub1.grant_status.is_none());
-
+        .unwrap();
+        assert_eq!(r_partial.metrics.completion, "partial");
+        assert!(r_partial.metrics.pass_rate_ci.is_none()); // n==1 omits CI
+        let sub_p = r_partial.submission.as_ref().unwrap();
+        assert_eq!(sub_p.visibility, "private");
+        assert!(sub_p.grant_status.is_none());
+        assert!(sub_p.publish_blocked_reason.is_some());
         {
             let reqs = api_reqs.lock().unwrap();
             let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-            assert_eq!(
-                paths,
-                vec![
-                    "/v1/research/studies?id=zen7-sovereign-qualification",
-                    "/v1/research/runs",
-                    "/v1/research/experiments",
-                ]
-            );
-            assert_eq!(reqs[1].auth.as_deref(), Some("Bearer tok-secret-1"));
-            assert_eq!(
-                reqs[2].body["attempts"].as_array().map(Vec::len),
-                Some(0),
-                "raw samples must be omitted without --share-raw"
-            );
+            assert_eq!(paths, vec!["/v1/research/runs", "/v1/research/experiments"]);
+            assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(0));
         }
 
-        // Case 2: --submit --public (without --share-raw) => posts grant, still omits raw samples
+        // 2. Complete + verified run with --submit --public (without --share-raw) -> grants public, omits raw attempts
         api_reqs.lock().unwrap().clear();
-        let mut public_args = private_args.clone();
-        public_args.public = true;
-        public_args.samples = 1;
-
-        let r2 = execute_eval(
-            &public_args,
+        let mut pub_args = base_args();
+        pub_args.manifest = Some(manifest_path.clone());
+        pub_args.submit = true;
+        pub_args.public = true;
+        let r_pub = execute_eval(
+            &pub_args,
             &engine_url,
             Some(&api_url),
-            Some("tok-secret-2"),
+            Some("tok-2"),
             false,
         )
         .await
-        .expect("public submit succeeds");
-
-        let sub2 = r2.submission.as_ref().expect("submission receipt");
-        assert_eq!(sub2.visibility, "public");
-        assert!(!sub2.shared_raw_samples);
-        assert_eq!(sub2.grant_status, Some(200));
+        .unwrap();
+        assert_eq!(r_pub.metrics.completion, "complete");
+        assert!(r_pub.metrics.pass_rate_ci.is_some()); // n==2 emits Wilson CI
+        let sub_pub = r_pub.submission.as_ref().unwrap();
+        assert_eq!(sub_pub.visibility, "public");
+        assert_eq!(sub_pub.grant_status, Some(200));
+        assert!(!sub_pub.shared_raw_samples);
         {
             let reqs = api_reqs.lock().unwrap();
             let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
             assert_eq!(
                 paths,
                 vec![
-                    "/v1/research/studies?id=zen7-sovereign-qualification",
                     "/v1/research/runs",
                     "/v1/research/experiments",
                     "/v1/research/grants",
                 ]
             );
-            assert_eq!(reqs[2].body["attempts"].as_array().map(Vec::len), Some(0));
-            assert_eq!(reqs[3].body["visibility"], "public");
-            assert_eq!(reqs[3].body["publishable"], true);
-            assert!(reqs[3].body["trainable"].is_null());
+            assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(0));
         }
 
-        // Case 3: --submit --share-raw (without --public) => shares raw samples, stays private (NO grant)
+        // 3. Complete + verified run with --submit --share-raw (without --public) -> shares attempts, stays private
         api_reqs.lock().unwrap().clear();
-        let mut raw_args = private_args.clone();
+        let mut raw_args = base_args();
+        raw_args.manifest = Some(manifest_path);
+        raw_args.submit = true;
         raw_args.share_raw = true;
-        raw_args.samples = 2;
-
-        let r3 = execute_eval(
+        let r_raw = execute_eval(
             &raw_args,
             &engine_url,
             Some(&api_url),
-            Some("tok-secret-3"),
+            Some("tok-3"),
             false,
         )
         .await
-        .expect("share-raw submit succeeds");
-
-        let sub3 = r3.submission.as_ref().expect("submission receipt");
-        assert_eq!(sub3.visibility, "private");
-        assert!(sub3.shared_raw_samples);
-        assert!(sub3.grant_status.is_none());
+        .unwrap();
+        let sub_raw = r_raw.submission.as_ref().unwrap();
+        assert_eq!(sub_raw.visibility, "private");
+        assert!(sub_raw.shared_raw_samples);
+        assert!(sub_raw.grant_status.is_none());
         {
             let reqs = api_reqs.lock().unwrap();
             let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-            assert_eq!(
-                paths,
-                vec![
-                    "/v1/research/studies?id=zen7-sovereign-qualification",
-                    "/v1/research/runs",
-                    "/v1/research/experiments",
-                ]
-            );
-            assert_eq!(reqs[2].body["attempts"].as_array().map(Vec::len), Some(2));
+            assert_eq!(paths, vec!["/v1/research/runs", "/v1/research/experiments"]);
+            assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(2));
         }
+    }
+
+    #[tokio::test]
+    async fn sse_streaming_measures_real_ttft_and_ungraded_items_report_perf_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    if req_head.starts_with("GET /v1/models") {
+                        let body = json!({"data": [{"id": "zen7"}]}).to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(http.as_bytes()).await;
+                        return;
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Hanzo-Engine-Version: v1.7.110\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    let c1 = "data: {\"model\":\"zen7\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n";
+                    let _ = stream.write_all(c1.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    let c2 = "data: {\"model\":\"zen7\",\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n";
+                    let _ = stream.write_all(c2.as_bytes()).await;
+                });
+            }
+        });
+        let engine_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("perf-only.json");
+        let manifest = HarnessManifest {
+            study_id: "zen7-perf-only".to_string(),
+            benchmark: "zen7-perf-only".to_string(),
+            split: "perf".to_string(),
+            harness_commit: "deadbeef12345678".to_string(),
+            dataset_digest: VALID_DATA_SHA.to_string(),
+            prompt_digest: VALID_DATA_SHA.to_string(),
+            max_tokens: 64,
+            items: vec![
+                HarnessItem {
+                    id: "perf-1".to_string(),
+                    prompt: "Write a short greeting.".to_string(),
+                    expected_answer: String::new(),
+                    grader: "none".to_string(),
+                },
+                HarnessItem {
+                    id: "perf-2".to_string(),
+                    prompt: "Write another greeting.".to_string(),
+                    expected_answer: String::new(),
+                    grader: "none".to_string(),
+                },
+            ],
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        let mut args = base_args();
+        args.manifest = Some(manifest_path);
+        let report = execute_eval(&args, &engine_url, None, None, false)
+            .await
+            .expect("SSE perf-only eval succeeds");
+
+        assert_eq!(report.schema_version, RECEIPT_SCHEMA_VERSION);
+        assert_eq!(report.metrics.questions, 2);
+        assert_eq!(report.metrics.answered, 2);
+        assert_eq!(report.metrics.graded, 0);
+        assert_eq!(report.metrics.grading_status, "ungraded");
+        assert_eq!(report.metrics.passed, 0);
+        assert!(report.metrics.pass_rate.is_none());
+        assert!(report.metrics.pass_rate_ci.is_none());
+        assert!(report.raw_samples.iter().all(|s| s.passed.is_none()));
+        assert!(report.raw_samples.iter().all(|s| s.response == "hello world"));
+        // Real measured SSE TTFT & token throughput present
+        assert!(report.metrics.ttft_ms.is_some());
+        assert!(report.metrics.decode_tok_per_sec.is_some());
+        assert!(report.metrics.prefill_tok_per_sec.is_some());
+        assert!(format_report(&report).contains("ungraded (perf-only)"));
+    }
+
+    #[test]
+    fn canonical_engine_eval_receipt_v1_preserves_provenance_and_rejects_fake_hashes() {
+        let receipt = json!({
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "model": "zen7",
+            "questions": 2,
+            "provenance": {
+                "quantization": "MLX 4-bit",
+                "context_length": 131072,
+                "model_sha256": VALID_MODEL_SHA,
+                "tokenizer_sha256": "sha256:deadbeef12345678000000000000000000000000000000000000000000000000",
+                "adapter_sha256": "none",
+                "engine_revision": "v1.7.110",
+                "harness_commit": "abcdef123456",
+                "dataset_digest": VALID_DATA_SHA,
+                "prompt_digest": VALID_DATA_SHA
+            },
+            "samples": [
+                {
+                    "item_id": "q1",
+                    "expected_answer": "391",
+                    "response": "391",
+                    "passed": true,
+                    "ttft_ms": 22,
+                    "total_ms": 110,
+                    "prompt_tokens": 12,
+                    "completion_tokens": 8,
+                    "decode_tok_per_sec": 90.9
+                },
+                {
+                    "item_id": "q2",
+                    "expected_answer": "",
+                    "response": "perf sample",
+                    "passed": null,
+                    "total_ms": 95
+                }
+            ]
+        });
+
+        let parsed = parse_engine_eval_receipt(&receipt, "zen7-sovereign-qualification")
+            .expect("valid receipt parses");
+        assert_eq!(parsed.questions, 2);
+        assert_eq!(parsed.model_sha256.as_deref(), Some(VALID_MODEL_SHA));
+        // Fake zero-padded 32-bit hash MUST be rejected
+        assert!(parsed.tokenizer_sha256.is_none());
+        assert_eq!(parsed.dataset_digest.as_deref(), Some(VALID_DATA_SHA));
+        assert_eq!(parsed.prompt_digest.as_deref(), Some(VALID_DATA_SHA));
+        assert_eq!(parsed.samples[0].passed, Some(true));
+        assert_eq!(parsed.samples[1].passed, None);
     }
 }
