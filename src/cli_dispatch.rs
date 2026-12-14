@@ -94,6 +94,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             EngineCommands::Down => commands::engine::down().await?,
             EngineCommands::Status => commands::engine::status().await?,
         },
+        Commands::Eval(args) => commands::eval::run(&mut config, args).await?,
         Commands::Model { command } => match command {
             ModelCommands::Pull { model, node } => resources::model_pull(&model, &node).await?,
             ModelCommands::Run { model, prompt } => {

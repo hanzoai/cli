@@ -189,6 +189,10 @@ enum Commands {
         command: EngineCommands,
     },
 
+    /// Verify a model locally offline (`hanzo eval zen7`) or manage cloud `/v1/eval`
+    #[command(args_conflicts_with_subcommands = true)]
+    Eval(commands::eval::EvalArgs),
+
     /// Manage local AI models (`model pull`, `model run`, `model list`)
     Model {
         #[command(subcommand)]
