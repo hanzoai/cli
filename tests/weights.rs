@@ -1,183 +1,317 @@
-//! End-to-end tempdir integration tests for `hanzo weights` CLI lifecycle.
+//! End-to-end tempdir integration tests for the `hanzo weights` CLI lifecycle,
+//! under hanzo-gen's compiler contract (#181): without a real semantic compiler a
+//! compile records a Pending revision with no weight files and promotion stays
+//! blocked; with one, compile -> eval -> promote -> rollback runs against Engine.
+//!
+//! Both paths run on every machine. The compiler and Engine are loopback fixtures
+//! from `weights_support`, reached only through the public `--compiler-bin` and
+//! `--engine-url` flags.
 
-use std::process::Command;
+mod weights_support;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use weights_support::{start_mock_engine, write_test_compiler_stub, TEST_ADMIN_TOKEN};
 
 fn hanzo_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hanzo")
 }
 
+/// Ambient configuration that would otherwise choose a compiler, an Engine or a
+/// token for the child: each test states its own.
+const AMBIENT: [&str; 6] = [
+    "HANZO_SEMANTIC_COMPILER_BIN",
+    "HANZO_ENGINE_URL",
+    "ENGINE_MEMORY_ADMIN_TOKEN",
+    "HANZO_MEMORY_ADMIN_TOKEN",
+    "ENGINE_ADMIN_TOKEN",
+    "HANZO_ADMIN_TOKEN",
+];
+
+fn hanzo(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(hanzo_bin());
+    cmd.args(args).current_dir(dir);
+    for name in AMBIENT {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Output {
+    cmd.output().expect("run hanzo")
+}
+
+fn ok(out: &Output) -> String {
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn rev_of(out: &Output) -> String {
+    let v: serde_json::Value = serde_json::from_str(&ok(out)).expect("compile --json");
+    v["rev"].as_str().expect("rev").to_string()
+}
+
+/// Every file under `dir`, by relative path, byte for byte.
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().display().to_string();
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn weight_files_under(dir: &Path) -> Vec<String> {
+    if !dir.exists() {
+        return Vec::new();
+    }
+    snapshot(dir)
+        .into_keys()
+        .filter(|k| k.ends_with(".safetensors") || k.ends_with(".hmem"))
+        .collect()
+}
+
 #[test]
-fn hanzo_weights_full_lifecycle_eval_gate_rollback_and_scope_isolation() {
+fn hanzo_weights_without_a_compiler_stays_pending_and_blocks_promote() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
+    // A PATH with nothing on it: no `zen7_semantic_compiler`, no `hanzo-engine`.
+    let empty = tempfile::tempdir().unwrap();
+    let bare = |args: &[&str]| {
+        let mut cmd = hanzo(dir, args);
+        cmd.env("PATH", empty.path());
+        run(&mut cmd)
+    };
 
-    // 1. Read-only status reports Zen 7 + fail-closed privacy defaults without mutating disk.
-    let st = Command::new(hanzo_bin())
-        .args(["weights", "status"])
-        .current_dir(dir)
-        .output()
-        .expect("run hanzo weights status");
-    assert!(st.status.success(), "stderr: {}", String::from_utf8_lossy(&st.stderr));
-    let st_out = String::from_utf8_lossy(&st.stdout);
+    // Read-only status reports Zen 7 + fail-closed privacy defaults without mutating disk.
+    let st_out = ok(&bare(&["weights", "status"]));
     assert!(st_out.contains("model: zen7"), "{st_out}");
     assert!(st_out.contains("require_eval=true"), "{st_out}");
     assert!(st_out.contains("upload_weights=false"), "{st_out}");
     assert!(st_out.contains("exclude_secrets=true"), "{st_out}");
-    assert!(!dir.join(".hanzo").exists(), "status must not mutate an uninitialized repo");
+    assert!(
+        !dir.join(".hanzo").exists(),
+        "status must not mutate an uninitialized repo"
+    );
 
-    // 2. Secret-bearing fact is rejected and never echoed.
-    let secret_attempt = Command::new(hanzo_bin())
-        .args(["weights", "learn", "Export ghp_1234567890abcdef1234567890abcdef before pushing"])
-        .current_dir(dir)
-        .output()
-        .expect("run hanzo weights learn with secret");
-    assert!(!secret_attempt.status.success(), "secret fact must be blocked");
-    let err_out = String::from_utf8_lossy(&secret_attempt.stderr);
-    assert!(!err_out.contains("ghp_1234567890abcdef1234567890abcdef"), "{err_out}");
+    // A secret-bearing fact is rejected and never echoed.
+    let secret = bare(&[
+        "weights",
+        "learn",
+        "Export ghp_1234567890abcdef1234567890abcdef before pushing",
+    ]);
+    assert!(!secret.status.success(), "secret fact must be blocked");
+    let err_out = String::from_utf8_lossy(&secret.stderr);
+    assert!(
+        !err_out.contains("ghp_1234567890abcdef1234567890abcdef"),
+        "{err_out}"
+    );
 
-    // 3. Learn verified fact 1 -> compile rev1 -> promote blocked before eval (even with --force).
-    let l1 = Command::new(hanzo_bin())
-        .args(["weights", "learn", "Use Zen 7 for project-local continual learning"])
-        .current_dir(dir)
-        .output()
-        .expect("run hanzo weights learn");
-    assert!(l1.status.success(), "stderr: {}", String::from_utf8_lossy(&l1.stderr));
+    ok(&bare(&[
+        "weights",
+        "learn",
+        "Use Zen 7 for project-local continual learning",
+    ]));
     assert!(dir.join(".hanzo/.gitignore").is_file());
     assert!(dir.join(".hanzo/memory/facts.jsonl").is_file());
 
-    let c1 = Command::new(hanzo_bin())
-        .args(["weights", "compile", "--json"])
-        .current_dir(dir)
-        .output()
-        .expect("run hanzo weights compile");
-    assert!(c1.status.success(), "stderr: {}", String::from_utf8_lossy(&c1.stderr));
-    let rev1_val: serde_json::Value = serde_json::from_slice(&c1.stdout).unwrap();
-    let rev1 = rev1_val["rev"].as_str().unwrap().to_string();
-
-    let blocked = Command::new(hanzo_bin())
-        .args(["weights", "promote", "--rev", &rev1])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(!blocked.status.success(), "promote must be blocked until eval passes");
-
-    let blocked_force = Command::new(hanzo_bin())
-        .args(["weights", "promote", "--rev", &rev1, "--force"])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(
-        !blocked_force.status.success(),
-        "require_eval=true must still block unverified promote even with --force"
+    // Compile succeeds but records a Pending revision and writes no weights.
+    let c = bare(&["weights", "compile", "--json"]);
+    let compiled = ok(&c);
+    assert!(compiled.contains("compiler_unavailable"), "{compiled}");
+    let rev = rev_of(&c);
+    assert_eq!(
+        weight_files_under(&dir.join(".hanzo/weights")),
+        Vec::<String>::new()
     );
 
-    // 4. Eval rev1 -> promote rev1 -> capture byte-exact snapshot.
-    let e1 = Command::new(hanzo_bin())
-        .args(["weights", "eval", "--rev", &rev1])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(e1.status.success(), "stderr: {}", String::from_utf8_lossy(&e1.stderr));
-    assert!(String::from_utf8_lossy(&e1.stdout).contains("PASS"));
+    let hist = ok(&bare(&["weights", "history"]));
+    assert!(hist.contains(&rev), "{hist}");
 
-    let p1 = Command::new(hanzo_bin())
-        .args(["weights", "promote", "--rev", &rev1])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(p1.status.success(), "stderr: {}", String::from_utf8_lossy(&p1.stderr));
+    // Eval cannot pass a revision with no compiled artifacts.
+    let e = bare(&["weights", "eval", "--rev", &rev]);
+    assert!(
+        !e.status.success(),
+        "eval of a Pending revision must not pass"
+    );
+    let e_err = String::from_utf8_lossy(&e.stderr);
+    assert!(e_err.contains("compiler_unavailable"), "{e_err}");
+
+    // Promote is refused, with and without --force.
+    for args in [
+        &["weights", "promote", "--rev", &rev][..],
+        &["weights", "promote", "--rev", &rev, "--force"][..],
+    ] {
+        let p = bare(args);
+        assert!(
+            !p.status.success(),
+            "{args:?} must be refused for a Pending revision"
+        );
+    }
+    assert!(!dir
+        .join(".hanzo/weights/current")
+        .join("project.hmem")
+        .exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanzo_weights_full_lifecycle_eval_gate_rollback_and_scope_isolation() {
+    let env_dir = tempfile::tempdir().unwrap();
+    let dir = env_dir.path().join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.as_path();
+    let stub = write_test_compiler_stub(env_dir.path());
+    let stub = stub.display().to_string();
+    let engine = start_mock_engine(env_dir.path().join("engine_state.json")).await;
+    let url = engine.url.clone();
+
+    let with = |args: &[&str]| {
+        let mut cmd = hanzo(dir, args);
+        cmd.env("ENGINE_MEMORY_ADMIN_TOKEN", TEST_ADMIN_TOKEN);
+        run(&mut cmd)
+    };
+    let compile = |extra: &[&str]| {
+        let mut args = vec!["weights", "compile", "--json", "--compiler-bin", &stub];
+        args.extend_from_slice(extra);
+        with(&args)
+    };
+
+    // Learn fact 1 -> compile rev1 through the compiler.
+    ok(&with(&[
+        "weights",
+        "learn",
+        "Use Zen 7 for project-local continual learning",
+    ]));
+    let rev1 = rev_of(&compile(&[]));
+
+    // Promote is blocked until eval passes, even with --force.
+    for args in [
+        &["weights", "promote", "--rev", &rev1, "--engine-url", &url][..],
+        &[
+            "weights",
+            "promote",
+            "--rev",
+            &rev1,
+            "--engine-url",
+            &url,
+            "--force",
+        ][..],
+    ] {
+        assert!(!with(args).status.success(), "{args:?} must wait for eval");
+    }
+
+    // Eval without Engine stays pending; structural checks alone never pass.
+    let pending = with(&["weights", "eval", "--rev", &rev1]);
+    assert!(
+        !pending.status.success(),
+        "eval without Engine must not pass"
+    );
+
+    // Eval through Engine -> PASS -> promote -> capture the live snapshot.
+    let e1 = ok(&with(&[
+        "weights",
+        "eval",
+        "--rev",
+        &rev1,
+        "--engine-url",
+        &url,
+    ]));
+    assert!(e1.contains("PASS"), "{e1}");
+    ok(&with(&[
+        "weights",
+        "promote",
+        "--rev",
+        &rev1,
+        "--engine-url",
+        &url,
+    ]));
 
     let current = dir.join(".hanzo/weights/current");
-    let rev1_hmem = std::fs::read(current.join("project.hmem")).unwrap();
-    let rev1_knowledge = std::fs::read(current.join("knowledge.safetensors")).unwrap();
-    let rev1_skills = std::fs::read(current.join("skills.safetensors")).unwrap();
+    assert!(current.join("project.hmem").is_file());
+    let rev1_live = snapshot(&current);
 
-    // 5. Learn fact 2 -> compile rev2 -> eval -> promote -> history -> rollback restores rev1 byte-for-byte.
-    assert!(Command::new(hanzo_bin())
-        .args(["weights", "learn", "Always verify atomic promote receipts"])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    let c2 = Command::new(hanzo_bin())
-        .args(["weights", "compile", "--json"])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(c2.status.success());
-    let rev2_val: serde_json::Value = serde_json::from_slice(&c2.stdout).unwrap();
-    let rev2 = rev2_val["rev"].as_str().unwrap().to_string();
+    // Learn fact 2 -> compile rev2 -> eval -> promote -> history -> rollback restores rev1.
+    ok(&with(&[
+        "weights",
+        "learn",
+        "Always verify atomic promote receipts",
+    ]));
+    let rev2 = rev_of(&compile(&[]));
+    ok(&with(&[
+        "weights",
+        "eval",
+        "--rev",
+        &rev2,
+        "--engine-url",
+        &url,
+    ]));
+    ok(&with(&[
+        "weights",
+        "promote",
+        "--rev",
+        &rev2,
+        "--engine-url",
+        &url,
+    ]));
+    assert_ne!(snapshot(&current), rev1_live);
 
-    assert!(Command::new(hanzo_bin())
-        .args(["weights", "eval", "--rev", &rev2])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new(hanzo_bin())
-        .args(["weights", "promote", "--rev", &rev2])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert_ne!(std::fs::read(current.join("project.hmem")).unwrap(), rev1_hmem);
+    let hist = ok(&with(&["weights", "history"]));
+    assert!(hist.contains(&rev1) && hist.contains(&rev2), "{hist}");
 
-    let hist = Command::new(hanzo_bin())
-        .args(["weights", "history"])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(hist.status.success());
-    let hist_out = String::from_utf8_lossy(&hist.stdout);
-    assert!(hist_out.contains(&rev1) && hist_out.contains(&rev2), "{hist_out}");
+    ok(&with(&["weights", "rollback", "--engine-url", &url]));
+    assert_eq!(
+        snapshot(&current),
+        rev1_live,
+        "rollback must restore rev1 byte for byte"
+    );
 
-    let rb = Command::new(hanzo_bin())
-        .args(["weights", "rollback"])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(rb.status.success(), "stderr: {}", String::from_utf8_lossy(&rb.stderr));
-    assert_eq!(std::fs::read(current.join("project.hmem")).unwrap(), rev1_hmem);
-    assert_eq!(std::fs::read(current.join("knowledge.safetensors")).unwrap(), rev1_knowledge);
-    assert_eq!(std::fs::read(current.join("skills.safetensors")).unwrap(), rev1_skills);
-
-    // 6. Per-agent scope isolation (`--agent developer --scope agent`).
-    assert!(Command::new(hanzo_bin())
-        .args([
-            "weights",
-            "learn",
-            "Developer agent private convention",
-            "--agent",
-            "developer",
-            "--scope",
-            "agent",
-        ])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new(hanzo_bin())
-        .args(["weights", "compile", "--agent", "developer"])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new(hanzo_bin())
-        .args(["weights", "eval", "--agent", "developer"])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new(hanzo_bin())
-        .args(["weights", "promote", "--agent", "developer"])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-
+    // Per-agent scope isolation (`--agent developer --scope agent`).
+    ok(&with(&[
+        "weights",
+        "learn",
+        "Developer agent private convention",
+        "--agent",
+        "developer",
+        "--scope",
+        "agent",
+    ]));
+    compile(&["--agent", "developer"]);
+    ok(&with(&[
+        "weights",
+        "eval",
+        "--agent",
+        "developer",
+        "--engine-url",
+        &url,
+    ]));
+    ok(&with(&[
+        "weights",
+        "promote",
+        "--agent",
+        "developer",
+        "--engine-url",
+        &url,
+    ]));
     assert!(dir
         .join(".hanzo/weights/agents/developer/current/project.hmem")
         .is_file());
-    // Project weights remain untouched on rev1.
-    assert_eq!(std::fs::read(current.join("project.hmem")).unwrap(), rev1_hmem);
+    // Project weights remain on rev1.
+    assert_eq!(snapshot(&current), rev1_live);
+
+    engine.stop().await;
 }
