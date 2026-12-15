@@ -124,7 +124,10 @@ pub struct MachineProvider {
 }
 
 pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
-    match args.command.unwrap_or(MachinesCommand::List { json: false }) {
+    match args
+        .command
+        .unwrap_or(MachinesCommand::List { json: false })
+    {
         MachinesCommand::List { json } => list(cfg, json).await,
         MachinesCommand::Link {
             name,
@@ -225,8 +228,8 @@ fn is_signed_in(cfg: &Config) -> bool {
     {
         return true;
     }
-    let realm = crate::iam::store::realm(cfg, DEFAULT_BRAND)
-        .unwrap_or_else(|_| DEFAULT_BRAND.to_string());
+    let realm =
+        crate::iam::store::realm(cfg, DEFAULT_BRAND).unwrap_or_else(|_| DEFAULT_BRAND.to_string());
     crate::iam::store::active(cfg, &realm).is_some()
 }
 
@@ -616,9 +619,11 @@ fn expect_ok(reply: Reply, action: &str) -> Result<Value> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| reply.body.to_string());
-    if let Some(hint) = crate::commands::product::auth_hint(reply.status, false, &detail)
-    {
-        bail!("{action} failed ({}): {detail}\n  hint: {hint}", reply.status)
+    if let Some(hint) = crate::commands::product::auth_hint(reply.status, false, &detail) {
+        bail!(
+            "{action} failed ({}): {detail}\n  hint: {hint}",
+            reply.status
+        )
     }
     bail!("{action} failed ({}): {detail}", reply.status)
 }
@@ -866,7 +871,10 @@ async fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
 }
 
 fn command_output_trimmed(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1054,7 +1062,10 @@ mod tests {
             std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert!(binary_in_dirs("agy", &[tmp.path().to_path_buf()]));
-        assert!(!binary_in_dirs("does-not-exist", &[tmp.path().to_path_buf()]));
+        assert!(!binary_in_dirs(
+            "does-not-exist",
+            &[tmp.path().to_path_buf()]
+        ));
     }
 
     #[tokio::test]
@@ -1092,9 +1103,11 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_addr = closed.local_addr().unwrap();
         drop(closed);
-        assert!(probe_hanzod_engine(&format!("http://{dead_addr}/v1/engine/catalog"), false)
-            .await
-            .is_none());
+        assert!(
+            probe_hanzod_engine(&format!("http://{dead_addr}/v1/engine/catalog"), false)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

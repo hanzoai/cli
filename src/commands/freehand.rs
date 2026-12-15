@@ -41,7 +41,9 @@ fn resolve_gen_binary() -> Result<PathBuf> {
             return Ok(found);
         }
     }
-    bail!("could not find `gen` / `hanzo-gen` binary — run `hanzo upgrade gen` or set HANZO_GEN_BIN")
+    bail!(
+        "could not find `gen` / `hanzo-gen` binary — run `hanzo upgrade gen` or set HANZO_GEN_BIN"
+    )
 }
 
 pub(crate) fn build_freehand_args(args: Vec<String>) -> Vec<String> {
@@ -83,7 +85,6 @@ fn exec_gen(args: &[String]) -> Result<()> {
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -148,7 +149,10 @@ mod tests {
             .expect("pass --help through to gen");
         match help.command {
             Some(crate::Commands::Freehand { args }) => {
-                assert_eq!(build_freehand_args(args), vec!["harness", "freehand", "--help"]);
+                assert_eq!(
+                    build_freehand_args(args),
+                    vec!["harness", "freehand", "--help"]
+                );
             }
             _ => panic!("expected Commands::Freehand"),
         }

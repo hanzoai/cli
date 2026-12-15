@@ -441,14 +441,18 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
     let list = listed(&home);
     assert!(
         list.contains("* hanzo/james")
-            && list.contains("context org: carbon-district (saved; `hanzo auth switch --clear-org` to reset)"),
+            && list.contains(
+                "context org: carbon-district (saved; `hanzo auth switch --clear-org` to reset)"
+            ),
         "{list}"
     );
     let shown = hanzo(&home).args(["whoami"]).output().unwrap();
     let shown_out = String::from_utf8_lossy(&shown.stdout);
     assert!(shown_out.contains("identity: hanzo/james"), "{shown_out}");
     assert!(
-        shown_out.contains("context org: carbon-district (saved; `hanzo auth switch --clear-org` to reset)"),
+        shown_out.contains(
+            "context org: carbon-district (saved; `hanzo auth switch --clear-org` to reset)"
+        ),
         "{shown_out}"
     );
 

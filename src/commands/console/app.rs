@@ -263,7 +263,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
 
         if list_len == 0 {
             table_state.select(None);
-        } else if table_state.selected().map_or(true, |i| i >= list_len) {
+        } else if table_state.selected().is_none_or(|i| i >= list_len) {
             table_state.select(Some(0));
         }
 
@@ -963,6 +963,7 @@ fn selected_row<'a>(
     state.selected().and_then(|i| rows.get(i)).copied()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_ui(
     f: &mut ratatui::Frame,
     active_tab: ViewTab,

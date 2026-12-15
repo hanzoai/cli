@@ -789,12 +789,11 @@ pub(super) fn memberships_query_ok(query: &[String]) -> bool {
     has("user") != has("org")
 }
 
-
 mod dispatch;
 pub use dispatch::dispatch;
-pub(crate) use dispatch::{auth_hint, call, envelope_error, request_id, Seam};
 #[cfg(test)]
 use dispatch::*;
+pub(crate) use dispatch::{auth_hint, call, envelope_error, request_id, Seam};
 
 #[cfg(test)]
 mod tests;
@@ -813,7 +812,10 @@ mod membership_query_tests {
         assert!(memberships_query_ok(&["user=z".to_string()]));
         assert!(memberships_query_ok(&["org=hanzo".to_string()]));
         assert!(!memberships_query_ok(&[]));
-        assert!(!memberships_query_ok(&["user=z".to_string(), "org=hanzo".to_string()]));
+        assert!(!memberships_query_ok(&[
+            "user=z".to_string(),
+            "org=hanzo".to_string()
+        ]));
     }
 
     #[test]

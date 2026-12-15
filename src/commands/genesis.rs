@@ -339,7 +339,9 @@ pub async fn contribute_enable(
         {
             hanzod_synced = true;
         } else if sync_remote {
-            bail!("--sync requested, but local hanzod refused or is not running (`hanzo host start`)");
+            bail!(
+                "--sync requested, but local hanzod refused or is not running (`hanzo host start`)"
+            );
         }
     }
 
@@ -395,9 +397,7 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
     std::fs::write(&path, serde_json::to_vec_pretty(&policy)?)
         .with_context(|| format!("writing contribution policy {}", path.display()))?;
 
-    let drained = participation::mine_call(Method::DELETE, None)
-        .await
-        .is_ok();
+    let drained = participation::mine_call(Method::DELETE, None).await.is_ok();
     let hanzod_synced = daemon::node(Method::DELETE, daemon::NODE_CONTRIBUTE, None)
         .await
         .is_ok();
@@ -472,10 +472,9 @@ pub fn sign_validator_stake(
     issued_at_unix: i64,
     nonce: String,
 ) -> Result<ValidatorStakeEnvelope> {
-    let parsed: f64 = amount
-        .trim()
-        .parse()
-        .map_err(|_| anyhow!("invalid stake amount {amount:?}: expected positive decimal number"))?;
+    let parsed: f64 = amount.trim().parse().map_err(|_| {
+        anyhow!("invalid stake amount {amount:?}: expected positive decimal number")
+    })?;
     if !parsed.is_finite() || parsed <= 0.0 {
         bail!("stake amount must be positive (got {amount:?})");
     }
@@ -517,7 +516,10 @@ pub fn sign_validator_stake(
 
 pub fn verify_validator_stake(env: &ValidatorStakeEnvelope) -> Result<()> {
     if env.version != 1 {
-        bail!("unsupported validator stake envelope version {}", env.version);
+        bail!(
+            "unsupported validator stake envelope version {}",
+            env.version
+        );
     }
     let pub_bytes = B64
         .decode(&env.public_key_b64)
@@ -733,7 +735,10 @@ pub async fn validate_stake(
 
     let api = net.api.trim_end_matches('/');
     if api.is_empty() {
-        bail!("active network {} has no API endpoint and local hanzod is not running", net.name);
+        bail!(
+            "active network {} has no API endpoint and local hanzod is not running",
+            net.name
+        );
     }
     let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
         .await?
@@ -1000,7 +1005,9 @@ pub async fn reconcile(
     json_out: bool,
 ) -> Result<()> {
     let state = project::load_state().unwrap_or_default();
-    let rows = lifecycle::status::build_local_ps_rows().await.unwrap_or_default();
+    let rows = lifecycle::status::build_local_ps_rows()
+        .await
+        .unwrap_or_default();
     let drift = compute_reconcile_drift(&state, &rows);
     let converged = drift.is_empty();
 
@@ -1069,7 +1076,9 @@ pub async fn reconcile(
         lifecycle::env_up(cfg, boot, mode, None, false, true, use_native, None).await?;
     }
 
-    let post_rows = lifecycle::status::build_local_ps_rows().await.unwrap_or_default();
+    let post_rows = lifecycle::status::build_local_ps_rows()
+        .await
+        .unwrap_or_default();
     let remaining = compute_reconcile_drift(&state, &post_rows);
     if json_out {
         println!(
@@ -1217,7 +1226,11 @@ pub async fn verify(
                 checks.push(VerifyCheck {
                     name: "receipts_ledger".into(),
                     passed: false,
-                    detail: format!("{} invalid receipt(s): {}", invalid.len(), invalid.join("; ")),
+                    detail: format!(
+                        "{} invalid receipt(s): {}",
+                        invalid.len(),
+                        invalid.join("; ")
+                    ),
                 });
             }
         }
@@ -1355,9 +1368,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let kp = temp_keypair(dir.path());
 
-        assert!(sign_validator_stake(&kp, "mainnet", 36963, "0", 500, 1_700_000_000, "n1".into()).is_err());
-        assert!(sign_validator_stake(&kp, "mainnet", 36963, "-5", 500, 1_700_000_000, "n2".into()).is_err());
-        assert!(sign_validator_stake(&kp, "mainnet", 36963, "100", 10_001, 1_700_000_000, "n3".into()).is_err());
+        assert!(
+            sign_validator_stake(&kp, "mainnet", 36963, "0", 500, 1_700_000_000, "n1".into())
+                .is_err()
+        );
+        assert!(
+            sign_validator_stake(&kp, "mainnet", 36963, "-5", 500, 1_700_000_000, "n2".into())
+                .is_err()
+        );
+        assert!(sign_validator_stake(
+            &kp,
+            "mainnet",
+            36963,
+            "100",
+            10_001,
+            1_700_000_000,
+            "n3".into()
+        )
+        .is_err());
 
         let mut env = sign_validator_stake(
             &kp,

@@ -600,7 +600,10 @@ pub async fn mine_status(json_out: bool) -> Result<()> {
     }
     let active = resp["active"]
         .as_bool()
-        .or_else(|| resp.pointer("/sync/compute_mining").and_then(Value::as_bool))
+        .or_else(|| {
+            resp.pointer("/sync/compute_mining")
+                .and_then(Value::as_bool)
+        })
         .unwrap_or(false);
     let mark = if active {
         "mining".green()
@@ -1005,7 +1008,10 @@ pub fn proof_status(json_out: bool) -> Result<()> {
     println!("  node_id          {}", caps.node_id.cyan().bold());
     println!("  receipts         {}", items.len());
     println!("  verified_nonces  {}", verified_nonces);
-    println!("  tokens           {} in / {} out", total_input, total_output);
+    println!(
+        "  tokens           {} in / {} out",
+        total_input, total_output
+    );
     println!("  compute_ms       {}", total_ms);
     if let Some(id) = latest_receipt_id {
         println!("  latest_receipt   {}", id.cyan());
@@ -1114,7 +1120,13 @@ mod tests {
     #[test]
     fn detect_execution_classes_canonical_names_and_order() {
         assert_eq!(
-            detect_execution_classes_with(false, false, true, true, &["inference".into(), "rocm".into()]),
+            detect_execution_classes_with(
+                false,
+                false,
+                true,
+                true,
+                &["inference".into(), "rocm".into()]
+            ),
             vec!["cpu", "rocm", "vulkan", "inference"]
         );
         assert_eq!(

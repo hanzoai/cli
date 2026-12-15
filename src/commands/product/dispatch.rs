@@ -26,7 +26,9 @@ pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
         output,
         submit,
     } = resolved;
-    if op.product == "iam" && op.nodes == ["memberships"] && op.verb == "get"
+    if op.product == "iam"
+        && op.nodes == ["memberships"]
+        && op.verb == "get"
         && !memberships_query_ok(&query)
     {
         anyhow::bail!("iam memberships get needs exactly one of --user or --org");
@@ -371,16 +373,18 @@ pub(crate) async fn call(
 /// project by its slug (`hanzo-cli`) or display name. Resolve a non-UUID value
 /// against the caller's own project list before sending, so `--project cli`
 /// works instead of answering 400 "project is not a valid uuid".
-async fn resolve_sentinel_project(seam: &Seam, path: &str, query: Vec<String>) -> Result<Vec<String>> {
+async fn resolve_sentinel_project(
+    seam: &Seam,
+    path: &str,
+    query: Vec<String>,
+) -> Result<Vec<String>> {
     if !takes_sentinel_project(path) {
         return Ok(query);
     }
     let Some(wanted) = sentinel_project_to_resolve(&query) else {
         return Ok(query);
     };
-    let Reply { status, body } = seam
-        .send(Method::GET, SENTINEL_PROJECTS, &[], None)
-        .await?;
+    let Reply { status, body } = seam.send(Method::GET, SENTINEL_PROJECTS, &[], None).await?;
     if !(200..300).contains(&status) {
         // Let the original call surface the server's own refusal.
         return Ok(query);
@@ -430,7 +434,10 @@ pub(super) fn match_sentinel_project(body: &Value, wanted: &str) -> Result<Strin
         .unwrap_or_default();
     let field = |it: &Value, k: &str| it.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     for key in ["slug", "name"] {
-        if let Some(it) = items.iter().find(|it| field(it, key).eq_ignore_ascii_case(wanted)) {
+        if let Some(it) = items
+            .iter()
+            .find(|it| field(it, key).eq_ignore_ascii_case(wanted))
+        {
             let id = field(it, "id");
             if !id.is_empty() {
                 return Ok(id);
@@ -453,7 +460,13 @@ pub(super) fn match_sentinel_project(body: &Value, wanted: &str) -> Result<Strin
 pub(super) fn replace_project(query: Vec<String>, id: &str) -> Vec<String> {
     query
         .into_iter()
-        .map(|q| if q.starts_with("project=") { format!("project={id}") } else { q })
+        .map(|q| {
+            if q.starts_with("project=") {
+                format!("project={id}")
+            } else {
+                q
+            }
+        })
         .collect()
 }
 
@@ -474,9 +487,18 @@ mod sentinel_project_tests {
 
     #[test]
     fn only_non_uuid_project_values_are_resolved() {
-        assert_eq!(sentinel_project_to_resolve(&["project=hanzo-cli".into()]), Some("hanzo-cli".into()));
-        assert_eq!(sentinel_project_to_resolve(&[format!("project={ID}")]), None);
-        assert_eq!(sentinel_project_to_resolve(&["status=unresolved".into()]), None);
+        assert_eq!(
+            sentinel_project_to_resolve(&["project=hanzo-cli".into()]),
+            Some("hanzo-cli".into())
+        );
+        assert_eq!(
+            sentinel_project_to_resolve(&[format!("project={ID}")]),
+            None
+        );
+        assert_eq!(
+            sentinel_project_to_resolve(&["status=unresolved".into()]),
+            None
+        );
         assert!(is_uuid(ID));
         assert!(!is_uuid("hanzo-cli"));
     }
@@ -489,7 +511,9 @@ mod sentinel_project_tests {
         ]}});
         assert_eq!(match_sentinel_project(&body, "HANZO-CLI").unwrap(), ID);
         assert_eq!(match_sentinel_project(&body, "Hanzo CLI").unwrap(), ID);
-        let err = match_sentinel_project(&body, "nope").unwrap_err().to_string();
+        let err = match_sentinel_project(&body, "nope")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("hanzo-cli, cloud"), "{err}");
         assert_eq!(
             replace_project(vec!["project=hanzo-cli".into(), "limit=5".into()], ID),
@@ -943,10 +967,7 @@ pub(super) fn columns(list: &[Value]) -> Option<(Vec<String>, Vec<Vec<String>>)>
                 .is_some_and(hanzo_gen::enso::is_enso_model);
             keys.iter()
                 .map(|key| {
-                    let raw = item
-                        .get(*key)
-                        .and_then(cell)
-                        .unwrap_or_else(|| "-".into());
+                    let raw = item.get(*key).and_then(cell).unwrap_or_else(|| "-".into());
                     match *key {
                         "id" => hanzo_gen::enso::format_model_id(&raw),
                         "name" if !id_is_enso => hanzo_gen::enso::format_model_id(&raw),
@@ -1042,4 +1063,3 @@ mod auth_hint_tests {
         assert_eq!(auth_hint(500, false, "internal error"), None);
     }
 }
-

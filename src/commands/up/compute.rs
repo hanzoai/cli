@@ -1172,6 +1172,9 @@ async fn probe_local_models() -> Vec<ModelRow> {
     rows
 }
 
+/// How a mesh peer ranks against another report of the same host.
+type PeerRank = (bool, bool, u64, u64);
+
 /// Parses `hanzod`'s `/v1/mesh` peer list into deduplicated `Linked` LAN rows
 /// (so macOS & Linux LAN siblings such as `ra`, `dbc`/`isis`, `dgx`, `van`
 /// appear live in `machines` even when cloud OAuth has expired).
@@ -1179,7 +1182,7 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
     let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let mut best: HashMap<String, ((bool, bool, u64, u64), Linked)> = HashMap::new();
+    let mut best: HashMap<String, (PeerRank, Linked)> = HashMap::new();
     for p in peers {
         let hostname = p
             .get("hostname")

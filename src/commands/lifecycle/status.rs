@@ -149,10 +149,9 @@ pub(crate) async fn build_local_ps_rows() -> Result<Vec<PsRow>> {
             "Stopped".to_string(),
             "0 replicas on warm k3s (`hanzo up` to start)".to_string(),
         ),
-        None if state.platform.cloud_enabled && k3s_up => (
-            "Starting".to_string(),
-            state.platform.cloud_image.clone(),
-        ),
+        None if state.platform.cloud_enabled && k3s_up => {
+            ("Starting".to_string(), state.platform.cloud_image.clone())
+        }
         None => ("Stopped".to_string(), "not deployed".to_string()),
     };
 
@@ -483,7 +482,11 @@ pub async fn doctor_checks(cfg: &mut Config) -> Result<DoctorResponse> {
     checks.push(DoctorCheck {
         layer: "infrastructure".into(),
         name: "k3s kubeconfig".into(),
-        status: if kc_exists { "ok".into() } else { "info".into() },
+        status: if kc_exists {
+            "ok".into()
+        } else {
+            "info".into()
+        },
         detail: match kc {
             Some(p) if kc_exists => format!("present at {}", p.display()),
             Some(p) => format!("{} not created yet (`hanzo start` writes it)", p.display()),
@@ -492,7 +495,12 @@ pub async fn doctor_checks(cfg: &mut Config) -> Result<DoctorResponse> {
     });
 
     let cloud_up = match local_kube_client() {
-        Some(k) => k.cloud_replicas().await.ok().flatten().is_some_and(|n| n > 0),
+        Some(k) => k
+            .cloud_replicas()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|n| n > 0),
         None => false,
     };
     checks.push(DoctorCheck {
@@ -524,7 +532,11 @@ pub async fn doctor_checks(cfg: &mut Config) -> Result<DoctorResponse> {
         checks.push(DoctorCheck {
             layer: "application".into(),
             name: app.name.clone(),
-            status: if dir_exists { "ok".into() } else { "warn".into() },
+            status: if dir_exists {
+                "ok".into()
+            } else {
+                "warn".into()
+            },
             detail: if dir_exists {
                 format!(
                     "{} ({})",

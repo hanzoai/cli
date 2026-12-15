@@ -5,8 +5,8 @@
 //! heartbeat payloads. These subcommands let operators inspect, export, diff, and
 //! atomically apply instructions across machines.
 
-use super::{Caller, Signer};
 use super::network::TargetSummary;
+use super::{Caller, Signer};
 use crate::config::Config;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
@@ -88,8 +88,7 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
     let parent = dest
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent directory", dest.display()))?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating {}", parent.display()))?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let name = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -141,16 +140,10 @@ pub(crate) fn status_lines(
             };
             match (t.instructions_hash.as_deref(), local_digest) {
                 (Some(remote), Some(local)) if remote == local => {
-                    lines.push(format!(
-                        "  {name}  sha256:{}  in sync",
-                        short_hash(remote)
-                    ));
+                    lines.push(format!("  {name}  sha256:{}  in sync", short_hash(remote)));
                 }
                 (Some(remote), Some(_)) => {
-                    lines.push(format!(
-                        "  {name}  sha256:{}  differs",
-                        short_hash(remote)
-                    ));
+                    lines.push(format!("  {name}  sha256:{}  differs", short_hash(remote)));
                 }
                 (Some(remote), None) => {
                     lines.push(format!("  {name}  sha256:{}", short_hash(remote)));
@@ -238,7 +231,9 @@ fn cmd_export(path: &Path, output: Option<&Path>) -> Result<()> {
         }
         _ => {
             let mut stdout = std::io::stdout().lock();
-            stdout.write_all(&bytes).context("writing instructions to stdout")?;
+            stdout
+                .write_all(&bytes)
+                .context("writing instructions to stdout")?;
             stdout.flush().context("flushing stdout")?;
         }
     }
@@ -271,7 +266,10 @@ async fn cmd_diff(
             println!("{} in sync (sha256:{remote_digest})", "✓".green());
             return Ok(());
         }
-        println!("local   sha256:{local_hash_str}  ({})", local_path.display());
+        println!(
+            "local   sha256:{local_hash_str}  ({})",
+            local_path.display()
+        );
         println!("target  sha256:{remote_digest}  ({remote_label})");
         let local_text = String::from_utf8_lossy(&local_raw);
         let remote_text = String::from_utf8_lossy(&remote_bytes);
@@ -312,7 +310,10 @@ fn cmd_apply(dest: &Path, file: Option<&Path>, expected_hash: Option<&str>) -> R
     let (_, bytes) = read_source(src)?;
     let actual = sha256_hex(&bytes);
     if let Some(want) = expected_hash {
-        let want_clean = want.trim().trim_start_matches("sha256:").to_ascii_lowercase();
+        let want_clean = want
+            .trim()
+            .trim_start_matches("sha256:")
+            .to_ascii_lowercase();
         if actual != want_clean {
             bail!(
                 "instructions hash mismatch: expected {want_clean}, got {actual} — refusing to apply"
@@ -396,7 +397,8 @@ mod tests {
             PathBuf::from("/tmp/home-u/.hanzo/dev/AGENTS.md")
         );
         assert_eq!(
-            resolve_path_with(&root, |k| (k == "DEV_HOME").then(|| OsString::from("/opt/dev"))),
+            resolve_path_with(&root, |k| (k == "DEV_HOME")
+                .then(|| OsString::from("/opt/dev"))),
             PathBuf::from("/opt/dev/AGENTS.md")
         );
         assert_eq!(
@@ -471,10 +473,23 @@ mod tests {
                 instructions_hash: None,
             },
         ];
-        let lines = status_lines(Path::new("/h/.hanzo/dev/AGENTS.md"), Some(&local), Some(&targets));
+        let lines = status_lines(
+            Path::new("/h/.hanzo/dev/AGENTS.md"),
+            Some(&local),
+            Some(&targets),
+        );
         assert!(lines[0].contains(&format!("sha256:{local}")), "{lines:?}");
-        assert!(lines[1].contains("spark") && lines[1].contains("in sync"), "{lines:?}");
-        assert!(lines[2].contains("halo") && lines[2].contains("differs"), "{lines:?}");
-        assert!(lines[3].contains("old") && lines[3].contains("not reported"), "{lines:?}");
+        assert!(
+            lines[1].contains("spark") && lines[1].contains("in sync"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("halo") && lines[2].contains("differs"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[3].contains("old") && lines[3].contains("not reported"),
+            "{lines:?}"
+        );
     }
 }

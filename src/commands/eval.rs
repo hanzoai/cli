@@ -456,7 +456,10 @@ pub fn detect_hardware() -> HardwareProvenance {
     } else if which::which("rocm-smi").is_ok() {
         ("ROCm".to_string(), "AMD GPU (ROCm)".to_string())
     } else {
-        ("CPU".to_string(), format!("{os}/{arch} ({cpu_cores} cores)"))
+        (
+            "CPU".to_string(),
+            format!("{os}/{arch} ({cpu_cores} cores)"),
+        )
     };
 
     HardwareProvenance {
@@ -615,7 +618,9 @@ pub struct ParsedEngineReceipt {
 pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<ParsedEngineReceipt> {
     let ev = receipt::read(parsed).ok().filter(|e| e.verified)?;
     let per_sec = |tokens: Option<u64>, us: Option<u64>| match (tokens, us) {
-        (Some(t), Some(us)) if t > 0 && us > 0 => Some(((t as f64 / (us as f64 / 1e6)) * 10.0).round() / 10.0),
+        (Some(t), Some(us)) if t > 0 && us > 0 => {
+            Some(((t as f64 / (us as f64 / 1e6)) * 10.0).round() / 10.0)
+        }
         _ => None,
     };
     let ms = |us: u64| us.div_ceil(1000);
@@ -1042,7 +1047,8 @@ pub async fn execute_eval(
             if m.items.is_empty() {
                 bail!("harness manifest {} contains zero items", path.display());
             }
-            if !is_valid_sha256_digest(&m.dataset_digest) || !is_valid_sha256_digest(&m.prompt_digest)
+            if !is_valid_sha256_digest(&m.dataset_digest)
+                || !is_valid_sha256_digest(&m.prompt_digest)
             {
                 bail!("harness manifest must carry valid cryptographic sha256 dataset_digest & prompt_digest");
             }
@@ -1064,7 +1070,12 @@ pub async fn execute_eval(
             source: "harness-manifest".to_string(),
         };
         (m.items, study, Some(m.harness_commit))
-    } else if let Some(study_id) = args.study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(study_id) = args
+        .study
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         // Qualification studies require a verified harness manifest or `hanzo-engine eval` binary.
         if !use_engine_binary {
             bail!(
@@ -1166,7 +1177,12 @@ pub async fn execute_eval(
     }
 
     // Refuse silent harness commit invention if none came from a pinned manifest.
-    if harness_commit.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if harness_commit
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
         harness_commit = None;
     }
 
@@ -1394,7 +1410,10 @@ async fn submit_report(
     );
     notes_map.insert(
         "hardware".to_string(),
-        json!(format!("{} ({})", report.hardware.gpu, report.hardware.backend)),
+        json!(format!(
+            "{} ({})",
+            report.hardware.gpu, report.hardware.backend
+        )),
     );
     if let Some(q) = &report.provenance.quantization {
         notes_map.insert("quantization".to_string(), json!(q));
@@ -1414,7 +1433,10 @@ async fn submit_report(
     if let Some(r) = &report.provenance.engine_revision {
         notes_map.insert("engine_revision".to_string(), json!(r));
     }
-    notes_map.insert("raw_digest".to_string(), json!(report.provenance.raw_digest));
+    notes_map.insert(
+        "raw_digest".to_string(),
+        json!(report.provenance.raw_digest),
+    );
     let notes = serde_json::to_string(&Value::Object(notes_map))?;
 
     // STRICT: include ONLY genuinely measured metrics — omit unmeasured ones.
@@ -1655,7 +1677,11 @@ pub fn format_report(report: &EvalReport) -> String {
     out.push_str(&format!(
         "{} ({})\n",
         "Open Science Local Verification".bold(),
-        if report.offline { "offline · zero auth" } else { "verified" }
+        if report.offline {
+            "offline · zero auth"
+        } else {
+            "verified"
+        }
     ));
     out.push_str(&format!("  run_id      {}\n", report.run_id));
     out.push_str(&format!(
@@ -1676,14 +1702,34 @@ pub fn format_report(report: &EvalReport) -> String {
     ));
     out.push_str(&format!(
         "  provenance  engine={} harness={} quant={}\n",
-        report.provenance.engine_revision.as_deref().unwrap_or("unverified"),
-        report.provenance.harness_commit.as_deref().unwrap_or("unverified"),
-        report.provenance.quantization.as_deref().unwrap_or("unreported")
+        report
+            .provenance
+            .engine_revision
+            .as_deref()
+            .unwrap_or("unverified"),
+        report
+            .provenance
+            .harness_commit
+            .as_deref()
+            .unwrap_or("unverified"),
+        report
+            .provenance
+            .quantization
+            .as_deref()
+            .unwrap_or("unreported")
     ));
     out.push_str(&format!(
         "  digests     model={} tokenizer={} raw={}\n",
-        report.provenance.model_sha256.as_deref().unwrap_or("unverified"),
-        report.provenance.tokenizer_sha256.as_deref().unwrap_or("unverified"),
+        report
+            .provenance
+            .model_sha256
+            .as_deref()
+            .unwrap_or("unverified"),
+        report
+            .provenance
+            .tokenizer_sha256
+            .as_deref()
+            .unwrap_or("unverified"),
         report.provenance.raw_digest
     ));
 
@@ -1706,7 +1752,10 @@ pub fn format_report(report: &EvalReport) -> String {
         .iter()
         .filter(|s| s.error.is_none() && s.decode_tok_per_sec.is_some())
         .count();
-    let perf_line = match (report.metrics.decode_tok_per_sec, &report.metrics.decode_tok_per_sec_ci) {
+    let perf_line = match (
+        report.metrics.decode_tok_per_sec,
+        &report.metrics.decode_tok_per_sec_ci,
+    ) {
         (Some(tps), Some(ci)) if perf_n > 1 => format!(
             "{:.1} tok/s (n={} · 95% CI [{:.1}, {:.1}])",
             tps, perf_n, ci.lo, ci.hi
@@ -1728,7 +1777,11 @@ pub fn format_report(report: &EvalReport) -> String {
         out.push_str(&format!(
             "  submitted   visibility={} raw_samples={} (runs={}, experiments={}, grant={}){}\n",
             sub.visibility,
-            if sub.shared_raw_samples { "shared" } else { "omitted" },
+            if sub.shared_raw_samples {
+                "shared"
+            } else {
+                "omitted"
+            },
             sub.runs_status,
             sub.experiments_status,
             sub.grant_status
@@ -1853,8 +1906,7 @@ mod tests {
                         total += n;
                     }
                     let body_slice = &buf[header_end..total.min(header_end + content_len)];
-                    let body: Value =
-                        serde_json::from_slice(body_slice).unwrap_or(Value::Null);
+                    let body: Value = serde_json::from_slice(body_slice).unwrap_or(Value::Null);
                     let rec = RecordedReq {
                         method,
                         path,
@@ -1918,7 +1970,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and_blocks_redirects() {
+    async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and_blocks_redirects(
+    ) {
         let answers = Arc::new(Mutex::new(vec![
             "391",
             "wrong non-empty output",
@@ -1931,7 +1984,11 @@ mod tests {
             }
             let content = {
                 let mut q = answers_ref.lock().unwrap();
-                if q.is_empty() { "" } else { q.remove(0) }
+                if q.is_empty() {
+                    ""
+                } else {
+                    q.remove(0)
+                }
             };
             // Deliberately omit usage & timings — CLI MUST NOT invent 24/64 tokens or 20% TTFT!
             (
@@ -2021,7 +2078,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_public_and_share_raw() {
+    async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_public_and_share_raw(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("sovereign-manifest.json");
         let manifest = HarnessManifest {
@@ -2116,15 +2174,9 @@ mod tests {
         pub_args.manifest = Some(manifest_path.clone());
         pub_args.submit = true;
         pub_args.public = true;
-        let r_pub = execute_eval(
-            &pub_args,
-            &engine_url,
-            Some(&api_url),
-            Some("tok-2"),
-            false,
-        )
-        .await
-        .unwrap();
+        let r_pub = execute_eval(&pub_args, &engine_url, Some(&api_url), Some("tok-2"), false)
+            .await
+            .unwrap();
         assert_eq!(r_pub.metrics.completion, "complete");
         assert!(r_pub.metrics.pass_rate_ci.is_some()); // n==2 emits Wilson CI
         let sub_pub = r_pub.submission.as_ref().unwrap();
@@ -2151,15 +2203,9 @@ mod tests {
         raw_args.manifest = Some(manifest_path);
         raw_args.submit = true;
         raw_args.share_raw = true;
-        let r_raw = execute_eval(
-            &raw_args,
-            &engine_url,
-            Some(&api_url),
-            Some("tok-3"),
-            false,
-        )
-        .await
-        .unwrap();
+        let r_raw = execute_eval(&raw_args, &engine_url, Some(&api_url), Some("tok-3"), false)
+            .await
+            .unwrap();
         let sub_raw = r_raw.submission.as_ref().unwrap();
         assert_eq!(sub_raw.visibility, "private");
         assert!(sub_raw.shared_raw_samples);
@@ -2247,7 +2293,10 @@ mod tests {
         assert!(report.metrics.pass_rate.is_none());
         assert!(report.metrics.pass_rate_ci.is_none());
         assert!(report.raw_samples.iter().all(|s| s.passed.is_none()));
-        assert!(report.raw_samples.iter().all(|s| s.response == "hello world"));
+        assert!(report
+            .raw_samples
+            .iter()
+            .all(|s| s.response == "hello world"));
         // Real measured SSE TTFT & token throughput present
         assert!(report.metrics.ttft_ms.is_some());
         assert!(report.metrics.decode_tok_per_sec.is_some());
@@ -2256,13 +2305,16 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Value {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/receipt").join(name);
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/receipt")
+            .join(name);
         serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
     }
 
     #[test]
     fn engine_receipt_maps_measured_values_and_keeps_missing_ones_missing() {
-        let graded = parse_engine_eval_receipt(&fixture("p-graded.json"), "s").expect("verified receipt parses");
+        let graded = parse_engine_eval_receipt(&fixture("p-graded.json"), "s")
+            .expect("verified receipt parses");
         assert_eq!(graded.questions, 2);
         assert_eq!(graded.samples[0].ttft_ms, Some(100));
         assert_eq!(graded.samples[0].total_ms, 500);
@@ -2283,8 +2335,15 @@ mod tests {
     #[test]
     fn unverified_and_invalid_receipts_never_qualify() {
         assert!(parse_engine_eval_receipt(&fixture("p-legacy-cli-v1.json"), "s").is_none());
-        for bad in ["n-tampered-total.json", "n-digest-label.json", "n-schema-unknown-version.json"] {
-            assert!(parse_engine_eval_receipt(&fixture(bad), "s").is_none(), "{bad}");
+        for bad in [
+            "n-tampered-total.json",
+            "n-digest-label.json",
+            "n-schema-unknown-version.json",
+        ] {
+            assert!(
+                parse_engine_eval_receipt(&fixture(bad), "s").is_none(),
+                "{bad}"
+            );
         }
     }
 }
