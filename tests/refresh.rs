@@ -424,6 +424,12 @@ fn a_piped_secret_value_reaches_the_request_body() {
     assert!(!denied.status.success());
     let out_text = String::from_utf8_lossy(&denied.stdout);
     let err_text = String::from_utf8_lossy(&denied.stderr);
-    assert!(!out_text.contains(secret_marker), "secret leaked to stdout: {out_text}");
-    assert!(!err_text.contains(secret_marker), "secret leaked to stderr: {err_text}");
+    assert!(
+        !out_text.contains(secret_marker),
+        "secret leaked to stdout: {out_text}"
+    );
+    assert!(
+        !err_text.contains(secret_marker),
+        "secret leaked to stderr: {err_text}"
+    );
 }

@@ -82,10 +82,7 @@ pub enum ConsoleSubcommand {
         tail: usize,
     },
     /// Describe a Kubernetes resource with recent events
-    Describe {
-        kind: String,
-        name: String,
-    },
+    Describe { kind: String, name: String },
     /// Run correlated read-only diagnostics across Kubernetes and host processes
     Diagnose,
     /// Open legacy `hanzo up` compute/sandbox dashboard
@@ -97,7 +94,11 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
     let ns_opt: Option<String> = if args.all_namespaces {
         None
     } else {
-        Some(args.namespace.clone().unwrap_or_else(|| "hanzo".to_string()))
+        Some(
+            args.namespace
+                .clone()
+                .unwrap_or_else(|| "hanzo".to_string()),
+        )
     };
 
     match args.command {
@@ -114,16 +115,40 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
         }
         Some(ConsoleSubcommand::Legacy) => crate::commands::up::dashboard(),
         Some(ConsoleSubcommand::Pods) => {
-            print_k8s_table(args.context.as_deref(), ResourceKind::Pods, ns_opt.as_deref(), args.json).await
+            print_k8s_table(
+                args.context.as_deref(),
+                ResourceKind::Pods,
+                ns_opt.as_deref(),
+                args.json,
+            )
+            .await
         }
         Some(ConsoleSubcommand::Nodes) => {
-            print_k8s_table(args.context.as_deref(), ResourceKind::Nodes, None, args.json).await
+            print_k8s_table(
+                args.context.as_deref(),
+                ResourceKind::Nodes,
+                None,
+                args.json,
+            )
+            .await
         }
         Some(ConsoleSubcommand::Deployments) => {
-            print_k8s_table(args.context.as_deref(), ResourceKind::Deployments, ns_opt.as_deref(), args.json).await
+            print_k8s_table(
+                args.context.as_deref(),
+                ResourceKind::Deployments,
+                ns_opt.as_deref(),
+                args.json,
+            )
+            .await
         }
         Some(ConsoleSubcommand::Events) => {
-            print_k8s_table(args.context.as_deref(), ResourceKind::Events, ns_opt.as_deref(), args.json).await
+            print_k8s_table(
+                args.context.as_deref(),
+                ResourceKind::Events,
+                ns_opt.as_deref(),
+                args.json,
+            )
+            .await
         }
         Some(ConsoleSubcommand::Apis) => {
             let kube = KubeProvider::connect(args.context.as_deref());
@@ -131,22 +156,43 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&apis)?);
             } else {
-                println!("{:<36} {:<32} {:<26} {}", "GROUP_VERSION", "RESOURCE", "KIND", "NAMESPACED");
+                println!(
+                    "{:<36} {:<32} {:<26} NAMESPACED",
+                    "GROUP_VERSION", "RESOURCE", "KIND"
+                );
                 for a in apis {
-                    println!("{:<36} {:<32} {:<26} {}", a.group_version, a.resource, a.kind, a.namespaced);
+                    println!(
+                        "{:<36} {:<32} {:<26} {}",
+                        a.group_version, a.resource, a.kind, a.namespaced
+                    );
                 }
             }
             Ok(())
         }
         Some(ConsoleSubcommand::Network) => {
-            print_k8s_table(args.context.as_deref(), ResourceKind::Ingresses, ns_opt.as_deref(), args.json).await
+            print_k8s_table(
+                args.context.as_deref(),
+                ResourceKind::Ingresses,
+                ns_opt.as_deref(),
+                args.json,
+            )
+            .await
         }
         Some(ConsoleSubcommand::Storage) => {
-            print_k8s_table(args.context.as_deref(), ResourceKind::PersistentVolumeClaims, ns_opt.as_deref(), args.json).await
+            print_k8s_table(
+                args.context.as_deref(),
+                ResourceKind::PersistentVolumeClaims,
+                ns_opt.as_deref(),
+                args.json,
+            )
+            .await
         }
         Some(ConsoleSubcommand::Services) | Some(ConsoleSubcommand::Workloads) => {
             let mut kube = KubeProvider::connect(args.context.as_deref());
-            let pods = kube.list(ResourceKind::Pods, ns_opt.as_deref()).await.unwrap_or_default();
+            let pods = kube
+                .list(ResourceKind::Pods, ns_opt.as_deref())
+                .await
+                .unwrap_or_default();
             let census = collect_census(&pods);
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&census)?);
@@ -159,7 +205,10 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                     census.postgres_backends,
                     census.anomalies.len()
                 );
-                println!("{:<32} {:<11} {:<10} {:<8} {:<16} {}", "NAME", "RUNTIME", "HOST", "PID", "STATUS", "DETAIL");
+                println!(
+                    "{:<32} {:<11} {:<10} {:<8} {:<16} DETAIL",
+                    "NAME", "RUNTIME", "HOST", "PID", "STATUS"
+                );
                 for w in &census.workloads {
                     println!(
                         "{:<32} {:<11} {:<10} {:<8} {:<16} {}",
@@ -187,7 +236,13 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                 println!("No local inference workers detected on {}", census.hostname);
             } else {
                 for m in models {
-                    println!("{:<18} pid={:<8} cpu={:>5.1}%  {}", m.name, m.pid.unwrap_or(0), m.cpu_pct, m.detail);
+                    println!(
+                        "{:<18} pid={:<8} cpu={:>5.1}%  {}",
+                        m.name,
+                        m.pid.unwrap_or(0),
+                        m.cpu_pct,
+                        m.detail
+                    );
                 }
             }
             Ok(())
@@ -221,15 +276,30 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
         }
         Some(ConsoleSubcommand::Diagnose) => {
             let mut kube = KubeProvider::connect(args.context.as_deref());
-            let pods = kube.list(ResourceKind::Pods, None).await.unwrap_or_default();
+            let pods = kube
+                .list(ResourceKind::Pods, None)
+                .await
+                .unwrap_or_default();
             let census = collect_census(&pods);
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&census)?);
             } else if census.anomalies.is_empty() {
-                println!("No active anomalies detected on {} ({} pods scanned).", census.hostname, pods.len());
+                println!(
+                    "No active anomalies detected on {} ({} pods scanned).",
+                    census.hostname,
+                    pods.len()
+                );
             } else {
                 for (i, a) in census.anomalies.iter().enumerate() {
-                    println!("{}. [{}] {} ({})\n   Evidence:    {}\n   Remediation: {}\n", i + 1, a.severity, a.title, a.code, a.evidence, a.remediation);
+                    println!(
+                        "{}. [{}] {} ({})\n   Evidence:    {}\n   Remediation: {}\n",
+                        i + 1,
+                        a.severity,
+                        a.title,
+                        a.code,
+                        a.evidence,
+                        a.remediation
+                    );
                 }
             }
             Ok(())
@@ -250,8 +320,8 @@ async fn print_k8s_table(
         return Ok(());
     }
     println!(
-        "{:<16} {:<38} {:<8} {:<16} {:<8} {:<14} {:<6} {}",
-        "NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE/IP", "AGE", "DETAIL"
+        "{:<16} {:<38} {:<8} {:<16} {:<8} {:<14} {:<6} DETAIL",
+        "NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE/IP", "AGE"
     );
     for r in rows {
         println!(

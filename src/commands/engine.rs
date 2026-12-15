@@ -19,6 +19,7 @@ fn engine_bin() -> Option<PathBuf> {
 }
 
 /// Canonical model registry metadata aligned with `hanzoai/models`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanonicalModelSpec {
     pub id: &'static str,
@@ -37,8 +38,10 @@ pub struct CanonicalModelSpec {
     pub hidden_in_picker: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const CANONICAL_FAMILIES: &[&str] = &["Enso", "Kai", "Zen"];
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
     // 1. Enso
     CanonicalModelSpec {
@@ -245,6 +248,7 @@ pub const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
     },
 ];
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn picker_models() -> Vec<&'static CanonicalModelSpec> {
     CANONICAL_MODELS
         .iter()
@@ -252,6 +256,7 @@ pub fn picker_models() -> Vec<&'static CanonicalModelSpec> {
         .collect()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_canonical_model(input: &str) -> Option<&'static CanonicalModelSpec> {
     let want = input.trim().to_ascii_lowercase();
     CANONICAL_MODELS.iter().find(|m| m.id == want)

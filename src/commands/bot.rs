@@ -351,7 +351,10 @@ pub async fn gateway(
     }
     let envs = vec![
         ("BOT_STATE_DIR".to_string(), state_dir.display().to_string()),
-        ("BOT_CONFIG_PATH".to_string(), cfg_path.display().to_string()),
+        (
+            "BOT_CONFIG_PATH".to_string(),
+            cfg_path.display().to_string(),
+        ),
     ];
     let title = format!("hanzo bot gateway :{port} ({resolved_model})");
     launch::exec_linked(cfg, "bot", &title, &bin, &argv, envs).await

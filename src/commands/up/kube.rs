@@ -172,13 +172,13 @@ impl KubeClient {
                 user.get("client-key").and_then(|v| v.as_str()),
             ) {
                 (Some(cp), Some(kp)) => {
-                    let mut pem = std::fs::read(cp)
-                        .with_context(|| format!("reading client cert {cp}"))?;
+                    let mut pem =
+                        std::fs::read(cp).with_context(|| format!("reading client cert {cp}"))?;
                     if !pem.ends_with(b"\n") {
                         pem.push(b'\n');
                     }
-                    let key_pem = std::fs::read(kp)
-                        .with_context(|| format!("reading client key {kp}"))?;
+                    let key_pem =
+                        std::fs::read(kp).with_context(|| format!("reading client key {kp}"))?;
                     pem.extend_from_slice(&key_pem);
                     Some(pem)
                 }
@@ -279,9 +279,16 @@ impl KubeClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!("HTTP {} on {}: {}", status.as_u16(), path, body.chars().take(240).collect::<String>());
+            bail!(
+                "HTTP {} on {}: {}",
+                status.as_u16(),
+                path,
+                body.chars().take(240).collect::<String>()
+            );
         }
-        resp.json().await.with_context(|| format!("parsing JSON from {path}"))
+        resp.json()
+            .await
+            .with_context(|| format!("parsing JSON from {path}"))
     }
 
     /// Bounded pod log fetch supporting current (`previous=false`) and previous (`previous=true`) container logs.
@@ -311,7 +318,11 @@ impl KubeClient {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("HTTP {} fetching logs: {}", status.as_u16(), text.chars().take(240).collect::<String>());
+            bail!(
+                "HTTP {} fetching logs: {}",
+                status.as_u16(),
+                text.chars().take(240).collect::<String>()
+            );
         }
         Ok(text)
     }
@@ -326,7 +337,12 @@ impl KubeClient {
         let status = resp.status();
         if !status.is_success() && status.as_u16() != 404 {
             let body = resp.text().await.unwrap_or_default();
-            bail!("HTTP {} deleting {}: {}", status.as_u16(), path, body.chars().take(240).collect::<String>());
+            bail!(
+                "HTTP {} deleting {}: {}",
+                status.as_u16(),
+                path,
+                body.chars().take(240).collect::<String>()
+            );
         }
         Ok(())
     }
@@ -346,7 +362,12 @@ impl KubeClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            bail!("HTTP {} patching {}: {}", status.as_u16(), path, text.chars().take(240).collect::<String>());
+            bail!(
+                "HTTP {} patching {}: {}",
+                status.as_u16(),
+                path,
+                text.chars().take(240).collect::<String>()
+            );
         }
         Ok(())
     }
@@ -819,7 +840,9 @@ impl KubeClient {
                 );
                 let _ = std::io::stderr().flush();
                 drew_line = true;
-            } else if detail != last_logged || now.duration_since(last_log_at) >= Duration::from_secs(15) {
+            } else if detail != last_logged
+                || now.duration_since(last_log_at) >= Duration::from_secs(15)
+            {
                 let _ = writeln!(std::io::stderr(), "  … {name} — {detail} ({elapsed}s)");
                 last_logged = detail.clone();
                 last_log_at = now;
@@ -840,7 +863,10 @@ impl KubeClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
             })?;
-        let pod_name = pod.pointer("/metadata/name").and_then(|v| v.as_str()).unwrap_or("");
+        let pod_name = pod
+            .pointer("/metadata/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let latest_event = if !pod_name.is_empty() {
             let ev_path = format!(
                 "/api/v1/namespaces/{namespace}/events?fieldSelector=involvedObject.name={pod_name}"
@@ -1313,7 +1339,6 @@ pub(crate) fn cloud_deployment_ready(d: &serde_json::Value) -> bool {
         && n("/status/replicas") == want
 }
 
-
 pub(crate) fn latest_event_summary(events: &serde_json::Value) -> Option<String> {
     let items = events.pointer("/items").and_then(|i| i.as_array())?;
     let latest = items.iter().max_by_key(|e| {
@@ -1346,11 +1371,18 @@ pub(crate) fn latest_event_summary(events: &serde_json::Value) -> Option<String>
 }
 
 pub(crate) fn format_pod_progress(pod: &serde_json::Value, latest_event: Option<&str>) -> String {
-    if let Some(statuses) = pod.pointer("/status/containerStatuses").and_then(|v| v.as_array()) {
+    if let Some(statuses) = pod
+        .pointer("/status/containerStatuses")
+        .and_then(|v| v.as_array())
+    {
         for c in statuses {
             if let Some(w) = c.pointer("/state/waiting") {
                 let reason = w.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                let msg = w.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let msg = w
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if reason == "ContainerCreating" {
                     if let Some(ev) = latest_event {
                         return ev.to_string();

@@ -152,9 +152,10 @@ async fn active_token_on(
     // contending async tasks in the same process (`hanzod`, `hanzo dev`, tests)
     // never starve executor worker threads or deadlock on single-thread runtimes.
     let lock_subject = token::refresh_subject_for(vault.path(), &slot_tag(brand, &id));
-    let mut guard = tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
-        .await
-        .context("waiting for refresh lock")??;
+    let mut guard =
+        tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
+            .await
+            .context("waiting for refresh lock")??;
 
     // Re-read BOTH config (for `Adopted::Moved` or concurrent logout) and the
     // vault AFTER acquiring the lock. If the holder we waited on already rotated
@@ -1126,8 +1127,14 @@ mod tests {
             _ => unreachable!(),
         };
         let id = held("hanzo/z");
-        assert!(selection(&id, "zoo", &[]).is_ok(), "no signed set: not ours to refuse");
-        assert!(selection(&id, "hanzo", &["hanzo".into()]).is_ok(), "own org");
+        assert!(
+            selection(&id, "zoo", &[]).is_ok(),
+            "no signed set: not ours to refuse"
+        );
+        assert!(
+            selection(&id, "hanzo", &["hanzo".into()]).is_ok(),
+            "own org"
+        );
         assert!(
             selection(&id, "lux", &["hanzo".into(), "lux".into()]).is_ok(),
             "named by the signed orgs"
@@ -2790,9 +2797,7 @@ mod tests {
         ))
     }
 
-    async fn spawn_mock_iam(
-        state: std::sync::Arc<std::sync::Mutex<MockIamState>>,
-    ) -> String {
+    async fn spawn_mock_iam(state: std::sync::Arc<std::sync::Mutex<MockIamState>>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -2990,7 +2995,11 @@ mod tests {
             assert!(!expiring(&tok.access_token, now_unix()));
             seen_tokens.insert(tok.access_token);
         }
-        assert_eq!(seen_tokens.len(), 1, "all 8 callers must observe the same rotated token");
+        assert_eq!(
+            seen_tokens.len(),
+            1,
+            "all 8 callers must observe the same rotated token"
+        );
         let st = state.lock().unwrap();
         assert_eq!(
             (st.requests, st.replays),
@@ -3128,8 +3137,7 @@ mod tests {
             ..MockIamState::default()
         }));
         let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
-        let (cfg_path, creds_path) =
-            seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-dead");
+        let (cfg_path, creds_path) = seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-dead");
 
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
         let mut tasks = Vec::new();
@@ -3148,7 +3156,10 @@ mod tests {
             let err = t.await.unwrap().unwrap_err().to_string();
             assert!(err.contains("session has ended"), "{err}");
             assert!(err.contains("hanzo auth login --account hanzo/z"), "{err}");
-            assert!(err.contains("already rotated or a prior refresh response was lost"), "{err}");
+            assert!(
+                err.contains("already rotated or a prior refresh response was lost"),
+                "{err}"
+            );
         }
         assert_eq!(
             state.lock().unwrap().requests,
@@ -3167,7 +3178,13 @@ mod tests {
             expires_in: Some(3600),
             scope: None,
         };
-        add_in(&FileVault::at(creds_path.clone()), &mut c, "hanzo", &relogged).unwrap();
+        add_in(
+            &FileVault::at(creds_path.clone()),
+            &mut c,
+            "hanzo",
+            &relogged,
+        )
+        .unwrap();
 
         let (id, tok) = active_token_on(FileVault::at(creds_path), &mut c, "hanzo")
             .await

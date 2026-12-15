@@ -849,10 +849,15 @@ fn model_table_renders_progressive_enso_glyphs_and_hides_enso_free() {
         "◦ enso-flash",
         "zen6",
     ] {
-        assert!(rendered.contains(expected), "missing `{expected}` in:\n{rendered}");
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
     }
-    assert!(!rendered.contains("enso-free"), "enso-free leaked:\n{rendered}");
+    assert!(
+        !rendered.contains("enso-free"),
+        "enso-free leaked:\n{rendered}"
+    );
     assert!(!rendered.contains("○ enso-ultra"));
     assert!(!rendered.contains("○ enso-flash"));
 }
-

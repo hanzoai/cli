@@ -157,7 +157,10 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Post(args) => commands::channels::run_post(&mut config, args).await?,
         Commands::Scan { path } => commands::scan::scan(path).await?,
         Commands::Serve(args) => {
-            if matches!(args.command, Some(commands::serve::ServeCommand::Build { .. })) {
+            if matches!(
+                args.command,
+                Some(commands::serve::ServeCommand::Build { .. })
+            ) {
                 commands::serve::run(args, &config).await?
             } else {
                 let port = match &args.command {

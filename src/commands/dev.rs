@@ -402,9 +402,21 @@ mod network_tests {
 
         // Interactive sessions (no prompt) must launch the full TUI via `hanzo-gen`,
         // never dropping into `daemon::run_interactive`, even when `hanzod` is running.
-        assert!(!should_route_to_hanzod(&parse(&["hanzo"]), Target::Repo, true));
-        assert!(!should_route_to_hanzod(&parse(&["hanzo"]), Target::Repo, false));
-        assert!(!should_route_to_hanzod(&parse(&["hanzo"]), Target::Desktop, true));
+        assert!(!should_route_to_hanzod(
+            &parse(&["hanzo"]),
+            Target::Repo,
+            true
+        ));
+        assert!(!should_route_to_hanzod(
+            &parse(&["hanzo"]),
+            Target::Repo,
+            false
+        ));
+        assert!(!should_route_to_hanzod(
+            &parse(&["hanzo"]),
+            Target::Desktop,
+            true
+        ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--model", "zen6"]),
             Target::Repo,

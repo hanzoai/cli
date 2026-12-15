@@ -126,9 +126,7 @@ fn dev_serve_local_bot_and_sandbox_computer_parse_while_bot_absorbs_cloud_ops() 
         assert!(bot_sub.find_subcommand(cloud_sub).is_some());
     }
     assert!(Cli::try_parse_from(["hanzo", "sandbox", "exec", "--", "uname", "-a"]).is_ok());
-    assert!(
-        Cli::try_parse_from(["hanzo", "sandbox", "computer", "http://127.0.0.1:5173"]).is_ok()
-    );
+    assert!(Cli::try_parse_from(["hanzo", "sandbox", "computer", "http://127.0.0.1:5173"]).is_ok());
 }
 
 #[test]
@@ -147,8 +145,14 @@ fn local_mcp_commands_parse_while_absorbing_cloud_mcp_create() {
             .clone()
             .try_get_matches_from(argv)
             .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
-        assert!(commands::product::resolve(&hand, &m).is_none(), "{argv:?} should be local");
-        assert!(matches!(Cli::from_arg_matches(&m).unwrap().command, Some(Commands::Mcp { .. })));
+        assert!(
+            commands::product::resolve(&hand, &m).is_none(),
+            "{argv:?} should be local"
+        );
+        assert!(matches!(
+            Cli::from_arg_matches(&m).unwrap().command,
+            Some(Commands::Mcp { .. })
+        ));
     }
 
     let cloud = merged
@@ -214,7 +218,10 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
 
     // Absorbed cloud `/v1/eval/*` subcommands remain reachable
     for (argv, expected) in [
-        (["hanzo", "eval", "datasets", "list"].as_slice(), "/v1/eval/datasets"),
+        (
+            ["hanzo", "eval", "datasets", "list"].as_slice(),
+            "/v1/eval/datasets",
+        ),
         (["hanzo", "eval", "traces"].as_slice(), "/v1/eval/traces"),
         (["hanzo", "eval", "metrics"].as_slice(), "/v1/eval/metrics"),
     ] {

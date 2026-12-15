@@ -119,7 +119,11 @@ pub(crate) fn http_addr() -> String {
         .ok()
         .and_then(|d| std::fs::read(d.join("hanzod.json")).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("http_addr").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.get("http_addr")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| HANZOD_HTTP_ADDR.to_string())
 }
@@ -270,7 +274,9 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
                         ErrorKind::NotFound,
                         ErrorKind::AddrNotAvailable,
                     ],
-                ) && err.to_string().contains("connecting to the local cloud host");
+                ) && err
+                    .to_string()
+                    .contains("connecting to the local cloud host");
                 if is_dead_socket {
                     if let Some(pid) = live_pid {
                         return DaemonProbe::Incompatible {
@@ -425,9 +431,7 @@ pub(crate) fn validate_daemon_info(info: &Value) -> Result<()> {
     }
     if let Some(api_ver) = obj.get("api_version").and_then(Value::as_str) {
         if api_ver != "1" {
-            bail!(
-                "incompatible hanzod API version `{api_ver}` (this CLI requires API v1)"
-            );
+            bail!("incompatible hanzod API version `{api_ver}` (this CLI requires API v1)");
         }
     }
     let version = obj
@@ -436,15 +440,10 @@ pub(crate) fn validate_daemon_info(info: &Value) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            anyhow!(
-                "incompatible hanzod runtime: daemon did not report a version on /v1/node"
-            )
+            anyhow!("incompatible hanzod runtime: daemon did not report a version on /v1/node")
         })?;
-    let parsed = parse_semver(version).ok_or_else(|| {
-        anyhow!(
-            "incompatible hanzod runtime: unrecognized version `{version}`"
-        )
-    })?;
+    let parsed = parse_semver(version)
+        .ok_or_else(|| anyhow!("incompatible hanzod runtime: unrecognized version `{version}`"))?;
     if parsed < MIN_COMPATIBLE_HANZOD_VERSION {
         bail!(
             "incompatible hanzod runtime version `{version}` (minimum supported is {}.{}.{}; \
@@ -531,10 +530,8 @@ pub(crate) async fn ensure(addr: &str) -> Result<()> {
         DaemonProbe::StaleSocket {
             socket, pid_file, ..
         } => {
-            if !cleanup_stale_socket(&socket, pid_file.as_deref())? {
-                if healthy(addr).await {
-                    return Ok(());
-                }
+            if !cleanup_stale_socket(&socket, pid_file.as_deref())? && healthy(addr).await {
+                return Ok(());
             }
         }
         #[cfg(not(unix))]
@@ -968,7 +965,9 @@ pub async fn status(cfg: &Config) -> Result<()> {
                 false
             };
             let detail = match (cleaned, stale_pid) {
-                (true, Some(p)) => format!("cleaned stale socket {} (dead pid {p})", socket.display()),
+                (true, Some(p)) => {
+                    format!("cleaned stale socket {} (dead pid {p})", socket.display())
+                }
                 (true, None) => format!("cleaned stale socket {}", socket.display()),
                 (false, _) => format!("stale socket at {}", socket.display()),
             };

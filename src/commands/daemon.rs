@@ -15,8 +15,8 @@ use hanzo_client::{Method, Reply};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-use crate::commands::{genesis, host, machines, network, participation};
 use crate::commands::product::envelope_error;
+use crate::commands::{genesis, host, machines, network, participation};
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, store};
 
@@ -557,7 +557,10 @@ fn render_not_running_status(
     }
     println!(
         "  roles     node_operator=off · compute_provider={} · prover={} · consensus_validator=off",
-        if roles["compute_provider"]["active"].as_bool().unwrap_or(false) {
+        if roles["compute_provider"]["active"]
+            .as_bool()
+            .unwrap_or(false)
+        {
             "configured"
         } else {
             "off"
@@ -672,13 +675,11 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
     )?;
     let catalog = match call_attached(&Method::GET, "/v1/ai/catalog", &token, None).await {
         Ok(r) if (200..300).contains(&r.status) => Some(r.body),
-        Ok(r) if r.status == 404 => {
-            call_attached(&Method::GET, "/v1/engine/catalog", &token, None)
-                .await
-                .ok()
-                .filter(|r| (200..300).contains(&r.status))
-                .map(|r| r.body)
-        }
+        Ok(r) if r.status == 404 => call_attached(&Method::GET, "/v1/engine/catalog", &token, None)
+            .await
+            .ok()
+            .filter(|r| (200..300).contains(&r.status))
+            .map(|r| r.body),
         _ => None,
     };
     let chain = call_attached(&Method::GET, "/v1/chain", &token, None)
@@ -740,9 +741,7 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let sqlite = dev.get("sqlite_path").and_then(Value::as_str).unwrap_or("");
-    let pid_suffix = pid
-        .map(|p| format!(" · pid {p}"))
-        .unwrap_or_default();
+    let pid_suffix = pid.map(|p| format!(" · pid {p}")).unwrap_or_default();
 
     println!("{} hanzod v{version} ({runtime}){pid_suffix}", "●".green());
     if let Some(w) = wire {
@@ -758,14 +757,20 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
         println!("  node_id   {}", nid.cyan());
     }
     if let Some(mp) = info.get("mesh_placement").and_then(Value::as_object) {
-        let dc = mp.get("datacenter").and_then(Value::as_str).unwrap_or("mesh");
+        let dc = mp
+            .get("datacenter")
+            .and_then(Value::as_str)
+            .unwrap_or("mesh");
         let healthy = mp.get("healthy_nodes").and_then(Value::as_u64).unwrap_or(0);
         let rack = mp.get("self_rack").and_then(Value::as_str).unwrap_or("-");
         println!("  discovery {dc} · {healthy} healthy peer(s) · rack {rack}");
     }
     println!(
         "  roles     node_operator=on · compute_provider={} · prover={} · consensus_validator={}",
-        if roles["compute_provider"]["active"].as_bool().unwrap_or(false) {
+        if roles["compute_provider"]["active"]
+            .as_bool()
+            .unwrap_or(false)
+        {
             "on"
         } else {
             "off"
@@ -775,7 +780,10 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
         } else {
             "idle"
         },
-        if roles["consensus_validator"]["active"].as_bool().unwrap_or(false) {
+        if roles["consensus_validator"]["active"]
+            .as_bool()
+            .unwrap_or(false)
+        {
             "on"
         } else {
             "off"
@@ -1355,7 +1363,10 @@ mod tests {
             assert!(is_interactive_exit(cmd), "should exit on {cmd:?}");
         }
         for prompt in ["", "Create smoke.py", "exit code 0", "/help"] {
-            assert!(!is_interactive_exit(prompt), "should not exit on {prompt:?}");
+            assert!(
+                !is_interactive_exit(prompt),
+                "should not exit on {prompt:?}"
+            );
         }
     }
 }

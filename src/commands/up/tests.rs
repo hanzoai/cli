@@ -1024,8 +1024,9 @@ fn workload_passes_through_dev_oauth_and_ai_env_vars() {
         strict_registry: false,
         local: None,
     };
-    let y = super::manifest::workload_for_with_env(&b, |k| env_map.get(k).map(|v| (*v).to_string()))
-        .unwrap();
+    let y =
+        super::manifest::workload_for_with_env(&b, |k| env_map.get(k).map(|v| (*v).to_string()))
+            .unwrap();
     for (k, v) in [
         ("GITHUB_CLIENT_ID", "gh-dev-id"),
         ("GITHUB_CLIENT_SECRET", "gh-dev-secret"),
@@ -1100,13 +1101,19 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
                 .lines()
                 .any(|l| l.eq_ignore_ascii_case("x-org-id: hanzo"));
             let (status, body) = if !authed || !org_ok {
-                ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
+                (
+                    "401 Unauthorized",
+                    r#"{"error":"unauthorized"}"#.to_string(),
+                )
             } else if path == "/v1/kms/secrets/local-dev/GITHUB_CLIENT_ID?env=dev" {
                 ("200 OK", r#"{"value":"Iv23kms-gh-id"}"#.to_string())
             } else if path == "/v1/kms/secrets/local-dev/GITHUB_CLIENT_SECRET?env=dev" {
                 ("404 Not Found", r#"{"error":"not found"}"#.to_string())
             } else if path == "/v1/kms/secrets/local-dev/GITHUB_CLIENT_SECRET?env=prod" {
-                ("200 OK", r#"{"value":"kms-gh-secret-default-env"}"#.to_string())
+                (
+                    "200 OK",
+                    r#"{"value":"kms-gh-secret-default-env"}"#.to_string(),
+                )
             } else if path == "/v1/kms/secrets/local-dev/GITHUB_APP_ID?env=dev" {
                 ("200 OK", r#"{"value":"6048323"}"#.to_string())
             } else {
@@ -1137,9 +1144,7 @@ async fn fetch_dev_oauth_from_kms_hydrates_missing_keys_and_respects_shell_overr
         Some("Iv23kms-gh-id")
     );
     assert_eq!(
-        fetched
-            .get("GITHUB_CLIENT_SECRET")
-            .map(String::as_str),
+        fetched.get("GITHUB_CLIENT_SECRET").map(String::as_str),
         Some("kms-gh-secret-default-env")
     );
     assert_eq!(
@@ -1195,7 +1200,6 @@ fn workload_defaults_public_localhost_oauth_ids_only_when_secret_present() {
         "{with_secrets}"
     );
 }
-
 
 #[test]
 fn rollout_progress_formats_pulling_and_readyz_states() {

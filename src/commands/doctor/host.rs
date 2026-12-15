@@ -275,9 +275,9 @@ pub(crate) fn diagnose_kubeconfig_path(path: &Path) -> Option<DiagLine> {
             .to_socket_addrs()
             .ok()
             .is_some_and(|addrs| {
-                addrs
-                    .into_iter()
-                    .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok())
+                addrs.into_iter().any(|addr| {
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+                })
             });
         if !reachable {
             return Some(DiagLine::new(
@@ -457,7 +457,9 @@ mod tests {
         assert!(line_ok.detail.contains(&live_port.to_string()));
 
         drop(listener);
-        wait_until_closed(|| TcpStream::connect_timeout(&live_addr, Duration::from_millis(50)).is_err());
+        wait_until_closed(|| {
+            TcpStream::connect_timeout(&live_addr, Duration::from_millis(50)).is_err()
+        });
         let stale = dir.path().join("stale.yaml");
         std::fs::write(
             &stale,
@@ -481,7 +483,9 @@ mod tests {
         let free_addr = free_probe.local_addr().unwrap();
         let free_port = free_addr.port();
         drop(free_probe);
-        wait_until_closed(|| TcpStream::connect_timeout(&free_addr, Duration::from_millis(50)).is_err());
+        wait_until_closed(|| {
+            TcpStream::connect_timeout(&free_addr, Duration::from_millis(50)).is_err()
+        });
 
         let unowned = diagnose_port_collisions(
             &[(busy_port, "Test Service"), (free_port, "Free Service")],
@@ -589,14 +593,23 @@ mod tests {
         let cands = default_socket_candidates_in(Some(&data_dir), Some(&home_dir));
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].socket_path, data_dir.join("hanzod.zap.sock"));
-        assert_eq!(cands[0].pid_path.as_deref(), Some(data_dir.join("hanzod.pid").as_path()));
+        assert_eq!(
+            cands[0].pid_path.as_deref(),
+            Some(data_dir.join("hanzod.pid").as_path())
+        );
         assert_eq!(
             cands[1].socket_path,
             home_dir.join(".hanzo").join("up").join("control.sock")
         );
         assert_eq!(
             cands[1].pid_path.as_deref(),
-            Some(home_dir.join(".hanzo").join("up").join("supervisor.pid").as_path())
+            Some(
+                home_dir
+                    .join(".hanzo")
+                    .join("up")
+                    .join("supervisor.pid")
+                    .as_path()
+            )
         );
         assert!(!data_dir.exists());
         assert!(!home_dir.exists());

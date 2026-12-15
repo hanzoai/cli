@@ -330,9 +330,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
 fn decode(Reply { status, body }: Reply) -> Result<Value> {
     if !(200..300).contains(&status) {
         let shown = body.to_string();
-        if let Some(hint) =
-            crate::commands::product::auth_hint(status, false, &shown)
-        {
+        if let Some(hint) = crate::commands::product::auth_hint(status, false, &shown) {
             bail!("cloud coding: HTTP {status}: {shown}\n  hint: {hint}");
         }
         bail!("cloud coding: HTTP {status}: {shown}");

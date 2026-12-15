@@ -376,9 +376,7 @@ fn old_top_level_verbs_are_removed_and_canonical_nouns_exist() {
             "`{gone}` must no longer be a top-level subcommand"
         );
     }
-    for gone in [
-        "cluster", "node", "secret", "usage", "docs", "mdx", "ui",
-    ] {
+    for gone in ["cluster", "node", "secret", "usage", "docs", "mdx", "ui"] {
         assert!(
             !names.iter().any(|n| n == gone),
             "`{gone}` is a deleted hand command and must not be a top-level"
@@ -411,9 +409,7 @@ fn auth_owns_the_identity_verbs() {
     assert!(Cli::try_parse_from(["hanzo", "switch", "carbon-district"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "switch", "--org", "carbon-district"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "switch", "--clear-org"]).is_ok());
-    assert!(
-        Cli::try_parse_from(["hanzo", "switch", "--org", "acme", "--clear-org"]).is_err()
-    );
+    assert!(Cli::try_parse_from(["hanzo", "switch", "--org", "acme", "--clear-org"]).is_err());
     assert!(Cli::try_parse_from(["hanzo", "auth", "token"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "show", "--org", "x"]).is_err());
 }
@@ -457,8 +453,8 @@ fn chain_and_leading_globals_and_vm_passthrough_parse() {
     let m = parse("--as admin claude status");
     assert!(path(&m).is_empty());
 
-    let cli =
-        Cli::try_parse_from(["hanzo", "vm", "run", "--cpus", "2", "echo", "hi"]).expect("vm parses");
+    let cli = Cli::try_parse_from(["hanzo", "vm", "run", "--cpus", "2", "echo", "hi"])
+        .expect("vm parses");
     let Some(Commands::Vm { args }) = cli.command else {
         panic!("expected vm")
     };
@@ -622,17 +618,32 @@ fn dev_learn_and_weights_subcommands_parse_cleanly() {
     };
     assert!(args.local.learn);
     assert_eq!(args.local.model.as_deref(), Some("zen7"));
-    assert!(!commands::dev::should_route_to_hanzod(&args, Target::Repo, true));
+    assert!(!commands::dev::should_route_to_hanzod(
+        &args,
+        Target::Repo,
+        true
+    ));
     let opts = args.dev("hanzo dev").unwrap().into_options(root()).unwrap();
     assert!(opts.learn);
 
     // Every `hanzo weights` verb parses with its documented flags.
     assert!(matches!(
-        Cli::try_parse_from(["hanzo", "weights", "status"]).unwrap().command,
-        Some(Commands::Weights { command: WeightsSubcommand::Status { .. } })
+        Cli::try_parse_from(["hanzo", "weights", "status"])
+            .unwrap()
+            .command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::Status { .. }
+        })
     ));
     let learn = Cli::try_parse_from([
-        "hanzo", "weights", "learn", "Use Zen 7 weights", "--agent", "developer", "--scope", "agent",
+        "hanzo",
+        "weights",
+        "learn",
+        "Use Zen 7 weights",
+        "--agent",
+        "developer",
+        "--scope",
+        "agent",
     ])
     .expect("weights learn parses");
     assert!(matches!(
@@ -704,8 +715,12 @@ fn dev_learn_and_weights_subcommands_parse_cleanly() {
             && engine_url.as_deref() == Some("http://127.0.0.1:1234")
     ));
     assert!(matches!(
-        Cli::try_parse_from(["hanzo", "weights", "history"]).unwrap().command,
-        Some(Commands::Weights { command: WeightsSubcommand::History { .. } })
+        Cli::try_parse_from(["hanzo", "weights", "history"])
+            .unwrap()
+            .command,
+        Some(Commands::Weights {
+            command: WeightsSubcommand::History { .. }
+        })
     ));
     let rollback = Cli::try_parse_from([
         "hanzo",
@@ -755,8 +770,14 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     .await
     .unwrap();
     assert!(compile_out.contains("PENDING"), "{compile_out}");
-    assert!(compile_out.contains("compiler_unavailable"), "{compile_out}");
-    assert!(compile_out.contains("0 fake weight files written"), "{compile_out}");
+    assert!(
+        compile_out.contains("compiler_unavailable"),
+        "{compile_out}"
+    );
+    assert!(
+        compile_out.contains("0 fake weight files written"),
+        "{compile_out}"
+    );
 
     let status_out = execute(
         tmp.path(),
@@ -768,7 +789,10 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     )
     .await
     .unwrap();
-    assert!(status_out.contains("1 pending, 0 compiled, 0 qualified/promoted"), "{status_out}");
+    assert!(
+        status_out.contains("1 pending, 0 compiled, 0 qualified/promoted"),
+        "{status_out}"
+    );
 
     let history_out = execute(
         tmp.path(),
@@ -798,4 +822,3 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     .expect_err("Pending revision MUST fail closed on promote");
     assert!(format!("{promote_err:#}").contains("pending/uncompiled"));
 }
-

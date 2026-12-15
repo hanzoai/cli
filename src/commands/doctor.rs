@@ -146,10 +146,7 @@ pub async fn run(
                 }
                 _ => "INFO",
             };
-            println!(
-                "{tag} [{}] {}: {}",
-                check.layer, check.name, check.detail
-            );
+            println!("{tag} [{}] {}: {}", check.layer, check.name, check.detail);
         }
         if let Some(summary) = local_diag.summary.as_deref().filter(|s| !s.is_empty()) {
             println!("INFO Lifecycle summary: {summary}");
@@ -184,7 +181,8 @@ pub async fn run(
     } else {
         let checked = tokio::time::timeout(Duration::from_secs(15), async {
             let seam = Seam::open(cfg, crate::iam::paths::DEFAULT_BRAND).await?;
-            seam.send(Method::GET, "/v1/billing/balance", &[], None).await
+            seam.send(Method::GET, "/v1/billing/balance", &[], None)
+                .await
         })
         .await;
         match checked {
@@ -266,7 +264,9 @@ pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
             .get("native_available")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let ax = comp.get("accessibility_granted").and_then(serde_json::Value::as_bool);
+        let ax = comp
+            .get("accessibility_granted")
+            .and_then(serde_json::Value::as_bool);
         let screen = comp
             .get("screen_recording_granted")
             .and_then(serde_json::Value::as_bool);
@@ -289,13 +289,19 @@ pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
             .count();
         let computer_ready = clients
             .iter()
-            .filter(|c| c.get("computer_enabled").and_then(serde_json::Value::as_bool) == Some(true))
+            .filter(|c| {
+                c.get("computer_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            })
             .count();
         let missing_computer: Vec<&str> = clients
             .iter()
             .filter(|c| {
                 c.get("registered").and_then(serde_json::Value::as_bool) == Some(true)
-                    && c.get("computer_enabled").and_then(serde_json::Value::as_bool) == Some(false)
+                    && c.get("computer_enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false)
             })
             .filter_map(|c| c.get("client").and_then(serde_json::Value::as_str))
             .collect();
@@ -328,8 +334,12 @@ pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
             let hint = ext
                 .pointer("/diagnostic/hint")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("open Chrome with the Hanzo Browser Extension or run `hanzo mcp doctor --fix`");
-            lines.push(format!("INFO Browser Extension (ZAP): not connected — {hint}"));
+                .unwrap_or(
+                    "open Chrome with the Hanzo Browser Extension or run `hanzo mcp doctor --fix`",
+                );
+            lines.push(format!(
+                "INFO Browser Extension (ZAP): not connected — {hint}"
+            ));
         }
     }
     lines
@@ -437,7 +447,8 @@ pub(crate) fn diagnose_beat_log(
     }
     if saw_auth_failure {
         #[cfg(target_os = "macos")]
-        let restart = "launchctl kickstart -k gui/$(id -u)/com.ai.hanzo.beat gui/$(id -u)/ai.hanzo.hanzod";
+        let restart =
+            "launchctl kickstart -k gui/$(id -u)/com.ai.hanzo.beat gui/$(id -u)/ai.hanzo.hanzod";
         #[cfg(not(target_os = "macos"))]
         let restart = "restart your hanzo beat / hanzod service";
         out.push(format!(
@@ -480,8 +491,12 @@ mod tests {
             "extension": { "connected": true, "tab_count": 4 }
         });
         let lines = summarize_mcp_doctor(&report);
-        assert!(lines.iter().any(|l| l.starts_with("OK   Computer Control:")));
-        assert!(lines.iter().any(|l| l.contains("cursor lack native computer control")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("OK   Computer Control:")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("cursor lack native computer control")));
         assert!(lines.iter().any(|l| l.contains("4 tabs")));
     }
 
@@ -497,5 +512,4 @@ mod tests {
         assert_eq!(same_org.len(), 1);
         assert!(same_org[0].contains("auth failure"));
     }
-
 }

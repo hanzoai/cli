@@ -263,7 +263,11 @@ pub(crate) fn switch_in(
 
     if let Some(ref o) = org {
         claim("org", o)?;
-        if o == SUPERADMIN && !store::list(cfg, brand).iter().any(|i| i.owner == SUPERADMIN) {
+        if o == SUPERADMIN
+            && !store::list(cfg, brand)
+                .iter()
+                .any(|i| i.owner == SUPERADMIN)
+        {
             let suffix = store::active(cfg, brand)
                 .map(|id| format!(" (without --as you are {id})"))
                 .unwrap_or_default();
@@ -308,8 +312,7 @@ pub(crate) fn switch_in(
                     .iter()
                     .any(|i| i.owner == owner_or_org);
                 if holds_in_org {
-                    let switched =
-                        seam.switch(cfg, brand, Some(Selector::Owner(owner_or_org)))?;
+                    let switched = seam.switch(cfg, brand, Some(Selector::Owner(owner_or_org)))?;
                     let next_org = if clear_org {
                         None
                     } else {

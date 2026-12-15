@@ -10,6 +10,7 @@ use std::process::Command;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum WorkloadRuntime {
     Pod,
+    #[allow(dead_code)] // named by the runtime column; no provider reports one yet
     EmbeddedPlugin,
     ExternalPlugin,
     Systemd,
@@ -132,7 +133,8 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                     comm
                 };
                 if EMBEDDED_IN_CLOUD_V851501.contains(&plugin_name) {
-                    standalone_legacy_plugins.push(format!("{plugin_name}(pid={})", pid.unwrap_or(0)));
+                    standalone_legacy_plugins
+                        .push(format!("{plugin_name}(pid={})", pid.unwrap_or(0)));
                 }
                 workloads.push(UnifiedWorkload {
                     name: plugin_name.to_string(),
@@ -243,8 +245,10 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
             severity: "INFO",
             code: "PLUGIN_CENSUS_UNVERIFIED",
             title: "Embedded plugin placement has not been verified".to_string(),
-            evidence: "Cloud health version and process names do not establish runtime placement".to_string(),
-            remediation: "Read the authenticated runtime plugin census for each Cloud replica".to_string(),
+            evidence: "Cloud health version and process names do not establish runtime placement"
+                .to_string(),
+            remediation: "Read the authenticated runtime plugin census for each Cloud replica"
+                .to_string(),
         });
     }
     if !standalone_legacy_plugins.is_empty() {
@@ -306,8 +310,14 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                 "WARN"
             },
             code: "UNHEALTHY_POD",
-            title: format!("Pod {}/{} is {} ({})", pod.namespace, pod.name, pod.status, pod.ready),
-            evidence: format!("node={} restarts={} age={}", pod.node, pod.restarts, pod.age),
+            title: format!(
+                "Pod {}/{} is {} ({})",
+                pod.namespace, pod.name, pod.status, pod.ready
+            ),
+            evidence: format!(
+                "node={} restarts={} age={}",
+                pod.node, pod.restarts, pod.age
+            ),
             remediation: format!(
                 "Run `hanzo console logs {} -n {} --previous` or press `L`/`d` in Workloads view",
                 pod.name, pod.namespace

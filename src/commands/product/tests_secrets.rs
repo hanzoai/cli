@@ -1,5 +1,5 @@
-use super::*;
 use super::tests::{hand, matches_of};
+use super::*;
 use crate::commands::cloud_sessions::finished;
 use clap::Command;
 use hanzo_client::Reply;

@@ -482,11 +482,9 @@ pub async fn status(cfg: &mut Config, signer: Signer) -> Result<()> {
         let local_digest = instructions::local_hash(&local_path);
         let targets = caller.targets().await.ok();
         println!("{}", "instructions".bold());
-        for line in instructions::status_lines(
-            &local_path,
-            local_digest.as_deref(),
-            targets.as_deref(),
-        ) {
+        for line in
+            instructions::status_lines(&local_path, local_digest.as_deref(), targets.as_deref())
+        {
             println!("{line}");
         }
     }
@@ -541,4 +539,3 @@ pub async fn rm(cfg: &mut Config, name: String, signer: Signer) -> Result<()> {
     println!("{} {fqn} is off {}'s network", "✓".green(), caller.org);
     Ok(())
 }
-

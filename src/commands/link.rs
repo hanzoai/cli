@@ -393,7 +393,12 @@ pub async fn run(
     // the ones that are errors — has to travel through `finish`.
     let tmux = Tmux::default();
     let url = sh.url.clone();
-    let out = on_machine(&machine, &url, serve(&client, listing.as_deref(), &mut sh, &tmux)).await;
+    let out = on_machine(
+        &machine,
+        &url,
+        serve(&client, listing.as_deref(), &mut sh, &tmux),
+    )
+    .await;
     finish(&tmux, &client, listing.as_deref(), out).await
 }
 
@@ -491,7 +496,8 @@ async fn serve(
     };
 
     let stop_poll = Arc::new(AtomicBool::new(false));
-    let mut ctrl_rx = id.map(|sid| control::drain(client.clone(), sid.to_string(), stop_poll.clone()));
+    let mut ctrl_rx =
+        id.map(|sid| control::drain(client.clone(), sid.to_string(), stop_poll.clone()));
     let remote_stopped = async {
         let Some(ref mut rx) = ctrl_rx else {
             return std::future::pending::<()>().await;
@@ -802,10 +808,9 @@ pub(super) async fn stopped() {
 
 // ---- the network: host, dial, status, rm ------------------------------------
 
-
 mod fabric;
-pub use fabric::{dial, host, publish, rm, status, Install, Signer};
 use fabric::join;
+pub use fabric::{dial, host, publish, rm, status, Install, Signer};
 
 #[cfg(test)]
 mod tests;

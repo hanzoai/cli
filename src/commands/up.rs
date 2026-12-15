@@ -325,7 +325,8 @@ pub async fn up(
     }
 
     if running(&dir, SUPERVISOR).is_some() || native_warm {
-        persist::reconcile_warm_cluster(cfg, &dir, boot, native_warm, resumed_from_state, &kms_env).await?;
+        persist::reconcile_warm_cluster(cfg, &dir, boot, native_warm, resumed_from_state, &kms_env)
+            .await?;
         let hanzod_ready = register_hanzod_upstream().await;
         endpoints_with_hanzod(hanzod_ready)?;
         let res = finish_link(cfg, link).await;
@@ -789,7 +790,13 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
     }
 
     write_state(&dir, "starting");
-    spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true, &std::collections::BTreeMap::new())?;
+    spawn_supervisor(
+        &dir,
+        &boot,
+        cfg.org.as_deref(),
+        true,
+        &std::collections::BTreeMap::new(),
+    )?;
     wait_ready_state(&dir)?;
 
     let kc = kubeconfig_path()?;

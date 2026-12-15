@@ -209,7 +209,10 @@ impl MockZapDaemon {
                                                 "version": "0.2.6"
                                             }),
                                         ),
-                                        _ => (404, json!({ "error": format!("unknown route {target}") })),
+                                        _ => (
+                                            404,
+                                            json!({ "error": format!("unknown route {target}") }),
+                                        ),
                                     };
                                     let bytes = serde_json::to_vec(&body).unwrap();
                                     let resp = encode_zap_response(1, status, &bytes);
@@ -363,7 +366,11 @@ fn case1_existing_daemon_reused_pid_unchanged_no_duplicate_spawn() {
     // Run `hanzo network status --json` twice to prove repeated attachment reuses
     // the exact same running daemon without spawning a duplicate.
     for _ in 0..2 {
-        let out = env.hanzo().args(["network", "status", "--json"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["network", "status", "--json"])
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "stderr: {}",
@@ -720,7 +727,11 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     .unwrap();
 
     // 1. Discover node identity & capabilities
-    let disc = operator.hanzo().args(["discover", "--json"]).output().unwrap();
+    let disc = operator
+        .hanzo()
+        .args(["discover", "--json"])
+        .output()
+        .unwrap();
     assert!(disc.status.success());
     let caps: Value = serde_json::from_slice(&disc.stdout).unwrap();
     let node_id = caps["node_id"].as_str().unwrap().to_string();
@@ -730,12 +741,23 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     // 2. Signed testnet join admission (dry-run; never enrolls remote customers)
     let join = operator
         .hanzo()
-        .args(["network", "join", "testnet", "--class", "inference", "--dry-run", "--json"])
+        .args([
+            "network",
+            "join",
+            "testnet",
+            "--class",
+            "inference",
+            "--dry-run",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(join.status.success());
     let join_val: Value = serde_json::from_slice(&join.stdout).unwrap();
-    assert_eq!(join_val["admission"]["node_id"].as_str(), Some(node_id.as_str()));
+    assert_eq!(
+        join_val["admission"]["node_id"].as_str(),
+        Some(node_id.as_str())
+    );
     assert_eq!(join_val["admission"]["network"].as_str(), Some("testnet"));
     assert_eq!(join_val["admission"]["network_id"].as_u64(), Some(36962));
     assert_eq!(join_val["admission"]["chain_id"].as_u64(), Some(36962));
@@ -838,7 +860,11 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
         serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
     tampered["output_tokens"] = json!(999_999);
     let tampered_path = verifier.data_dir.join("tampered-receipt.json");
-    std::fs::write(&tampered_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+    std::fs::write(
+        &tampered_path,
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
     let vt = verifier
         .hanzo()
         .args([

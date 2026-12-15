@@ -113,9 +113,7 @@ impl ResourceKind {
             Self::ConfigMaps => ns_prefix("/api/v1", "configmaps"),
             Self::Secrets => ns_prefix("/api/v1", "secrets"),
             Self::Events => ns_prefix("/api/v1", "events"),
-            Self::Crds => {
-                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions".to_string()
-            }
+            Self::Crds => "/apis/apiextensions.k8s.io/v1/customresourcedefinitions".to_string(),
             Self::HelmReleases => {
                 let p = ns_prefix("/api/v1", "secrets");
                 format!("{p}?labelSelector=owner%3Dhelm")
@@ -212,12 +210,9 @@ impl KubeProvider {
 
         // Check ~/.kube/config first when a named context is requested, else use Hanzo selector.
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(p) = select_kubeconfig_from(
-            home.as_deref(),
-            env_kc.as_deref(),
-            false,
-            local_open,
-        ) {
+        if let Some(p) =
+            select_kubeconfig_from(home.as_deref(), env_kc.as_deref(), false, local_open)
+        {
             candidates.push(p);
         }
         if let Some(h) = &home {
@@ -296,10 +291,8 @@ impl KubeProvider {
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                let mut rows: Vec<ResourceRow> = items
-                    .iter()
-                    .map(|item| parse_row(kind, item))
-                    .collect();
+                let mut rows: Vec<ResourceRow> =
+                    items.iter().map(|item| parse_row(kind, item)).collect();
                 rows.sort_by(|a, b| {
                     b.unhealthy
                         .cmp(&a.unhealthy)
@@ -358,8 +351,7 @@ impl KubeProvider {
                         if let Ok(list) = client.get_json_once(&format!("/apis/{gv}")).await {
                             if let Some(res) = list.get("resources").and_then(|v| v.as_array()) {
                                 for r in res {
-                                    let name =
-                                        r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                     if name.is_empty() || name.contains('/') {
                                         continue;
                                     }
@@ -394,7 +386,9 @@ impl KubeProvider {
         name: &str,
     ) -> Result<String> {
         let client = self.client()?;
-        let mut val = client.get_json_once(&kind.item_path(namespace, name)).await?;
+        let mut val = client
+            .get_json_once(&kind.item_path(namespace, name))
+            .await?;
         redact_secrets(&mut val);
         Ok(serde_norway::to_string(&val)?)
     }
@@ -406,7 +400,9 @@ impl KubeProvider {
         name: &str,
     ) -> Result<String> {
         let client = self.client()?;
-        let mut val = client.get_json_once(&kind.item_path(namespace, name)).await?;
+        let mut val = client
+            .get_json_once(&kind.item_path(namespace, name))
+            .await?;
         redact_secrets(&mut val);
         let mut lines = Vec::new();
         let meta = val.get("metadata").cloned().unwrap_or(Value::Null);
@@ -530,7 +526,10 @@ impl KubeProvider {
             .await
             .unwrap_or(false);
         if !allowed {
-            bail!("RBAC denied: cannot patch {} in namespace {namespace}", kind.title());
+            bail!(
+                "RBAC denied: cannot patch {} in namespace {namespace}",
+                kind.title()
+            );
         }
         let ts = Utc::now().to_rfc3339();
         let body = serde_json::json!({
@@ -575,7 +574,10 @@ impl KubeProvider {
             .await
             .unwrap_or(false);
         if !allowed {
-            bail!("RBAC denied: cannot delete {} in namespace {namespace}", kind.title());
+            bail!(
+                "RBAC denied: cannot delete {} in namespace {namespace}",
+                kind.title()
+            );
         }
         client.delete_path(&kind.item_path(namespace, name)).await?;
         Ok(format!("deleted {}/{name} in {namespace}", kind.title()))
@@ -800,7 +802,12 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 namespace,
                 name,
                 ready: format!("{ready}/{desired}"),
-                status: if ready >= desired { "Ready" } else { "Degraded" }.to_string(),
+                status: if ready >= desired {
+                    "Ready"
+                } else {
+                    "Degraded"
+                }
+                .to_string(),
                 restarts: 0,
                 node: "-".to_string(),
                 age,
@@ -823,7 +830,11 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|p| p.get("port").and_then(|x| x.as_u64()).map(|n| n.to_string()))
+                        .filter_map(|p| {
+                            p.get("port")
+                                .and_then(|x| x.as_u64())
+                                .map(|n| n.to_string())
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -870,14 +881,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 .get("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Normal");
-            let reason = item
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("-");
-            let msg = item
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let reason = item.get("reason").and_then(|v| v.as_str()).unwrap_or("-");
+            let msg = item.get("message").and_then(|v| v.as_str()).unwrap_or("");
             let obj = item
                 .get("involvedObject")
                 .and_then(|o| o.get("name"))
@@ -944,11 +949,23 @@ mod tests {
     fn resource_aliases_resolve_k9s_shortcuts() {
         assert_eq!(ResourceKind::from_alias("po"), Some(ResourceKind::Pods));
         assert_eq!(ResourceKind::from_alias("pods"), Some(ResourceKind::Pods));
-        assert_eq!(ResourceKind::from_alias("deploy"), Some(ResourceKind::Deployments));
-        assert_eq!(ResourceKind::from_alias("sts"), Some(ResourceKind::StatefulSets));
-        assert_eq!(ResourceKind::from_alias("svc"), Some(ResourceKind::Services));
+        assert_eq!(
+            ResourceKind::from_alias("deploy"),
+            Some(ResourceKind::Deployments)
+        );
+        assert_eq!(
+            ResourceKind::from_alias("sts"),
+            Some(ResourceKind::StatefulSets)
+        );
+        assert_eq!(
+            ResourceKind::from_alias("svc"),
+            Some(ResourceKind::Services)
+        );
         assert_eq!(ResourceKind::from_alias("crds"), Some(ResourceKind::Crds));
-        assert_eq!(ResourceKind::from_alias("helm"), Some(ResourceKind::HelmReleases));
+        assert_eq!(
+            ResourceKind::from_alias("helm"),
+            Some(ResourceKind::HelmReleases)
+        );
     }
 
     #[test]

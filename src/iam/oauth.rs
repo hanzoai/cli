@@ -1929,7 +1929,10 @@ mod tests {
         assert!(!response.contains("Location:"), "got: {response}");
         assert!(response.contains("You're signed in"), "got: {response}");
         assert!(response.contains("aria-label=\"hanzo\""), "got: {response}");
-        assert!(response.contains("viewBox=\"0 0 2683 722\""), "got: {response}");
+        assert!(
+            response.contains("viewBox=\"0 0 2683 722\""),
+            "got: {response}"
+        );
         assert!(!response.contains(">Hanzo AI<"), "got: {response}");
         assert_eq!(
             response.matches("href=\"https://hanzo.ai\"").count(),

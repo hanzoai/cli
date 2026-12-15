@@ -1,5 +1,5 @@
-use super::*;
 use super::tests::{hand, matches_of};
+use super::*;
 use clap::Command;
 
 /// A top-level name means the product cloud serves at that name — there is no
@@ -702,4 +702,3 @@ fn a_marked_address_param_keeps_its_slashes_and_an_unmarked_one_escapes_them() {
 }
 
 // ---- a 2xx with an error envelope is a failure, never a silent success --------
-

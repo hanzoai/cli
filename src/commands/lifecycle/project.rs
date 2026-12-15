@@ -574,7 +574,11 @@ fn parse_compose_primary_service(raw: &str) -> (Option<String>, Option<u16>) {
         .get("ports")
         .and_then(|v| v.as_sequence())
         .and_then(|seq| seq.first())
-        .and_then(|p| p.as_str().map(str::to_string).or_else(|| p.as_u64().map(|n| n.to_string())))
+        .and_then(|p| {
+            p.as_str()
+                .map(str::to_string)
+                .or_else(|| p.as_u64().map(|n| n.to_string()))
+        })
         .and_then(|s| {
             let clean = s.split('/').next().unwrap_or(&s);
             clean.rsplit(':').next()?.parse::<u16>().ok()
@@ -585,7 +589,10 @@ fn parse_compose_primary_service(raw: &str) -> (Option<String>, Option<u16>) {
 fn parse_dockerfile_expose(raw: &str) -> Option<u16> {
     for line in raw.lines() {
         let t = line.trim();
-        if let Some(rest) = t.strip_prefix("EXPOSE ").or_else(|| t.strip_prefix("expose ")) {
+        if let Some(rest) = t
+            .strip_prefix("EXPOSE ")
+            .or_else(|| t.strip_prefix("expose "))
+        {
             if let Some(tok) = rest.split_whitespace().next() {
                 let num = tok.split('/').next().unwrap_or(tok);
                 if let Ok(port) = num.parse::<u16>() {
@@ -604,8 +611,7 @@ pub fn allocate_node_port(state: &DesiredState, slug: &str) -> u16 {
             return existing.node_port;
         }
     }
-    let used: std::collections::HashSet<u16> =
-        state.apps.values().map(|a| a.node_port).collect();
+    let used: std::collections::HashSet<u16> = state.apps.values().map(|a| a.node_port).collect();
     let mut hash: u32 = 2166136261;
     for b in slug.bytes() {
         hash ^= b as u32;
@@ -623,10 +629,7 @@ pub fn allocate_node_port(state: &DesiredState, slug: &str) -> u16 {
 /// Register or update `detected` in `state` with `desired_running = true`.
 pub fn upsert_detected_app(state: &mut DesiredState, detected: &DetectedProject) -> RegisteredApp {
     let node_port = allocate_node_port(state, &detected.slug);
-    let existing_pid = state
-        .apps
-        .get(&detected.slug)
-        .and_then(|a| a.local_pid);
+    let existing_pid = state.apps.get(&detected.slug).and_then(|a| a.local_pid);
     let app = RegisteredApp {
         slug: detected.slug.clone(),
         name: detected.name.clone(),

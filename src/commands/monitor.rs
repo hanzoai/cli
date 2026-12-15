@@ -172,7 +172,11 @@ pub fn render_dashboard(telem: &ClusterTelemetry) {
             .map(|n| PeerRow {
                 hostname: n.name.clone(),
                 gpu_model: n.hardware.clone(),
-                state: if n.online { "online".into() } else { "offline".into() },
+                state: if n.online {
+                    "online".into()
+                } else {
+                    "offline".into()
+                },
                 ..Default::default()
             })
             .collect(),
@@ -446,14 +450,22 @@ fn render_snapshot(snap: &MonitorSnapshot) {
         println!();
         println!("{}", "Local Services".bold());
         for s in &snap.services {
-            let dot = if s.active { "●".green() } else { "○".dimmed() };
+            let dot = if s.active {
+                "●".green()
+            } else {
+                "○".dimmed()
+            };
             println!("  {dot} {}", s.label);
         }
     }
 }
 
 async fn fallback_snapshot(client: &reqwest::Client, base: &str) -> Result<MonitorSnapshot> {
-    if let Ok(resp) = client.get(format!("{base}/v1/events/snapshot")).send().await {
+    if let Ok(resp) = client
+        .get(format!("{base}/v1/events/snapshot"))
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
                 return Ok(snapshot_from_event(&v, "snapshot"));
@@ -482,9 +494,7 @@ pub async fn run(args: &Args) -> Result<()> {
     let mut backoff_secs: u64 = 1;
 
     loop {
-        let mut req = client
-            .get(&sse_url)
-            .header("Accept", "text/event-stream");
+        let mut req = client.get(&sse_url).header("Accept", "text/event-stream");
         if let Some(ref id) = last_event_id {
             req = req.header("Last-Event-ID", id);
         }

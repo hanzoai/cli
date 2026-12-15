@@ -126,7 +126,13 @@ mod tests {
     #[test]
     fn builds_expected_subcommand_argvs() {
         assert_eq!(
-            build_argv(Some(McpCommands::Doctor { json: true, fix: true }), vec![]),
+            build_argv(
+                Some(McpCommands::Doctor {
+                    json: true,
+                    fix: true
+                }),
+                vec![]
+            ),
             vec!["doctor", "--json", "--fix"]
         );
         assert_eq!(
