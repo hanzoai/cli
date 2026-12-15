@@ -270,25 +270,25 @@ fn renders_the_home_page() {
     )])));
     b.apply(Update::Models(vec![
         ModelRow {
-            id: "zen7".into(),
+            id: "zen-7".into(),
             loaded: true,
             port: Some(36900),
             size_gib: None,
         },
         ModelRow {
-            id: "kai".into(),
+            id: "kai-2".into(),
             loaded: true,
             port: Some(8082),
             size_gib: None,
         },
         ModelRow {
-            id: "enso".into(),
+            id: "enso-1".into(),
             loaded: true,
             port: Some(8080),
             size_gib: None,
         },
         ModelRow {
-            id: "zen7-mini".into(),
+            id: "zen-7-mini".into(),
             loaded: false,
             port: None,
             size_gib: Some(13.0),
@@ -328,9 +328,9 @@ fn renders_the_home_page() {
         "LOAD",
         "machines · hanzo/z",
         "models · 3 loaded",
-        "zen7",
-        "kai",
-        "enso",
+        "zen-7",
+        "kai-2",
+        "enso-1",
         "hanzo/z",
         "GPU util",
         "CPU util  56%",
@@ -569,7 +569,11 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
             {"id": "enso-ultra"}
         ]
     });
-    assert_eq!(parse_model_ids("enso", &enso), vec!["enso"]);
+    assert_eq!(parse_model_ids("enso", &enso), vec!["enso-1"]);
+    let kai = serde_json::json!({"data": [{"id": "kai"}]});
+    assert_eq!(parse_model_ids("kai", &kai), vec!["kai-2"]);
+    let zen = serde_json::json!({"data": [{"id": "zen7"}, {"id": "zen7-mini"}]});
+    assert_eq!(parse_model_ids("engine", &zen), vec!["zen-7", "zen-7-mini"]);
 
     let k3s = serde_json::json!({
         "items": [
@@ -613,4 +617,22 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     );
     assert!(hint.contains("hanzo auth login"));
     assert!(!hint.contains("400 Bad Request"));
+}
+
+#[test]
+fn hanzod_mesh_peers_include_macos_lan_machines_deduplicated() {
+    let mesh = serde_json::json!({
+        "ok": true,
+        "peers": [
+            {"hostname": "ra", "os": "darwin", "arch": "arm64", "mesh_addr": "10.0.0.42:3691", "memory_bytes": 68719476736u64, "state": "healthy", "last_seen_ms": 1797326204712u64},
+            {"hostname": "ra", "os": "darwin", "arch": "arm64", "mesh_addr": "10.0.0.42:3691", "memory_bytes": 0, "state": "healthy", "last_seen_ms": 1797326204000u64},
+            {"hostname": "dbc", "os": "darwin", "arch": "arm64", "mesh_addr": "10.0.0.31:3691", "memory_bytes": 137438953472u64, "state": "healthy", "last_seen_ms": 1797326204712u64},
+            {"hostname": "dgx", "os": "linux", "arch": "aarch64", "mesh_addr": "10.0.0.19:3691", "memory_bytes": 130660753408u64, "state": "healthy", "last_seen_ms": 1797326204712u64}
+        ]
+    });
+    let peers = parse_mesh_peers(&mesh);
+    assert_eq!(peers.len(), 3);
+    assert!(peers.iter().any(|p| p.name == "ra" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers.iter().any(|p| p.name == "dbc" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers.iter().any(|p| p.name == "dgx" && p.os == "linux" && p.arch == "arm64" && p.state == "online"));
 }

@@ -307,7 +307,15 @@ impl Board {
                     if local_probe.send(Update::Models(models)).is_err() {
                         break;
                     }
-                    let nodes = probe_cluster_nodes().await;
+                    let mut nodes = probe_mesh_peers().await;
+                    let k3s = probe_cluster_nodes().await;
+                    let seen_mesh: HashSet<String> =
+                        nodes.iter().map(|n| n.name.to_lowercase()).collect();
+                    for n in k3s {
+                        if !seen_mesh.contains(&n.name.to_lowercase()) {
+                            nodes.push(n);
+                        }
+                    }
                     if local_probe.send(Update::ClusterNodes(nodes)).is_err() {
                         break;
                     }
@@ -661,9 +669,30 @@ async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
         .collect())
 }
 
+/// Normalizes model display IDs to the canonical hyphenated `family-version`
+/// convention (`zen-7`, `kai-2`, `enso-1`).
+pub(super) fn canonical_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("zen7") {
+        return "zen-7".to_string();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("zen7-")
+        .or_else(|| trimmed.strip_prefix("Zen7-"))
+    {
+        return format!("zen-7-{rest}");
+    }
+    if trimmed.eq_ignore_ascii_case("kai-2.0") {
+        return "kai-2".to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Parses an OpenAI-compatible `/v1/models` payload, dropping the generic
-/// `"default"` alias when concrete IDs exist and collapsing Enso routing tiers
-/// (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`) into a single `"enso"`.
+/// `"default"` alias when concrete IDs exist, normalizing `"zen7"` → `"zen-7"`,
+/// mapping Kai's `"kai"` alias to canonical `"kai-2"`, and collapsing Enso
+/// routing tiers (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`) into a
+/// single `"enso-1"`.
 pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<String> {
     let Some(arr) = body.get("data").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -677,14 +706,21 @@ pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<Str
     if ids.iter().any(|id| id != "default") {
         ids.retain(|id| id != "default");
     }
-    ids.sort();
-    ids.dedup();
     if source == "enso"
         && !ids.is_empty()
         && ids.iter().all(|id| id == "enso" || id.starts_with("enso-"))
     {
-        return vec!["enso".to_string()];
+        return vec!["enso-1".to_string()];
     }
+    for id in &mut ids {
+        if source == "kai" && id == "kai" {
+            *id = "kai-2".to_string();
+        } else {
+            *id = canonical_model_id(id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
     ids
 }
 
@@ -743,13 +779,16 @@ async fn probe_local_models() -> Vec<ModelRow> {
                         {
                             continue;
                         }
-                        let title = item
+                        let raw_title = item
                             .get("title")
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or(id);
+                        let title = canonical_model_id(raw_title);
+                        let canon_id = canonical_model_id(id);
                         if loaded_ids.contains(&id.to_lowercase())
+                            || loaded_ids.contains(&canon_id.to_lowercase())
                             || loaded_ids.contains(&title.to_lowercase())
                         {
                             continue;
@@ -764,7 +803,7 @@ async fn probe_local_models() -> Vec<ModelRow> {
                             .filter(|&b| b > 0)
                             .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
                         disk.push(ModelRow {
-                            id: title.to_string(),
+                            id: title,
                             loaded,
                             port: if loaded { Some(3690) } else { None },
                             size_gib,
@@ -792,6 +831,88 @@ async fn probe_local_models() -> Vec<ModelRow> {
     }
 
     rows
+}
+
+/// Parses `hanzod`'s `/v1/mesh` peer list into deduplicated `Linked` LAN rows
+/// (so macOS & Linux LAN siblings such as `ra`, `dbc`/`isis`, `dgx`, `van`
+/// appear live in `machines` even when cloud OAuth has expired).
+pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
+    let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut best: HashMap<String, ((bool, u64, u64), Linked)> = HashMap::new();
+    for p in peers {
+        let hostname = p
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if hostname.is_empty() {
+            continue;
+        }
+        let addr = p.get("mesh_addr").and_then(|v| v.as_str()).unwrap_or("");
+        let mem = p.get("memory_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let seen_ms = p.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let os = p.get("os").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let arch = match p.get("arch").and_then(|v| v.as_str()).unwrap_or("") {
+            "aarch64" => "arm64".to_string(),
+            "x86_64" => "amd64".to_string(),
+            other => other.to_string(),
+        };
+        let state = match p.get("state").and_then(|v| v.as_str()).unwrap_or("") {
+            "healthy" | "online" | "active" => "online",
+            _ => "offline",
+        };
+        let last_seen = if seen_ms > 0 {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(seen_ms as i64)
+                .map(|dt| dt.to_rfc3339())
+        } else {
+            None
+        };
+        let score = (addr.contains(":3691"), mem, seen_ms);
+        let key = hostname.to_lowercase();
+        if best.get(&key).is_none_or(|(prev, _)| score > *prev) {
+            best.insert(
+                key,
+                (
+                    score,
+                    Linked {
+                        id: format!("mesh:{hostname}"),
+                        name: hostname.to_string(),
+                        kind: "mesh".into(),
+                        state: state.into(),
+                        os,
+                        arch,
+                        last_seen,
+                    },
+                ),
+            );
+        }
+    }
+    let mut out: Vec<Linked> = best.into_values().map(|(_, l)| l).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Reads live LAN peers from local `hanzod` (`/v1/mesh`, zero cloud auth required).
+async fn probe_mesh_peers() -> Vec<Linked> {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(resp) = client.get("http://127.0.0.1:3690/v1/mesh").send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map(|v| parse_mesh_peers(&v))
+        .unwrap_or_default()
 }
 
 /// Parses `kubectl get nodes -o json` output into `Linked` LAN cluster rows.
