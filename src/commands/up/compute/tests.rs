@@ -716,3 +716,213 @@ fn sse_frame_parser_and_event_snapshot_extract_models_and_peers() {
     assert_eq!(peers[0].name, "dgx");
     assert_eq!(peers[0].gpu_model.as_deref(), Some("NVIDIA GB10"));
 }
+
+const GIB: u64 = 1 << 30;
+
+fn mesh_with_capacity() -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "self": {
+            "hostname": "evo", "mesh_addr": "192.168.1.20:3691",
+            "cpus": 32, "gpus": 1, "memory_bytes": 128 * GIB,
+            "physical": { "cpus": 32, "gpus": 1, "memory_bytes": 128 * GIB }
+        },
+        "peers": [
+            {"hostname": "ra", "mesh_addr": "192.168.1.31:3691", "last_seen_ms": 2000u64,
+             "cpus": 8, "gpus": 0, "memory_bytes": 48 * GIB,
+             "physical": { "cpus": 16, "gpus": 1, "memory_bytes": 128 * GIB }},
+            {"hostname": "Ra", "mesh_addr": "10.0.0.31:3691", "last_seen_ms": 1000u64,
+             "cpus": 16, "gpus": 1, "memory_bytes": 128 * GIB},
+            {"hostname": "van", "mesh_addr": "[fe80::1]:3691", "last_seen_ms": 2000u64,
+             "cpus": 12, "gpus": 0, "memory_bytes": 64 * GIB}
+        ]
+    })
+}
+
+#[test]
+fn mesh_cards_give_each_machine_its_capacity_and_hanzod() {
+    let caps = parse_mesh_caps(&mesh_with_capacity());
+    assert_eq!(caps.len(), 3);
+    // This machine's hanzod answers on loopback.
+    assert_eq!(caps["evo"].host, "127.0.0.1");
+    assert!(!caps["evo"].gpu_off());
+    assert_eq!(caps["evo"].held(), "full");
+    // A peer seen twice keeps its newest card.
+    let ra = &caps["ra"];
+    assert_eq!(ra.host, "192.168.1.31");
+    assert!(ra.gpu_off());
+    assert_eq!(ra.held(), "cpu 8/16 mem 48/128G");
+    // A card without `physical` (an older hanzod) is taken as unrestricted.
+    let van = &caps["van"];
+    assert_eq!(van.host, "fe80::1");
+    assert_eq!(van.physical, van.effective);
+    assert!(!van.gpu_off(), "no GPU is not an offline GPU");
+    assert_eq!(authority(&van.host, 3690), "[fe80::1]:3690");
+    assert_eq!(authority("192.168.1.31", 3690), "192.168.1.31:3690");
+}
+
+#[test]
+fn an_event_snapshot_carries_the_same_capacity_as_the_mesh() {
+    let mut snapshot = mesh_with_capacity();
+    let own = snapshot.as_object_mut().unwrap().remove("self").unwrap();
+    snapshot["self_card"] = own;
+    assert_eq!(parse_mesh_caps(&snapshot), parse_mesh_caps(&mesh_with_capacity()));
+    snapshot["self_card"] = serde_json::Value::Null;
+    assert!(!parse_mesh_caps(&snapshot).contains_key("evo"));
+}
+
+#[test]
+fn the_machines_table_shows_what_each_policy_holds_back() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Caps(
+        [(
+            "dgx".to_string(),
+            Caps {
+                host: "127.0.0.1".into(),
+                effective: Capacity { gpus: 0, cpus: 8, memory_bytes: 48 * GIB },
+                physical: Capacity { gpus: 1, cpus: 20, memory_bytes: 128 * GIB },
+            },
+        )]
+        .into(),
+    ));
+    let draw = |width: u16| {
+        let mut term = Terminal::new(TestBackend::new(width, 32)).unwrap();
+        term.draw(|f| render(f, f.area(), &b)).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    let wide = draw(220);
+    assert!(wide.contains("CAP"), "{wide}");
+    assert!(wide.contains("cpu 8/20 mem 48/128G"));
+    assert!(wide.contains("off · GB10"));
+    // Narrow: the capacity column goes, the GPU column still says off.
+    let narrow = draw(136);
+    assert!(!narrow.contains("cpu 8/20"));
+    assert!(narrow.contains("off · "));
+}
+
+#[test]
+fn a_gpu_toggle_answer_updates_the_row_and_the_status_line() {
+    let mut b = Board::default();
+    let caps = Caps {
+        host: "192.168.1.31".into(),
+        effective: Capacity { gpus: 0, cpus: 16, memory_bytes: 128 * GIB },
+        physical: Capacity { gpus: 1, cpus: 16, memory_bytes: 128 * GIB },
+    };
+    b.apply(Update::Gpu {
+        key: "ra".into(),
+        label: "ra".into(),
+        result: Ok((caps.clone(), false)),
+    });
+    assert_eq!(b.caps["ra"], caps);
+    assert_eq!(b.notice.take().as_deref(), Some("✓ ra: GPU offline"));
+    b.apply(Update::Gpu {
+        key: "ra".into(),
+        label: "ra".into(),
+        result: Err("not signed in for it — `hanzo auth login`".into()),
+    });
+    assert!(b.notice.take().unwrap().starts_with("✗ ra: not signed in"));
+    // No machine on the mesh: nothing is sent.
+    assert_eq!(Board::default().toggle_gpu(), "no machine selected");
+}
+
+/// A hanzod that answers `GET`/`PUT /v1/node/capacity` and keeps what it was sent.
+async fn capacity_server(policy: serde_json::Value) -> (String, tokio::sync::mpsc::Receiver<(String, String)>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/node/capacity", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let tx = tx.clone();
+            let policy = policy.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if buf.len() < end + 4 + len {
+                        continue;
+                    }
+                    let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string();
+                    buf.drain(..end + 4 + len);
+                    let auth = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
+                        .unwrap_or("")
+                        .to_string();
+                    let physical = serde_json::json!({ "gpus": 1, "cpus": 16, "memory_bytes": 128 * GIB });
+                    let reply = if head.starts_with("GET ") {
+                        serde_json::json!({ "physical": physical, "policy": policy, "effective": physical, "active_window": null })
+                    } else {
+                        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let gpus = if sent["gpu"] == false { 0 } else { 1 };
+                        let _ = tx.send((auth, body)).await;
+                        serde_json::json!({ "physical": physical, "policy": sent, "effective": { "gpus": gpus, "cpus": 16, "memory_bytes": 128 * GIB }, "active_window": null })
+                    };
+                    let text = reply.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                        text.len()
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, rx)
+}
+
+#[tokio::test]
+async fn flipping_the_gpu_keeps_the_rest_of_the_policy() {
+    let windows = serde_json::json!([{ "days": "mon-fri", "from": "22:00", "to": "07:00", "gpu": true }]);
+    let (url, mut sent) = capacity_server(serde_json::json!({ "cpus": 8, "windows": windows })).await;
+    let (effective, physical, on) = flip_gpu(&url, "tok").await.unwrap();
+    assert!(!on);
+    assert_eq!(effective.gpus, 0);
+    assert_eq!(physical.gpus, 1);
+    let (auth, body) = sent.recv().await.unwrap();
+    assert_eq!(auth, "Bearer tok");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "cpus": 8, "gpu": false, "windows": windows }));
+
+    // Offline turns back to available.
+    let (url, mut sent) = capacity_server(serde_json::json!({ "gpu": false })).await;
+    let (effective, _, on) = flip_gpu(&url, "tok").await.unwrap();
+    assert!(on);
+    assert_eq!(effective.gpus, 1);
+    let (_, body) = sent.recv().await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "gpu": true }));
+}
+
+#[tokio::test]
+async fn an_unreachable_hanzod_says_why() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let err = flip_gpu(&format!("http://{addr}/v1/node/capacity"), "tok")
+        .await
+        .unwrap_err();
+    assert!(err.contains("does not answer on :3690"), "{err}");
+}

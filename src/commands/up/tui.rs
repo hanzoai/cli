@@ -1766,6 +1766,12 @@ impl App {
             (_, KeyCode::Char('e')) => {
                 self.explore_catalog();
             }
+            (_, KeyCode::Char('g')) => {
+                if self.current_view == DashboardView::Compute {
+                    let line = self.compute.toggle_gpu();
+                    self.set_status(line);
+                }
+            }
             (_, KeyCode::Char('b')) => {
                 if self.current_view == DashboardView::Sandboxes {
                     self.toggle_block();
@@ -1869,6 +1875,9 @@ fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App
     loop {
         app.poll_telemetry();
         app.compute.poll();
+        if let Some(notice) = app.compute.notice.take() {
+            app.set_status(notice);
+        }
         app.savings.poll();
         terminal.draw(|f| ui(f, app))?;
 
@@ -3221,6 +3230,8 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(" views  ", Style::default().fg(Color::DarkGray)),
             Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
             Span::styled(" machine  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("g", Style::default().fg(Color::Cyan)),
+            Span::styled(" GPU on/off  ", Style::default().fg(Color::DarkGray)),
             Span::styled("hanzo link", Style::default().fg(Color::Cyan)),
             Span::styled(" adds one", Style::default().fg(Color::DarkGray)),
         ],
