@@ -1,5 +1,8 @@
 //! `hanzo weights` — continuous project-local Zen 7 learning and atomic `.hanzo/weights/`
 //! lifecycle management, powered directly by `hanzo_gen::learning`.
+//!
+//! Exposes `--compiler-bin`, `--engine-url`, `--activate`, and explicit revision lifecycle
+//! statuses (`Pending | Compiling | Compiled | Evaluated | Qualified | Failed | Invalid`).
 
 use anyhow::{Context, Result};
 use hanzo_gen::learning::cli::{execute, WeightsSubcommand};

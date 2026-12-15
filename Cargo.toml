@@ -56,7 +56,8 @@ members = ["crates/event", "crates/client", "crates/identity"]
 # One pin for every crate that links the harness: two revs are two copies of it.
 # Pinned by commit; a Gen release moves it.
 [workspace.dependencies]
-hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "cfdfd8625f7ebd42a91c59bd5338a1019182a535" }
+# Temporary local path for Track 11 testing; pin to merged `hanzoai/gen` `main` commit before merging `cli`.
+hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "4335bf5d9f5068b374d7adbc6a968034ed8e3508" }
 
 [dependencies]
 hanzo-event = { path = "crates/event", version = "0.1.0" }

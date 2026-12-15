@@ -642,44 +642,160 @@ fn dev_learn_and_weights_subcommands_parse_cleanly() {
         }) if fact == "Use Zen 7 weights" && agent.as_deref() == Some("developer") && scope.as_deref() == Some("agent")
     ));
     let compile = Cli::try_parse_from([
-        "hanzo", "weights", "compile", "--engine-url", "http://127.0.0.1:1234", "--agent", "reviewer",
+        "hanzo",
+        "weights",
+        "compile",
+        "--compiler-bin",
+        "/usr/local/bin/zen7_semantic_compiler",
+        "--engine-url",
+        "http://127.0.0.1:1234",
+        "--agent",
+        "reviewer",
     ])
     .expect("weights compile parses");
     assert!(matches!(
         compile.command,
         Some(Commands::Weights {
-            command: WeightsSubcommand::Compile { ref engine_url, ref agent, .. }
-        }) if engine_url.as_deref() == Some("http://127.0.0.1:1234") && agent.as_deref() == Some("reviewer")
+            command: WeightsSubcommand::Compile { ref compiler_bin, ref engine_url, ref agent, .. }
+        }) if compiler_bin.as_deref() == Some("/usr/local/bin/zen7_semantic_compiler")
+            && engine_url.as_deref() == Some("http://127.0.0.1:1234")
+            && agent.as_deref() == Some("reviewer")
     ));
-    let eval = Cli::try_parse_from(["hanzo", "weights", "eval", "--rev", "rev-0001-abcd1234"])
-        .expect("weights eval parses");
+    let eval = Cli::try_parse_from([
+        "hanzo",
+        "weights",
+        "eval",
+        "--rev",
+        "rev-0001-abcd1234",
+        "--engine-url",
+        "http://127.0.0.1:1234",
+    ])
+    .expect("weights eval parses");
     assert!(matches!(
         eval.command,
         Some(Commands::Weights {
-            command: WeightsSubcommand::Eval { ref rev, .. }
+            command: WeightsSubcommand::Eval { ref rev, ref engine_url, .. }
         }) if rev.as_deref() == Some("rev-0001-abcd1234")
+            && engine_url.as_deref() == Some("http://127.0.0.1:1234")
     ));
     let promote = Cli::try_parse_from([
-        "hanzo", "weights", "promote", "--rev", "rev-0001-abcd1234", "--force",
+        "hanzo",
+        "weights",
+        "promote",
+        "--rev",
+        "rev-0001-abcd1234",
+        "--activate",
+        "--engine-url",
+        "http://127.0.0.1:1234",
+        "--force",
     ])
     .expect("weights promote parses");
     assert!(matches!(
         promote.command,
         Some(Commands::Weights {
-            command: WeightsSubcommand::Promote { ref rev, force: true, .. }
+            command: WeightsSubcommand::Promote {
+                ref rev,
+                activate: true,
+                ref engine_url,
+                force: true,
+                ..
+            }
         }) if rev.as_deref() == Some("rev-0001-abcd1234")
+            && engine_url.as_deref() == Some("http://127.0.0.1:1234")
     ));
     assert!(matches!(
         Cli::try_parse_from(["hanzo", "weights", "history"]).unwrap().command,
         Some(Commands::Weights { command: WeightsSubcommand::History { .. } })
     ));
-    let rollback = Cli::try_parse_from(["hanzo", "weights", "rollback", "rev-0001-abcd1234"])
-        .expect("weights rollback parses");
+    let rollback = Cli::try_parse_from([
+        "hanzo",
+        "weights",
+        "rollback",
+        "rev-0001-abcd1234",
+        "--engine-url",
+        "http://127.0.0.1:1234",
+    ])
+    .expect("weights rollback parses");
     assert!(matches!(
         rollback.command,
         Some(Commands::Weights {
-            command: WeightsSubcommand::Rollback { ref rev, .. }
+            command: WeightsSubcommand::Rollback { ref rev, ref engine_url, .. }
         }) if rev.as_deref() == Some("rev-0001-abcd1234")
+            && engine_url.as_deref() == Some("http://127.0.0.1:1234")
     ));
+}
+
+#[tokio::test]
+async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unavailable() {
+    use hanzo_gen::learning::cli::{execute, WeightsSubcommand};
+
+    let tmp = tempfile::tempdir().unwrap();
+    execute(
+        tmp.path(),
+        WeightsSubcommand::Learn {
+            fact: "Use Zen 7 real compiler artifacts only".to_string(),
+            agent: None,
+            scope: None,
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let compile_out = execute(
+        tmp.path(),
+        WeightsSubcommand::Compile {
+            compiler_bin: Some("/nonexistent/zen7_semantic_compiler".to_string()),
+            engine_url: None,
+            agent: None,
+            scope: None,
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(compile_out.contains("PENDING"), "{compile_out}");
+    assert!(compile_out.contains("compiler_unavailable"), "{compile_out}");
+    assert!(compile_out.contains("0 fake weight files written"), "{compile_out}");
+
+    let status_out = execute(
+        tmp.path(),
+        WeightsSubcommand::Status {
+            agent: None,
+            scope: None,
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(status_out.contains("1 pending, 0 compiled, 0 qualified/promoted"), "{status_out}");
+
+    let history_out = execute(
+        tmp.path(),
+        WeightsSubcommand::History {
+            agent: None,
+            scope: None,
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(history_out.contains("status=pending"), "{history_out}");
+
+    let promote_err = execute(
+        tmp.path(),
+        WeightsSubcommand::Promote {
+            rev: None,
+            activate: true,
+            engine_url: None,
+            force: true,
+            agent: None,
+            scope: None,
+            json: false,
+        },
+    )
+    .await
+    .expect_err("Pending revision MUST fail closed on promote");
+    assert!(format!("{promote_err:#}").contains("pending/uncompiled"));
 }
 

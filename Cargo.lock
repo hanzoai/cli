@@ -969,7 +969,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.2.6"
-source = "git+https://github.com/hanzoai/gen?rev=cfdfd8625f7ebd42a91c59bd5338a1019182a535#cfdfd8625f7ebd42a91c59bd5338a1019182a535"
+source = "git+https://github.com/hanzoai/gen?rev=4335bf5d9f5068b374d7adbc6a968034ed8e3508#4335bf5d9f5068b374d7adbc6a968034ed8e3508"
 dependencies = [
  "anyhow",
  "base64",
