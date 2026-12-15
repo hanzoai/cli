@@ -78,6 +78,16 @@ impl ViewTab {
             _ => None,
         }
     }
+
+    pub fn next(self) -> Self {
+        let idx = (self as usize + 1) % Self::ALL.len();
+        Self::ALL[idx]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = (self as usize + Self::ALL.len() - 1) % Self::ALL.len();
+        Self::ALL[idx]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,6 +376,32 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                     }
                                     next_refresh = Instant::now();
                                 }
+                            }
+                            KeyCode::Right => {
+                                active_tab = active_tab.next();
+                                match active_tab {
+                                    ViewTab::Workloads => active_kind = ResourceKind::Pods,
+                                    ViewTab::Events => active_kind = ResourceKind::Events,
+                                    ViewTab::Network => active_kind = ResourceKind::Ingresses,
+                                    ViewTab::Storage => {
+                                        active_kind = ResourceKind::PersistentVolumeClaims
+                                    }
+                                    _ => {}
+                                }
+                                next_refresh = Instant::now();
+                            }
+                            KeyCode::Left => {
+                                active_tab = active_tab.prev();
+                                match active_tab {
+                                    ViewTab::Workloads => active_kind = ResourceKind::Pods,
+                                    ViewTab::Events => active_kind = ResourceKind::Events,
+                                    ViewTab::Network => active_kind = ResourceKind::Ingresses,
+                                    ViewTab::Storage => {
+                                        active_kind = ResourceKind::PersistentVolumeClaims
+                                    }
+                                    _ => {}
+                                }
+                                next_refresh = Instant::now();
                             }
                             KeyCode::Char('+') | KeyCode::Char('=')
                                 if active_tab == ViewTab::Overview =>
@@ -1269,7 +1305,7 @@ fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
 
 const HELP_TEXT: &str = "\
 Navigation:
-  1..9          Switch views (Overview, Machines, Workloads, Models, Services, Network, Storage, Events, Usage)
+  ← / → / 1..9  Switch views (Overview, Machines, Workloads, Models, Services, Network, Storage, Events, Usage)
   j / k / ↑ / ↓ Move selection
   0             Show all authorized namespaces
   /             Live filter table
@@ -1299,3 +1335,20 @@ Resource Actions:
   r             Restart deployment / statefulset / daemonset (requires --allow-mutations)
   Ctrl+D        Delete selected resource with confirmation (requires --allow-mutations)
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::ViewTab;
+
+    #[test]
+    fn view_tab_arrows_cycle_1_to_9() {
+        let mut t = ViewTab::Overview;
+        for expected in ViewTab::ALL.iter().skip(1) {
+            t = t.next();
+            assert_eq!(t, *expected);
+        }
+        assert_eq!(t.next(), ViewTab::Overview);
+        assert_eq!(ViewTab::Overview.prev(), ViewTab::Usage);
+        assert_eq!(ViewTab::Usage.prev(), ViewTab::Events);
+    }
+}

@@ -636,3 +636,57 @@ fn hanzod_mesh_peers_include_macos_lan_machines_deduplicated() {
     assert!(peers.iter().any(|p| p.name == "dbc" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
     assert!(peers.iter().any(|p| p.name == "dgx" && p.os == "linux" && p.arch == "arm64" && p.state == "online"));
 }
+
+#[test]
+fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
+    assert_eq!(
+        canonical_os_arch("macos", "aarch64"),
+        ("darwin".into(), "arm64".into())
+    );
+    assert_eq!(
+        canonical_os_arch("darwin", "arm64"),
+        ("darwin".into(), "arm64".into())
+    );
+    assert_eq!(
+        canonical_os_arch("linux", "x86_64"),
+        ("linux".into(), "amd64".into())
+    );
+
+    let mesh = serde_json::json!({
+        "ok": true,
+        "peers": [
+            {"hostname": "dgx", "os": "linux", "arch": "aarch64", "gpus": 1, "gpu_model": "NVIDIA GB10", "state": "healthy", "mesh_addr": "10.0.0.19:3691", "memory_bytes": 130_000_000_000u64, "last_seen_ms": 1797331000000u64},
+            {"hostname": "isis", "os": "macos", "arch": "aarch64", "gpus": 1, "gpu_model": "Apple M4 Max", "state": "healthy", "mesh_addr": "10.0.0.31:3691", "memory_bytes": 137_000_000_000u64, "last_seen_ms": 1797331000000u64},
+            {"hostname": "ra", "os": "macos", "arch": "aarch64", "gpus": 1, "gpu_model": "Apple M4 Max", "state": "healthy", "mesh_addr": "10.0.0.42:3691", "memory_bytes": 137_000_000_000u64, "last_seen_ms": 1797331000000u64}
+        ]
+    });
+    let peers = parse_mesh_peers(&mesh);
+    assert_eq!(peers.len(), 3);
+
+    let mut b = Board {
+        host: "evo".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Linked(Ok(vec![
+        linked("src_dgx", "dgx", "offline", "linux", "arm64", "2026-12-14T03:00:00Z"),
+        linked("src_isis", "isis", "offline", "darwin", "arm64", "2026-12-03T02:00:00Z"),
+    ])));
+    b.apply(Update::ClusterNodes(peers));
+
+    let units = b.units();
+    let dgx = units.iter().find(|u| u.label == "dgx").expect("dgx");
+    let isis = units.iter().find(|u| u.label == "isis").expect("isis");
+    let ra = units.iter().find(|u| u.label == "ra").expect("ra");
+
+    assert_eq!((dgx.spec.os.as_str(), dgx.spec.arch.as_str()), ("linux", "arm64"));
+    assert_eq!(gpu_name(&dgx.spec), "NVIDIA GB10");
+    assert!(dgx.online);
+
+    assert_eq!((isis.spec.os.as_str(), isis.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(gpu_name(&isis.spec), "Apple M4 Max");
+    assert!(isis.online);
+
+    assert_eq!((ra.spec.os.as_str(), ra.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(gpu_name(&ra.spec), "Apple M4 Max");
+    assert!(ra.online);
+}
