@@ -175,6 +175,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Host { .. } => "host",
         Commands::Wallet { .. } => "wallet",
         Commands::Share { .. } => "share",
+        Commands::Ssh { .. } => "ssh",
         Commands::Shell { .. } => "shell",
         Commands::Init { .. } => "init",
         Commands::Freehand { .. } => "freehand",

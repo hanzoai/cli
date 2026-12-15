@@ -23,7 +23,7 @@ pub struct Signer {
 impl Signer {
     /// The command the tunnel signs in with: the one given, else this binary's
     /// own `auth token` — the identity every other command here speaks as.
-    pub(super) fn tunnel_command(&self, cfg: &Config) -> Result<String> {
+    pub(crate) fn tunnel_command(&self, cfg: &Config) -> Result<String> {
         if let Some(cmd) = &self.token_command {
             return Ok(cmd.clone());
         }
