@@ -574,6 +574,17 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     assert_eq!(parse_model_ids("kai", &kai), vec!["kai-2"]);
     let zen = serde_json::json!({"data": [{"id": "zen7"}, {"id": "zen7-mini"}]});
     assert_eq!(parse_model_ids("engine", &zen), vec!["zen-7", "zen-7-mini"]);
+    // `default` is never a model; `zkai-2` is kai-2 with a backbone, not a second model.
+    let all =
+        serde_json::json!({"data": [{"id": "default"}, {"id": "zen7"}, {"id": "zen7-coder"}]});
+    assert_eq!(
+        parse_model_ids("engine", &all),
+        vec!["zen-7", "zen-7-coder"]
+    );
+    let default_only = serde_json::json!({"data": [{"id": "default"}]});
+    assert!(parse_model_ids("engine", &default_only).is_empty());
+    let kai3 = serde_json::json!({"data": [{"id": "kai"}, {"id": "kai-1"}, {"id": "zkai-2"}]});
+    assert_eq!(parse_model_ids("kai", &kai3), vec!["kai-1", "kai-2"]);
 
     let k3s = serde_json::json!({
         "items": [
@@ -632,9 +643,15 @@ fn hanzod_mesh_peers_include_macos_lan_machines_deduplicated() {
     });
     let peers = parse_mesh_peers(&mesh);
     assert_eq!(peers.len(), 3);
-    assert!(peers.iter().any(|p| p.name == "ra" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
-    assert!(peers.iter().any(|p| p.name == "dbc" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
-    assert!(peers.iter().any(|p| p.name == "dgx" && p.os == "linux" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers
+        .iter()
+        .any(|p| p.name == "ra" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers
+        .iter()
+        .any(|p| p.name == "dbc" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers
+        .iter()
+        .any(|p| p.name == "dgx" && p.os == "linux" && p.arch == "arm64" && p.state == "online"));
 }
 
 #[test]
@@ -668,8 +685,22 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
         ..Default::default()
     };
     b.apply(Update::Linked(Ok(vec![
-        linked("src_dgx", "dgx", "offline", "linux", "arm64", "2026-12-14T03:00:00Z"),
-        linked("src_isis", "isis", "offline", "darwin", "arm64", "2026-12-03T02:00:00Z"),
+        linked(
+            "src_dgx",
+            "dgx",
+            "offline",
+            "linux",
+            "arm64",
+            "2026-12-14T03:00:00Z",
+        ),
+        linked(
+            "src_isis",
+            "isis",
+            "offline",
+            "darwin",
+            "arm64",
+            "2026-12-03T02:00:00Z",
+        ),
     ])));
     b.apply(Update::ClusterNodes(peers));
 
@@ -678,15 +709,24 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     let isis = units.iter().find(|u| u.label == "isis").expect("isis");
     let ra = units.iter().find(|u| u.label == "ra").expect("ra");
 
-    assert_eq!((dgx.spec.os.as_str(), dgx.spec.arch.as_str()), ("linux", "arm64"));
+    assert_eq!(
+        (dgx.spec.os.as_str(), dgx.spec.arch.as_str()),
+        ("linux", "arm64")
+    );
     assert_eq!(gpu_name(&dgx.spec), "NVIDIA GB10");
     assert!(dgx.online);
 
-    assert_eq!((isis.spec.os.as_str(), isis.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(
+        (isis.spec.os.as_str(), isis.spec.arch.as_str()),
+        ("darwin", "arm64")
+    );
     assert_eq!(gpu_name(&isis.spec), "Apple M4 Max");
     assert!(isis.online);
 
-    assert_eq!((ra.spec.os.as_str(), ra.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(
+        (ra.spec.os.as_str(), ra.spec.arch.as_str()),
+        ("darwin", "arm64")
+    );
     assert_eq!(gpu_name(&ra.spec), "Apple M4 Max");
     assert!(ra.online);
 }
@@ -702,7 +742,10 @@ fn sse_frame_parser_and_event_snapshot_extract_models_and_peers() {
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].0.as_deref(), Some("3"));
     assert_eq!(frames[0].1, "snapshot");
-    assert!(buf.contains("partial"), "incomplete frame must stay buffered");
+    assert!(
+        buf.contains("partial"),
+        "incomplete frame must stay buffered"
+    );
 
     let val: serde_json::Value = serde_json::from_str(&frames[0].2).unwrap();
     let (models, peers) = parse_event_snapshot(&val);
@@ -715,4 +758,80 @@ fn sse_frame_parser_and_event_snapshot_extract_models_and_peers() {
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].name, "dgx");
     assert_eq!(peers[0].gpu_model.as_deref(), Some("NVIDIA GB10"));
+}
+
+#[test]
+fn model_names_are_one_standard_and_never_prose() {
+    for (raw, want) in [
+        ("zen7", "zen-7"),
+        ("Zen7-35B-A3B-PLE", "zen-7-35b-a3b-ple"),
+        ("zen7-35b-a3b-nvfp4-v2f", "zen-7-35b-a3b-nvfp4-v2f"),
+        ("kai-models/kai-2.0", "kai-2"),
+        ("kai-models/kai-1.14", "kai-1"),
+        ("kai-2.0", "kai-2"),
+        ("zkai-2", "kai-2"),
+        ("kai-2-mini", "kai-2-mini"),
+        ("embeddinggemma-300M-BF16.gguf", "embeddinggemma-300m-bf16"),
+        (
+            "/data/models/zen7-35b-a3b-nvfp4-v2f",
+            "zen-7-35b-a3b-nvfp4-v2f",
+        ),
+    ] {
+        assert_eq!(canonical_model_id(raw), want, "{raw}");
+    }
+    // The catalog's prose title is ignored; the id decides the name, and non-models vanish.
+    let val = serde_json::json!({
+        "loaded": [{"id": "default"}, {"id": "zen7", "port": 36900}],
+        "disk_models": [
+            {"id": "kai-models/kai-2.0", "title": "Kai 2.0 (UltraBERT-380M 32K Decision & Safety Engine)", "size_gib": 1.5},
+            {"id": "patches", "size_gib": 2.4},
+            {"id": "zen7", "size_gib": 22.4}
+        ]
+    });
+    let (models, _) = parse_event_snapshot(&val);
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["zen-7", "kai-2"]);
+}
+
+#[test]
+fn filter_narrows_machines_and_selection_skips_the_rest() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Linked(Ok(vec![
+        linked(
+            "src_evo",
+            "evo",
+            "online",
+            "linux",
+            "x86_64",
+            "2026-12-15T00:00:00Z",
+        ),
+        linked(
+            "src_van",
+            "van",
+            "online",
+            "linux",
+            "x86_64",
+            "2026-12-15T00:00:00Z",
+        ),
+    ])));
+    let units = b.units();
+    assert!(units.len() >= 3);
+    assert_eq!(b.visible(&units).len(), units.len());
+    b.filter = "evo".into();
+    let vis = b.visible(&units);
+    assert_eq!(vis.len(), 1);
+    assert_eq!(units[vis[0]].label, "evo");
+    b.next();
+    assert_eq!(units[b.selected].label, "evo");
+    b.previous();
+    assert_eq!(
+        units[b.selected].label, "evo",
+        "one match: the selection stays on it"
+    );
+    b.filter.clear();
+    assert_eq!(b.visible(&units).len(), units.len());
 }
