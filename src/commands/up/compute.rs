@@ -14,7 +14,7 @@
 //! `—`, never 0.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -150,12 +150,63 @@ pub struct ModelRow {
     pub size_gib: Option<f64>,
 }
 
+/// Counts a machine has or may schedule, as its hanzod's mesh card states them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Capacity {
+    pub gpus: u64,
+    pub cpus: u64,
+    pub memory_bytes: u64,
+}
+
+/// Where a machine's hanzod answers, what its capacity policy lets
+/// schedulers use now (`effective`), and the machine as detected (`physical`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Caps {
+    pub host: String,
+    pub effective: Capacity,
+    pub physical: Capacity,
+}
+
+impl Caps {
+    /// True while the policy holds back a GPU the machine has.
+    pub fn gpu_off(&self) -> bool {
+        self.physical.gpus > 0 && self.effective.gpus == 0
+    }
+
+    /// What the policy holds back, as `cpu 8/16` and `mem 48/128G`; `full` when nothing.
+    pub fn held(&self) -> String {
+        let (e, p) = (self.effective, self.physical);
+        let mut parts = Vec::new();
+        if e.cpus < p.cpus {
+            parts.push(format!("cpu {}/{}", e.cpus, p.cpus));
+        }
+        if e.memory_bytes < p.memory_bytes {
+            parts.push(format!("mem {}/{}G", e.memory_bytes >> 30, p.memory_bytes >> 30));
+        }
+        if parts.is_empty() {
+            "full".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
 /// What the background reader sends the page.
 pub enum Update {
     Local(Box<Machine>),
     Fleet(Result<Vec<Target>, String>),
     Linked(Result<Vec<Linked>, String>),
     ClusterNodes(Vec<Linked>),
+    /// Every mesh card's capacity, by lowercase hostname.
+    Caps(HashMap<String, Caps>),
+    /// The answer to a GPU toggle: the machine's capacity after it and whether
+    /// the GPU is now available, or why it did not change.
+    Gpu {
+        key: String,
+        label: String,
+        result: Result<(Caps, bool), String>,
+    },
     Models(Vec<ModelRow>),
     Networks(Result<Vec<Network>, String>),
     Accounts {
@@ -235,6 +286,9 @@ pub struct Board {
     pub linked: Vec<Linked>,
     pub links: Reading,
     pub cluster_nodes: Vec<Linked>,
+    pub caps: HashMap<String, Caps>,
+    /// A line for the status bar, taken by the page once shown.
+    pub notice: Option<String>,
     pub models: Vec<ModelRow>,
     pub models_state: Reading,
     pub networks: Vec<Network>,
@@ -246,6 +300,7 @@ pub struct Board {
     pub selected: usize,
     pub panes: Panes,
     rx: Option<Receiver<Update>>,
+    tx: Option<Sender<Update>>,
 }
 
 /// What the person has sized by hand: chart rows and the side column's share
@@ -338,6 +393,7 @@ impl Board {
     /// runtime (a unit test) it is a board nobody feeds.
     pub fn start() -> Board {
         let (tx, rx) = channel();
+        let answers = tx.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let local = tx.clone();
             handle.spawn(async move {
@@ -401,6 +457,7 @@ impl Board {
         Board {
             host,
             rx: Some(rx),
+            tx: Some(answers),
             ..Default::default()
         }
     }
@@ -444,6 +501,15 @@ impl Board {
             }
             Update::Linked(Err(e)) => self.links = Reading::Failed(e),
             Update::ClusterNodes(nodes) => self.cluster_nodes = nodes,
+            Update::Caps(caps) => self.caps = caps,
+            Update::Gpu { key, label, result } => match result {
+                Ok((caps, on)) => {
+                    self.caps.insert(key, caps);
+                    let state = if on { "available" } else { "offline" };
+                    self.notice = Some(format!("✓ {label}: GPU {state}"));
+                }
+                Err(e) => self.notice = Some(format!("✗ {label}: {e}")),
+            },
             Update::Models(models) => {
                 self.models = models;
                 self.models_state = Reading::Ok;
@@ -682,6 +748,47 @@ impl Board {
         });
         out.extend(rest);
         out
+    }
+
+    /// `g`: flips the selected machine's GPU between available and offline on
+    /// its hanzod (see [`flip_gpu`]). Returns the line to show now; the answer
+    /// arrives as a notice.
+    pub fn toggle_gpu(&mut self) -> String {
+        let units = self.units();
+        let Some(u) = units.get(self.selected) else {
+            return "no machine selected".into();
+        };
+        let key = u.label.to_lowercase();
+        let label = u.label.clone();
+        let Some(caps) = self.caps.get(&key).cloned() else {
+            return format!("{label}: not on the hanzod mesh");
+        };
+        if caps.physical.gpus == 0 {
+            return format!("{label}: no GPU");
+        }
+        let (Some(tx), Ok(rt)) = (self.tx.clone(), tokio::runtime::Handle::try_current()) else {
+            return format!("{label}: the console is not reading machines");
+        };
+        let line = format!("→ {label}: switching GPU…");
+        rt.spawn(async move {
+            let mut cfg = Config::load(None).unwrap_or_default();
+            let bearer = crate::commands::daemon::bearer(&mut cfg)
+                .await
+                .unwrap_or_default();
+            let url = format!("http://{}/v1/node/capacity", authority(&caps.host, HANZOD_PORT));
+            let result = flip_gpu(&url, &bearer).await.map(|(effective, physical, on)| {
+                (
+                    Caps {
+                        host: caps.host,
+                        effective,
+                        physical,
+                    },
+                    on,
+                )
+            });
+            let _ = tx.send(Update::Gpu { key, label, result });
+        });
+        line
     }
 
     pub fn next(&mut self) {
@@ -1022,25 +1129,156 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
     out
 }
 
-/// Reads live LAN peers from local `hanzod` (`/v1/mesh`, zero cloud auth required).
-async fn probe_mesh_peers() -> Vec<Linked> {
-    let client = match reqwest::Client::builder()
+/// Reads local `hanzod`'s mesh (`/v1/mesh`, zero cloud auth required): its own
+/// card and its live LAN peers'.
+async fn probe_mesh() -> Option<serde_json::Value> {
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    let Ok(resp) = client.get("http://127.0.0.1:3690/v1/mesh").send().await else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
-    }
-    resp.json::<serde_json::Value>()
+        .ok()?;
+    let resp = client
+        .get("http://127.0.0.1:3690/v1/mesh")
+        .send()
         .await
-        .map(|v| parse_mesh_peers(&v))
-        .unwrap_or_default()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<serde_json::Value>().await.ok()
+}
+
+/// hanzod's HTTP port on every machine.
+const HANZOD_PORT: u16 = 3690;
+
+/// `host:port`, with an IPv6 host in brackets.
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Every mesh card (its own and its peers') on hanzod's `/v1/mesh` (`self`) or a
+/// `/v1/events` snapshot (`self_card`), as capacity by lowercase hostname. A peer
+/// seen at several addresses keeps the card on the mesh port, then the newest;
+/// this machine's hanzod answers on loopback.
+pub(super) fn parse_mesh_caps(val: &serde_json::Value) -> HashMap<String, Caps> {
+    let peers = val
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .map(|p| (p, false));
+    let own = val.get("self").or_else(|| val.get("self_card"));
+    let cards = peers.chain(own.filter(|c| c.is_object()).map(|c| (c, true)));
+    let mut best: HashMap<String, ((bool, bool, u64), Caps)> = HashMap::new();
+    for (card, local) in cards {
+        let name = card
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let addr = card.get("mesh_addr").and_then(|v| v.as_str()).unwrap_or("");
+        let host = if local {
+            "127.0.0.1".to_string()
+        } else {
+            match addr.parse::<std::net::SocketAddr>() {
+                Ok(a) => a.ip().to_string(),
+                Err(_) => addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string(),
+            }
+        };
+        if host.is_empty() {
+            continue;
+        }
+        let effective: Capacity = serde_json::from_value(card.clone()).unwrap_or_default();
+        let physical = card
+            .get("physical")
+            .and_then(|p| serde_json::from_value(p.clone()).ok())
+            .unwrap_or(effective);
+        let rank = (
+            local,
+            addr.contains(":3691"),
+            card.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+        );
+        if best.get(&name).is_none_or(|(r, _)| rank > *r) {
+            best.insert(
+                name,
+                (
+                    rank,
+                    Caps {
+                        host,
+                        effective,
+                        physical,
+                    },
+                ),
+            );
+        }
+    }
+    best.into_iter().map(|(k, (_, c))| (k, c)).collect()
+}
+
+/// Flips a machine's GPU between available and offline: reads its hanzod's
+/// capacity policy (`GET`), sets the policy's own `gpu`, and puts the whole
+/// policy back (`PUT`, which needs the person's bearer). A window still
+/// overrides it while active. Returns the capacity after the change and
+/// whether the policy now has the GPU available.
+pub(super) async fn flip_gpu(url: &str, bearer: &str) -> Result<(Capacity, Capacity, bool), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let unreachable = |e: reqwest::Error| {
+        if e.is_connect() || e.is_timeout() {
+            "its hanzod does not answer on :3690 (hanzod serves HTTP on loopback unless http_addr says otherwise)".to_string()
+        } else {
+            e.to_string()
+        }
+    };
+    let cur: serde_json::Value = client
+        .get(url)
+        .send()
+        .await
+        .map_err(unreachable)?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(e) = cur.get("error").and_then(|v| v.as_str()) {
+        return Err(format!("its stored policy does not parse ({e})"));
+    }
+    let mut policy = cur
+        .get("policy")
+        .filter(|p| p.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let on = policy.get("gpu").and_then(|v| v.as_bool()) != Some(false);
+    policy["gpu"] = serde_json::json!(!on);
+    let mut put = client.put(url).json(&policy);
+    if !bearer.is_empty() {
+        put = put.bearer_auth(bearer);
+    }
+    let resp = put.send().await.map_err(unreachable)?;
+    let status = resp.status();
+    let doc: serde_json::Value = resp.json().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("not signed in for it — `hanzo auth login`".into());
+    }
+    if !status.is_success() {
+        let why = doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        return Err(format!("{status} {why}").trim().to_string());
+    }
+    let read = |k: &str| -> Capacity {
+        doc.get(k)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    };
+    Ok((read("effective"), read("physical"), !on))
 }
 
 /// Extracts `(models, peers)` from a `hanzod` `GET /v1/events` SSE snapshot payload.
@@ -1185,6 +1423,7 @@ async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
                                 let (models, peers) = parse_event_snapshot(&val);
                                 let merged = merge_k3s(peers, &k3s_nodes);
                                 if tx.send(Update::Models(models)).is_err()
+                                    || tx.send(Update::Caps(parse_mesh_caps(&val))).is_err()
                                     || tx.send(Update::ClusterNodes(merged)).is_err()
                                 {
                                     return;
@@ -1197,8 +1436,10 @@ async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
             _ => {
                 // Fallback for older hanzod daemons without /v1/events or temporary restarts.
                 let models = probe_local_models().await;
-                let peers = merge_k3s(probe_mesh_peers().await, &k3s_nodes);
+                let mesh = probe_mesh().await.unwrap_or_default();
+                let peers = merge_k3s(parse_mesh_peers(&mesh), &k3s_nodes);
                 if tx.send(Update::Models(models)).is_err()
+                    || tx.send(Update::Caps(parse_mesh_caps(&mesh))).is_err()
                     || tx.send(Update::ClusterNodes(peers)).is_err()
                 {
                     return;
