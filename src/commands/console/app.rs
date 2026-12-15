@@ -4,7 +4,9 @@
 use crate::commands::console::providers::kubernetes::{
     ClusterHealth, KubeProvider, ResourceKind, ResourceRow,
 };
-use crate::commands::console::providers::workloads::{collect_census, CensusSnapshot};
+use crate::commands::console::providers::workloads::{
+    collect_census, CensusSnapshot, UnifiedWorkload, WorkloadRuntime,
+};
 use crate::commands::up::compute;
 use anyhow::Result;
 use crossterm::event::{
@@ -188,6 +190,19 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                 }
             }
             census = collect_census(&pod_rows_cache);
+            compute_board.top = census
+                .workloads
+                .iter()
+                .map(|w| compute::TopRow {
+                    name: w.name.clone(),
+                    kind: w.runtime.label().to_string(),
+                    host: w.host.clone(),
+                    status: w.status.clone(),
+                    cpu: w.cpu_pct,
+                    mem: w.mem_pct,
+                    bad: w.unhealthy,
+                })
+                .collect();
 
             if failed {
                 consecutive_failures = consecutive_failures.saturating_add(1).min(5);
@@ -221,9 +236,34 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             })
             .collect();
 
-        if filtered.is_empty() {
+        if compute_board.filter != filter_text {
+            compute_board.filter = filter_text.clone();
+        }
+        let q = filter_text.trim().to_ascii_lowercase();
+        let hit = |fields: &[&str]| {
+            q.is_empty() || fields.iter().any(|f| f.to_ascii_lowercase().contains(&q))
+        };
+        let svc_rows: Vec<&UnifiedWorkload> = census
+            .workloads
+            .iter()
+            .filter(|w| w.runtime != WorkloadRuntime::Pod)
+            .filter(|w| hit(&[&w.name, w.runtime.label(), &w.host, &w.status, &w.detail]))
+            .collect();
+        let model_rows: Vec<&compute::ModelRow> = compute_board
+            .models
+            .iter()
+            .filter(|m| hit(&[&m.id, if m.loaded { "loaded" } else { "disk" }]))
+            .collect();
+        // How many rows the active list has, for ↑/↓/Home/End/PgUp/PgDn.
+        let list_len = match active_tab {
+            ViewTab::Services => svc_rows.len(),
+            ViewTab::Models => model_rows.len(),
+            _ => filtered.len(),
+        };
+
+        if list_len == 0 {
             table_state.select(None);
-        } else if table_state.selected().map_or(true, |i| i >= filtered.len()) {
+        } else if table_state.selected().map_or(true, |i| i >= list_len) {
             table_state.select(Some(0));
         }
 
@@ -236,6 +276,8 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                 &kube,
                 &compute_board,
                 &filtered,
+                &svc_rows,
+                &model_rows,
                 &node_rows_cache,
                 &event_rows_cache,
                 &census,
@@ -326,6 +368,16 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                             buf.pop();
                             filter_text = buf.clone();
                         }
+                        KeyCode::Down if active_tab == ViewTab::Overview => compute_board.next(),
+                        KeyCode::Up if active_tab == ViewTab::Overview => compute_board.previous(),
+                        KeyCode::Down if list_len > 0 => {
+                            let i = table_state.selected().unwrap_or(0);
+                            table_state.select(Some((i + 1) % list_len));
+                        }
+                        KeyCode::Up if list_len > 0 => {
+                            let i = table_state.selected().unwrap_or(0);
+                            table_state.select(Some(if i == 0 { list_len - 1 } else { i - 1 }));
+                        }
                         KeyCode::Char(c) => {
                             buf.push(c);
                             filter_text = buf.clone();
@@ -341,8 +393,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         if key.code == KeyCode::Char('d')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
-                            if let Some(sel) = table_state.selected().and_then(|i| filtered.get(i))
-                            {
+                            if let Some(sel) = selected_row(active_tab, &table_state, &filtered) {
                                 mode = InputMode::ConfirmDelete {
                                     kind: sel.kind,
                                     ns: sel.namespace.clone(),
@@ -353,6 +404,10 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         }
                         match key.code {
                             KeyCode::Char('q') => break Ok(()),
+                            KeyCode::Esc if !filter_text.is_empty() => {
+                                filter_text.clear();
+                                status_msg = "Filter cleared".to_string();
+                            }
                             KeyCode::Char(':') => mode = InputMode::Command(String::new()),
                             KeyCode::Char('/') => mode = InputMode::Filter(filter_text.clone()),
                             KeyCode::Char('0') => {
@@ -388,7 +443,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                     next_refresh = Instant::now();
                                 }
                             }
-                            KeyCode::Right => {
+                            KeyCode::Right | KeyCode::Tab => {
                                 active_tab = active_tab.next();
                                 match active_tab {
                                     ViewTab::Workloads => active_kind = ResourceKind::Pods,
@@ -401,7 +456,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 }
                                 next_refresh = Instant::now();
                             }
-                            KeyCode::Left => {
+                            KeyCode::Left | KeyCode::BackTab => {
                                 active_tab = active_tab.prev();
                                 match active_tab {
                                     ViewTab::Workloads => active_kind = ResourceKind::Pods,
@@ -443,25 +498,58 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                             KeyCode::Up | KeyCode::Char('k') if active_tab == ViewTab::Overview => {
                                 compute_board.previous();
                             }
+                            KeyCode::Home if active_tab == ViewTab::Overview => {
+                                compute_board.first();
+                            }
+                            KeyCode::End if active_tab == ViewTab::Overview => {
+                                compute_board.last();
+                            }
+                            KeyCode::PageDown if active_tab == ViewTab::Overview => {
+                                compute_board.step(5);
+                            }
+                            KeyCode::PageUp if active_tab == ViewTab::Overview => {
+                                compute_board.step(-5);
+                            }
                             KeyCode::Down | KeyCode::Char('j') => {
-                                if !filtered.is_empty() {
+                                if list_len > 0 {
                                     let i = table_state.selected().unwrap_or(0);
-                                    table_state.select(Some((i + 1) % filtered.len()));
+                                    table_state.select(Some((i + 1) % list_len));
                                 }
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
-                                if !filtered.is_empty() {
+                                if list_len > 0 {
                                     let i = table_state.selected().unwrap_or(0);
                                     table_state.select(Some(if i == 0 {
-                                        filtered.len() - 1
+                                        list_len - 1
                                     } else {
                                         i - 1
                                     }));
                                 }
                             }
+                            KeyCode::Home => {
+                                if list_len > 0 {
+                                    table_state.select(Some(0));
+                                }
+                            }
+                            KeyCode::End => {
+                                if list_len > 0 {
+                                    table_state.select(Some(list_len - 1));
+                                }
+                            }
+                            KeyCode::PageDown => {
+                                if list_len > 0 {
+                                    let i = table_state.selected().unwrap_or(0);
+                                    table_state.select(Some((i + 10).min(list_len - 1)));
+                                }
+                            }
+                            KeyCode::PageUp => {
+                                if list_len > 0 {
+                                    let i = table_state.selected().unwrap_or(0);
+                                    table_state.select(Some(i.saturating_sub(10)));
+                                }
+                            }
                             KeyCode::Enter | KeyCode::Char('d') => {
-                                if let Some(sel) =
-                                    table_state.selected().and_then(|i| filtered.get(i))
+                                if let Some(sel) = selected_row(active_tab, &table_state, &filtered)
                                 {
                                     match kube.describe(sel.kind, &sel.namespace, &sel.name).await {
                                         Ok(body) => {
@@ -479,8 +567,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 }
                             }
                             KeyCode::Char('y') => {
-                                if let Some(sel) =
-                                    table_state.selected().and_then(|i| filtered.get(i))
+                                if let Some(sel) = selected_row(active_tab, &table_state, &filtered)
                                 {
                                     match kube.get_yaml(sel.kind, &sel.namespace, &sel.name).await {
                                         Ok(body) => {
@@ -499,8 +586,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                             }
                             KeyCode::Char('l') | KeyCode::Char('L') => {
                                 let previous = key.code == KeyCode::Char('L');
-                                if let Some(sel) =
-                                    table_state.selected().and_then(|i| filtered.get(i))
+                                if let Some(sel) = selected_row(active_tab, &table_state, &filtered)
                                 {
                                     if sel.kind == ResourceKind::Pods {
                                         match kube
@@ -531,8 +617,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 }
                             }
                             KeyCode::Char('r') => {
-                                if let Some(sel) =
-                                    table_state.selected().and_then(|i| filtered.get(i))
+                                if let Some(sel) = selected_row(active_tab, &table_state, &filtered)
                                 {
                                     match kube
                                         .restart_workload(
@@ -552,8 +637,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 }
                             }
                             KeyCode::Char('s') => {
-                                if let Some(sel) =
-                                    table_state.selected().and_then(|i| filtered.get(i))
+                                if let Some(sel) = selected_row(active_tab, &table_state, &filtered)
                                 {
                                     if sel.kind == ResourceKind::Pods {
                                         status_msg = run_interactive_kubectl(
@@ -574,8 +658,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                                 }
                             }
                             KeyCode::Char('F') => {
-                                if let Some(sel) =
-                                    table_state.selected().and_then(|i| filtered.get(i))
+                                if let Some(sel) = selected_row(active_tab, &table_state, &filtered)
                                 {
                                     if matches!(
                                         sel.kind,
@@ -868,6 +951,18 @@ fn frame(area: Rect) -> std::rc::Rc<[Rect]> {
         .split(area)
 }
 
+/// The k8s row under the cursor; the Services and Models tabs have their own lists.
+fn selected_row<'a>(
+    tab: ViewTab,
+    state: &TableState,
+    rows: &[&'a ResourceRow],
+) -> Option<&'a ResourceRow> {
+    if matches!(tab, ViewTab::Services | ViewTab::Models) {
+        return None;
+    }
+    state.selected().and_then(|i| rows.get(i)).copied()
+}
+
 fn draw_ui(
     f: &mut ratatui::Frame,
     active_tab: ViewTab,
@@ -876,6 +971,8 @@ fn draw_ui(
     kube: &KubeProvider,
     compute_board: &compute::Board,
     rows: &[&ResourceRow],
+    svc_rows: &[&UnifiedWorkload],
+    model_rows: &[&compute::ModelRow],
     nodes: &[ResourceRow],
     events: &[ResourceRow],
     census: &CensusSnapshot,
@@ -1004,18 +1101,13 @@ fn draw_ui(
         ViewTab::Services => {
             let header = Row::new(["NAME", "RUNTIME", "HOST", "PID", "STATUS", "CPU%", "DETAIL"])
                 .style(Style::default().add_modifier(Modifier::BOLD));
-            let wrows: Vec<Row> = census
-                .workloads
+            let wrows: Vec<Row> = svc_rows
                 .iter()
-                .filter(|w| {
-                    w.runtime
-                        != crate::commands::console::providers::workloads::WorkloadRuntime::Pod
-                })
                 .map(|w| {
                     let style = if w.unhealthy {
                         Style::default().fg(Color::Yellow)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(Color::Gray)
                     };
                     Row::new([
                         Cell::from(w.name.clone()),
@@ -1029,10 +1121,19 @@ fn draw_ui(
                     .style(style)
                 })
                 .collect();
+            let title = if filter_text.is_empty() {
+                format!(" Services & Cloud plugins [{}] ", svc_rows.len())
+            } else {
+                format!(
+                    " Services & Cloud plugins [{}] /{} ",
+                    svc_rows.len(),
+                    filter_text
+                )
+            };
             let t = Table::new(
                 wrows,
                 [
-                    Constraint::Length(20),
+                    Constraint::Length(24),
                     Constraint::Length(11),
                     Constraint::Length(10),
                     Constraint::Length(9),
@@ -1042,37 +1143,48 @@ fn draw_ui(
                 ],
             )
             .header(header)
-            .block(
-                Block::default()
-                    .title(" Unified Services & Cloud Plugin Census (Embedded vs External) ")
-                    .borders(Borders::ALL),
-            );
-            f.render_widget(t, chunks[1]);
+            .row_highlight_style(Style::default().fg(Color::Black).bg(Color::White))
+            .block(Block::default().title(title).borders(Borders::ALL));
+            f.render_stateful_widget(t, chunks[1], table_state);
         }
         ViewTab::Models => {
-            let inf: Vec<String> = census
-                .workloads
+            let header = Row::new(["MODEL", "STATE", "PORT", "SIZE"])
+                .style(Style::default().add_modifier(Modifier::BOLD));
+            let mrows: Vec<Row> = model_rows
                 .iter()
-                .filter(|w| w.runtime == crate::commands::console::providers::workloads::WorkloadRuntime::Inference)
-                .map(|w| format!("  {:<18} pid={:<8} cpu={:>5.1}%  {}", w.name, w.pid.unwrap_or(0), w.cpu_pct, w.detail))
+                .map(|m| {
+                    let (state, color) = if m.loaded {
+                        ("● loaded", Color::Green)
+                    } else {
+                        ("○ on disk", Color::DarkGray)
+                    };
+                    Row::new([
+                        Cell::from(m.id.clone()),
+                        Cell::from(state).style(Style::default().fg(color)),
+                        Cell::from(m.port.map(|p| format!(":{p}")).unwrap_or_default()),
+                        Cell::from(m.size_gib.map(|g| format!("{g:.1}G")).unwrap_or_default()),
+                    ])
+                })
                 .collect();
-            let body = if inf.is_empty() {
-                "No local inference worker processes detected on this host.\nUse `hanzo link` / `hanzod` to inspect MLX/Enso/Zen peers on ra, isis, evo, dgx.".to_string()
+            let loaded = model_rows.iter().filter(|m| m.loaded).count();
+            let title = if filter_text.is_empty() {
+                format!(" Models · {loaded} loaded · {} total ", model_rows.len())
             } else {
-                format!(
-                    "Active Inference Runtimes on {}:\n\n{}",
-                    census.hostname,
-                    inf.join("\n")
-                )
+                format!(" Models · {} match /{} ", model_rows.len(), filter_text)
             };
-            let p = Paragraph::new(body)
-                .block(
-                    Block::default()
-                        .title(" Models & Inference Runtimes ")
-                        .borders(Borders::ALL),
-                )
-                .wrap(Wrap { trim: false });
-            f.render_widget(p, chunks[1]);
+            let t = Table::new(
+                mrows,
+                [
+                    Constraint::Length(36),
+                    Constraint::Length(12),
+                    Constraint::Length(8),
+                    Constraint::Length(9),
+                ],
+            )
+            .header(header)
+            .row_highlight_style(Style::default().fg(Color::Black).bg(Color::White))
+            .block(Block::default().title(title).borders(Borders::ALL));
+            f.render_stateful_widget(t, chunks[1], table_state);
         }
         ViewTab::Events => {
             let ev_refs: Vec<&ResourceRow> = events.iter().collect();
@@ -1119,14 +1231,22 @@ fn draw_ui(
     }
 
     // Footer bar: command/filter input or shortcuts + live status
+    let live = if filter_text.is_empty() {
+        String::new()
+    } else {
+        format!("[/{filter_text}  Esc clears]  ")
+    };
     let footer_text = match mode {
         InputMode::Command(buf) => format!(":{buf}_"),
-        InputMode::Filter(buf) => format!("/{buf}_"),
+        InputMode::Filter(buf) => format!("/{buf}_   (↑/↓ select · Enter keeps · Esc clears)"),
         _ if active_tab == ViewTab::Overview => format!(
-            " j/k Machine  +/- Charts  </> Side  drag borders  1-9 Views  : Command  ? Help  |  {status_msg}"
+            " {live}←/→ View  ↑/↓ Machine  / Filter  g GPU on/off  : Command  +/- Charts  </> Side  ? Help  |  {status_msg}"
+        ),
+        _ if matches!(active_tab, ViewTab::Services | ViewTab::Models) => format!(
+            " {live}←/→ View  ↑/↓ Select  / Filter  Home/End  : Command  ? Help  |  {status_msg}"
         ),
         _ => format!(
-            " : Command  / Filter  0 AllNS  Enter/d Describe  y YAML  l/L Logs  s Shell  r Restart  ^D Delete  ? Help  |  {status_msg}"
+            " {live}←/→ View  ↑/↓ Select  / Filter  Enter Describe  y YAML  l Logs  s Shell  : Command  ? Help  |  {status_msg}"
         ),
     };
     let footer = Paragraph::new(footer_text)
@@ -1324,9 +1444,10 @@ fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
 const HELP_TEXT: &str = "\
 Navigation:
   ← / → / 1..9  Switch views (Overview, Machines, Workloads, Models, Services, Network, Storage, Events, Usage)
-  j / k / ↑ / ↓ Move selection
+  Tab / Shift+Tab  Next / previous view
+  j / k / ↑ / ↓ Move selection (Home/End, PgUp/PgDn jump)
   0             Show all authorized namespaces
-  /             Live filter table
+  /             Live filter: machines, workloads, models, services, tables (Esc clears)
   :             Command palette
 
 K9s & Hanzo Commands (:):
