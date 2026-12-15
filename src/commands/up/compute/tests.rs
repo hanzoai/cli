@@ -276,13 +276,13 @@ fn renders_the_home_page() {
             size_gib: None,
         },
         ModelRow {
-            id: "kai".into(),
+            id: "kai-2".into(),
             loaded: true,
             port: Some(8082),
             size_gib: None,
         },
         ModelRow {
-            id: "enso".into(),
+            id: "enso-1".into(),
             loaded: true,
             port: Some(8080),
             size_gib: None,
@@ -329,8 +329,8 @@ fn renders_the_home_page() {
         "machines · hanzo/z",
         "models · 3 loaded",
         "zen7",
-        "kai",
-        "enso",
+        "kai-2",
+        "enso-1",
         "hanzo/z",
         "GPU util",
         "CPU util  56%",
@@ -569,7 +569,9 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
             {"id": "enso-ultra"}
         ]
     });
-    assert_eq!(parse_model_ids("enso", &enso), vec!["enso"]);
+    assert_eq!(parse_model_ids("enso", &enso), vec!["enso-1"]);
+    let kai = serde_json::json!({"data": [{"id": "kai"}]});
+    assert_eq!(parse_model_ids("kai", &kai), vec!["kai-2"]);
 
     let k3s = serde_json::json!({
         "items": [

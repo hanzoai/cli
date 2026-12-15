@@ -662,8 +662,9 @@ async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
 }
 
 /// Parses an OpenAI-compatible `/v1/models` payload, dropping the generic
-/// `"default"` alias when concrete IDs exist and collapsing Enso routing tiers
-/// (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`) into a single `"enso"`.
+/// `"default"` alias when concrete IDs exist, mapping Kai's `"kai"` alias to
+/// canonical `"kai-2"`, and collapsing Enso routing tiers (`enso-flash`,
+/// `enso-pro`, `enso-max`, `enso-ultra`) into a single `"enso-1"`.
 pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<String> {
     let Some(arr) = body.get("data").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -677,13 +678,20 @@ pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<Str
     if ids.iter().any(|id| id != "default") {
         ids.retain(|id| id != "default");
     }
+    if source == "kai" {
+        for id in &mut ids {
+            if id == "kai" {
+                *id = "kai-2".to_string();
+            }
+        }
+    }
     ids.sort();
     ids.dedup();
     if source == "enso"
         && !ids.is_empty()
         && ids.iter().all(|id| id == "enso" || id.starts_with("enso-"))
     {
-        return vec!["enso".to_string()];
+        return vec!["enso-1".to_string()];
     }
     ids
 }
@@ -751,6 +759,8 @@ async fn probe_local_models() -> Vec<ModelRow> {
                             .unwrap_or(id);
                         if loaded_ids.contains(&id.to_lowercase())
                             || loaded_ids.contains(&title.to_lowercase())
+                            || (title.eq_ignore_ascii_case("kai-2.0")
+                                && loaded_ids.contains("kai-2"))
                         {
                             continue;
                         }
