@@ -690,3 +690,29 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     assert_eq!(gpu_name(&ra.spec), "Apple M4 Max");
     assert!(ra.online);
 }
+
+#[test]
+fn sse_frame_parser_and_event_snapshot_extract_models_and_peers() {
+    let mut buf = String::from(
+        ": keepalive\n\n\
+         id: 3\nevent: snapshot\ndata: {\"seq\":3,\"node\":\"evo\",\"loaded\":[{\"id\":\"zen7\",\"port\":36900}],\"disk_models\":[{\"id\":\"zen-7\",\"title\":\"zen-7\",\"size_gib\":22.4},{\"id\":\"kai-2\",\"title\":\"kai-2.0\",\"size_gib\":3.1}],\"peers\":[{\"hostname\":\"dgx\",\"os\":\"linux\",\"arch\":\"aarch64\",\"gpu_model\":\"NVIDIA GB10\",\"state\":\"healthy\",\"mesh_addr\":\"10.0.0.19:3691\",\"memory_bytes\":130000000000,\"last_seen_ms\":1797331000000}]}\n\n\
+         id: 4\nevent: snapshot\ndata: partial",
+    );
+    let frames = drain_sse_frames(&mut buf);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0.as_deref(), Some("3"));
+    assert_eq!(frames[0].1, "snapshot");
+    assert!(buf.contains("partial"), "incomplete frame must stay buffered");
+
+    let val: serde_json::Value = serde_json::from_str(&frames[0].2).unwrap();
+    let (models, peers) = parse_event_snapshot(&val);
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "zen-7");
+    assert!(models[0].loaded);
+    assert_eq!(models[0].port, Some(36900));
+    assert_eq!(models[1].id, "kai-2");
+    assert!(!models[1].loaded);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].name, "dgx");
+    assert_eq!(peers[0].gpu_model.as_deref(), Some("NVIDIA GB10"));
+}

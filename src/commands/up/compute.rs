@@ -41,10 +41,10 @@ use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
 use hanzo_gen::sample::Sampler;
 use hanzo_gen::{target, Root};
 
-/// How often this machine is read.
+/// How often this machine's local CPU/GPU gauges sample in-memory.
 const TICK: Duration = Duration::from_secs(2);
-/// How often the siblings are read; the networks every third time.
-const FLEET: Duration = Duration::from_secs(10);
+/// Slow cloud reconcile interval (local state + mesh peers push via hanzod SSE).
+const FLEET: Duration = Duration::from_secs(30);
 const NET_EVERY: u64 = 3;
 /// How long one cloud read may take before the page says so.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -125,7 +125,7 @@ impl Linked {
 /// Normalizes `(os, arch)` deterministically into canonical OCI/Go labels so
 /// Rust (`macos`/`aarch64`, `linux`/`x86_64`) and Go/k3s (`darwin`/`arm64`,
 /// `linux`/`amd64`) sources always match.
-pub(super) fn canonical_os_arch(os: &str, arch: &str) -> (String, String) {
+pub(crate) fn canonical_os_arch(os: &str, arch: &str) -> (String, String) {
     let norm_os = match os.trim().to_ascii_lowercase().as_str() {
         "macos" | "osx" | "darwin" => "darwin".to_string(),
         "linux" => "linux".to_string(),
@@ -351,25 +351,10 @@ impl Board {
             });
             let local_probe = tx.clone();
             handle.spawn(async move {
-                loop {
-                    let models = probe_local_models().await;
-                    if local_probe.send(Update::Models(models)).is_err() {
-                        break;
-                    }
-                    let mut nodes = probe_mesh_peers().await;
-                    let k3s = probe_cluster_nodes().await;
-                    let seen_mesh: HashSet<String> =
-                        nodes.iter().map(|n| n.name.to_lowercase()).collect();
-                    for n in k3s {
-                        if !seen_mesh.contains(&n.name.to_lowercase()) {
-                            nodes.push(n);
-                        }
-                    }
-                    if local_probe.send(Update::ClusterNodes(nodes)).is_err() {
-                        break;
-                    }
-                    tokio::time::sleep(FLEET).await;
-                }
+                // Subscribe to hanzod's coalesced SSE stream (`GET /v1/events`) for
+                // instant model + mesh peer updates with zero polling. Falls back to
+                // bounded probing only if an older hanzod does not expose /v1/events.
+                stream_hanzod_events(local_probe).await;
             });
             handle.spawn(async move {
                 let mut cfg = Config::load(None).unwrap_or_default();
@@ -1056,6 +1041,174 @@ async fn probe_mesh_peers() -> Vec<Linked> {
         .await
         .map(|v| parse_mesh_peers(&v))
         .unwrap_or_default()
+}
+
+/// Extracts `(models, peers)` from a `hanzod` `GET /v1/events` SSE snapshot payload.
+pub(crate) fn parse_event_snapshot(val: &serde_json::Value) -> (Vec<ModelRow>, Vec<Linked>) {
+    let mut rows: Vec<ModelRow> = Vec::new();
+    let mut seen_models: HashSet<String> = HashSet::new();
+
+    if let Some(arr) = val.get("loaded").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(canonical_model_id)
+                .unwrap_or_default();
+            if id.is_empty() || !seen_models.insert(id.to_lowercase()) {
+                continue;
+            }
+            let port = item
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16);
+            rows.push(ModelRow {
+                id,
+                loaded: true,
+                port,
+                size_gib: None,
+            });
+        }
+    }
+
+    if let Some(arr) = val.get("disk_models").and_then(|v| v.as_array()) {
+        for item in arr {
+            let raw_title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim();
+            if raw_title.is_empty() {
+                continue;
+            }
+            let title = canonical_model_id(raw_title);
+            if !seen_models.insert(title.to_lowercase()) {
+                continue;
+            }
+            let size_gib = item
+                .get("size_gib")
+                .and_then(|v| v.as_f64())
+                .filter(|&g| g > 0.0);
+            rows.push(ModelRow {
+                id: title,
+                loaded: false,
+                port: None,
+                size_gib,
+            });
+        }
+    }
+
+    let peers = parse_mesh_peers(val);
+    (rows, peers)
+}
+
+/// Incrementally parses SSE frames from a text buffer, returning complete
+/// `(id, event, data)` triples. Ignores SSE comments (`: keepalive`).
+pub(crate) fn drain_sse_frames(buf: &mut String) -> Vec<(Option<String>, String, String)> {
+    let mut frames = Vec::new();
+    while let Some(pos) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
+        let sep_len = if buf[pos..].starts_with("\r\n\r\n") { 4 } else { 2 };
+        let block = buf[..pos].to_string();
+        buf.drain(..pos + sep_len);
+
+        let mut id: Option<String> = None;
+        let mut event = "message".to_string();
+        let mut data_lines: Vec<String> = Vec::new();
+        for raw_line in block.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            if let Some(v) = line.strip_prefix("id:") {
+                id = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("event:") {
+                event = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data_lines.push(v.trim_start().to_string());
+            }
+        }
+        if !data_lines.is_empty() {
+            frames.push((id, event, data_lines.join("\n")));
+        }
+    }
+    frames
+}
+
+/// Persistent SSE consumer for `http://127.0.0.1:3690/v1/events` with exponential
+/// backoff reconnect and fallback to bounded probing only on older `hanzod` builds.
+async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
+    let sse_client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    // One-shot initial k3s node snapshot (never polled repeatedly when SSE is active).
+    let k3s_nodes = probe_cluster_nodes().await;
+    let merge_k3s = |mut peers: Vec<Linked>, k3s: &[Linked]| -> Vec<Linked> {
+        let seen_mesh: HashSet<String> =
+            peers.iter().map(|n| n.name.to_lowercase()).collect();
+        for n in k3s {
+            if !seen_mesh.contains(&n.name.to_lowercase()) {
+                peers.push(n.clone());
+            }
+        }
+        peers
+    };
+
+    let mut last_event_id: Option<String> = None;
+    let mut backoff_secs: u64 = 1;
+
+    loop {
+        let mut req = sse_client
+            .get("http://127.0.0.1:3690/v1/events")
+            .header("Accept", "text/event-stream");
+        if let Some(ref id) = last_event_id {
+            req = req.header("Last-Event-ID", id);
+        }
+
+        match req.send().await {
+            Ok(mut resp) if resp.status().is_success() => {
+                backoff_secs = 1;
+                let mut buf = String::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    for (id, event, data) in drain_sse_frames(&mut buf) {
+                        if let Some(i) = id {
+                            last_event_id = Some(i);
+                        }
+                        if event == "snapshot" || event == "message" {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) {
+                                let (models, peers) = parse_event_snapshot(&val);
+                                let merged = merge_k3s(peers, &k3s_nodes);
+                                if tx.send(Update::Models(models)).is_err()
+                                    || tx.send(Update::ClusterNodes(merged)).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Fallback for older hanzod daemons without /v1/events or temporary restarts.
+                let models = probe_local_models().await;
+                let peers = merge_k3s(probe_mesh_peers().await, &k3s_nodes);
+                if tx.send(Update::Models(models)).is_err()
+                    || tx.send(Update::ClusterNodes(peers)).is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(15);
+    }
 }
 
 /// Parses `kubectl get nodes -o json` output into `Linked` LAN cluster rows.

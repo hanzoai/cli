@@ -192,7 +192,15 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                 next_refresh = Instant::now() + Duration::from_secs(backoff_secs);
             } else {
                 consecutive_failures = 0;
-                next_refresh = Instant::now() + Duration::from_millis(2500);
+                // Overview/Machines receive live SSE updates from hanzod; avoid
+                // hammering the k8s API every 2.5s while viewing non-k8s tabs.
+                let cadence = match active_tab {
+                    ViewTab::Overview | ViewTab::Machines | ViewTab::Usage => {
+                        Duration::from_secs(30)
+                    }
+                    _ => Duration::from_secs(10),
+                };
+                next_refresh = Instant::now() + cadence;
             }
         }
 
