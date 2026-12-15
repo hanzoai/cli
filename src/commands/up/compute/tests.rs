@@ -268,6 +268,32 @@ fn renders_the_home_page() {
         "arm64",
         "2026-12-03T02:33:56Z",
     )])));
+    b.apply(Update::Models(vec![
+        ModelRow {
+            id: "zen7".into(),
+            loaded: true,
+            port: Some(36900),
+            size_gib: None,
+        },
+        ModelRow {
+            id: "kai".into(),
+            loaded: true,
+            port: Some(8082),
+            size_gib: None,
+        },
+        ModelRow {
+            id: "enso".into(),
+            loaded: true,
+            port: Some(8080),
+            size_gib: None,
+        },
+        ModelRow {
+            id: "zen7-mini".into(),
+            loaded: false,
+            port: None,
+            size_gib: Some(13.0),
+        },
+    ]));
     b.apply(Update::Networks(Ok(vec![])));
     b.apply(Update::Accounts {
         active: Some("hanzo/z".into()),
@@ -301,7 +327,10 @@ fn renders_the_home_page() {
         "darwin/arm64",
         "LOAD",
         "machines · hanzo/z",
-        "zero trust",
+        "models · 3 loaded",
+        "zen7",
+        "kai",
+        "enso",
         "hanzo/z",
         "GPU util",
         "CPU util  56%",
@@ -528,4 +557,60 @@ fn charts_hold_four_rows_and_resize_by_drag() {
     let short = grid(Rect::new(0, 3, 200, 18), &b, &b.units());
     assert_eq!(short.charts.height, 0);
     assert!(short.machines.height >= 5);
+}
+
+#[test]
+fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
+    let enso = serde_json::json!({
+        "data": [
+            {"id": "enso-flash"},
+            {"id": "enso-pro"},
+            {"id": "enso-max"},
+            {"id": "enso-ultra"}
+        ]
+    });
+    assert_eq!(parse_model_ids("enso", &enso), vec!["enso"]);
+
+    let k3s = serde_json::json!({
+        "items": [
+            {
+                "metadata": {"name": "dgx"},
+                "status": {
+                    "nodeInfo": {"operatingSystem": "linux", "architecture": "arm64"},
+                    "conditions": [{"type": "Ready", "status": "True"}]
+                }
+            },
+            {
+                "metadata": {"name": "van"},
+                "status": {
+                    "nodeInfo": {"operatingSystem": "linux", "architecture": "amd64"},
+                    "conditions": [{"type": "Ready", "status": "True"}]
+                }
+            }
+        ]
+    });
+    let nodes = parse_k3s_nodes(&k3s);
+    assert_eq!(nodes.len(), 2);
+
+    let mut b = Board {
+        host: "evo".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::ClusterNodes(nodes));
+    b.apply(Update::Fleet(Err(
+        "the hanzo/z session has ended (token refresh refused (400 Bad Request): {\"error\":\"invalid_grant\"})".into(),
+    )));
+    b.apply(Update::Linked(Err("400 Bad Request".into())));
+
+    let names: Vec<String> = b.units().into_iter().map(|u| u.label).collect();
+    assert!(names.contains(&"evo".to_string()));
+    assert!(names.contains(&"dgx".to_string()));
+    assert!(names.contains(&"van".to_string()));
+
+    let hint = panels::short_cloud_error(
+        "the hanzo/z session has ended (token refresh refused (400 Bad Request): invalid_grant)",
+    );
+    assert!(hint.contains("hanzo auth login"));
+    assert!(!hint.contains("400 Bad Request"));
 }
