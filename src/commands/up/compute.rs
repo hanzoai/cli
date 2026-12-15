@@ -307,7 +307,15 @@ impl Board {
                     if local_probe.send(Update::Models(models)).is_err() {
                         break;
                     }
-                    let nodes = probe_cluster_nodes().await;
+                    let mut nodes = probe_mesh_peers().await;
+                    let k3s = probe_cluster_nodes().await;
+                    let seen_mesh: HashSet<String> =
+                        nodes.iter().map(|n| n.name.to_lowercase()).collect();
+                    for n in k3s {
+                        if !seen_mesh.contains(&n.name.to_lowercase()) {
+                            nodes.push(n);
+                        }
+                    }
                     if local_probe.send(Update::ClusterNodes(nodes)).is_err() {
                         break;
                     }
@@ -802,6 +810,88 @@ async fn probe_local_models() -> Vec<ModelRow> {
     }
 
     rows
+}
+
+/// Parses `hanzod`'s `/v1/mesh` peer list into deduplicated `Linked` LAN rows
+/// (so macOS & Linux LAN siblings such as `ra`, `dbc`/`isis`, `dgx`, `van`
+/// appear live in `machines` even when cloud OAuth has expired).
+pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
+    let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut best: HashMap<String, ((bool, u64, u64), Linked)> = HashMap::new();
+    for p in peers {
+        let hostname = p
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if hostname.is_empty() {
+            continue;
+        }
+        let addr = p.get("mesh_addr").and_then(|v| v.as_str()).unwrap_or("");
+        let mem = p.get("memory_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let seen_ms = p.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let os = p.get("os").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let arch = match p.get("arch").and_then(|v| v.as_str()).unwrap_or("") {
+            "aarch64" => "arm64".to_string(),
+            "x86_64" => "amd64".to_string(),
+            other => other.to_string(),
+        };
+        let state = match p.get("state").and_then(|v| v.as_str()).unwrap_or("") {
+            "healthy" | "online" | "active" => "online",
+            _ => "offline",
+        };
+        let last_seen = if seen_ms > 0 {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(seen_ms as i64)
+                .map(|dt| dt.to_rfc3339())
+        } else {
+            None
+        };
+        let score = (addr.contains(":3691"), mem, seen_ms);
+        let key = hostname.to_lowercase();
+        if best.get(&key).is_none_or(|(prev, _)| score > *prev) {
+            best.insert(
+                key,
+                (
+                    score,
+                    Linked {
+                        id: format!("mesh:{hostname}"),
+                        name: hostname.to_string(),
+                        kind: "mesh".into(),
+                        state: state.into(),
+                        os,
+                        arch,
+                        last_seen,
+                    },
+                ),
+            );
+        }
+    }
+    let mut out: Vec<Linked> = best.into_values().map(|(_, l)| l).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Reads live LAN peers from local `hanzod` (`/v1/mesh`, zero cloud auth required).
+async fn probe_mesh_peers() -> Vec<Linked> {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(resp) = client.get("http://127.0.0.1:3690/v1/mesh").send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map(|v| parse_mesh_peers(&v))
+        .unwrap_or_default()
 }
 
 /// Parses `kubectl get nodes -o json` output into `Linked` LAN cluster rows.
