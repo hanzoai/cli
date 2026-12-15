@@ -192,6 +192,59 @@ pub(crate) enum AuthCommands {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum SshKeyCommands {
+    /// List SSH public keys registered for your Hanzo IAM identity / org
+    #[command(alias = "ls")]
+    List {
+        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
+        api: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
+        output: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an SSH public key to Hanzo IAM / Hanzo Factory via `/v1/git/keys` (defaults to ~/.ssh/id_ed25519.pub)
+    Add {
+        /// Path to the `.pub` public key file, or `-` to read from stdin
+        #[arg(value_name = "KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Key label shown in Hanzo IAM / Factory
+        #[arg(short = 't', long)]
+        title: Option<String>,
+        /// Register as a deploy key scoped to a single repository (org admin only)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Mark a deploy key read-only (pull/clone only, no push)
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
+        api: String,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
+        output: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete an SSH public key by ID (e.g. `key_7c2e` from `hanzo ssh-key list`)
+    #[command(alias = "rm")]
+    Delete {
+        /// Key ID (`key_...`) from `hanzo ssh-key list`
+        id: String,
+        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
+        api: String,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum ConfigCommands {
     List,
     Get {
