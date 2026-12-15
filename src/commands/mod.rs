@@ -50,5 +50,6 @@ pub mod network;
 pub mod participation;
 pub mod share;
 pub mod shell;
+pub mod ssh;
 pub mod vm;
 pub mod wallet;

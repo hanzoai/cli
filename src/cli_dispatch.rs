@@ -695,6 +695,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             WalletCommands::Use { address } => commands::wallet::use_wallet(&mut config, address)?,
             WalletCommands::List => commands::wallet::list(&config)?,
         },
+        Commands::Ssh {
+            machine,
+            user,
+            via,
+            args,
+        } => commands::ssh::run(&mut config, machine, user, via, args).await?,
         Commands::Share {
             target,
             backend_mode,
