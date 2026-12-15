@@ -128,7 +128,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     let mut mode = InputMode::Normal;
     let mut filter_text = String::new();
     let mut status_msg = if cfg.read_only {
-        "Read-only mode (pass --allow-mutations for restart/delete)".to_string()
+        "Read-only mode (pass --allow-mutations for restart/delete/GPU)".to_string()
     } else {
         "Mutations enabled (confirmed delete & restart)".to_string()
     };
@@ -154,6 +154,9 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
 
     let res = loop {
         compute_board.poll();
+        if let Some(notice) = compute_board.notice.take() {
+            status_msg = notice;
+        }
 
         if Instant::now() >= next_refresh {
             let ns_ref = active_ns.as_deref();
@@ -418,6 +421,13 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                             }
                             KeyCode::Char('-') if active_tab == ViewTab::Overview => {
                                 compute_board.grow(-1);
+                            }
+                            KeyCode::Char('g') if active_tab == ViewTab::Overview => {
+                                status_msg = if cfg.read_only {
+                                    "GPU on/off requires --allow-mutations".to_string()
+                                } else {
+                                    compute_board.toggle_gpu()
+                                };
                             }
                             KeyCode::Char('<') if active_tab == ViewTab::Overview => {
                                 compute_board.widen(4);
@@ -1338,6 +1348,7 @@ Resource Actions:
   Enter / d     Describe selected resource + events
   y             View YAML (Secret values automatically redacted)
   l / Shift+L   View current / previous container logs
+  g             Overview: selected machine's GPU on/off (requires --allow-mutations)
   s             Open interactive pod shell
   Shift+F       Port-forward command helper
   r             Restart deployment / statefulset / daemonset (requires --allow-mutations)

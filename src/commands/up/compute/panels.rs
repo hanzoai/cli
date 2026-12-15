@@ -116,9 +116,12 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         None => " machines ".into(),
     };
     let block = panel(title);
-    // The model column goes first when the panel is narrow, then the GPU name shrinks.
+    // The model column goes first when the panel is narrow, then the capacity
+    // column, then the GPU name shrinks. A GPU the capacity policy holds back
+    // reads `off` in the GPU column at every width.
     let inner = area.width.saturating_sub(2) as usize;
-    let wide = inner >= 112;
+    let capped = inner >= 110;
+    let wide = inner >= 134;
     let gw = if inner >= 90 || wide { 18 } else { 12 };
     let row = |name: &str,
                os: &str,
@@ -128,10 +131,14 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                util: &str,
                temp: &str,
                tps: &str,
+               cap: &str,
                model: &str,
                when: &str| {
         let mut s =
             format!("{name:<14}{os:<14}{load:>6}{mem:>6}  {gpu:<gw$}{util:>6}{temp:>7}{tps:>9}");
+        if capped {
+            s.push_str(&format!("  {cap:<20}"));
+        }
         if wide {
             s.push_str(&format!("  {model:<22}"));
         }
@@ -142,7 +149,8 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         format!(
             "  {}",
             row(
-                "MACHINE", "OS", "LOAD", "MEM", "GPU", "UTIL", "TEMP", "TOK/S", "MODEL", "SEEN"
+                "MACHINE", "OS", "LOAD", "MEM", "GPU", "UTIL", "TEMP", "TOK/S", "CAP", "MODEL",
+                "SEEN"
             )
         ),
         Style::default()
@@ -216,12 +224,21 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             u.at.map(|a| age(now() - a)).unwrap_or_else(|| "—".into())
         };
         let name: String = u.label.chars().take(13).collect();
-        let gpu: String = if u.spec.gpus.is_empty() {
-            "—".into()
-        } else {
-            gpu_name(&u.spec).chars().take(gw - 1).collect()
+        let caps = board.caps.get(&u.label.to_lowercase());
+        let off = caps.is_some_and(|c| c.gpu_off());
+        let gpu: String = match (off, u.spec.gpus.is_empty()) {
+            (true, true) => "off".into(),
+            (true, false) => format!("off · {}", gpu_name(&u.spec)).chars().take(gw - 1).collect(),
+            (false, true) => "—".into(),
+            (false, false) => gpu_name(&u.spec).chars().take(gw - 1).collect(),
         };
-        let text = row(&name, &os, &load, &mem, &gpu, &util, &temp, &tps, &model, &when);
+        let cap: String = caps
+            .map(|c| c.held())
+            .unwrap_or_else(|| "—".into())
+            .chars()
+            .take(20)
+            .collect();
+        let text = row(&name, &os, &load, &mem, &gpu, &util, &temp, &tps, &cap, &model, &when);
         let mut style = Style::default().fg(if fresh { Color::White } else { Color::DarkGray });
         if i == board.selected {
             style = style

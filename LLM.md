@@ -341,6 +341,15 @@ whatever holds the GPU (nvidia compute-app pids and their parents) plus
 :8000/:30000, read as vLLM or SGLang Prometheus. Cloud reads run on their own task
 with a 10s ceiling: a slow API never stalls the local board.
 
+Node capacity on the machines list comes from local hanzod's `/v1/mesh` cards
+(`cpus`/`gpus`/`memory_bytes` are what its capacity policy lets schedulers use,
+`physical` the machine): the CAP column shows what a policy holds back (`cpu 8/20
+mem 48/128G`, `full`), and a GPU held back reads `off · <gpu>`. `g` on the selected
+machine reads `GET /v1/node/capacity` from its hanzod (loopback for this machine,
+the card's mesh IP:3690 for a peer), flips the policy's `gpu`, and `PUT`s the whole
+policy back with the person's bearer; `hanzo console` needs `--allow-mutations` for
+it. A peer's hanzod answers only when its `http_addr` is not loopback.
+
 **Savings: what a session used, read three ways and never added together**
 (`gen:src/savings.rs` shared, the meter read in `commands/savings.rs`; `gen:src/summary.rs` the end-of-session block;
 `up/savings.rs` console page 6). *Reported* tokens are what a backend's own stream
