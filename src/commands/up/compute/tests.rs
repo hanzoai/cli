@@ -270,7 +270,7 @@ fn renders_the_home_page() {
     )])));
     b.apply(Update::Models(vec![
         ModelRow {
-            id: "zen7".into(),
+            id: "zen-7".into(),
             loaded: true,
             port: Some(36900),
             size_gib: None,
@@ -288,7 +288,7 @@ fn renders_the_home_page() {
             size_gib: None,
         },
         ModelRow {
-            id: "zen7-mini".into(),
+            id: "zen-7-mini".into(),
             loaded: false,
             port: None,
             size_gib: Some(13.0),
@@ -328,7 +328,7 @@ fn renders_the_home_page() {
         "LOAD",
         "machines · hanzo/z",
         "models · 3 loaded",
-        "zen7",
+        "zen-7",
         "kai-2",
         "enso-1",
         "hanzo/z",
@@ -572,6 +572,8 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     assert_eq!(parse_model_ids("enso", &enso), vec!["enso-1"]);
     let kai = serde_json::json!({"data": [{"id": "kai"}]});
     assert_eq!(parse_model_ids("kai", &kai), vec!["kai-2"]);
+    let zen = serde_json::json!({"data": [{"id": "zen7"}, {"id": "zen7-mini"}]});
+    assert_eq!(parse_model_ids("engine", &zen), vec!["zen-7", "zen-7-mini"]);
 
     let k3s = serde_json::json!({
         "items": [
