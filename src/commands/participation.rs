@@ -142,12 +142,49 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_string())
 }
 
-fn detect_execution_classes(extra: &[String]) -> Vec<String> {
+fn has_hardware_vulkan_summary(summary: &str) -> bool {
+    summary.lines().any(|line| {
+        line.contains("PHYSICAL_DEVICE_TYPE_DISCRETE_GPU")
+            || line.contains("PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU")
+    })
+}
+
+fn has_rocm() -> bool {
+    std::path::Path::new("/dev/kfd").exists()
+        && (which::which("rocm-smi").is_ok()
+            || which::which("rocminfo").is_ok()
+            || std::path::Path::new("/opt/rocm").exists())
+}
+
+fn has_vulkan() -> bool {
+    if which::which("vulkaninfo").is_err() {
+        return false;
+    }
+    std::process::Command::new("vulkaninfo")
+        .arg("--summary")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| has_hardware_vulkan_summary(&String::from_utf8_lossy(&o.stdout)))
+}
+
+fn detect_execution_classes_with(
+    has_metal: bool,
+    has_cuda: bool,
+    has_rocm_gpu: bool,
+    has_vulkan_gpu: bool,
+    extra: &[String],
+) -> Vec<String> {
     let mut classes = vec!["cpu".to_string()];
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    classes.push("gpu-metal".to_string());
-    if which::which("nvidia-smi").is_ok() {
-        classes.push("gpu-cuda".to_string());
+    for (present, name) in [
+        (has_metal, "metal"),
+        (has_cuda, "cuda"),
+        (has_rocm_gpu, "rocm"),
+        (has_vulkan_gpu, "vulkan"),
+    ] {
+        if present {
+            classes.push(name.to_string());
+        }
     }
     for c in extra {
         let norm = c.trim().to_ascii_lowercase();
@@ -156,6 +193,12 @@ fn detect_execution_classes(extra: &[String]) -> Vec<String> {
         }
     }
     classes
+}
+
+fn detect_execution_classes(extra: &[String]) -> Vec<String> {
+    let has_metal = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let has_cuda = which::which("nvidia-smi").is_ok();
+    detect_execution_classes_with(has_metal, has_cuda, has_rocm(), has_vulkan(), extra)
 }
 
 pub fn discover_capabilities_with_key(
@@ -1098,5 +1141,32 @@ mod tests {
         assert!(caps1.node_id.starts_with("node-"));
         assert!(caps1.execution_classes.contains(&"cpu".to_string()));
         assert!(caps1.execution_classes.contains(&"inference".to_string()));
+    }
+
+    #[test]
+    fn detect_execution_classes_canonical_names_and_order() {
+        assert_eq!(
+            detect_execution_classes_with(false, false, true, true, &["inference".into(), "rocm".into()]),
+            vec!["cpu", "rocm", "vulkan", "inference"]
+        );
+        assert_eq!(
+            detect_execution_classes_with(true, true, false, false, &["metal".into()]),
+            vec!["cpu", "metal", "cuda"]
+        );
+        assert!(detect_execution_classes_with(true, true, true, true, &[])
+            .iter()
+            .all(|c| !c.starts_with("gpu-")));
+    }
+
+    #[test]
+    fn vulkan_summary_filters_llvmpipe_and_accepts_hardware_gpus() {
+        let cpu_only = "\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName = llvmpipe\n";
+        assert!(!has_hardware_vulkan_summary(cpu_only));
+
+        let evo_apu = "\tdeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n\tdeviceName = AMD Radeon 8060S Graphics (RADV STRIX_HALO)\n\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n";
+        assert!(has_hardware_vulkan_summary(evo_apu));
+
+        let discrete = "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName = RTX\n";
+        assert!(has_hardware_vulkan_summary(discrete));
     }
 }

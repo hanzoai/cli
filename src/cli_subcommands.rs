@@ -493,7 +493,7 @@ pub(crate) enum ContributeCommands {
     /// Enable opt-in resource contribution with explicit consent and resource limits
     #[command(visible_alias = "set", alias = "on", alias = "start")]
     Enable {
-        /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu-cuda)
+        /// Execution classes to contribute (repeatable, e.g. --class inference --class cuda)
         #[arg(long = "class", value_name = "CLASS")]
         classes: Vec<String>,
         /// Maximum CPU cores dedicated to contributed workloads
