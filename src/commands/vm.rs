@@ -142,7 +142,10 @@ pub(crate) fn check_linux_kvm(kvm: KvmState, arch: &str) -> Result<()> {
 /// Validate Linux x86-64 virtualization prerequisites, separating `/dev/kvm`
 /// issues from a missing `cloud-hypervisor` binary so users never see the
 /// misleading `"Virtualization is not enabled on this machine"` error.
-pub(crate) fn check_linux_x86_64_host(kvm: KvmState, cloud_hypervisor: Option<&Path>) -> Result<()> {
+pub(crate) fn check_linux_x86_64_host(
+    kvm: KvmState,
+    cloud_hypervisor: Option<&Path>,
+) -> Result<()> {
     check_linux_kvm(kvm, "x86_64")?;
     if cloud_hypervisor.is_none() {
         bail!(

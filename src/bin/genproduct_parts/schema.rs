@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 pub(super) const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 pub(super) const METHOD_PRIORITY: [&str; 5] = ["PATCH", "PUT", "POST", "DELETE", "GET"];
@@ -586,4 +586,3 @@ pub(super) fn method_rank(m: &str) -> usize {
         .position(|x| *x == m)
         .unwrap_or(usize::MAX)
 }
-

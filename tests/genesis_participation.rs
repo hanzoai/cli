@@ -10,11 +10,7 @@ fn isolated_hanzo(root: &Path) -> Command {
     let home = root.join("home");
     let xdg = root.join("xdg");
     let cfg = root.join("cfg");
-    for d in [
-        home.as_path(),
-        xdg.as_path(),
-        cfg.as_path(),
-    ] {
+    for d in [home.as_path(), xdg.as_path(), cfg.as_path()] {
         std::fs::create_dir_all(d).unwrap();
     }
     let mut cmd = Command::cargo_bin("hanzo").expect("hanzo binary builds");
@@ -114,12 +110,7 @@ fn proof_generate_verify_rejects_replay_and_tampering() {
 
     // First verify succeeds and records nonce in replay ledger
     let verify1 = isolated_hanzo(root.path())
-        .args([
-            "proof",
-            "verify",
-            receipt_path.to_str().unwrap(),
-            "--json",
-        ])
+        .args(["proof", "verify", receipt_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(
@@ -205,7 +196,14 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
 
     // 2. Top-level join --dry-run
     let join_out = isolated_hanzo(root.path())
-        .args(["join", "mainnet", "--class", "inference", "--dry-run", "--json"])
+        .args([
+            "join",
+            "mainnet",
+            "--class",
+            "inference",
+            "--dry-run",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -308,7 +306,10 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     let earn_json: Value = serde_json::from_slice(&earnings_out.stdout).unwrap();
     assert_eq!(earn_json["source"].as_str(), Some("local"));
     assert_eq!(earn_json["local"]["total_receipts"].as_u64(), Some(1));
-    assert_eq!(earn_json["local"]["total_output_tokens"].as_u64(), Some(300));
+    assert_eq!(
+        earn_json["local"]["total_output_tokens"].as_u64(),
+        Some(300)
+    );
 
     // 6. Top-level `validate stake --dry-run`
     let stake_out = isolated_hanzo(root.path())
@@ -395,4 +396,3 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(leave_json["node_id"].as_str(), Some(node_id));
     assert_eq!(leave_json["drained"], Value::Bool(false));
 }
-

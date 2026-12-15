@@ -610,8 +610,7 @@ pub(crate) fn workload_for_with_env(
             emitted.insert(*name);
         }
     }
-    if (emitted.contains("GITHUB_CLIENT_SECRET")
-        || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
+    if (emitted.contains("GITHUB_CLIENT_SECRET") || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
         && !emitted.contains("GITHUB_CLIENT_ID")
         && !emitted.contains("GITHUB_APP_CLIENT_ID")
     {
@@ -621,15 +620,12 @@ pub(crate) fn workload_for_with_env(
         )?);
         emitted.insert("GITHUB_CLIENT_ID");
     }
-    if (emitted.contains("GITHUB_CLIENT_SECRET")
-        || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
+    if (emitted.contains("GITHUB_CLIENT_SECRET") || emitted.contains("GITHUB_APP_CLIENT_SECRET"))
         && !emitted.contains("GITHUB_APP_ID")
     {
         extra_env.push_str(&yaml_env_block("GITHUB_APP_ID", DEFAULT_DEV_GITHUB_APP_ID)?);
     }
-    if emitted.contains("GOOGLE_CLIENT_SECRET")
-        && !emitted.contains("GOOGLE_CLIENT_ID")
-    {
+    if emitted.contains("GOOGLE_CLIENT_SECRET") && !emitted.contains("GOOGLE_CLIENT_ID") {
         extra_env.push_str(&yaml_env_block(
             "GOOGLE_CLIENT_ID",
             DEFAULT_DEV_GOOGLE_CLIENT_ID,

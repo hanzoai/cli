@@ -169,7 +169,10 @@ pub(super) async fn startup_notice(
             target::Register::from_machine(host, &sample),
         )
         .await?;
-        answer.folders.is_empty().then_some(NO_FOLDER_GRANTED_NOTICE)
+        answer
+            .folders
+            .is_empty()
+            .then_some(NO_FOLDER_GRANTED_NOTICE)
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), query)
         .await
