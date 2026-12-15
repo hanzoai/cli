@@ -111,9 +111,11 @@ pub(super) fn render_charts(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
 }
 
 pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &[Unit]) {
-    let title = match &board.account {
-        Some(a) => format!(" machines · {a} "),
-        None => " machines ".into(),
+    let title = match (&board.account, board.filter.trim()) {
+        (Some(a), "") => format!(" machines · {a} "),
+        (Some(a), q) => format!(" machines · {a} · /{q} "),
+        (None, "") => " machines ".into(),
+        (None, q) => format!(" machines · /{q} "),
     };
     let block = panel(title);
     // The model column goes first when the panel is narrow, then the capacity
@@ -160,12 +162,27 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     let mut lines = vec![head];
     // Rows past the panel scroll: the window slides so the selection stays on it.
     let room = area.height.saturating_sub(3) as usize;
-    let fit = if units.len() > room { room.saturating_sub(2) } else { room }.max(1);
-    let first = board.selected.saturating_sub(fit - 1).min(units.len().saturating_sub(fit));
+    let vis = board.visible(units);
+    let pos = vis.iter().position(|&i| i == board.selected).unwrap_or(0);
+    let fit = if vis.len() > room {
+        room.saturating_sub(2)
+    } else {
+        room
+    }
+    .max(1);
+    let first = pos
+        .saturating_sub(fit - 1)
+        .min(vis.len().saturating_sub(fit));
     if first > 0 {
         lines.push(Line::from(dim(format!("  ↑ {first} more"))));
     }
-    for (i, u) in units.iter().enumerate().skip(first).take(fit) {
+    if vis.is_empty() && !units.is_empty() {
+        lines.push(Line::from(dim(
+            "  no machine matches the filter — Esc clears it",
+        )));
+    }
+    for &i in vis.iter().skip(first).take(fit) {
+        let u = &units[i];
         let m = &u.metrics;
         let fresh = u.local || u.online;
         let dot = if i == board.selected {
@@ -228,7 +245,10 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         let off = caps.is_some_and(|c| c.gpu_off());
         let gpu: String = match (off, u.spec.gpus.is_empty()) {
             (true, true) => "off".into(),
-            (true, false) => format!("off · {}", gpu_name(&u.spec)).chars().take(gw - 1).collect(),
+            (true, false) => format!("off · {}", gpu_name(&u.spec))
+                .chars()
+                .take(gw - 1)
+                .collect(),
             (false, true) => "—".into(),
             (false, false) => gpu_name(&u.spec).chars().take(gw - 1).collect(),
         };
@@ -238,7 +258,9 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .chars()
             .take(20)
             .collect();
-        let text = row(&name, &os, &load, &mem, &gpu, &util, &temp, &tps, &cap, &model, &when);
+        let text = row(
+            &name, &os, &load, &mem, &gpu, &util, &temp, &tps, &cap, &model, &when,
+        );
         let mut style = Style::default().fg(if fresh { Color::White } else { Color::DarkGray });
         if i == board.selected {
             style = style
@@ -247,7 +269,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         }
         lines.push(Line::from(vec![dot, Span::styled(text, style)]));
     }
-    let rest = units.len().saturating_sub(first + fit);
+    let rest = vis.len().saturating_sub(first + fit);
     if rest > 0 {
         lines.push(Line::from(dim(format!("  ↓ {rest} more"))));
     }
@@ -317,13 +339,19 @@ pub(super) fn render_side(f: &mut Frame, area: Rect, board: &Board) {
             model_lines.push(Line::from(dim(" none loaded — `hanzo engine serve`")));
         }
         _ => {
-            let total = board.models.len();
+            let q = board.filter.trim().to_ascii_lowercase();
+            let shown: Vec<&super::ModelRow> = board
+                .models
+                .iter()
+                .filter(|m| q.is_empty() || m.id.to_ascii_lowercase().contains(&q))
+                .collect();
+            let total = shown.len();
             let fit = if total > max_rows && max_rows > 1 {
                 max_rows - 1
             } else {
                 max_rows
             };
-            for m in board.models.iter().take(fit) {
+            for m in shown.iter().take(fit) {
                 let dot = if m.loaded {
                     Span::styled(" ● ", Style::default().fg(Color::Green))
                 } else {
@@ -346,10 +374,7 @@ pub(super) fn render_side(f: &mut Frame, area: Rect, board: &Board) {
             }
         }
     }
-    f.render_widget(
-        Paragraph::new(model_lines).block(panel(title)),
-        rows[0],
-    );
+    f.render_widget(Paragraph::new(model_lines).block(panel(title)), rows[0]);
 
     let mut accts = Vec::new();
     if board.accounts.is_empty() {
@@ -370,4 +395,93 @@ pub(super) fn render_side(f: &mut Frame, area: Rect, board: &Board) {
         Paragraph::new(accts).block(panel(" accounts ".into())),
         rows[1],
     );
+}
+
+/// What runs on this host under the machine table: pods, services and
+/// inference workers ranked by CPU, narrowed by the same `/` filter.
+pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board) {
+    let q = board.filter.trim().to_ascii_lowercase();
+    let mut rows: Vec<&super::TopRow> = board
+        .top
+        .iter()
+        .filter(|w| {
+            q.is_empty()
+                || [
+                    w.name.as_str(),
+                    w.kind.as_str(),
+                    w.host.as_str(),
+                    w.status.as_str(),
+                ]
+                .iter()
+                .any(|f| f.to_ascii_lowercase().contains(&q))
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.cpu
+            .partial_cmp(&a.cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let title = if q.is_empty() {
+        format!(" workloads · {} by cpu ", rows.len())
+    } else {
+        format!(" workloads · {} match /{q} ", rows.len())
+    };
+    let inner = area.width.saturating_sub(2) as usize;
+    let name_w = inner.saturating_sub(2 + 10 + 11 + 14 + 6 + 6).clamp(12, 40);
+    let line = |name: &str, kind: &str, host: &str, status: &str, cpu: &str, mem: &str| {
+        format!("{name:<name_w$}{kind:<10}{host:<11}{status:<14}{cpu:>6}{mem:>6}")
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "  {}",
+            line("WORKLOAD", "KIND", "HOST", "STATUS", "CPU", "MEM")
+        ),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let room = area.height.saturating_sub(3) as usize;
+    let fit = if rows.len() > room {
+        room.saturating_sub(1)
+    } else {
+        room
+    };
+    if rows.is_empty() {
+        lines.push(Line::from(dim(if board.top.is_empty() {
+            "  reading what runs here…"
+        } else {
+            "  no workload matches the filter — Esc clears it"
+        })));
+    }
+    for w in rows.iter().take(fit) {
+        let color = if w.bad { Color::Yellow } else { Color::White };
+        let name: String = w.name.chars().take(name_w - 1).collect();
+        let cpu = format!("{:.1}", w.cpu);
+        let mem = format!("{:.1}", w.mem);
+        lines.push(Line::from(vec![
+            Span::styled(
+                if w.bad { "▲ " } else { "  " },
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled(
+                line(
+                    &name,
+                    &w.kind.chars().take(9).collect::<String>(),
+                    &w.host.chars().take(10).collect::<String>(),
+                    &w.status.chars().take(13).collect::<String>(),
+                    &cpu,
+                    &mem,
+                ),
+                Style::default().fg(color),
+            ),
+        ]));
+    }
+    if rows.len() > fit {
+        lines.push(Line::from(dim(format!(
+            "  ↓ {} more — 5 Services lists them all",
+            rows.len() - fit
+        ))));
+    }
+    f.render_widget(Paragraph::new(lines).block(panel(title)), area);
 }

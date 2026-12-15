@@ -574,6 +574,17 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     assert_eq!(parse_model_ids("kai", &kai), vec!["kai-2"]);
     let zen = serde_json::json!({"data": [{"id": "zen7"}, {"id": "zen7-mini"}]});
     assert_eq!(parse_model_ids("engine", &zen), vec!["zen-7", "zen-7-mini"]);
+    // `default` is never a model; `zkai-2` is kai-2 with a backbone, not a second model.
+    let all =
+        serde_json::json!({"data": [{"id": "default"}, {"id": "zen7"}, {"id": "zen7-coder"}]});
+    assert_eq!(
+        parse_model_ids("engine", &all),
+        vec!["zen-7", "zen-7-coder"]
+    );
+    let default_only = serde_json::json!({"data": [{"id": "default"}]});
+    assert!(parse_model_ids("engine", &default_only).is_empty());
+    let kai3 = serde_json::json!({"data": [{"id": "kai"}, {"id": "kai-1"}, {"id": "zkai-2"}]});
+    assert_eq!(parse_model_ids("kai", &kai3), vec!["kai-1", "kai-2"]);
 
     let k3s = serde_json::json!({
         "items": [
@@ -632,9 +643,15 @@ fn hanzod_mesh_peers_include_macos_lan_machines_deduplicated() {
     });
     let peers = parse_mesh_peers(&mesh);
     assert_eq!(peers.len(), 3);
-    assert!(peers.iter().any(|p| p.name == "ra" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
-    assert!(peers.iter().any(|p| p.name == "dbc" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
-    assert!(peers.iter().any(|p| p.name == "dgx" && p.os == "linux" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers
+        .iter()
+        .any(|p| p.name == "ra" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers
+        .iter()
+        .any(|p| p.name == "dbc" && p.os == "darwin" && p.arch == "arm64" && p.state == "online"));
+    assert!(peers
+        .iter()
+        .any(|p| p.name == "dgx" && p.os == "linux" && p.arch == "arm64" && p.state == "online"));
 }
 
 #[test]
@@ -668,8 +685,22 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
         ..Default::default()
     };
     b.apply(Update::Linked(Ok(vec![
-        linked("src_dgx", "dgx", "offline", "linux", "arm64", "2026-12-14T03:00:00Z"),
-        linked("src_isis", "isis", "offline", "darwin", "arm64", "2026-12-03T02:00:00Z"),
+        linked(
+            "src_dgx",
+            "dgx",
+            "offline",
+            "linux",
+            "arm64",
+            "2026-12-14T03:00:00Z",
+        ),
+        linked(
+            "src_isis",
+            "isis",
+            "offline",
+            "darwin",
+            "arm64",
+            "2026-12-03T02:00:00Z",
+        ),
     ])));
     b.apply(Update::ClusterNodes(peers));
 
@@ -678,15 +709,24 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     let isis = units.iter().find(|u| u.label == "isis").expect("isis");
     let ra = units.iter().find(|u| u.label == "ra").expect("ra");
 
-    assert_eq!((dgx.spec.os.as_str(), dgx.spec.arch.as_str()), ("linux", "arm64"));
+    assert_eq!(
+        (dgx.spec.os.as_str(), dgx.spec.arch.as_str()),
+        ("linux", "arm64")
+    );
     assert_eq!(gpu_name(&dgx.spec), "NVIDIA GB10");
     assert!(dgx.online);
 
-    assert_eq!((isis.spec.os.as_str(), isis.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(
+        (isis.spec.os.as_str(), isis.spec.arch.as_str()),
+        ("darwin", "arm64")
+    );
     assert_eq!(gpu_name(&isis.spec), "Apple M4 Max");
     assert!(isis.online);
 
-    assert_eq!((ra.spec.os.as_str(), ra.spec.arch.as_str()), ("darwin", "arm64"));
+    assert_eq!(
+        (ra.spec.os.as_str(), ra.spec.arch.as_str()),
+        ("darwin", "arm64")
+    );
     assert_eq!(gpu_name(&ra.spec), "Apple M4 Max");
     assert!(ra.online);
 }
@@ -702,7 +742,10 @@ fn sse_frame_parser_and_event_snapshot_extract_models_and_peers() {
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].0.as_deref(), Some("3"));
     assert_eq!(frames[0].1, "snapshot");
-    assert!(buf.contains("partial"), "incomplete frame must stay buffered");
+    assert!(
+        buf.contains("partial"),
+        "incomplete frame must stay buffered"
+    );
 
     let val: serde_json::Value = serde_json::from_str(&frames[0].2).unwrap();
     let (models, peers) = parse_event_snapshot(&val);
@@ -766,7 +809,10 @@ fn an_event_snapshot_carries_the_same_capacity_as_the_mesh() {
     let mut snapshot = mesh_with_capacity();
     let own = snapshot.as_object_mut().unwrap().remove("self").unwrap();
     snapshot["self_card"] = own;
-    assert_eq!(parse_mesh_caps(&snapshot), parse_mesh_caps(&mesh_with_capacity()));
+    assert_eq!(
+        parse_mesh_caps(&snapshot),
+        parse_mesh_caps(&mesh_with_capacity())
+    );
     snapshot["self_card"] = serde_json::Value::Null;
     assert!(!parse_mesh_caps(&snapshot).contains_key("evo"));
 }
@@ -783,8 +829,16 @@ fn the_machines_table_shows_what_each_policy_holds_back() {
             "dgx".to_string(),
             Caps {
                 host: "127.0.0.1".into(),
-                effective: Capacity { gpus: 0, cpus: 8, memory_bytes: 48 * GIB },
-                physical: Capacity { gpus: 1, cpus: 20, memory_bytes: 128 * GIB },
+                effective: Capacity {
+                    gpus: 0,
+                    cpus: 8,
+                    memory_bytes: 48 * GIB,
+                },
+                physical: Capacity {
+                    gpus: 1,
+                    cpus: 20,
+                    memory_bytes: 128 * GIB,
+                },
             },
         )]
         .into(),
@@ -814,8 +868,16 @@ fn a_gpu_toggle_answer_updates_the_row_and_the_status_line() {
     let mut b = Board::default();
     let caps = Caps {
         host: "192.168.1.31".into(),
-        effective: Capacity { gpus: 0, cpus: 16, memory_bytes: 128 * GIB },
-        physical: Capacity { gpus: 1, cpus: 16, memory_bytes: 128 * GIB },
+        effective: Capacity {
+            gpus: 0,
+            cpus: 16,
+            memory_bytes: 128 * GIB,
+        },
+        physical: Capacity {
+            gpus: 1,
+            cpus: 16,
+            memory_bytes: 128 * GIB,
+        },
     };
     b.apply(Update::Gpu {
         key: "ra".into(),
@@ -835,14 +897,18 @@ fn a_gpu_toggle_answer_updates_the_row_and_the_status_line() {
 }
 
 /// A hanzod that answers `GET`/`PUT /v1/node/capacity` and keeps what it was sent.
-async fn capacity_server(policy: serde_json::Value) -> (String, tokio::sync::mpsc::Receiver<(String, String)>) {
+async fn capacity_server(
+    policy: serde_json::Value,
+) -> (String, tokio::sync::mpsc::Receiver<(String, String)>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/node/capacity", listener.local_addr().unwrap());
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
             let tx = tx.clone();
             let policy = policy.clone();
             tokio::spawn(async move {
@@ -854,11 +920,17 @@ async fn capacity_server(policy: serde_json::Value) -> (String, tokio::sync::mps
                         return;
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
                     let head = String::from_utf8_lossy(&buf[..end]).to_string();
                     let len = head
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
                         .unwrap_or(0);
                     if buf.len() < end + 4 + len {
                         continue;
@@ -867,10 +939,14 @@ async fn capacity_server(policy: serde_json::Value) -> (String, tokio::sync::mps
                     buf.drain(..end + 4 + len);
                     let auth = head
                         .lines()
-                        .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
+                        .find_map(|l| {
+                            l.strip_prefix("authorization: ")
+                                .or_else(|| l.strip_prefix("Authorization: "))
+                        })
                         .unwrap_or("")
                         .to_string();
-                    let physical = serde_json::json!({ "gpus": 1, "cpus": 16, "memory_bytes": 128 * GIB });
+                    let physical =
+                        serde_json::json!({ "gpus": 1, "cpus": 16, "memory_bytes": 128 * GIB });
                     let reply = if head.starts_with("GET ") {
                         serde_json::json!({ "physical": physical, "policy": policy, "effective": physical, "active_window": null })
                     } else {
@@ -896,8 +972,10 @@ async fn capacity_server(policy: serde_json::Value) -> (String, tokio::sync::mps
 
 #[tokio::test]
 async fn flipping_the_gpu_keeps_the_rest_of_the_policy() {
-    let windows = serde_json::json!([{ "days": "mon-fri", "from": "22:00", "to": "07:00", "gpu": true }]);
-    let (url, mut sent) = capacity_server(serde_json::json!({ "cpus": 8, "windows": windows })).await;
+    let windows =
+        serde_json::json!([{ "days": "mon-fri", "from": "22:00", "to": "07:00", "gpu": true }]);
+    let (url, mut sent) =
+        capacity_server(serde_json::json!({ "cpus": 8, "windows": windows })).await;
     let (effective, physical, on) = flip_gpu(&url, "tok").await.unwrap();
     assert!(!on);
     assert_eq!(effective.gpus, 0);
@@ -905,7 +983,10 @@ async fn flipping_the_gpu_keeps_the_rest_of_the_policy() {
     let (auth, body) = sent.recv().await.unwrap();
     assert_eq!(auth, "Bearer tok");
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "cpus": 8, "gpu": false, "windows": windows }));
+    assert_eq!(
+        body,
+        serde_json::json!({ "cpus": 8, "gpu": false, "windows": windows })
+    );
 
     // Offline turns back to available.
     let (url, mut sent) = capacity_server(serde_json::json!({ "gpu": false })).await;
@@ -913,7 +994,10 @@ async fn flipping_the_gpu_keeps_the_rest_of_the_policy() {
     assert!(on);
     assert_eq!(effective.gpus, 1);
     let (_, body) = sent.recv().await.unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "gpu": true }));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "gpu": true })
+    );
 }
 
 #[tokio::test]
@@ -925,4 +1009,80 @@ async fn an_unreachable_hanzod_says_why() {
         .await
         .unwrap_err();
     assert!(err.contains("does not answer on :3690"), "{err}");
+}
+
+#[test]
+fn model_names_are_one_standard_and_never_prose() {
+    for (raw, want) in [
+        ("zen7", "zen-7"),
+        ("Zen7-35B-A3B-PLE", "zen-7-35b-a3b-ple"),
+        ("zen7-35b-a3b-nvfp4-v2f", "zen-7-35b-a3b-nvfp4-v2f"),
+        ("kai-models/kai-2.0", "kai-2"),
+        ("kai-models/kai-1.14", "kai-1"),
+        ("kai-2.0", "kai-2"),
+        ("zkai-2", "kai-2"),
+        ("kai-2-mini", "kai-2-mini"),
+        ("embeddinggemma-300M-BF16.gguf", "embeddinggemma-300m-bf16"),
+        (
+            "/data/models/zen7-35b-a3b-nvfp4-v2f",
+            "zen-7-35b-a3b-nvfp4-v2f",
+        ),
+    ] {
+        assert_eq!(canonical_model_id(raw), want, "{raw}");
+    }
+    // The catalog's prose title is ignored; the id decides the name, and non-models vanish.
+    let val = serde_json::json!({
+        "loaded": [{"id": "default"}, {"id": "zen7", "port": 36900}],
+        "disk_models": [
+            {"id": "kai-models/kai-2.0", "title": "Kai 2.0 (UltraBERT-380M 32K Decision & Safety Engine)", "size_gib": 1.5},
+            {"id": "patches", "size_gib": 2.4},
+            {"id": "zen7", "size_gib": 22.4}
+        ]
+    });
+    let (models, _) = parse_event_snapshot(&val);
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["zen-7", "kai-2"]);
+}
+
+#[test]
+fn filter_narrows_machines_and_selection_skips_the_rest() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Linked(Ok(vec![
+        linked(
+            "src_evo",
+            "evo",
+            "online",
+            "linux",
+            "x86_64",
+            "2026-12-15T00:00:00Z",
+        ),
+        linked(
+            "src_van",
+            "van",
+            "online",
+            "linux",
+            "x86_64",
+            "2026-12-15T00:00:00Z",
+        ),
+    ])));
+    let units = b.units();
+    assert!(units.len() >= 3);
+    assert_eq!(b.visible(&units).len(), units.len());
+    b.filter = "evo".into();
+    let vis = b.visible(&units);
+    assert_eq!(vis.len(), 1);
+    assert_eq!(units[vis[0]].label, "evo");
+    b.next();
+    assert_eq!(units[b.selected].label, "evo");
+    b.previous();
+    assert_eq!(
+        units[b.selected].label, "evo",
+        "one match: the selection stays on it"
+    );
+    b.filter.clear();
+    assert_eq!(b.visible(&units).len(), units.len());
 }

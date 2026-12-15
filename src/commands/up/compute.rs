@@ -28,7 +28,7 @@ use ratatui::{
 use serde::Deserialize;
 
 mod panels;
-use panels::{render_charts, render_machines, render_side};
+use panels::{render_charts, render_machines, render_side, render_top};
 
 #[cfg(test)]
 mod tests;
@@ -182,7 +182,11 @@ impl Caps {
             parts.push(format!("cpu {}/{}", e.cpus, p.cpus));
         }
         if e.memory_bytes < p.memory_bytes {
-            parts.push(format!("mem {}/{}G", e.memory_bytes >> 30, p.memory_bytes >> 30));
+            parts.push(format!(
+                "mem {}/{}G",
+                e.memory_bytes >> 30,
+                p.memory_bytes >> 30
+            ));
         }
         if parts.is_empty() {
             "full".into()
@@ -299,8 +303,24 @@ pub struct Board {
     pub history: HashMap<String, History>,
     pub selected: usize,
     pub panes: Panes,
+    /// The live filter (`/`): narrows machines, workloads and models together.
+    pub filter: String,
+    /// What runs on this host, pods first among equals; the page ranks it by CPU.
+    pub top: Vec<TopRow>,
     rx: Option<Receiver<Update>>,
     tx: Option<Sender<Update>>,
+}
+
+/// One running thing in the workloads panel under the machines.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TopRow {
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub status: String,
+    pub cpu: f32,
+    pub mem: f32,
+    pub bad: bool,
 }
 
 /// What the person has sized by hand: chart rows and the side column's share
@@ -339,6 +359,7 @@ pub struct Grid {
     pub cores: Rect,
     pub charts: Rect,
     pub machines: Rect,
+    pub top: Rect,
     pub side: Rect,
     pub per_row: usize,
 }
@@ -357,7 +378,15 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
     };
     // The charts keep their sized height; the table takes what is left and
     // scrolls. On a short terminal the charts shrink, then vanish.
-    let room = area.height.saturating_sub(9 + cores_h + 5);
+    let unit_h: u16 = if units
+        .get(board.selected)
+        .is_some_and(|u| u.metrics.model.is_some())
+    {
+        9
+    } else {
+        8
+    };
+    let room = area.height.saturating_sub(unit_h + cores_h + 5);
     let charts_h = match (board.panes.charts + 2).min(room) {
         h if h < 4 => 0,
         h => h,
@@ -365,7 +394,7 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(9),
+            Constraint::Length(unit_h),
             Constraint::Length(cores_h),
             Constraint::Length(charts_h),
             Constraint::Min(5),
@@ -378,11 +407,25 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
             Constraint::Percentage(board.panes.side),
         ])
         .split(rows[3]);
+    // Machines take the rows they need; the workloads panel takes the rest
+    // when there is room for it, otherwise the table keeps the whole column.
+    let left = cols[0];
+    let (machines, top) = if left.height >= 12 {
+        let want = (board.visible(units).len() as u16 + 3).clamp(5, left.height - 5);
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(want), Constraint::Min(5)])
+            .split(left);
+        (parts[0], parts[1])
+    } else {
+        (left, Rect::new(left.x, left.bottom(), left.width, 0))
+    };
     Grid {
         unit: rows[0],
         cores: rows[1],
         charts: rows[2],
-        machines: cols[0],
+        machines,
+        top,
         side: cols[1],
         per_row,
     }
@@ -775,33 +818,85 @@ impl Board {
             let bearer = crate::commands::daemon::bearer(&mut cfg)
                 .await
                 .unwrap_or_default();
-            let url = format!("http://{}/v1/node/capacity", authority(&caps.host, HANZOD_PORT));
-            let result = flip_gpu(&url, &bearer).await.map(|(effective, physical, on)| {
-                (
-                    Caps {
-                        host: caps.host,
-                        effective,
-                        physical,
-                    },
-                    on,
-                )
-            });
+            let url = format!(
+                "http://{}/v1/node/capacity",
+                authority(&caps.host, HANZOD_PORT)
+            );
+            let result = flip_gpu(&url, &bearer)
+                .await
+                .map(|(effective, physical, on)| {
+                    (
+                        Caps {
+                            host: caps.host,
+                            effective,
+                            physical,
+                        },
+                        on,
+                    )
+                });
             let _ = tx.send(Update::Gpu { key, label, result });
         });
         line
     }
 
-    pub fn next(&mut self) {
-        let n = self.units().len();
-        if n > 0 {
-            self.selected = (self.selected + 1) % n;
+    /// Indices of the machines that match the filter, in list order.
+    pub fn visible(&self, units: &[Unit]) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| {
+                q.is_empty()
+                    || [
+                        u.label.as_str(),
+                        u.spec.os.as_str(),
+                        u.spec.arch.as_str(),
+                        gpu_name(&u.spec).as_str(),
+                        u.metrics.model.as_deref().unwrap_or(""),
+                    ]
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Moves the selection `by` rows through the visible machines, wrapping.
+    pub fn step(&mut self, by: isize) {
+        let units = self.units();
+        let vis = self.visible(&units);
+        if vis.is_empty() {
+            return;
         }
+        let at = vis.iter().position(|&i| i == self.selected);
+        let to = match at {
+            Some(p) => (p as isize + by).rem_euclid(vis.len() as isize) as usize,
+            None => 0,
+        };
+        self.selected = vis[to];
+    }
+
+    pub fn next(&mut self) {
+        self.step(1);
     }
 
     pub fn previous(&mut self) {
-        let n = self.units().len();
-        if n > 0 {
-            self.selected = (self.selected + n - 1) % n;
+        self.step(-1);
+    }
+
+    pub fn first(&mut self) {
+        self.step_to(true);
+    }
+
+    pub fn last(&mut self) {
+        self.step_to(false);
+    }
+
+    fn step_to(&mut self, first: bool) {
+        let units = self.units();
+        let vis = self.visible(&units);
+        if let Some(&i) = if first { vis.first() } else { vis.last() } {
+            self.selected = i;
         }
     }
 
@@ -902,25 +997,45 @@ async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
 /// Normalizes model display IDs to the canonical hyphenated `family-version`
 /// convention (`zen-7`, `kai-2`, `enso-1`).
 pub(super) fn canonical_model_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("zen7") {
+    let name = raw.trim().rsplit('/').next().unwrap_or("").trim();
+    let name = name
+        .strip_suffix(".gguf")
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    if name == "zen7" {
         return "zen-7".to_string();
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("zen7-")
-        .or_else(|| trimmed.strip_prefix("Zen7-"))
-    {
+    if let Some(rest) = name.strip_prefix("zen7-") {
         return format!("zen-7-{rest}");
     }
-    if trimmed.eq_ignore_ascii_case("kai-2.0") {
-        return "kai-2".to_string();
+    // One name per family generation: `kai-2.0`, `kai-1.14` and `zkai-2` are kai-2, kai-1, kai-2.
+    if let Some(rest) = name
+        .strip_prefix("zkai-")
+        .or_else(|| name.strip_prefix("kai-"))
+    {
+        let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !major.is_empty()
+            && rest[major.len()..]
+                .chars()
+                .all(|c| c == '.' || c.is_ascii_digit())
+        {
+            return format!("kai-{major}");
+        }
     }
-    trimmed.to_string()
+    name
 }
 
-/// Parses an OpenAI-compatible `/v1/models` payload, dropping the generic
-/// `"default"` alias when concrete IDs exist, normalizing `"zen7"` → `"zen-7"`,
-/// mapping Kai's `"kai"` alias to canonical `"kai-2"`, and collapsing Enso
+/// Directories `hanzod` scans under the models root that hold no model.
+fn is_catalog_noise(id: &str) -> bool {
+    matches!(
+        id,
+        "patches" | "hf" | "lmstudio" | "quarantine" | "speech" | "studio"
+    )
+}
+
+/// Parses an OpenAI-compatible `/v1/models` payload, dropping the `"default"`
+/// alias, normalizing `"zen7"` → `"zen-7"`, mapping Kai's `"kai"` alias and
+/// `"zkai-2"` to canonical `"kai-2"`, and collapsing Enso
 /// routing tiers (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`) into a
 /// single `"enso-1"`.
 pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<String> {
@@ -933,9 +1048,7 @@ pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<Str
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if ids.iter().any(|id| id != "default") {
-        ids.retain(|id| id != "default");
-    }
+    ids.retain(|id| !id.eq_ignore_ascii_case("default"));
     if source == "enso"
         && !ids.is_empty()
         && ids.iter().all(|id| id == "enso" || id.starts_with("enso-"))
@@ -989,17 +1102,17 @@ async fn probe_local_models() -> Vec<ModelRow> {
     }
 
     // Available models on disk + any hanzod-managed loaded model.
-    if let Ok(resp) = client.get("http://127.0.0.1:3690/v1/ai/models").send().await {
+    if let Ok(resp) = client
+        .get("http://127.0.0.1:3690/v1/ai/models")
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                     let mut disk: Vec<ModelRow> = Vec::new();
                     for item in arr {
-                        let id = item
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
+                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
                         if id.is_empty()
                             || id.starts_with("adapters/")
                             || item
@@ -1009,17 +1122,13 @@ async fn probe_local_models() -> Vec<ModelRow> {
                         {
                             continue;
                         }
-                        let raw_title = item
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(id);
-                        let title = canonical_model_id(raw_title);
-                        let canon_id = canonical_model_id(id);
+                        let title = canonical_model_id(id);
+                        if is_catalog_noise(&title) {
+                            continue;
+                        }
+                        let canon_id = title.clone();
                         if loaded_ids.contains(&id.to_lowercase())
                             || loaded_ids.contains(&canon_id.to_lowercase())
-                            || loaded_ids.contains(&title.to_lowercase())
                         {
                             continue;
                         }
@@ -1203,7 +1312,9 @@ pub(super) fn parse_mesh_caps(val: &serde_json::Value) -> HashMap<String, Caps> 
         let rank = (
             local,
             addr.contains(":3691"),
-            card.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            card.get("last_seen_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
         );
         if best.get(&name).is_none_or(|(r, _)| rank > *r) {
             best.insert(
@@ -1227,7 +1338,10 @@ pub(super) fn parse_mesh_caps(val: &serde_json::Value) -> HashMap<String, Caps> 
 /// policy back (`PUT`, which needs the person's bearer). A window still
 /// overrides it while active. Returns the capacity after the change and
 /// whether the policy now has the GPU available.
-pub(super) async fn flip_gpu(url: &str, bearer: &str) -> Result<(Capacity, Capacity, bool), String> {
+pub(super) async fn flip_gpu(
+    url: &str,
+    bearer: &str,
+) -> Result<(Capacity, Capacity, bool), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -1293,13 +1407,10 @@ pub(crate) fn parse_event_snapshot(val: &serde_json::Value) -> (Vec<ModelRow>, V
                 .and_then(|v| v.as_str())
                 .map(canonical_model_id)
                 .unwrap_or_default();
-            if id.is_empty() || !seen_models.insert(id.to_lowercase()) {
+            if id.is_empty() || id == "default" || !seen_models.insert(id.to_lowercase()) {
                 continue;
             }
-            let port = item
-                .get("port")
-                .and_then(|v| v.as_u64())
-                .map(|p| p as u16);
+            let port = item.get("port").and_then(|v| v.as_u64()).map(|p| p as u16);
             rows.push(ModelRow {
                 id,
                 loaded: true,
@@ -1311,17 +1422,12 @@ pub(crate) fn parse_event_snapshot(val: &serde_json::Value) -> (Vec<ModelRow>, V
 
     if let Some(arr) = val.get("disk_models").and_then(|v| v.as_array()) {
         for item in arr {
-            let raw_title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .or_else(|| item.get("id").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .trim();
-            if raw_title.is_empty() {
-                continue;
-            }
-            let title = canonical_model_id(raw_title);
-            if !seen_models.insert(title.to_lowercase()) {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let title = canonical_model_id(id);
+            if title.is_empty()
+                || is_catalog_noise(&title)
+                || !seen_models.insert(title.to_lowercase())
+            {
                 continue;
             }
             let size_gib = item
@@ -1346,7 +1452,11 @@ pub(crate) fn parse_event_snapshot(val: &serde_json::Value) -> (Vec<ModelRow>, V
 pub(crate) fn drain_sse_frames(buf: &mut String) -> Vec<(Option<String>, String, String)> {
     let mut frames = Vec::new();
     while let Some(pos) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
-        let sep_len = if buf[pos..].starts_with("\r\n\r\n") { 4 } else { 2 };
+        let sep_len = if buf[pos..].starts_with("\r\n\r\n") {
+            4
+        } else {
+            2
+        };
         let block = buf[..pos].to_string();
         buf.drain(..pos + sep_len);
 
@@ -1387,8 +1497,7 @@ async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
     // One-shot initial k3s node snapshot (never polled repeatedly when SSE is active).
     let k3s_nodes = probe_cluster_nodes().await;
     let merge_k3s = |mut peers: Vec<Linked>, k3s: &[Linked]| -> Vec<Linked> {
-        let seen_mesh: HashSet<String> =
-            peers.iter().map(|n| n.name.to_lowercase()).collect();
+        let seen_mesh: HashSet<String> = peers.iter().map(|n| n.name.to_lowercase()).collect();
         for n in k3s {
             if !seen_mesh.contains(&n.name.to_lowercase()) {
                 peers.push(n.clone());
@@ -1766,6 +1875,9 @@ pub fn render(f: &mut Frame, area: Rect, board: &Board) {
         }
     }
     render_machines(f, g.machines, board, &units);
+    if g.top.height > 0 {
+        render_top(f, g.top, board);
+    }
     render_side(f, g.side, board);
 }
 
@@ -2028,7 +2140,7 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
             vec![
                 Line::from(vec![
                     label("SERVE"),
-                    val(model.clone(), ACCENT),
+                    val(canonical_model_id(model), ACCENT),
                     dim("   decode "),
                     Span::styled(spark(&h.decode, w, None), Style::default().fg(ACCENT)),
                     val(rate(m.decode), Color::White),
