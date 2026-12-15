@@ -372,14 +372,14 @@ pub(crate) async fn call(
 /// against the caller's own project list before sending, so `--project cli`
 /// works instead of answering 400 "project is not a valid uuid".
 async fn resolve_sentinel_project(seam: &Seam, path: &str, query: Vec<String>) -> Result<Vec<String>> {
-    if !path.starts_with("/v1/o11y/sentinel/") || path.starts_with("/v1/o11y/sentinel/projects") {
+    if !takes_sentinel_project(path) {
         return Ok(query);
     }
     let Some(wanted) = sentinel_project_to_resolve(&query) else {
         return Ok(query);
     };
     let Reply { status, body } = seam
-        .send(Method::GET, "/v1/o11y/sentinel/projects", &[], None)
+        .send(Method::GET, SENTINEL_PROJECTS, &[], None)
         .await?;
     if !(200..300).contains(&status) {
         // Let the original call surface the server's own refusal.
@@ -387,6 +387,16 @@ async fn resolve_sentinel_project(seam: &Seam, path: &str, query: Vec<String>) -
     }
     let id = match_sentinel_project(&body, &wanted)?;
     Ok(replace_project(query, &id))
+}
+
+/// The project list every sentinel name resolves against.
+const SENTINEL_PROJECTS: &str = "/v1/o11y/sentinel/projects";
+
+/// A sentinel route other than the project list itself: the routes beside
+/// [`SENTINEL_PROJECTS`] under its parent.
+pub(super) fn takes_sentinel_project(path: &str) -> bool {
+    let parent = &SENTINEL_PROJECTS[..=SENTINEL_PROJECTS.rfind('/').expect("a path")];
+    path.starts_with(parent) && !path.starts_with(SENTINEL_PROJECTS)
 }
 
 /// The `project=` value that needs resolving: present and not already a UUID.
@@ -452,6 +462,15 @@ mod sentinel_project_tests {
     use super::*;
 
     const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    #[test]
+    fn every_sentinel_route_but_the_project_list_resolves_its_project() {
+        assert!(takes_sentinel_project("/v1/o11y/sentinel/logs"));
+        assert!(takes_sentinel_project("/v1/o11y/sentinel/issues/abc"));
+        assert!(!takes_sentinel_project("/v1/o11y/sentinel/projects"));
+        assert!(!takes_sentinel_project("/v1/o11y/sentinel"));
+        assert!(!takes_sentinel_project("/v1/o11y/logs"));
+    }
 
     #[test]
     fn only_non_uuid_project_values_are_resolved() {

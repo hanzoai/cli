@@ -531,39 +531,7 @@ pub async fn leave(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn mine_call(method: Method, body: Option<&Value>) -> Result<Value> {
-    let reply = mine_send(method, body).await?;
-    if !(200..300).contains(&reply.status) {
-        let why = reply
-            .body
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| reply.body.to_string());
-        bail!("hanzod refused ({}): {}", reply.status, why);
-    }
-    Ok(reply.body)
-}
-
-#[cfg(unix)]
-async fn mine_send(method: Method, body: Option<&Value>) -> Result<hanzo_client::Reply> {
-    let sock = crate::commands::host::zap_socket()?;
-    crate::zap::send(&sock, &method, "/v1/node/mine", "", body)
-        .await
-        .context("hanzod is not running; start it with `hanzo host start`")
-}
-
-#[cfg(not(unix))]
-async fn mine_send(method: Method, body: Option<&Value>) -> Result<hanzo_client::Reply> {
-    use hanzo_client::{Http, Request, Transport};
-    let addr = crate::commands::host::http_addr();
-    let mut req = Request::new(method, format!("http://{addr}/v1/node/mine"));
-    if let Some(b) = body {
-        req = req.body(b.clone());
-    }
-    Http::default()
-        .send(req)
-        .await
-        .context("hanzod is not running; start it with `hanzo host start`")
+    crate::commands::daemon::node(method, crate::commands::daemon::NODE_MINE, body).await
 }
 
 pub async fn mine_start(
