@@ -37,7 +37,7 @@ use crate::commands::product::Seam;
 use crate::commands::{network, status};
 use crate::config::Config;
 use crate::iam::{paths, store};
-use hanzo_gen::context::{self, Machine, Metrics, Spec};
+use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
 use hanzo_gen::sample::Sampler;
 use hanzo_gen::{target, Root};
 
@@ -88,7 +88,56 @@ pub struct Linked {
     pub state: String,
     pub os: String,
     pub arch: String,
+    #[serde(default)]
+    pub gpu_model: Option<String>,
     pub last_seen: Option<String>,
+}
+
+impl Linked {
+    /// Merges another discovery record for the same host without losing
+    /// non-empty OS/arch/GPU telemetry or live online state.
+    fn online_or_merge(&mut self, other: &Linked, other_is_newer: bool) {
+        if other.state == "online" {
+            self.state = "online".into();
+        }
+        if other_is_newer {
+            if !other.id.is_empty() {
+                self.id = other.id.clone();
+            }
+            if other.last_seen.is_some() {
+                self.last_seen = other.last_seen.clone();
+            }
+        }
+        if self.os.is_empty() && !other.os.is_empty() {
+            self.os = other.os.clone();
+        }
+        if self.arch.is_empty() && !other.arch.is_empty() {
+            self.arch = other.arch.clone();
+        }
+        if self.gpu_model.as_deref().is_none_or(str::is_empty)
+            && other.gpu_model.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            self.gpu_model = other.gpu_model.clone();
+        }
+    }
+}
+
+/// Normalizes `(os, arch)` deterministically into canonical OCI/Go labels so
+/// Rust (`macos`/`aarch64`, `linux`/`x86_64`) and Go/k3s (`darwin`/`arm64`,
+/// `linux`/`amd64`) sources always match.
+pub(super) fn canonical_os_arch(os: &str, arch: &str) -> (String, String) {
+    let norm_os = match os.trim().to_ascii_lowercase().as_str() {
+        "macos" | "osx" | "darwin" => "darwin".to_string(),
+        "linux" => "linux".to_string(),
+        "windows" | "win32" => "windows".to_string(),
+        other => other.to_string(),
+    };
+    let norm_arch = match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => "arm64".to_string(),
+        "x86_64" | "amd64" => "amd64".to_string(),
+        other => other.to_string(),
+    };
+    (norm_os, norm_arch)
 }
 
 /// One local inference model (either currently loaded in a local server or
@@ -477,35 +526,95 @@ impl Board {
                 metrics: t.metrics.clone(),
             })
             .collect();
-        // One row per linked name; a machine linked from several installs keeps
-        // its newest link. Local k3s cluster nodes act as a live LAN fallback so
-        // cluster siblings remain visible even when cloud auth expires.
-        let mut links: HashMap<String, &Linked> = HashMap::new();
+        // One row per linked name; merge fields from cloud linked + local LAN
+        // mesh + k3s nodes so freshest status, canonical os/arch, and detected
+        // GPU model are preserved regardless of arrival order.
+        let mut links: HashMap<String, Linked> = HashMap::new();
         for l in self.linked.iter().chain(self.cluster_nodes.iter()) {
             let key = l.name.to_lowercase();
-            if links.get(&key).is_none_or(|n| linked_at(n) < linked_at(l)) {
-                links.insert(key, l);
+            let (norm_os, norm_arch) = canonical_os_arch(&l.os, &l.arch);
+            let mut incoming = l.clone();
+            incoming.os = norm_os;
+            incoming.arch = norm_arch;
+            match links.get_mut(&key) {
+                None => {
+                    links.insert(key, incoming);
+                }
+                Some(prev) => {
+                    let newer = linked_at(prev) < linked_at(&incoming);
+                    prev.online_or_merge(&incoming, newer);
+                }
             }
         }
         // A link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on
         // that host, not a machine: it folds into the host's row and keeps it
         // online, or stands in for a host that has no row of its own.
-        let mut seats: HashMap<String, (bool, Option<i64>, &Linked)> = HashMap::new();
-        let mut machines = Vec::new();
+        let mut seats: HashMap<String, (bool, Option<i64>, Linked)> = HashMap::new();
+        let mut machines: Vec<Linked> = Vec::new();
         for (key, l) in links {
             match seat(&key) {
                 Some(host) => {
-                    let s = seats.entry(host.to_string()).or_insert((false, None, l));
-                    s.0 |= l.state == "online";
-                    s.1 = s.1.max(linked_at(l));
+                    let host_key = host.to_string();
+                    let entry = seats
+                        .entry(host_key)
+                        .or_insert_with(|| (false, None, l.clone()));
+                    entry.0 |= l.state == "online";
+                    entry.1 = entry.1.max(linked_at(&l));
+                    if entry.2.gpu_model.is_none() && l.gpu_model.is_some() {
+                        entry.2.gpu_model = l.gpu_model.clone();
+                    }
+                    if entry.2.os.is_empty() && !l.os.is_empty() {
+                        entry.2.os = l.os.clone();
+                    }
+                    if entry.2.arch.is_empty() && !l.arch.is_empty() {
+                        entry.2.arch = l.arch.clone();
+                    }
                 }
                 None => machines.push(l),
             }
         }
+        // Index non-seat machines by lowercase name so fleet targets can
+        // backfill missing GPU/OS/arch from LAN mesh/linked records.
+        let by_name: HashMap<String, &Linked> = machines
+            .iter()
+            .map(|l| (l.name.to_lowercase(), l))
+            .collect();
         for u in rest.iter_mut() {
-            if let Some((online, at, _)) = seats.get(&u.label.to_lowercase()) {
+            let key = u.label.to_lowercase();
+            let (norm_os, norm_arch) = canonical_os_arch(&u.spec.os, &u.spec.arch);
+            u.spec.os = norm_os;
+            u.spec.arch = norm_arch;
+            if let Some((online, at, seat_link)) = seats.get(&key) {
                 u.online |= *online;
                 u.at = u.at.max(*at);
+                if u.spec.gpus.is_empty() {
+                    if let Some(model) = seat_link.gpu_model.as_deref().filter(|s| !s.is_empty()) {
+                        u.spec.gpus.push(Gpu {
+                            vendor: String::new(),
+                            model: model.to_string(),
+                            memory: 0,
+                        });
+                    }
+                }
+            }
+            if let Some(l) = by_name.get(&key) {
+                u.online |= l.state == "online";
+                u.at = u.at.max(linked_at(l));
+                if u.spec.os.is_empty() && !l.os.is_empty() {
+                    u.spec.os = l.os.clone();
+                }
+                if u.spec.arch.is_empty() && !l.arch.is_empty() {
+                    u.spec.arch = l.arch.clone();
+                }
+                if u.spec.gpus.is_empty() {
+                    if let Some(model) = l.gpu_model.as_deref().filter(|s| !s.is_empty()) {
+                        u.spec.gpus.push(Gpu {
+                            vendor: String::new(),
+                            model: model.to_string(),
+                            memory: 0,
+                        });
+                    }
+                }
             }
         }
         let hosts: HashSet<String> = std::iter::once(self.host.to_lowercase())
@@ -514,7 +623,7 @@ impl Board {
             .collect();
         for (host, (_, _, l)) in &seats {
             if !hosts.contains(host) {
-                machines.push(l);
+                machines.push(l.clone());
             }
         }
         let on_page = |name: &str| {
@@ -526,16 +635,45 @@ impl Board {
             .filter(|l| !on_page(&l.name))
             .map(|l| {
                 let label = seat(&l.name).unwrap_or(&l.name).to_string();
-                let seat = seats.get(&label.to_lowercase());
+                let seat_entry = seats.get(&label.to_lowercase());
+                let (os, arch) = canonical_os_arch(
+                    if l.os.is_empty() {
+                        seat_entry.map(|s| s.2.os.as_str()).unwrap_or("")
+                    } else {
+                        &l.os
+                    },
+                    if l.arch.is_empty() {
+                        seat_entry.map(|s| s.2.arch.as_str()).unwrap_or("")
+                    } else {
+                        &l.arch
+                    },
+                );
+                let gpu_model = l
+                    .gpu_model
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        seat_entry.and_then(|s| s.2.gpu_model.as_deref().filter(|g| !g.is_empty()))
+                    });
+                let gpus = gpu_model
+                    .map(|model| {
+                        vec![Gpu {
+                            vendor: String::new(),
+                            model: model.to_string(),
+                            memory: 0,
+                        }]
+                    })
+                    .unwrap_or_default();
                 Unit {
                     key: l.id.clone(),
                     label,
                     local: false,
-                    online: l.state == "online" || seat.is_some_and(|s| s.0),
-                    at: linked_at(l).max(seat.and_then(|s| s.1)),
+                    online: l.state == "online" || seat_entry.is_some_and(|s| s.0),
+                    at: linked_at(&l).max(seat_entry.and_then(|s| s.1)),
                     spec: Spec {
-                        os: l.os.clone(),
-                        arch: l.arch.clone(),
+                        os,
+                        arch,
+                        gpus,
                         ..Default::default()
                     },
                     metrics: Metrics::default(),
@@ -840,7 +978,7 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
     let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let mut best: HashMap<String, ((bool, u64, u64), Linked)> = HashMap::new();
+    let mut best: HashMap<String, ((bool, bool, u64, u64), Linked)> = HashMap::new();
     for p in peers {
         let hostname = p
             .get("hostname")
@@ -853,12 +991,16 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
         let addr = p.get("mesh_addr").and_then(|v| v.as_str()).unwrap_or("");
         let mem = p.get("memory_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
         let seen_ms = p.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-        let os = p.get("os").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let arch = match p.get("arch").and_then(|v| v.as_str()).unwrap_or("") {
-            "aarch64" => "arm64".to_string(),
-            "x86_64" => "amd64".to_string(),
-            other => other.to_string(),
-        };
+        let (os, arch) = canonical_os_arch(
+            p.get("os").and_then(|v| v.as_str()).unwrap_or(""),
+            p.get("arch").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let gpu_model = p
+            .get("gpu_model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let state = match p.get("state").and_then(|v| v.as_str()).unwrap_or("") {
             "healthy" | "online" | "active" => "online",
             _ => "offline",
@@ -869,7 +1011,7 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
         } else {
             None
         };
-        let score = (addr.contains(":3691"), mem, seen_ms);
+        let score = (addr.contains(":3691"), gpu_model.is_some(), mem, seen_ms);
         let key = hostname.to_lowercase();
         if best.get(&key).is_none_or(|(prev, _)| score > *prev) {
             best.insert(
@@ -883,6 +1025,7 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
                         state: state.into(),
                         os,
                         arch,
+                        gpu_model,
                         last_seen,
                     },
                 ),
@@ -951,6 +1094,7 @@ pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
                     })
                 })
                 .unwrap_or(false);
+            let (os, arch) = canonical_os_arch(&os, &arch);
             Some(Linked {
                 id: format!("k3s:{name}"),
                 name,
@@ -958,6 +1102,7 @@ pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
                 state: if ready { "online" } else { "offline" }.into(),
                 os,
                 arch,
+                gpu_model: None,
                 last_seen: None,
             })
         })

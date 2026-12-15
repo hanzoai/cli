@@ -9,8 +9,8 @@ use ratatui::{
 };
 
 use super::{
-    age, cpu_temp_color, dim, gpu_name, gpu_temp_color, load_color, mem_pct, now, panel,
-    swap_pct, tokens, val, Board, History, Reading, Unit, ACCENT, DIM,
+    age, canonical_os_arch, cpu_temp_color, dim, gpu_name, gpu_temp_color, load_color, mem_pct,
+    now, panel, swap_pct, tokens, val, Board, History, Reading, Unit, ACCENT, DIM,
 };
 
 /// The history row: sparkDash's area charts over everything kept, newest at the
@@ -170,10 +170,11 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         } else {
             dim("○ ")
         };
-        let os = match (u.spec.os.is_empty(), u.spec.arch.is_empty()) {
+        let (norm_os, norm_arch) = canonical_os_arch(&u.spec.os, &u.spec.arch);
+        let os = match (norm_os.is_empty(), norm_arch.is_empty()) {
             (true, _) => "—".to_string(),
-            (false, true) => u.spec.os.clone(),
-            (false, false) => format!("{}/{}", u.spec.os, u.spec.arch),
+            (false, true) => norm_os,
+            (false, false) => format!("{norm_os}/{norm_arch}"),
         };
         let os: String = os.chars().take(13).collect();
         // A reading carries a load; a linked machine without one reads `—`.
