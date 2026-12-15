@@ -1113,6 +1113,62 @@ pub(crate) fn create_session_body(
     obj
 }
 
+// ---------------------------------------------------------------------------
+// hanzod's own node routes (hanzoai/node `daemon/src/routes.rs`), served on
+// this machine's socket and never by api.hanzo.ai. Every client of them goes
+// through `node`, so the routes are named here once.
+// ---------------------------------------------------------------------------
+
+/// The contribution policy hanzod enforces (`hanzo contribute`).
+pub(crate) const NODE_CONTRIBUTE: &str = "/v1/node/contribute";
+/// The mining worker (`hanzo mine start|stop|status`).
+pub(crate) const NODE_MINE: &str = "/v1/node/mine";
+
+/// One request to hanzod; a non-2xx is an error carrying hanzod's own words.
+pub(crate) async fn node(method: Method, route: &str, body: Option<&Value>) -> Result<Value> {
+    let reply = send_node(method, route, body).await?;
+    if !(200..300).contains(&reply.status) {
+        let why = reply
+            .body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| reply.body.to_string());
+        bail!("hanzod refused {route} ({}): {}", reply.status, why);
+    }
+    Ok(reply.body)
+}
+
+#[cfg(unix)]
+async fn send_node(
+    method: Method,
+    route: &str,
+    body: Option<&Value>,
+) -> Result<hanzo_client::Reply> {
+    let sock = crate::commands::host::zap_socket()?;
+    crate::zap::send(&sock, &method, route, "", body)
+        .await
+        .context("hanzod is not running; start it with `hanzo host start`")
+}
+
+#[cfg(not(unix))]
+async fn send_node(
+    method: Method,
+    route: &str,
+    body: Option<&Value>,
+) -> Result<hanzo_client::Reply> {
+    use hanzo_client::{Http, Request, Transport};
+    let addr = crate::commands::host::http_addr();
+    let mut req = Request::new(method, format!("http://{addr}{route}"));
+    if let Some(b) = body {
+        req = req.body(b.clone());
+    }
+    Http::default()
+        .send(req)
+        .await
+        .context("hanzod is not running; start it with `hanzo host start`")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,7 +10,7 @@
 //! - `hanzo verify [FILE]` — cryptographic receipt, local provenance, cluster attestation, and release verification
 
 use crate::commands::lifecycle::{self, client as lc_client, project, provision, resources};
-use crate::commands::{doctor, machines, network, participation, up};
+use crate::commands::{daemon, doctor, machines, network, participation, up};
 use crate::config::Config;
 use crate::iam::{paths, store};
 use anyhow::{anyhow, bail, Context, Result};
@@ -333,7 +333,7 @@ pub async fn contribute_enable(
 
     let mut hanzod_synced = false;
     if let Ok(val) = serde_json::to_value(&policy) {
-        if hanzod_call(Method::PUT, "/v1/node/contribute", Some(&val))
+        if daemon::node(Method::PUT, daemon::NODE_CONTRIBUTE, Some(&val))
             .await
             .is_ok()
         {
@@ -398,7 +398,7 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
     let drained = participation::mine_call(Method::DELETE, None)
         .await
         .is_ok();
-    let hanzod_synced = hanzod_call(Method::DELETE, "/v1/node/contribute", None)
+    let hanzod_synced = daemon::node(Method::DELETE, daemon::NODE_CONTRIBUTE, None)
         .await
         .is_ok();
 
@@ -424,50 +424,6 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Local `hanzod` ZAP/HTTP helper
 // ---------------------------------------------------------------------------
-
-async fn hanzod_call(method: Method, route: &str, body: Option<&Value>) -> Result<Value> {
-    let reply = hanzod_send(method, route, body).await?;
-    if !(200..300).contains(&reply.status) {
-        let why = reply
-            .body
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| reply.body.to_string());
-        bail!("hanzod refused {route} ({}): {}", reply.status, why);
-    }
-    Ok(reply.body)
-}
-
-#[cfg(unix)]
-async fn hanzod_send(
-    method: Method,
-    route: &str,
-    body: Option<&Value>,
-) -> Result<hanzo_client::Reply> {
-    let sock = crate::commands::host::zap_socket()?;
-    crate::zap::send(&sock, &method, route, "", body)
-        .await
-        .context("hanzod is not running; start it with `hanzo host start`")
-}
-
-#[cfg(not(unix))]
-async fn hanzod_send(
-    method: Method,
-    route: &str,
-    body: Option<&Value>,
-) -> Result<hanzo_client::Reply> {
-    use hanzo_client::{Http, Request, Transport};
-    let addr = crate::commands::host::http_addr();
-    let mut req = Request::new(method, format!("http://{addr}{route}"));
-    if let Some(b) = body {
-        req = req.body(b.clone());
-    }
-    Http::default()
-        .send(req)
-        .await
-        .context("hanzod is not running; start it with `hanzo host start`")
-}
 
 // ---------------------------------------------------------------------------
 // Blockchain validator participation (`hanzo validate start|stop|status|stake`)
@@ -622,7 +578,7 @@ pub async fn validate_start(
     let kp = machines::load_or_create_keypair(&key_path)?;
     let node_id = machines::node_id(&kp);
 
-    let chain_resp = hanzod_call(
+    let chain_resp = daemon::node(
         Method::PUT,
         "/v1/chain",
         Some(&json!({
@@ -658,7 +614,7 @@ pub async fn validate_start(
 }
 
 pub async fn validate_stop(json_out: bool) -> Result<()> {
-    let resp = hanzod_call(Method::DELETE, "/v1/chain", None).await?;
+    let resp = daemon::node(Method::DELETE, "/v1/chain", None).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
@@ -672,7 +628,7 @@ pub async fn validate_status(cfg: &Config, json_out: bool) -> Result<()> {
     let kp = machines::load_or_create_keypair(&key_path)?;
     let node_id = machines::node_id(&kp);
     let net = network::active(cfg);
-    let resp = hanzod_call(Method::GET, "/v1/chain", None).await?;
+    let resp = daemon::node(Method::GET, "/v1/chain", None).await?;
 
     if json_out {
         println!(
@@ -760,7 +716,7 @@ pub async fn validate_stake(
 
     // Prefer local hanzod `/v1/chain/stake`, then fall back to Cloud validator stake API.
     if let Ok(val) = serde_json::to_value(&envelope) {
-        if let Ok(resp) = hanzod_call(Method::POST, "/v1/chain/stake", Some(&val)).await {
+        if let Ok(resp) = daemon::node(Method::POST, "/v1/chain/stake", Some(&val)).await {
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
