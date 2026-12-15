@@ -237,11 +237,18 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         (Reading::Pending, _) | (_, Reading::Pending) => {
             lines.push(Line::from(dim("  reading the org's machines…")))
         }
-        (Reading::Failed(e), _) | (_, Reading::Failed(e)) => lines.push(Line::from(vec![
-            Span::styled("  cloud: ", Style::default().fg(Color::Yellow)),
-            dim(e.clone()),
-        ])),
-        (Reading::Ok, Reading::Ok) if board.targets.is_empty() && board.linked.is_empty() => {
+        (Reading::Failed(e), _) | (_, Reading::Failed(e)) => {
+            let hint = short_cloud_error(e);
+            lines.push(Line::from(vec![
+                Span::styled("  auth: ", Style::default().fg(Color::Yellow)),
+                dim(hint),
+            ]));
+        }
+        (Reading::Ok, Reading::Ok)
+            if board.targets.is_empty()
+                && board.linked.is_empty()
+                && board.cluster_nodes.is_empty() =>
+        {
             lines.push(Line::from(dim(
                 "  no other machines linked — `hanzo machines link` on one",
             )))
@@ -249,6 +256,22 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         (Reading::Ok, Reading::Ok) => {}
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Condenses verbose OAuth/HTTP refresh failures into a crisp 1-line hint so
+/// `machines` never looks like it has a broken host named `cloud`.
+pub(super) fn short_cloud_error(err: &str) -> String {
+    let low = err.to_ascii_lowercase();
+    if low.contains("invalid_grant")
+        || low.contains("session has ended")
+        || low.contains("400 bad request")
+        || low.contains("401 unauthorized")
+        || low.contains("not signed in")
+    {
+        "session expired — run `hanzo auth login` to sync cloud fleet".into()
+    } else {
+        format!("cloud fleet unavailable ({err})")
+    }
 }
 
 pub(super) fn render_side(f: &mut Frame, area: Rect, board: &Board) {
@@ -260,37 +283,53 @@ pub(super) fn render_side(f: &mut Frame, area: Rect, board: &Board) {
         ])
         .split(area);
 
-    let mut nets = Vec::new();
-    match &board.net {
-        Reading::Pending => nets.push(Line::from(dim(" reading…"))),
-        Reading::Failed(e) => nets.push(Line::from(dim(format!(" {e}")))),
-        Reading::Ok if board.networks.is_empty() => {
-            nets.push(Line::from(dim(" none — `hanzo link`")))
+    let loaded_cnt = board.models.iter().filter(|m| m.loaded).count();
+    let title = if loaded_cnt > 0 {
+        format!(" models · {loaded_cnt} loaded ")
+    } else {
+        " models ".into()
+    };
+    let mut model_lines = Vec::new();
+    let max_rows = rows[0].height.saturating_sub(2) as usize;
+    match &board.models_state {
+        Reading::Pending if board.models.is_empty() => {
+            model_lines.push(Line::from(dim(" scanning local models…")));
         }
-        Reading::Ok => {
-            for n in &board.networks {
-                let up = matches!(n.status.as_str(), "active" | "online" | "up" | "ready");
-                nets.push(Line::from(vec![
-                    if up {
-                        Span::styled(" ● ", Style::default().fg(Color::Green))
-                    } else {
-                        dim(" ○ ")
-                    },
-                    val(
-                        if n.name.is_empty() {
-                            n.id.clone()
-                        } else {
-                            n.name.clone()
-                        },
-                        Color::White,
-                    ),
-                    dim(format!("  {} · {} nodes", n.status, n.nodes)),
+        _ if board.models.is_empty() => {
+            model_lines.push(Line::from(dim(" none loaded — `hanzo engine serve`")));
+        }
+        _ => {
+            let total = board.models.len();
+            let fit = if total > max_rows && max_rows > 1 {
+                max_rows - 1
+            } else {
+                max_rows
+            };
+            for m in board.models.iter().take(fit) {
+                let dot = if m.loaded {
+                    Span::styled(" ● ", Style::default().fg(Color::Green))
+                } else {
+                    dim(" ○ ")
+                };
+                let meta = match (m.loaded, m.port, m.size_gib) {
+                    (true, Some(p), _) => format!("  :{p}"),
+                    (true, None, _) => "  loaded".into(),
+                    (false, _, Some(g)) if g >= 0.1 => format!("  {g:.1}G"),
+                    (false, _, _) => String::new(),
+                };
+                model_lines.push(Line::from(vec![
+                    dot,
+                    val(m.id.clone(), if m.loaded { Color::White } else { DIM }),
+                    dim(meta),
                 ]));
+            }
+            if total > fit {
+                model_lines.push(Line::from(dim(format!("   +{} more on disk", total - fit))));
             }
         }
     }
     f.render_widget(
-        Paragraph::new(nets).block(panel(" networks · zero trust ".into())),
+        Paragraph::new(model_lines).block(panel(title)),
         rows[0],
     );
 

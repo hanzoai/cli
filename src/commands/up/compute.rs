@@ -91,11 +91,23 @@ pub struct Linked {
     pub last_seen: Option<String>,
 }
 
+/// One local inference model (either currently loaded in a local server or
+/// available on disk in `hanzod`'s catalog).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelRow {
+    pub id: String,
+    pub loaded: bool,
+    pub port: Option<u16>,
+    pub size_gib: Option<f64>,
+}
+
 /// What the background reader sends the page.
 pub enum Update {
     Local(Box<Machine>),
     Fleet(Result<Vec<Target>, String>),
     Linked(Result<Vec<Linked>, String>),
+    ClusterNodes(Vec<Linked>),
+    Models(Vec<ModelRow>),
     Networks(Result<Vec<Network>, String>),
     Accounts {
         active: Option<String>,
@@ -173,6 +185,9 @@ pub struct Board {
     pub fleet: Reading,
     pub linked: Vec<Linked>,
     pub links: Reading,
+    pub cluster_nodes: Vec<Linked>,
+    pub models: Vec<ModelRow>,
+    pub models_state: Reading,
     pub networks: Vec<Network>,
     pub net: Reading,
     pub account: Option<String>,
@@ -285,6 +300,20 @@ impl Board {
                     tokio::time::sleep(TICK).await;
                 }
             });
+            let local_probe = tx.clone();
+            handle.spawn(async move {
+                loop {
+                    let models = probe_local_models().await;
+                    if local_probe.send(Update::Models(models)).is_err() {
+                        break;
+                    }
+                    let nodes = probe_cluster_nodes().await;
+                    if local_probe.send(Update::ClusterNodes(nodes)).is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(FLEET).await;
+                }
+            });
             handle.spawn(async move {
                 let mut cfg = Config::load(None).unwrap_or_default();
                 let held = store::list(&cfg, paths::DEFAULT_BRAND);
@@ -372,6 +401,11 @@ impl Board {
                 self.links = Reading::Ok;
             }
             Update::Linked(Err(e)) => self.links = Reading::Failed(e),
+            Update::ClusterNodes(nodes) => self.cluster_nodes = nodes,
+            Update::Models(models) => {
+                self.models = models;
+                self.models_state = Reading::Ok;
+            }
             Update::Networks(Ok(n)) => {
                 self.networks = n;
                 self.net = Reading::Ok;
@@ -436,9 +470,10 @@ impl Board {
             })
             .collect();
         // One row per linked name; a machine linked from several installs keeps
-        // its newest link.
+        // its newest link. Local k3s cluster nodes act as a live LAN fallback so
+        // cluster siblings remain visible even when cloud auth expires.
         let mut links: HashMap<String, &Linked> = HashMap::new();
-        for l in &self.linked {
+        for l in self.linked.iter().chain(self.cluster_nodes.iter()) {
             let key = l.name.to_lowercase();
             if links.get(&key).is_none_or(|n| linked_at(n) < linked_at(l)) {
                 links.insert(key, l);
@@ -624,6 +659,207 @@ async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect())
+}
+
+/// Parses an OpenAI-compatible `/v1/models` payload, dropping the generic
+/// `"default"` alias when concrete IDs exist and collapsing Enso routing tiers
+/// (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`) into a single `"enso"`.
+pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = body.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = arr
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.iter().any(|id| id != "default") {
+        ids.retain(|id| id != "default");
+    }
+    ids.sort();
+    ids.dedup();
+    if source == "enso"
+        && !ids.is_empty()
+        && ids.iter().all(|id| id == "enso" || id.starts_with("enso-"))
+    {
+        return vec!["enso".to_string()];
+    }
+    ids
+}
+
+/// Probes local inference ports (`:36900` Zen7, `:8082` Kai, `:8080` Enso) for
+/// loaded models plus `hanzod` (`:3690/v1/ai/models`) for available models on disk.
+async fn probe_local_models() -> Vec<ModelRow> {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(450))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut rows: Vec<ModelRow> = Vec::new();
+    let mut loaded_ids: HashSet<String> = HashSet::new();
+
+    for (port, src) in [(36900u16, "engine"), (8082u16, "kai"), (8080u16, "enso")] {
+        let url = format!("http://127.0.0.1:{port}/v1/models");
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    for id in parse_model_ids(src, &val) {
+                        if loaded_ids.insert(id.to_lowercase()) {
+                            rows.push(ModelRow {
+                                id,
+                                loaded: true,
+                                port: Some(port),
+                                size_gib: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Available models on disk + any hanzod-managed loaded model.
+    if let Ok(resp) = client.get("http://127.0.0.1:3690/v1/ai/models").send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                    let mut disk: Vec<ModelRow> = Vec::new();
+                    for item in arr {
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if id.is_empty()
+                            || id.starts_with("adapters/")
+                            || item
+                                .get("is_drafter")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        let title = item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id);
+                        if loaded_ids.contains(&id.to_lowercase())
+                            || loaded_ids.contains(&title.to_lowercase())
+                        {
+                            continue;
+                        }
+                        let loaded = item
+                            .get("loaded")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let size_gib = item
+                            .get("size_bytes")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&b| b > 0)
+                            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                        disk.push(ModelRow {
+                            id: title.to_string(),
+                            loaded,
+                            port: if loaded { Some(3690) } else { None },
+                            size_gib,
+                        });
+                    }
+                    disk.sort_by(|a, b| {
+                        (!a.loaded)
+                            .cmp(&(!b.loaded))
+                            .then_with(|| {
+                                b.size_gib
+                                    .unwrap_or(0.0)
+                                    .partial_cmp(&a.size_gib.unwrap_or(0.0))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    for m in disk {
+                        if loaded_ids.insert(m.id.to_lowercase()) {
+                            rows.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rows
+}
+
+/// Parses `kubectl get nodes -o json` output into `Linked` LAN cluster rows.
+pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
+    let Some(items) = val.get("items").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|n| {
+            let name = n
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let os = n
+                .pointer("/status/nodeInfo/operatingSystem")
+                .and_then(|v| v.as_str())
+                .unwrap_or("linux")
+                .to_string();
+            let arch = n
+                .pointer("/status/nodeInfo/architecture")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ready = n
+                .pointer("/status/conditions")
+                .and_then(|v| v.as_array())
+                .map(|conds| {
+                    conds.iter().any(|c| {
+                        c.get("type").and_then(|v| v.as_str()) == Some("Ready")
+                            && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                    })
+                })
+                .unwrap_or(false);
+            Some(Linked {
+                id: format!("k3s:{name}"),
+                name,
+                kind: "k3s".into(),
+                state: if ready { "online" } else { "offline" }.into(),
+                os,
+                arch,
+                last_seen: None,
+            })
+        })
+        .collect()
+}
+
+/// Reads local k3s cluster nodes (zero cloud auth required) so LAN siblings
+/// (`dgx`, `evo`, `van`) always appear in `machines`.
+async fn probe_cluster_nodes() -> Vec<Linked> {
+    let call = tokio::process::Command::new("kubectl")
+        .args(["get", "nodes", "-o", "json"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(2), call).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        .map(|v| parse_k3s_nodes(&v))
+        .unwrap_or_default()
 }
 
 /// One list off the cloud through the one authenticated seam `hanzo status` reads by.
@@ -853,7 +1089,7 @@ pub fn render(f: &mut Frame, area: Rect, board: &Board) {
         Some(u) => {
             let empty = History::default();
             let h = board.history.get(&u.key).unwrap_or(&empty);
-            render_unit(f, g.unit, u, h);
+            render_unit(f, g.unit, u, h, &board.models);
             if let Some(c) = u.metrics.cores.as_ref().filter(|_| g.cores.height > 0) {
                 render_cores(f, g.cores, c, g.per_row);
             }
@@ -915,7 +1151,7 @@ fn panel(title: String) -> Block<'static> {
         ))
 }
 
-fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
+fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &[ModelRow]) {
     let s = &u.spec;
     let m = &u.metrics;
     let mut title = format!(" {} · {}", u.label, gpu_name(s));
@@ -1172,10 +1408,29 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
                 ]),
             ]
         }
-        None => vec![Line::from(vec![
-            label("SERVE"),
-            dim("no model server answering /metrics"),
-        ])],
+        None => {
+            let loaded: Vec<&str> = if u.local {
+                local_models
+                    .iter()
+                    .filter(|m| m.loaded)
+                    .map(|m| m.id.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if loaded.is_empty() {
+                vec![Line::from(vec![
+                    label("SERVE"),
+                    dim("no model server answering /metrics"),
+                ])]
+            } else {
+                vec![Line::from(vec![
+                    label("SERVE"),
+                    Span::styled("● ", Style::default().fg(Color::Green)),
+                    val(loaded.join(" · "), ACCENT),
+                ])]
+            }
+        }
     };
     f.render_widget(Paragraph::new(serve), serve_area);
 }
