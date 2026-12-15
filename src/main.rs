@@ -656,6 +656,21 @@ enum Commands {
         command: WalletCommands,
     },
 
+    /// A shell on a Hanzo machine, signed in as you (never a public sshd)
+    Ssh {
+        /// The machine: dgx, evo, van, …
+        machine: String,
+        /// Log in as this user on the machine (ssh's default otherwise)
+        #[arg(short = 'l', long)]
+        user: Option<String>,
+        /// How to reach it: Hanzo ZT, or Cloudflare Access with Hanzo IAM
+        #[arg(long, value_enum, default_value_t)]
+        via: commands::ssh::Via,
+        /// Passed to ssh after the destination, e.g. a remote command
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Publish a local service to a public https://<token>.share.hanzo.ai URL
     Share {
         target: String,
