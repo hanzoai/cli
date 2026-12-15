@@ -669,10 +669,30 @@ async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
         .collect())
 }
 
+/// Normalizes model display IDs to the canonical hyphenated `family-version`
+/// convention (`zen-7`, `kai-2`, `enso-1`).
+pub(super) fn canonical_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("zen7") {
+        return "zen-7".to_string();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("zen7-")
+        .or_else(|| trimmed.strip_prefix("Zen7-"))
+    {
+        return format!("zen-7-{rest}");
+    }
+    if trimmed.eq_ignore_ascii_case("kai-2.0") {
+        return "kai-2".to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Parses an OpenAI-compatible `/v1/models` payload, dropping the generic
-/// `"default"` alias when concrete IDs exist, mapping Kai's `"kai"` alias to
-/// canonical `"kai-2"`, and collapsing Enso routing tiers (`enso-flash`,
-/// `enso-pro`, `enso-max`, `enso-ultra`) into a single `"enso-1"`.
+/// `"default"` alias when concrete IDs exist, normalizing `"zen7"` → `"zen-7"`,
+/// mapping Kai's `"kai"` alias to canonical `"kai-2"`, and collapsing Enso
+/// routing tiers (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`) into a
+/// single `"enso-1"`.
 pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<String> {
     let Some(arr) = body.get("data").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -686,21 +706,21 @@ pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<Str
     if ids.iter().any(|id| id != "default") {
         ids.retain(|id| id != "default");
     }
-    if source == "kai" {
-        for id in &mut ids {
-            if id == "kai" {
-                *id = "kai-2".to_string();
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
     if source == "enso"
         && !ids.is_empty()
         && ids.iter().all(|id| id == "enso" || id.starts_with("enso-"))
     {
         return vec!["enso-1".to_string()];
     }
+    for id in &mut ids {
+        if source == "kai" && id == "kai" {
+            *id = "kai-2".to_string();
+        } else {
+            *id = canonical_model_id(id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
     ids
 }
 
@@ -759,16 +779,17 @@ async fn probe_local_models() -> Vec<ModelRow> {
                         {
                             continue;
                         }
-                        let title = item
+                        let raw_title = item
                             .get("title")
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or(id);
+                        let title = canonical_model_id(raw_title);
+                        let canon_id = canonical_model_id(id);
                         if loaded_ids.contains(&id.to_lowercase())
+                            || loaded_ids.contains(&canon_id.to_lowercase())
                             || loaded_ids.contains(&title.to_lowercase())
-                            || (title.eq_ignore_ascii_case("kai-2.0")
-                                && loaded_ids.contains("kai-2"))
                         {
                             continue;
                         }
@@ -782,7 +803,7 @@ async fn probe_local_models() -> Vec<ModelRow> {
                             .filter(|&b| b > 0)
                             .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
                         disk.push(ModelRow {
-                            id: title.to_string(),
+                            id: title,
                             loaded,
                             port: if loaded { Some(3690) } else { None },
                             size_gib,
