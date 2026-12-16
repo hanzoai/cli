@@ -131,8 +131,11 @@ const SHOWN: usize = 12;
 /// Where an open dropdown is: under the header item that opened it (the account's
 /// flush with the right edge), or in the upper middle for the actions menu.
 pub(super) fn pick_rect(area: Rect, p: &Pick) -> Rect {
-    let widest = p.items.iter().map(|i| i.chars().count()).max().unwrap_or(0);
-    let w = (widest.max(22) as u16 + 6).min(area.width);
+    // A row is `▶ `, the item and `  ●`; the note is a space and its words; the frame adds two.
+    let items = p.items.iter().map(|i| i.chars().count() + 5);
+    let note = p.note.iter().map(|n| n.chars().count() + 1);
+    let widest = items.chain(note).max().unwrap_or(0);
+    let w = (widest.max(26) as u16 + 2).min(area.width);
     let rows = p.shown().len().clamp(1, SHOWN) + usize::from(p.note.is_some());
     let h = (rows as u16 + 2).min(area.height);
     let (x, y) = match (&p.of, p.anchor) {
@@ -888,6 +891,7 @@ mod tests {
     use super::*;
     use crate::commands::console::providers::kubernetes::ResourceKind;
     use crate::commands::console::providers::workloads::CensusSnapshot;
+    use crate::commands::up::compute::tests::light;
     use crate::commands::up::compute::{Linked, Target as Registered, TopRow, Update};
     use crate::config::ConsoleLayout;
     use crossterm::event::KeyModifiers;
@@ -945,10 +949,8 @@ mod tests {
 
     /// This machine's OS calls it `dbc`; the org registered it as `isis`.
     fn board() -> Board {
-        let mut b = Board {
-            host: "dbc".into(),
-            ..Default::default()
-        };
+        let mut b = Board::default();
+        b.host = "dbc".into();
         b.apply(Update::Local(Box::new(machine())));
         b.apply(Update::Fleet(Ok(vec![
             target("tgt_isis", "isis", "dbc"),
@@ -1079,22 +1081,6 @@ mod tests {
 
     fn text(buf: &Buffer) -> String {
         lines(buf).join("\n")
-    }
-
-    fn light(c: Color) -> bool {
-        match c {
-            Color::White
-            | Color::Gray
-            | Color::LightRed
-            | Color::LightGreen
-            | Color::LightYellow
-            | Color::LightBlue
-            | Color::LightMagenta
-            | Color::LightCyan => true,
-            Color::Rgb(r, g, b) => (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 > 140,
-            Color::Indexed(i) => i == 7 || i == 15 || i >= 244,
-            _ => false,
-        }
     }
 
     fn mouse(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
@@ -1234,15 +1220,34 @@ mod tests {
                         );
                     }
                 }
-                // An open dropdown is raised: its own background under a soft grey cursor row.
+                // An open dropdown is raised: its own background, with a soft grey cursor row.
                 if let InputMode::Pick(pick) = &mode {
                     let r = pick_rect(AREA, pick);
-                    let inside = &buf[(r.x + 2, r.y + 1)];
-                    assert_eq!(inside.bg, compute::RAISED, "{tab:?}: {:?}", pick.of);
-                    assert!(
-                        (r.y + 1..r.bottom() - 1).any(|y| buf[(r.x + 2, y)].bg == compute::SOFT),
-                        "the cursor row has a soft fill"
+                    assert_eq!(
+                        buf[(r.x, r.y)].bg,
+                        compute::RAISED,
+                        "{tab:?}: {:?}",
+                        pick.of
                     );
+                    let lines = pick_lines(AREA, pick);
+                    assert!(
+                        lines.iter().any(|(_, k)| *k == pick.at),
+                        "{tab:?}: {:?} shows its cursor row",
+                        pick.of
+                    );
+                    for (line, k) in lines {
+                        let want = if k == pick.at {
+                            compute::SOFT
+                        } else {
+                            compute::RAISED
+                        };
+                        assert_eq!(
+                            buf[(line.x + 1, line.y)].bg,
+                            want,
+                            "{tab:?}: {:?} row {k}",
+                            pick.of
+                        );
+                    }
                 }
             }
         }
@@ -1287,7 +1292,8 @@ mod tests {
         let top: String = (acct.x..acct.right())
             .map(|x| buf[(x, 0)].symbol())
             .collect();
-        assert_eq!(top, " account hanzo/z ▾ ");
+        // Like every item it ends in a one-cell gap, which here is the margin at the edge.
+        assert_eq!(top, " account hanzo/z ▾  ");
         let got = press(click(acct.x + 3, 0), AREA, &mut u, &mut b, &head, 0);
         assert!(matches!(got, Some(Intent::Open(Of::Account))), "{got:?}");
     }
@@ -1944,11 +1950,18 @@ mod tests {
         let line = b
             .gpus_hit(frame(AREA)[1])
             .expect("a machine with two GPUs has a GPU line");
-        assert!(!text(&render(&mut u, &b, &offline(), &[])).contains("▾"));
+        // The header's dropdown items carry a `▾` of their own: only the GPU line's caret counts.
+        let caret = |u: &mut Ui, b: &Board| {
+            text(&render(u, b, &offline(), &[]))
+                .lines()
+                .find(|l| l.contains("GPU") && l.contains("util"))
+                .and_then(|l| l.chars().find(|c| matches!(c, '▸' | '▾')))
+        };
+        assert_eq!(caret(&mut u, &b), Some('▸'));
         press(click(line.x + 2, line.y), AREA, &mut u, &mut b, &head, 0);
         assert!(b.gpus_open);
+        assert_eq!(caret(&mut u, &b), Some('▾'));
         let t = text(&render(&mut u, &b, &offline(), &[]));
-        assert!(t.contains("▾"), "{t}");
         assert_eq!(
             t.lines()
                 .filter(|l| l.contains("M3 Max") && l.contains("util"))
@@ -1959,6 +1972,7 @@ mod tests {
         let line = b.gpus_hit(frame(AREA)[1]).unwrap();
         press(click(line.x + 2, line.y), AREA, &mut u, &mut b, &head, 0);
         assert!(!b.gpus_open);
+        assert_eq!(caret(&mut u, &b), Some('▸'));
         // A machine with one GPU has no list to open.
         assert!(board().gpus_hit(frame(AREA)[1]).is_none());
     }

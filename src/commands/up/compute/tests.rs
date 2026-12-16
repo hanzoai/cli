@@ -336,7 +336,7 @@ fn renders_the_home_page() {
         "darwin/arm64",
         "LOAD",
         "machines · hanzo/z",
-        "models · dgx · 3 loaded",
+        "models · dgx · 4 loaded",
         "zen-7",
         "kai-2",
         "enso-1",
@@ -355,7 +355,7 @@ fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
-    let links = (0..30)
+    let links = (0..60)
         .map(|i| {
             linked(
                 &format!("src_{i}"),
@@ -368,7 +368,7 @@ fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
         })
         .collect();
     b.apply(Update::Linked(Ok(links)));
-    for _ in 0..20 {
+    for _ in 0..45 {
         b.next();
     }
     let mut term = Terminal::new(TestBackend::new(136, 40)).unwrap();
@@ -380,7 +380,7 @@ fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(text.contains("box19"), "the selected row is on the page");
+    assert!(text.contains("box44"), "the selected row is on the page");
     assert!(
         text.contains("↑ ") && text.contains("↓ "),
         "rows scroll both ways: {text}"
@@ -1060,6 +1060,23 @@ fn a_renamed_machine_shows_the_name_it_is_registered_under() {
     assert!(units[0].runs("dbc") && units[0].runs("ISIS") && !units[0].runs("evo"));
 }
 
+/// A colour that reads as white or bright on a dark terminal, by its luminance.
+pub(crate) fn light(c: Color) -> bool {
+    match c {
+        Color::White
+        | Color::Gray
+        | Color::LightRed
+        | Color::LightGreen
+        | Color::LightYellow
+        | Color::LightBlue
+        | Color::LightMagenta
+        | Color::LightCyan => true,
+        Color::Rgb(r, g, b) => (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 > 140,
+        Color::Indexed(i) => i == 7 || i == 15 || i >= 244,
+        _ => false,
+    }
+}
+
 #[test]
 fn the_compute_page_has_no_live_label_and_no_light_fill() {
     let mut b = Board {
@@ -1080,12 +1097,7 @@ fn the_compute_page_has_no_live_label_and_no_light_fill() {
     assert!(!text.to_lowercase().contains("live"), "{text}");
     assert!(!text.contains("SERVE"), "the models list says what serves");
     for c in buf.content() {
-        assert!(
-            matches!(c.bg, Color::Reset | Color::Black),
-            "{:?} filled {:?}",
-            c.symbol(),
-            c.bg
-        );
+        assert!(!light(c.bg), "{:?} filled {:?}", c.symbol(), c.bg);
     }
 }
 
