@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod providers;
+mod screen;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -107,8 +108,9 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                 context: args.context,
                 namespace: args.namespace,
                 all_namespaces: args.all_namespaces,
+                machine: args.machine,
                 read_only,
-                initial_view: app::ViewTab::Overview,
+                initial_view: app::ViewTab::Machines,
                 initial_resource: ResourceKind::Pods,
             })
             .await
