@@ -6,7 +6,7 @@ use crate::text::clean;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{}", clean(&.0.to_string()))]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// The input, or something it expands to, is over a cap.
     #[error("too large: {}", clean(.0))]
     Limit(String),
@@ -23,11 +23,25 @@ pub enum Error {
     Timeout(String),
 }
 
+/// Not `#[from]`: that would also make the cause its source, and a chain of
+/// causes would print the same message twice.
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Error {
+        Error::Io(e)
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_io_error_is_not_its_own_cause() {
+        let e = Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(std::error::Error::source(&e).is_none());
+    }
 
     #[test]
     fn messages_cannot_carry_escapes() {
