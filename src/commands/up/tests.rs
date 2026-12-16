@@ -1235,3 +1235,67 @@ fn rollout_progress_formats_pulling_and_readyz_states() {
         "running, waiting for /readyz"
     );
 }
+
+#[test]
+fn read_guest_kubeconfig_retries_and_falls_back_or_explains_missing_file() {
+    use super::GuestRead;
+    use std::time::Duration;
+
+    // 1. Primary path appears on a subsequent attempt after transient -32000 error.
+    let mut attempts = 0usize;
+    let yaml = read_guest_kubeconfig_with(
+        |path| {
+            attempts += 1;
+            if path == KUBECONFIG && attempts >= 3 {
+                GuestRead::Ok(b"apiVersion: v1\nclusters: []\n".to_vec())
+            } else {
+                GuestRead::Err(anyhow::anyhow!(
+                    r#"read_file: {{"code":-32000,"message":"no such guest file: {path}"}}"#
+                ))
+            }
+        },
+        Duration::from_secs(1),
+        Duration::from_millis(1),
+    )
+    .expect("should succeed once kubeconfig appears");
+    assert!(yaml.contains("apiVersion: v1"));
+
+    // 2. Falls back to /etc/rancher/k3s/k3s.yaml when /etc/hanzo/kubeconfig is absent.
+    let yaml = read_guest_kubeconfig_with(
+        |path| {
+            if path == super::KUBECONFIG_FALLBACK {
+                GuestRead::Ok(b"apiVersion: v1\nkind: Config\n".to_vec())
+            } else {
+                GuestRead::Err(anyhow::anyhow!("no such guest file: {path}"))
+            }
+        },
+        Duration::from_millis(20),
+        Duration::from_millis(1),
+    )
+    .expect("should fall back to default k3s kubeconfig");
+    assert!(yaml.contains("kind: Config"));
+
+    // 3. Actionable remediation when neither file appears before the deadline.
+    let err = read_guest_kubeconfig_with(
+        |path| GuestRead::Err(anyhow::anyhow!("no such guest file: {path}")),
+        Duration::from_millis(5),
+        Duration::from_millis(1),
+    )
+    .expect_err("must fail when kubeconfig never appears");
+    let msg = format!("{err:#}");
+    assert!(msg.contains(KUBECONFIG), "{msg}");
+    assert!(msg.contains(super::KUBECONFIG_FALLBACK), "{msg}");
+    assert!(msg.contains("hanzo doctor"), "{msg}");
+    assert!(msg.contains("hanzo reset && hanzo up"), "{msg}");
+
+    // 4. Bails immediately when the VM exits.
+    let err = read_guest_kubeconfig_with(
+        |_path| GuestRead::VmExited("exit status: 1".to_string()),
+        Duration::from_secs(10),
+        Duration::from_millis(1),
+    )
+    .expect_err("must bail immediately on VM exit");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("local VM exited"), "{msg}");
+    assert!(msg.contains("hanzo doctor"), "{msg}");
+}

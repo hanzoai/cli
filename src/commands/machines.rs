@@ -467,13 +467,33 @@ async fn send_heartbeat(
     )
 }
 
+fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
+    let hint = if !id.starts_with("src_") {
+        "`hanzo machines revoke` takes a source id (src_…), not a hostname — run `hanzo machines list` to see linked machine ids"
+    } else {
+        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo machines list` to check"
+    };
+    anyhow!("revoke machine failed (404): {detail}\n  hint: {hint}")
+}
+
 async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
-    expect_ok(
-        seam.send(Method::DELETE, &format!("/v1/machines/{id}"), &[], None)
-            .await?,
-        "revoke machine",
-    )?;
+    let reply = seam
+        .send(Method::DELETE, &format!("/v1/machines/{id}"), &[], None)
+        .await?;
+    if reply.status == 404 {
+        let detail = envelope_error(&reply.body)
+            .or_else(|| {
+                reply
+                    .body
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "source not found".to_string());
+        return Err(format_revoke_not_found(id, &detail));
+    }
+    expect_ok(reply, "revoke machine")?;
     println!("{} revoked machine {id}", "✓".green());
     Ok(())
 }
@@ -1108,6 +1128,19 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn revoke_not_found_gives_actionable_hint() {
+        let by_name = format_revoke_not_found("my-laptop", "source not found").to_string();
+        assert!(by_name.contains("revoke machine failed (404): source not found"));
+        assert!(by_name.contains("src_"), "{by_name}");
+        assert!(by_name.contains("hanzo machines list"), "{by_name}");
+
+        let by_id = format_revoke_not_found("src_0123456789abcdef", "source not found").to_string();
+        assert!(by_id.contains("revoke machine failed (404): source not found"));
+        assert!(by_id.contains("already be revoked"), "{by_id}");
+        assert!(by_id.contains("hanzo machines list"), "{by_id}");
     }
 
     #[tokio::test]
