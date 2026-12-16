@@ -433,6 +433,7 @@ fn is_auth_failure(err: &anyhow::Error) -> bool {
     msg.contains("(401)")
         || msg.contains("401 Unauthorized")
         || msg.contains("validated principal is required")
+        || msg.contains(super::status::SIGNED_OUT)
 }
 
 async fn send_heartbeat(
@@ -639,7 +640,10 @@ fn expect_ok(reply: Reply, action: &str) -> Result<Value> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| reply.body.to_string());
-    if let Some(hint) = crate::commands::product::auth_hint(reply.status, false, &detail) {
+    if reply.status == 401 {
+        bail!("{action}: {}", crate::commands::product::SIGNED_OUT_HINT);
+    }
+    if let Some(hint) = crate::commands::product::auth_hint(reply.status, &detail) {
         bail!(
             "{action} failed ({}): {detail}\n  hint: {hint}",
             reply.status
@@ -1053,6 +1057,9 @@ mod tests {
             "machine heartbeat failed (401): a validated principal is required: send Authorization: Bearer <API key>"
         )));
         assert!(is_auth_failure(&anyhow!("401 Unauthorized")));
+        assert!(is_auth_failure(&anyhow!(
+            "machine heartbeat: signed out — sign in: `hanzo auth login`"
+        )));
         assert!(!is_auth_failure(&anyhow!(
             "machine heartbeat failed (503): no instance running"
         )));

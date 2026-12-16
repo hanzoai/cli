@@ -225,9 +225,27 @@ fn parse_degraded(payload: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a refused credential is called to a person, wherever a page shows it:
+/// the identity is signed out, and signing in is the way back. Gen's sentence.
+pub(crate) use hanzo_gen::SIGNED_OUT;
+
+/// Why a page could not open the seam: an identity IAM ended is [`SIGNED_OUT`],
+/// anything else is its own words.
+pub(crate) fn opened(e: &anyhow::Error) -> String {
+    if e.is::<crate::iam::store::Ended>() {
+        SIGNED_OUT.to_string()
+    } else {
+        format!("{e:#}")
+    }
+}
+
 /// The server's own words for a refusal, behind its status: `403 not authorized
-/// for this deploy console`. Never a bare code, and never silence.
+/// for this deploy console`. Never a bare code, and never silence. A 401 is the
+/// one exception: it is [`SIGNED_OUT`], not the gateway's body.
 fn reason(status: u16, body: &Value) -> String {
+    if status == 401 {
+        return SIGNED_OUT.to_string();
+    }
     let msg = envelope_error(body).unwrap_or_else(|| match body {
         Value::Null => String::new(),
         Value::String(s) => s.to_string(),
@@ -578,6 +596,13 @@ mod tests {
             reason(403, &body),
             "403 not authorized for this deploy console"
         );
+    }
+
+    /// A 401 is the identity signed out, never the gateway's sentence.
+    #[test]
+    fn a_401_reads_as_signed_out() {
+        let body = json!({"code": "unauthorized", "detail": "a validated principal is required"});
+        assert_eq!(reason(401, &body), SIGNED_OUT);
     }
 
     /// An ingress that answers HTML is still answering — but a heading must stay

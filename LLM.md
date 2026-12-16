@@ -349,7 +349,10 @@ link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on a host: it fo
 into the host's row and keeps it online, or stands in for a host with no row of its
 own, labelled by the host — a stopgap until hanzod heartbeats under the host's own
 machine id),
-networks from `GET /v1/network`, accounts from the local identity store; k3s nodes join the
+networks from `GET /v1/network`, accounts from the identities that are signed in
+(`store::live`: a credential held that can still speak, never one the index merely
+remembers; a read the cloud answers 401 is `signed out — sign in`, `status::SIGNED_OUT`,
+and the refused identity leaves the list); k3s nodes join the
 machine list. The heartbeat (`target::beat`) holds
 ONE `Sampler`, so every beat after the first carries rates over its 30s window. The
 console beats while open, so the machine it runs on is on the platform too. **A beat
@@ -1273,9 +1276,13 @@ implements identically: `hanzo auth token` prints the active identity's live tok
 `hanzo auth token --as <owner|owner/name>` prints another held identity's without
 moving the active one (`--as owner/name` is exactly that identity, `store::pin`, in
 memory only; `--as owner` is the org's active one as everywhere); `hanzo auth list
--o json` prints `[{key, owner, subject, expiry, active}]` (`store::identities_json`, no
-network); `hanzo auth switch <identity>` is `auth use`, the one change that is
-global to every tool on the machine.
+-o json` prints `[{key, owner, subject, expiry, active, live}]` (`store::identities_json`, no
+network; `live` is `store::alive`: the vault holds a credential whose access token has not
+run out or that still carries a refresh token, and every account list shows only those);
+`hanzo auth switch <identity>` is `auth use`, the one change that is global to every
+tool on the machine. A 401 for an identity is said once, `signed out — sign in`
+(`hanzo_gen::SIGNED_OUT`, with `hanzo auth login` as the action), never the status or the
+gateway's body; a signed-out `hanzo tool skills list` reads the public `/v1/tool/catalog`.
 
 **Which account a sign-in continues as** (`src/iam/login.rs`). hanzo.ai answers an
 authorize request from the browser's latest session unless asked otherwise, so a

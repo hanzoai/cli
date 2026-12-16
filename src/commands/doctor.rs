@@ -420,6 +420,7 @@ pub(crate) fn diagnose_beat_log(
             || lower.contains("unauthorized")
             || lower.contains("could not refresh the ")
             || lower.contains("session has ended")
+            || lower.contains("signed out")
         {
             saw_auth_failure = true;
         }

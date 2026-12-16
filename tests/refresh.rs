@@ -42,6 +42,8 @@ struct Iam {
     current: String,
     served: usize,
     replays: usize,
+    /// Every refresh token a sign-out revoked (RFC 7009).
+    revoked: Vec<String>,
 }
 
 /// The stand-in IAM: answers every refresh slowly, so a second process that has
@@ -65,6 +67,22 @@ fn serve(listener: TcpListener, origin: String, iam: Arc<Mutex<Iam>>) {
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
             let form = String::from_utf8_lossy(&body).into_owned();
+            if form.contains("token_type_hint=refresh_token") {
+                // A revocation kills the whole family: nothing refreshes after it.
+                let token = form
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("token="))
+                    .unwrap_or_default()
+                    .to_string();
+                let mut iam = iam.lock().unwrap();
+                iam.revoked.push(token);
+                iam.current = String::new();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                );
+                return;
+            }
             let Some(presented) = form
                 .split('&')
                 .find_map(|p| p.strip_prefix("refresh_token="))
@@ -151,6 +169,8 @@ impl Home {
         cmd.env("HOME", self.path())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .env("NO_COLOR", "1")
             .env("HANZO_NO_ANIMATION", "1");
         cmd
@@ -163,24 +183,41 @@ impl Drop for Home {
     }
 }
 
-/// N processes whose access token has run out all ask for one: IAM is asked once,
-/// and every one of them gets the fresh credential.
-#[test]
-fn processes_that_need_a_refresh_at_once_spend_the_refresh_token_once() {
-    let home = Home::new();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let iam = Arc::new(Mutex::new(Iam {
-        current: "rt-0".into(),
-        ..Iam::default()
-    }));
-    {
-        let (origin, iam) = (origin.clone(), Arc::clone(&iam));
-        std::thread::spawn(move || serve(listener, origin, iam));
+/// A throwaway HOME, the stand-in IAM and a way to run `hanzo` under that HOME.
+struct Rig {
+    home: Home,
+    origin: String,
+    iam: Arc<Mutex<Iam>>,
+    /// One rig at a time: each takes this process's `HOME`.
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+static ALONE: Mutex<()> = Mutex::new(());
+
+impl Rig {
+    fn new() -> Self {
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let home = Home::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let iam = Arc::new(Mutex::new(Iam {
+            current: "rt-0".into(),
+            ..Iam::default()
+        }));
+        {
+            let (origin, iam) = (origin.clone(), Arc::clone(&iam));
+            std::thread::spawn(move || serve(listener, origin, iam));
+        }
+        Self {
+            home,
+            origin,
+            iam,
+            _alone: alone,
+        }
     }
 
-    let run = |args: &[&str], stdin: Option<&str>| {
-        let mut cmd = home.hanzo();
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> std::process::Output {
+        let mut cmd = self.home.hanzo();
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -190,63 +227,83 @@ fn processes_that_need_a_refresh_at_once_spend_the_refresh_token_once() {
             child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
         }
         child.wait_with_output().unwrap()
-    };
-    let name = "refresh-race";
-    let added = run(
-        &[
-            "network",
-            "add",
-            name,
-            "--network-id",
-            "1337",
-            "--chain-id",
-            "1337",
-            "--rpc",
-            "http://127.0.0.1:1",
-            "--api",
-            "http://127.0.0.1:1",
-            "--iam",
-            &origin,
-        ],
-        None,
-    );
-    assert!(
-        added.status.success(),
-        "{}",
-        String::from_utf8_lossy(&added.stderr)
-    );
-    assert!(run(&["network", "use", name], None).status.success());
-
-    // Signed in with a token that has already run out, then given the refresh token
-    // a sign-in through the browser leaves beside it.
-    let stale = jwt(&origin, now() - 3600, 0);
-    let signed = run(
-        &["auth", "login", "--provider", "hanzo", "--token", "-"],
-        Some(&format!("{stale}\n")),
-    );
-    assert!(
-        signed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&signed.stderr)
-    );
-    let credentials = home.credentials();
-    let mut map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&std::fs::read(&credentials).unwrap()).unwrap();
-    for value in map.values_mut() {
-        let mut held: serde_json::Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
-        held["refresh_token"] = "rt-0".into();
-        *value = serde_json::Value::String(held.to_string());
     }
-    std::fs::write(&credentials, serde_json::to_vec(&map).unwrap()).unwrap();
+
+    /// Signed in against the stand-in with an access token that runs out at
+    /// `exp`, then given the refresh token a sign-in through the browser leaves
+    /// beside it.
+    fn sign_in(&self, exp: u64) {
+        let name = "refresh-race";
+        let added = self.run(
+            &[
+                "network",
+                "add",
+                name,
+                "--network-id",
+                "1337",
+                "--chain-id",
+                "1337",
+                "--rpc",
+                "http://127.0.0.1:1",
+                "--api",
+                "http://127.0.0.1:1",
+                "--iam",
+                &self.origin,
+            ],
+            None,
+        );
+        assert!(
+            added.status.success(),
+            "{}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        assert!(self.run(&["network", "use", name], None).status.success());
+        let access = jwt(&self.origin, exp, 0);
+        let signed = self.run(
+            &["auth", "login", "--provider", "hanzo", "--token", "-"],
+            Some(&format!("{access}\n")),
+        );
+        assert!(
+            signed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+        let credentials = self.home.credentials();
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&credentials).unwrap()).unwrap();
+        for value in map.values_mut() {
+            let mut held: serde_json::Value =
+                serde_json::from_str(value.as_str().unwrap()).unwrap();
+            held["refresh_token"] = "rt-0".into();
+            *value = serde_json::Value::String(held.to_string());
+        }
+        std::fs::write(&credentials, serde_json::to_vec(&map).unwrap()).unwrap();
+    }
+
+    /// `auth list -o json`, as the tools that read the one store read it.
+    fn listed(&self) -> serde_json::Value {
+        let out = self.run(&["auth", "list", "-o", "json"], None);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+/// N processes whose access token has run out all ask for one: IAM is asked once,
+/// and every one of them gets the fresh credential.
+#[test]
+fn processes_that_need_a_refresh_at_once_spend_the_refresh_token_once() {
+    let rig = Rig::new();
+    rig.sign_in(now() - 3600);
+    assert_eq!(rig.listed()[0]["live"], true, "an expired token with a refresh token is signed in");
 
     let outputs: Vec<_> = std::thread::scope(|s| {
         let spawned: Vec<_> = (0..PROCESSES)
-            .map(|_| s.spawn(|| run(&["auth", "token"], None)))
+            .map(|_| s.spawn(|| rig.run(&["auth", "token"], None)))
             .collect();
         spawned.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    let iam = iam.lock().unwrap();
+    let iam = rig.iam.lock().unwrap();
     assert_eq!(
         (iam.served, iam.replays),
         (1, 0),
@@ -284,6 +341,46 @@ fn processes_that_need_a_refresh_at_once_spend_the_refresh_token_once() {
         String::from_utf8_lossy(&claims).contains(r#""jti":"1""#),
         "not the refreshed credential"
     );
+}
+
+/// Signing out in one process signs out every other: IAM is told to end the
+/// session, the store holds nothing, and no process is handed a credential
+/// afterwards, nor can one refresh the old one.
+#[test]
+fn a_sign_out_in_one_process_ends_the_session_for_all() {
+    let rig = Rig::new();
+    rig.sign_in(now() + 3600);
+    let rows = rig.listed();
+    assert_eq!(rows[0]["key"], "hanzo/z");
+    assert_eq!(rows[0]["live"], true);
+    let token = rig.run(&["auth", "token"], None);
+    assert!(token.status.success(), "{}", String::from_utf8_lossy(&token.stderr));
+
+    let out = rig.run(&["auth", "logout"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    assert_eq!(
+        rig.iam.lock().unwrap().revoked,
+        ["rt-0"],
+        "IAM was not told to end the session"
+    );
+    let held = std::fs::read_to_string(rig.home.credentials()).unwrap_or_default();
+    assert!(!held.contains("rt-0"), "the refresh token is still on disk");
+    assert_eq!(rig.listed(), serde_json::json!([]), "an identity survived the sign-out");
+    let outputs: Vec<_> = std::thread::scope(|s| {
+        let spawned: Vec<_> = (0..PROCESSES)
+            .map(|_| s.spawn(|| rig.run(&["auth", "token"], None)))
+            .collect();
+        spawned.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for out in &outputs {
+        assert!(!out.status.success(), "a process was handed a credential after the sign-out");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("not signed in"), "{said}");
+        assert!(out.stdout.is_empty(), "a token was printed after the sign-out");
+    }
+    let iam = rig.iam.lock().unwrap();
+    assert_eq!((iam.served, iam.replays), (0, 0), "nothing refreshed after the sign-out");
 }
 
 /// A stand-in API that answers every request `200 {}` (or `403` when path ends

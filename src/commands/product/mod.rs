@@ -61,6 +61,10 @@ pub struct HttpStatusError {
 
 impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A 401 is the identity signed out, not the gateway's sentence.
+        if self.status == 401 {
+            return f.write_str(SIGNED_OUT_HINT);
+        }
         write!(f, "{} -> {}: {}", self.path, self.status, self.detail)?;
         if let Some(hint) = self.hint {
             write!(f, " — {hint}")?;
@@ -793,7 +797,9 @@ mod dispatch;
 pub use dispatch::dispatch;
 #[cfg(test)]
 use dispatch::*;
-pub(crate) use dispatch::{auth_hint, call, enc, envelope_error, request_id, Seam};
+pub(crate) use dispatch::{
+    auth_hint, call, enc, envelope_error, request_id, Seam, SIGNED_OUT_HINT,
+};
 
 #[cfg(test)]
 mod tests;
