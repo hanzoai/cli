@@ -323,7 +323,6 @@ fn renders_the_home_page() {
         .collect();
     for want in [
         "dgx · GB10",
-        "this machine",
         "unified",
         "gpu 71.4 · cpu",
         "qwen3.8-flash-next",

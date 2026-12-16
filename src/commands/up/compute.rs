@@ -3276,11 +3276,11 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, open: bool) {
         }
     }
     title.push(' ');
-    let state = match (u.local, u.online, u.at) {
-        (true, _, _) => Span::styled(" ● this machine ", Style::default().fg(Color::Green)),
-        (false, true, _) => Span::styled(" ● online ", Style::default().fg(Color::Green)),
-        (false, false, Some(at)) => dim(format!(" ○ offline · seen {} ago ", age(now() - at))),
-        (false, false, None) => dim(" ○ offline "),
+    // Online or not is the dot in the machine's list row; here only the age of a
+    // stale reading is said, and nothing restates what the models panel shows.
+    let state = match (u.online || u.local, u.at) {
+        (false, Some(at)) => dim(format!(" seen {} ago ", age(now() - at))),
+        _ => Span::raw(""),
     };
     let block = panel(title).title(Line::from(state).right_aligned());
     let inner = block.inner(area);
