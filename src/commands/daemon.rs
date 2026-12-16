@@ -13,12 +13,27 @@ use colored::*;
 use hanzo_client::{Http, Request, Transport};
 use hanzo_client::{Method, Reply};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
 
 use crate::commands::product::envelope_error;
 use crate::commands::{genesis, host, machines, network, participation};
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, store};
+
+/// Canonical systemd service name and path for the hardened `hanzod` daemon on Linux.
+pub const SYSTEMD_SERVICE_NAME: &str = "hanzo.service";
+pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/hanzo.service";
+/// Dedicated unprivileged system user/group for `hanzod` on Linux.
+pub const DAEMON_SYSTEM_USER: &str = "hanzo";
+pub const DAEMON_SYSTEM_GROUP: &str = "hanzo";
+pub const DAEMON_SYSTEM_UID: u32 = 65500;
+pub const DAEMON_SYSTEM_GID: u32 = 65500;
+pub const DAEMON_SYSTEM_SHELL: &str = "/usr/sbin/nologin";
+pub const DAEMON_STATE_DIR: &str = "/var/lib/hanzo";
+pub const DAEMON_RUN_DIR: &str = "/run/hanzo";
+pub const DEFAULT_SYSTEM_HANZOD_BIN: &str = "/usr/local/bin/hanzod";
 
 #[derive(Args, Clone)]
 pub struct DaemonArgs {
@@ -83,6 +98,22 @@ pub enum DaemonCommand {
         /// Emit the raw JSON body on one line
         #[arg(long)]
         json: bool,
+    },
+    /// Install (or render) a hardened Linux systemd unit for `hanzod`
+    Install {
+        /// Fall back to a user-level systemd unit (~/.config/systemd/user/hanzo.service)
+        /// instead of the hardened system unit (/etc/systemd/system/hanzo.service)
+        #[arg(long)]
+        user: bool,
+        /// Explicit path to the `hanzod` binary (defaults to /usr/local/bin/hanzod in system mode)
+        #[arg(long, value_name = "PATH")]
+        bin: Option<PathBuf>,
+        /// Print the generated systemd unit file without writing it or modifying system state
+        #[arg(long)]
+        print: bool,
+        /// Write the unit file without running `systemctl`
+        #[arg(long)]
+        no_enable: bool,
     },
 }
 
@@ -172,6 +203,12 @@ pub async fn run(cfg: &mut Config, args: DaemonArgs) -> Result<()> {
             approve,
             json,
         } => computer(cfg, action, data, &args, approve, json).await,
+        DaemonCommand::Install {
+            user,
+            bin,
+            print,
+            no_enable,
+        } => install_daemon(user, bin, print, no_enable),
     }
 }
 
@@ -1177,6 +1214,481 @@ async fn send_node(
         .context("hanzod is not running; start it with `hanzo host start`")
 }
 
+// ---------------------------------------------------------------------------
+// Linux systemd unit generation, validation, and hardened installation
+// ---------------------------------------------------------------------------
+
+fn validate_exec_path(path: &Path, label: &str, reject_home: bool) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("{label} must be an absolute path, got {}", path.display());
+    }
+    let s = path.to_string_lossy();
+    if s.contains('\n') || s.contains('\r') || s.contains('\0') {
+        bail!("{label} contains invalid control characters");
+    }
+    if reject_home
+        && (s == "/home"
+            || s.starts_with("/home/")
+            || s.contains("/home/")
+            || s == "/root"
+            || s.starts_with("/root/"))
+    {
+        bail!(
+            "hardened system unit refuses {label} under /home or /root: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn systemd_exec_arg(a: &str) -> String {
+    let a = a.replace('%', "%%").replace('$', "$$");
+    if !a.is_empty()
+        && !a.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'))
+    {
+        return a;
+    }
+    format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Generate the hardened system-level systemd unit for `/etc/systemd/system/hanzo.service`.
+///
+/// Runs `hanzod` under the dedicated unprivileged system user `hanzo` (`65500:65500`),
+/// never `root`, with `/var/lib/hanzo` state dir and never `/home/...` paths.
+pub fn render_hardened_system_unit(bin_path: &Path) -> Result<String> {
+    validate_exec_path(bin_path, "hanzod binary", true)?;
+    let exec_start = systemd_exec_arg(&bin_path.to_string_lossy());
+    let unit = format!(
+        "# Written by `hanzo daemon install`. Hardened system unit for hanzod.\n\
+         [Unit]\n\
+         Description=Hanzo Daemon (hanzod)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         User={DAEMON_SYSTEM_USER}\n\
+         Group={DAEMON_SYSTEM_GROUP}\n\
+         ExecStart={exec_start}\n\
+         WorkingDirectory={DAEMON_STATE_DIR}\n\
+         StateDirectory=hanzo\n\
+         RuntimeDirectory=hanzo\n\
+         ProtectHome=true\n\
+         ProtectSystem=strict\n\
+         PrivateTmp=true\n\
+         NoNewPrivileges=true\n\
+         CapabilityBoundingSet=\n\
+         RestrictSUIDSGID=true\n\
+         LockPersonality=true\n\
+         ReadWritePaths={DAEMON_STATE_DIR} {DAEMON_RUN_DIR}\n\
+         Environment=\"HANZO_DATA_DIR={DAEMON_STATE_DIR}\"\n\
+         Environment=\"HANZO_RUN_DIR={DAEMON_RUN_DIR}\"\n\
+         Environment=\"HANZO_REMOTE_EXEC_REQUIRE_VM=1\"\n\
+         Environment=\"HANZO_RESEARCH_ALLOW_WORKSPACE=0\"\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    );
+    validate_hardened_system_unit(&unit)?;
+    Ok(unit)
+}
+
+/// Validate that a systemd unit string satisfies all system-user isolation invariants.
+pub fn validate_hardened_system_unit(unit: &str) -> Result<()> {
+    let lines: Vec<&str> = unit
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+        .collect();
+
+    for line in &lines {
+        if line.contains("/home/") || line.ends_with("/home") || line.contains("/root/") {
+            bail!("hardened system unit must not reference /home or /root paths: {line}");
+        }
+        if let Some(u) = line.strip_prefix("User=") {
+            if u.trim() != DAEMON_SYSTEM_USER {
+                bail!("hardened system unit must set User={DAEMON_SYSTEM_USER}, found User={u}");
+            }
+        }
+        if let Some(g) = line.strip_prefix("Group=") {
+            if g.trim() != DAEMON_SYSTEM_GROUP {
+                bail!("hardened system unit must set Group={DAEMON_SYSTEM_GROUP}, found Group={g}");
+            }
+        }
+    }
+
+    let required = [
+        "User=hanzo",
+        "Group=hanzo",
+        "WorkingDirectory=/var/lib/hanzo",
+        "ProtectHome=true",
+        "ProtectSystem=strict",
+        "PrivateTmp=true",
+        "NoNewPrivileges=true",
+        "CapabilityBoundingSet=",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "ReadWritePaths=/var/lib/hanzo /run/hanzo",
+        "Environment=\"HANZO_REMOTE_EXEC_REQUIRE_VM=1\"",
+        "Environment=\"HANZO_RESEARCH_ALLOW_WORKSPACE=0\"",
+        "WantedBy=multi-user.target",
+    ];
+    for directive in required {
+        if !lines.contains(&directive) {
+            bail!("hardened system unit missing required directive `{directive}`");
+        }
+    }
+
+    let exec_line = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .ok_or_else(|| anyhow!("hardened system unit missing ExecStart="))?;
+    let exec_trimmed = exec_line.trim().trim_start_matches('"');
+    if !exec_trimmed.starts_with('/') {
+        bail!("hardened system unit ExecStart must be an absolute path: {exec_line}");
+    }
+
+    Ok(())
+}
+
+/// Generate a fallback user-level systemd unit (`~/.config/systemd/user/hanzo.service`).
+pub fn render_user_unit(bin_path: &Path) -> Result<String> {
+    validate_exec_path(bin_path, "hanzod binary", false)?;
+    let exec_start = systemd_exec_arg(&bin_path.to_string_lossy());
+    Ok(format!(
+        "# Written by `hanzo daemon install --user`. User-level fallback unit for hanzod.\n\
+         [Unit]\n\
+         Description=Hanzo Daemon (hanzod, user fallback)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec_start}\n\
+         NoNewPrivileges=true\n\
+         PrivateTmp=true\n\
+         Environment=\"HANZO_REMOTE_EXEC_REQUIRE_VM=1\"\n\
+         Environment=\"HANZO_RESEARCH_ALLOW_WORKSPACE=0\"\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    ))
+}
+
+fn is_home_or_root_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s == "/home"
+        || s.starts_with("/home/")
+        || s.contains("/home/")
+        || s == "/root"
+        || s.starts_with("/root/")
+}
+
+fn resolve_system_hanzod_bin(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    for candidate in ["/usr/local/bin/hanzod", "/usr/bin/hanzod"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(found) = which::which("hanzod") {
+        if !is_home_or_root_path(&found) {
+            return found;
+        }
+    }
+    PathBuf::from(DEFAULT_SYSTEM_HANZOD_BIN)
+}
+
+fn resolve_user_hanzod_bin(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".hanzo/bin/hanzod", ".local/bin/hanzod"] {
+            let p = home.join(rel);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    if let Ok(found) = which::which("hanzod") {
+        return found;
+    }
+    PathBuf::from(DEFAULT_SYSTEM_HANZOD_BIN)
+}
+
+#[cfg(target_os = "linux")]
+fn is_effective_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_system_user_and_dirs() -> Result<()> {
+    use std::os::unix::fs::{chown, PermissionsExt};
+
+    let group_exists = Command::new("getent")
+        .args(["group", DAEMON_SYSTEM_GROUP])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !group_exists {
+        let gid = DAEMON_SYSTEM_GID.to_string();
+        let status = if which::which("groupadd").is_ok() {
+            Command::new("groupadd")
+                .args(["-g", &gid, "-r", DAEMON_SYSTEM_GROUP])
+                .status()
+                .context("running groupadd for hanzo")?
+        } else {
+            Command::new("addgroup")
+                .args(["-g", &gid, "-S", DAEMON_SYSTEM_GROUP])
+                .status()
+                .context("running addgroup for hanzo")?
+        };
+        if !status.success() {
+            bail!(
+                "failed to create system group `{DAEMON_SYSTEM_GROUP}` (gid {DAEMON_SYSTEM_GID})"
+            );
+        }
+    }
+
+    let user_exists = Command::new("getent")
+        .args(["passwd", DAEMON_SYSTEM_USER])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !user_exists {
+        let uid = DAEMON_SYSTEM_UID.to_string();
+        let gid = DAEMON_SYSTEM_GID.to_string();
+        let status = if which::which("useradd").is_ok() {
+            Command::new("useradd")
+                .args([
+                    "-r",
+                    "-u",
+                    &uid,
+                    "-g",
+                    &gid,
+                    "-d",
+                    DAEMON_STATE_DIR,
+                    "-s",
+                    DAEMON_SYSTEM_SHELL,
+                    "-M",
+                    "-c",
+                    "Hanzo Daemon",
+                    DAEMON_SYSTEM_USER,
+                ])
+                .status()
+                .context("running useradd for hanzo")?
+        } else {
+            Command::new("adduser")
+                .args([
+                    "-S",
+                    "-D",
+                    "-H",
+                    "-u",
+                    &uid,
+                    "-G",
+                    DAEMON_SYSTEM_GROUP,
+                    "-h",
+                    DAEMON_STATE_DIR,
+                    "-s",
+                    DAEMON_SYSTEM_SHELL,
+                    DAEMON_SYSTEM_USER,
+                ])
+                .status()
+                .context("running adduser for hanzo")?
+        };
+        if !status.success() {
+            bail!("failed to create system user `{DAEMON_SYSTEM_USER}` (uid {DAEMON_SYSTEM_UID})");
+        }
+    }
+
+    let (uid, gid) = lookup_hanzo_ids().unwrap_or((DAEMON_SYSTEM_UID, DAEMON_SYSTEM_GID));
+    for dir in [DAEMON_STATE_DIR, DAEMON_RUN_DIR] {
+        let path = Path::new(dir);
+        std::fs::create_dir_all(path).with_context(|| format!("creating {dir}"))?;
+        chown(path, Some(uid), Some(gid)).with_context(|| format!("setting ownership on {dir}"))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))
+            .with_context(|| format!("setting permissions on {dir}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_hanzo_ids() -> Option<(u32, u32)> {
+    let out = Command::new("id")
+        .args(["-u", DAEMON_SYSTEM_USER])
+        .output()
+        .ok()?;
+    let uid = out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })??;
+    let out = Command::new("id")
+        .args(["-g", DAEMON_SYSTEM_USER])
+        .output()
+        .ok()?;
+    let gid = out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })??;
+    Some((uid, gid))
+}
+
+#[cfg(target_os = "linux")]
+fn write_unit_atomically(dest: &Path, body: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = dest.parent().context("unit path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".{SYSTEMD_SERVICE_NAME}.tmp.{}",
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<()> {
+        std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("chmod 0644 {}", tmp.display()))?;
+        std::fs::rename(&tmp, dest)
+            .with_context(|| format!("installing unit {}", dest.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+#[cfg(target_os = "linux")]
+fn reload_and_enable_systemd(user_scope: bool) -> Result<()> {
+    let mut reload = Command::new("systemctl");
+    if user_scope {
+        reload.arg("--user");
+    }
+    let reload_status = reload.arg("daemon-reload").status();
+    match reload_status {
+        Ok(s) if s.success() => {}
+        Ok(s) => bail!("systemctl daemon-reload exited with {s}"),
+        Err(e) => bail!("running systemctl daemon-reload: {e}"),
+    }
+
+    let mut enable = Command::new("systemctl");
+    if user_scope {
+        enable.arg("--user");
+    }
+    let enable_status = enable
+        .args(["enable", SYSTEMD_SERVICE_NAME])
+        .status()
+        .context("running systemctl enable")?;
+    if !enable_status.success() {
+        bail!("systemctl enable {SYSTEMD_SERVICE_NAME} exited with {enable_status}");
+    }
+
+    let mut restart = Command::new("systemctl");
+    if user_scope {
+        restart.arg("--user");
+    }
+    let restart_status = restart
+        .args(["restart", SYSTEMD_SERVICE_NAME])
+        .status()
+        .context("running systemctl restart")?;
+    if !restart_status.success() {
+        bail!("systemctl restart {SYSTEMD_SERVICE_NAME} exited with {restart_status}");
+    }
+    Ok(())
+}
+
+fn install_daemon(user: bool, bin: Option<PathBuf>, print: bool, no_enable: bool) -> Result<()> {
+    if user {
+        eprintln!(
+            "{} installing user-level systemd unit (--user) without dedicated system-user isolation ({DAEMON_SYSTEM_USER} {DAEMON_SYSTEM_UID}:{DAEMON_SYSTEM_GID}); prefer hardened system install with sudo",
+            "warning:".yellow()
+        );
+        let bin_path = resolve_user_hanzod_bin(bin);
+        let unit = render_user_unit(&bin_path)?;
+        if print {
+            print!("{unit}");
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = no_enable;
+            bail!("systemd unit installation is only supported on Linux (pass --print to inspect)");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let home =
+                dirs::home_dir().context("cannot determine home directory for --user unit")?;
+            let unit_path = home.join(".config/systemd/user").join(SYSTEMD_SERVICE_NAME);
+            write_unit_atomically(&unit_path, &unit)?;
+            println!("{} wrote {}", "✓".green(), unit_path.display());
+            if !no_enable {
+                if let Err(e) = reload_and_enable_systemd(true) {
+                    eprintln!(
+                        "{} unit written, but could not enable/start via systemctl --user: {e:#}",
+                        "warning:".yellow()
+                    );
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let bin_path = resolve_system_hanzod_bin(bin);
+    let unit = render_hardened_system_unit(&bin_path)?;
+    if print {
+        print!("{unit}");
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = no_enable;
+        bail!("systemd unit installation is only supported on Linux (pass --print to inspect)");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !is_effective_root() {
+            bail!(
+                "installing hardened system unit {SYSTEMD_UNIT_PATH} under system user {DAEMON_SYSTEM_USER} \
+                 ({DAEMON_SYSTEM_UID}:{DAEMON_SYSTEM_GID}) requires root privileges; re-run with sudo, \
+                 pass --print to inspect, or pass --user for user-level fallback"
+            );
+        }
+        ensure_system_user_and_dirs()?;
+        let unit_path = Path::new(SYSTEMD_UNIT_PATH);
+        write_unit_atomically(unit_path, &unit)?;
+        println!(
+            "{} installed hardened system unit {} (user={DAEMON_SYSTEM_USER} {DAEMON_SYSTEM_UID}:{DAEMON_SYSTEM_GID}, state={DAEMON_STATE_DIR})",
+            "✓".green(),
+            unit_path.display()
+        );
+        if !no_enable {
+            if Path::new("/run/systemd/system").is_dir() {
+                reload_and_enable_systemd(false)?;
+                println!("{} enabled and started {SYSTEMD_SERVICE_NAME}", "✓".green());
+            } else {
+                eprintln!(
+                    "{} systemd is not PID 1 (/run/systemd/system absent); skipping systemctl enable/restart",
+                    "warning:".yellow()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1368,5 +1880,171 @@ mod tests {
                 "should not exit on {prompt:?}"
             );
         }
+    }
+
+    #[test]
+    fn hardened_system_unit_enforces_unprivileged_hanzo_user_and_sandbox() {
+        let unit = render_hardened_system_unit(Path::new("/usr/local/bin/hanzod")).unwrap();
+        validate_hardened_system_unit(&unit).unwrap();
+
+        for required in [
+            "User=hanzo",
+            "Group=hanzo",
+            "ExecStart=/usr/local/bin/hanzod",
+            "WorkingDirectory=/var/lib/hanzo",
+            "StateDirectory=hanzo",
+            "RuntimeDirectory=hanzo",
+            "ProtectHome=true",
+            "ProtectSystem=strict",
+            "PrivateTmp=true",
+            "NoNewPrivileges=true",
+            "CapabilityBoundingSet=",
+            "RestrictSUIDSGID=true",
+            "LockPersonality=true",
+            "ReadWritePaths=/var/lib/hanzo /run/hanzo",
+            "Environment=\"HANZO_DATA_DIR=/var/lib/hanzo\"",
+            "Environment=\"HANZO_RUN_DIR=/run/hanzo\"",
+            "Environment=\"HANZO_REMOTE_EXEC_REQUIRE_VM=1\"",
+            "Environment=\"HANZO_RESEARCH_ALLOW_WORKSPACE=0\"",
+            "WantedBy=multi-user.target",
+        ] {
+            assert!(
+                unit.lines().any(|l| l.trim() == required),
+                "missing `{required}` in unit:\n{unit}"
+            );
+        }
+
+        assert!(!unit.contains("User=root"));
+        assert!(!unit.contains("Group=root"));
+        assert!(!unit.contains("/home/"));
+        assert!(!unit.contains("/root/"));
+    }
+
+    #[test]
+    fn hardened_system_unit_rejects_home_or_root_or_relative_paths() {
+        for bad in [
+            "/home/alice/.hanzo/bin/hanzod",
+            "/home/z/work/hanzod",
+            "/root/.hanzo/bin/hanzod",
+            "hanzod",
+            "./hanzod",
+            "/usr/local/bin/hanzod\nUser=root",
+        ] {
+            assert!(
+                render_hardened_system_unit(Path::new(bad)).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_hardened_system_unit_rejects_missing_or_weakened_directives() {
+        let baseline = render_hardened_system_unit(Path::new("/usr/local/bin/hanzod")).unwrap();
+
+        assert!(
+            validate_hardened_system_unit(&baseline.replace("User=hanzo", "User=root")).is_err()
+        );
+        assert!(
+            validate_hardened_system_unit(&baseline.replace("Group=hanzo", "Group=root")).is_err()
+        );
+        assert!(validate_hardened_system_unit(&baseline.replace(
+            "WorkingDirectory=/var/lib/hanzo",
+            "WorkingDirectory=/home/dev"
+        ))
+        .is_err());
+
+        for required in [
+            "ProtectHome=true",
+            "ProtectSystem=strict",
+            "PrivateTmp=true",
+            "NoNewPrivileges=true",
+            "CapabilityBoundingSet=",
+            "RestrictSUIDSGID=true",
+            "LockPersonality=true",
+            "ReadWritePaths=/var/lib/hanzo /run/hanzo",
+            "Environment=\"HANZO_REMOTE_EXEC_REQUIRE_VM=1\"",
+            "Environment=\"HANZO_RESEARCH_ALLOW_WORKSPACE=0\"",
+        ] {
+            let weakened = baseline.replace(required, "# removed");
+            assert!(
+                validate_hardened_system_unit(&weakened).is_err(),
+                "expected validation failure when removing `{required}`"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_install_clap_parses_default_system_and_user_fallback() {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            daemon: DaemonArgs,
+        }
+
+        let default_install = Cli::try_parse_from(["hanzo", "install"]).unwrap();
+        match default_install.daemon.command.unwrap() {
+            DaemonCommand::Install {
+                user,
+                bin,
+                print,
+                no_enable,
+            } => {
+                assert!(!user);
+                assert!(bin.is_none());
+                assert!(!print);
+                assert!(!no_enable);
+            }
+            _ => panic!("expected install command"),
+        }
+
+        let user_install = Cli::try_parse_from([
+            "hanzo",
+            "install",
+            "--user",
+            "--print",
+            "--no-enable",
+            "--bin",
+            "/usr/local/bin/hanzod",
+        ])
+        .unwrap();
+        match user_install.daemon.command.unwrap() {
+            DaemonCommand::Install {
+                user,
+                bin,
+                print,
+                no_enable,
+            } => {
+                assert!(user);
+                assert_eq!(bin.as_deref(), Some(Path::new("/usr/local/bin/hanzod")));
+                assert!(print);
+                assert!(no_enable);
+            }
+            _ => panic!("expected install command"),
+        }
+    }
+
+    #[test]
+    fn user_unit_sets_isolation_env_guards_without_system_user_fields() {
+        let unit = render_user_unit(Path::new("/home/alice/.hanzo/bin/hanzod")).unwrap();
+        assert!(unit.contains("ExecStart=/home/alice/.hanzo/bin/hanzod"));
+        assert!(unit.contains("Environment=\"HANZO_REMOTE_EXEC_REQUIRE_VM=1\""));
+        assert!(unit.contains("Environment=\"HANZO_RESEARCH_ALLOW_WORKSPACE=0\""));
+        assert!(unit.contains("NoNewPrivileges=true"));
+        assert!(unit.contains("WantedBy=default.target"));
+        assert!(!unit.contains("User="));
+        assert!(!unit.contains("Group="));
+    }
+
+    #[test]
+    fn daemon_system_constants_match_isolation_spec() {
+        assert_eq!(SYSTEMD_SERVICE_NAME, "hanzo.service");
+        assert_eq!(SYSTEMD_UNIT_PATH, "/etc/systemd/system/hanzo.service");
+        assert_eq!(DAEMON_SYSTEM_USER, "hanzo");
+        assert_eq!(DAEMON_SYSTEM_GROUP, "hanzo");
+        assert_eq!(DAEMON_SYSTEM_UID, 65500);
+        assert_eq!(DAEMON_SYSTEM_GID, 65500);
+        assert_eq!(DAEMON_SYSTEM_SHELL, "/usr/sbin/nologin");
+        assert_eq!(DAEMON_STATE_DIR, "/var/lib/hanzo");
+        assert_eq!(DAEMON_RUN_DIR, "/run/hanzo");
     }
 }
