@@ -8,13 +8,13 @@ use ratatui::{
 
 use super::{
     age, canonical_os_arch, dim, gpu_name, mem_pct, now, panel, tokens, Board, Pane, Reading, Unit,
-    DIM,
+    BORDER, BORDER_FOCUS, DIM, SOFT,
 };
 
-/// A list's panel: its border is white while it has the keys, grey otherwise.
+/// A list's panel: its border is a lighter grey while it has the keys.
 fn pane(title: String, board: &Board, which: Pane) -> ratatui::widgets::Block<'static> {
     let on = board.pane == which;
-    panel(title).border_style(Style::default().fg(if on { Color::White } else { Color::DarkGray }))
+    panel(title).border_style(Style::default().fg(if on { BORDER_FOCUS } else { BORDER }))
 }
 
 /// The rows of a list that fit in `room` lines around the cursor `at`: where the
@@ -220,7 +220,11 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD);
         }
-        lines.push(Line::from(vec![dot, Span::styled(text, style)]));
+        let mut line = Line::from(vec![dot, Span::styled(text, style)]);
+        if i == board.selected {
+            line = line.style(Style::default().bg(SOFT));
+        }
+        lines.push(line);
     }
     let rest = vis.len().saturating_sub(first + fit);
     if rest > 0 {
@@ -318,7 +322,7 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
                 } else {
                     DIM
                 };
-                lines.push(Line::from(vec![
+                let mut line = Line::from(vec![
                     dot,
                     Span::styled(
                         format!("{id:<idw$}"),
@@ -329,7 +333,11 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
                         }),
                     ),
                     dim(format!("{state:>13}")),
-                ]));
+                ]);
+                if at {
+                    line = line.style(Style::default().bg(SOFT));
+                }
+                lines.push(line);
             }
             if shown.len() > first + fit {
                 lines.push(Line::from(dim(format!(
@@ -390,7 +398,7 @@ pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<
         let name: String = w.name.chars().take(name_w - 1).collect();
         let cpu = format!("{:.1}", w.cpu);
         let mem = format!("{:.1}", w.mem);
-        lines.push(Line::from(vec![
+        let mut line = Line::from(vec![
             Span::styled(
                 if at {
                     "▶ "
@@ -415,7 +423,11 @@ pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<
                     Modifier::empty()
                 }),
             ),
-        ]));
+        ]);
+        if at {
+            line = line.style(Style::default().bg(SOFT));
+        }
+        lines.push(line);
     }
     if rows.len() > first + fit {
         lines.push(Line::from(dim(format!(

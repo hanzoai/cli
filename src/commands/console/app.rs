@@ -221,7 +221,6 @@ pub(super) enum InputMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Of {
     Account,
-    Cluster,
     Namespace,
     Machine,
     Action(Vec<Act>),
@@ -231,7 +230,6 @@ impl Of {
     pub(super) fn title(&self) -> &'static str {
         match self {
             Of::Account => "accounts",
-            Of::Cluster => "clusters",
             Of::Namespace => "namespaces",
             Of::Machine => "machines",
             Of::Action(_) => "actions",
@@ -341,7 +339,6 @@ pub(super) struct Names {
 /// The dropdown a header item opens.
 pub(super) fn pick_for(
     of: Of,
-    kube: &KubeProvider,
     board: &Board,
     names: &Names,
     ns: Option<&str>,
@@ -361,17 +358,6 @@ pub(super) fn pick_for(
                 .then(|| "not signed in — `hanzo auth login`".to_string()),
             anchor,
         ),
-        Of::Cluster => {
-            let mut items = kube.available_contexts.clone();
-            let note = items
-                .is_empty()
-                .then(|| "no contexts in the kubeconfig".to_string());
-            if !items.contains(&kube.context_name) {
-                items.push(kube.context_name.clone());
-            }
-            let at = items.iter().position(|c| *c == kube.context_name);
-            Pick::new(of, items, at, note, anchor)
-        }
         Of::Namespace => {
             let mut items = vec!["all".to_string()];
             items.extend(names.list.iter().cloned());
@@ -940,7 +926,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             ui.table.select(Some(0));
         }
 
-        let head = screen::Head::of(&kube, active_ns.as_deref());
+        let head = screen::Head::of(active_ns.as_deref());
         terminal.draw(|f| {
             screen::draw(
                 f,
@@ -1103,7 +1089,6 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         }
                         KeyCode::Char('a') => intent = Some(Intent::Menu),
                         KeyCode::Char('u') => intent = Some(Intent::Open(Of::Account)),
-                        KeyCode::Char('c') => intent = Some(Intent::Open(Of::Cluster)),
                         KeyCode::Char('n') => intent = Some(Intent::Open(Of::Namespace)),
                         KeyCode::Char('m') => intent = Some(Intent::Open(Of::Machine)),
                         KeyCode::Char('>') if ui.tab == ViewTab::Machines => board.resize(1, 0),
@@ -1191,12 +1176,12 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                 .into_iter()
                 .find(|c| c.of == of)
                 .map(|c| c.rect);
-                let pick = pick_for(of, &kube, &board, &names, active_ns.as_deref(), anchor);
+                let pick = pick_for(of, &board, &names, active_ns.as_deref(), anchor);
                 ui.mode = InputMode::Pick(pick);
             }
             Intent::Menu => match subject {
                 Some(s) => {
-                    let pick = pick_for(Of::Action(s.acts()), &kube, &board, &names, None, None);
+                    let pick = pick_for(Of::Action(s.acts()), &board, &names, None, None);
                     ui.mode = InputMode::Pick(pick);
                 }
                 None => ui.status = "nothing selected".to_string(),
@@ -1212,17 +1197,6 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                 }
                 Err(e) => ui.status = format!("switch failed: {e:#}"),
             },
-            Intent::Chosen(Of::Cluster, _, name) => {
-                // This session only: the kubeconfig is read, never written.
-                kube = KubeProvider::connect(Some(&name));
-                rows.clear();
-                pod_rows_cache.clear();
-                node_rows_cache.clear();
-                names = Names::default();
-                consecutive_failures = 0;
-                ui.status = format!("cluster {}", kube.context_name);
-                next_refresh = Instant::now();
-            }
             Intent::Chosen(Of::Namespace, i, name) => {
                 active_ns = (i != 0).then_some(name);
                 ui.status = format!("namespace {}", active_ns.as_deref().unwrap_or("all"));
@@ -1572,7 +1546,6 @@ Machines:
   registered under now. Click a machine, or move to it with ↑/↓.
 
 Header (each is a dropdown: click it, or press its key; ↑/↓ and Enter choose, / filters, Esc closes):
-  c  cluster     The kubeconfig contexts; switching reconnects this session only
   n  namespace   The namespaces of the cluster, or `all`
   m  machine     Which machine the whole view follows
   u  account     The accounts this CLI holds; switching is `hanzo auth switch`

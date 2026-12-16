@@ -2093,8 +2093,7 @@ fn render_view_tabs(f: &mut Frame, area: Rect, app: &App) {
         .highlight_style(
             Style::default()
                 .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED),
+                .add_modifier(Modifier::BOLD),
         )
         .divider(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
 
@@ -2363,8 +2362,7 @@ fn render_detail_pane(f: &mut Frame, area: Rect, app: &App) {
         .highlight_style(
             Style::default()
                 .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED),
+                .add_modifier(Modifier::BOLD),
         )
         .divider(Span::raw("    "));
     f.render_widget(tabs, chunks[1]);

@@ -6,7 +6,9 @@
 use super::app::{nav, InputMode, Intent, Of, Pick, Ui, ViewTab};
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
-use crate::commands::up::compute::{self, Board, Cloud, Drag, ModelRow, Pane, Unit};
+use crate::commands::up::compute::{
+    self, Board, Cloud, Drag, ModelRow, Pane, Unit, BORDER, RAISED, RAISED_BORDER, SOFT,
+};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -29,27 +31,14 @@ pub(super) struct View<'a> {
     pub machine: Option<&'a Unit>,
 }
 
-/// What the header says of the cluster: the kubeconfig context this session is
-/// connected through, how that is going, and the namespace it reads.
+/// What the header says of the cluster: the namespace it reads.
 pub(super) struct Head {
-    pub cluster: String,
-    pub color: Color,
-    pub state: &'static str,
     pub ns: String,
 }
 
 impl Head {
-    pub(super) fn of(kube: &KubeProvider, ns: Option<&str>) -> Head {
-        let (color, state) = match &kube.health {
-            ClusterHealth::Connected => (Color::Green, "connected"),
-            ClusterHealth::Unauthorized(_) => (Color::Yellow, "no access"),
-            ClusterHealth::Degraded(_) => (Color::Yellow, "degraded"),
-            ClusterHealth::Offline(_) => (Color::Red, "offline"),
-        };
+    pub(super) fn of(ns: Option<&str>) -> Head {
         Head {
-            cluster: kube.context_name.clone(),
-            color,
-            state,
             ns: ns.unwrap_or("all").to_string(),
         }
     }
@@ -76,12 +65,11 @@ pub(super) struct Chip {
     value: String,
 }
 
-/// Where the header's parts sit: the title, then cluster, namespace and machine
+/// Where the header's parts sit: the title, then namespace and machine
 /// on the first line, the account flush with the right edge, and one cell per
 /// view on the line under it.
 pub(super) struct Header {
     pub chips: Vec<Chip>,
-    pub state: Rect,
     /// What the cloud says about the account, left of the account's own item.
     pub auth: Rect,
     pub tabs: Vec<(ViewTab, Rect)>,
@@ -115,15 +103,9 @@ pub(super) fn header(
         label,
         value,
     };
-    let x_cluster = area.x + TITLE.chars().count() as u16;
-    let x_state = x_cluster + width("cluster", &head.cluster);
-    let state_w = head.state.chars().count() as u16 + 3;
-    let x_ns = x_state + state_w;
+    let x_ns = area.x + TITLE.chars().count() as u16;
     let x_machine = x_ns + width("namespace", &head.ns);
-    let mut chips = vec![
-        chip(Of::Cluster, "cluster", head.cluster.clone(), x_cluster),
-        chip(Of::Namespace, "namespace", head.ns.clone(), x_ns),
-    ];
+    let mut chips = vec![chip(Of::Namespace, "namespace", head.ns.clone(), x_ns)];
     if let Some(m) = machine {
         chips.push(chip(Of::Machine, "machine", m.to_string(), x_machine));
     }
@@ -140,12 +122,7 @@ pub(super) fn header(
         tabs.push((tab, Rect::new(x, area.y + 1, w, 1).intersection(area)));
         x += w;
     }
-    Header {
-        chips,
-        state: Rect::new(x_state, area.y, state_w, 1).intersection(room),
-        auth,
-        tabs,
-    }
+    Header { chips, auth, tabs }
 }
 
 /// The most items a dropdown shows at once.
@@ -375,10 +352,19 @@ fn dim() -> Style {
     Style::default().fg(Color::DarkGray)
 }
 
-/// The selected row: white and bold, never a fill.
+/// The row under the cursor: bright text on a soft grey fill, never white and
+/// never reversed.
 fn selected() -> Style {
     Style::default()
         .fg(Color::White)
+        .add_modifier(Modifier::BOLD)
+        .bg(SOFT)
+}
+
+/// A column heading: light grey and bold.
+fn heading() -> Style {
+    Style::default()
+        .fg(Color::Gray)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -406,11 +392,7 @@ pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
             );
             f.render_widget(
                 Paragraph::new(text)
-                    .block(
-                        Block::default()
-                            .title(" Usage, Efficiency & Runtime Consolidation ")
-                            .borders(Borders::ALL),
-                    )
+                    .block(framed(" Usage, Efficiency & Runtime Consolidation "))
                     .wrap(Wrap { trim: false }),
                 body,
             );
@@ -427,7 +409,7 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
     f.render_widget(
         Block::default()
             .borders(Borders::BOTTOM)
-            .border_style(dim()),
+            .border_style(Style::default().fg(BORDER)),
         area,
     );
     let h = header(
@@ -456,27 +438,13 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
         Paragraph::new(Span::styled(TITLE, white.add_modifier(Modifier::BOLD))),
         Rect::new(area.x, area.y, TITLE.chars().count() as u16, 1).intersection(area),
     );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            format!(" ● {}", v.head.state),
-            Style::default().fg(v.head.color),
-        )),
-        h.state,
-    );
-    let open = match &ui.mode {
-        InputMode::Pick(p) => Some(&p.of),
-        _ => None,
-    };
     for c in &h.chips {
         let signed_out = c.of == Of::Account && v.board.account.is_none();
-        let mut value = if signed_out {
+        let value = if signed_out {
             dim()
         } else {
             white.add_modifier(Modifier::BOLD)
         };
-        if open == Some(&c.of) {
-            value = value.add_modifier(Modifier::UNDERLINED);
-        }
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(format!(" {} ", c.label), dim()),
@@ -486,14 +454,10 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
             c.rect,
         );
     }
+    // The active view is bold white; the others are dim. Nothing is filled or underlined.
     for (tab, r) in h.tabs {
         let title = if tab == ui.tab {
-            Span::styled(
-                tab.title(),
-                white
-                    .add_modifier(Modifier::BOLD)
-                    .add_modifier(Modifier::UNDERLINED),
-            )
+            Span::styled(tab.title(), white.add_modifier(Modifier::BOLD))
         } else {
             Span::styled(tab.title(), dim())
         };
@@ -502,6 +466,15 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
             r,
         );
     }
+}
+
+/// A framed panel: a dim border and a light grey title that is not bold.
+fn framed(title: impl Into<Line<'static>>) -> Block<'static> {
+    Block::default()
+        .title(title)
+        .title_style(Style::default().fg(Color::Gray))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
 }
 
 /// A list view: a framed table with the cursor row in white, or one line saying
@@ -517,7 +490,7 @@ fn table(
     state: &mut TableState,
     empty: String,
 ) {
-    let block = Block::default().title(title).borders(Borders::ALL);
+    let block = framed(title);
     if rows.is_empty() {
         f.render_widget(
             Paragraph::new(Span::styled(format!(" {empty}"), dim())).block(block),
@@ -526,7 +499,7 @@ fn table(
         return;
     }
     let t = Table::new(rows, widths.to_vec())
-        .header(Row::new(head.to_vec()).style(selected()))
+        .header(Row::new(head.to_vec()).style(heading()))
         .row_highlight_style(selected())
         .highlight_symbol("▶ ")
         .block(block);
@@ -741,20 +714,20 @@ fn legend(ui: &Ui, board: &Board) -> &'static str {
         (InputMode::Modal { .. }, _) => "↑/↓ scroll  Esc close",
         (_, ViewTab::Machines) => match board.pane {
             Pane::Machines => {
-                "↑/↓ machine  Enter detail  a actions  / filter  Tab pane  c cluster  n namespace  u account  ? help"
+                "↑/↓ machine  Enter detail  a actions  / filter  Tab pane  n namespace  u account  ? help"
             }
             Pane::Models => {
-                "↑/↓ model  Enter detail  a actions  / filter  Tab pane  c cluster  n namespace  u account  ? help"
+                "↑/↓ model  Enter detail  a actions  / filter  Tab pane  n namespace  u account  ? help"
             }
             Pane::Workloads => {
-                "↑/↓ workload  Enter detail  l logs  a actions  / filter  Tab pane  c cluster  n namespace  ? help"
+                "↑/↓ workload  Enter detail  l logs  a actions  / filter  Tab pane  n namespace  ? help"
             }
         },
         (_, ViewTab::Models | ViewTab::Services) => {
-            "↑/↓ select  Enter detail  a actions  / filter  m machine  c cluster  n namespace  u account  ? help"
+            "↑/↓ select  Enter detail  a actions  / filter  m machine  n namespace  u account  ? help"
         }
-        (_, ViewTab::Usage) => "←/→ view  m machine  c cluster  n namespace  u account  ? help",
-        _ => "↑/↓ select  Enter describe  y yaml  l logs  s shell  a actions  / filter  m machine  c cluster  n namespace  ? help",
+        (_, ViewTab::Usage) => "←/→ view  m machine  n namespace  u account  ? help",
+        _ => "↑/↓ select  Enter describe  y yaml  l logs  s shell  a actions  / filter  m machine  n namespace  ? help",
     }
 }
 
@@ -781,7 +754,11 @@ fn draw_footer(f: &mut Frame, area: Rect, ui: &Ui, board: &Board) {
     f.render_widget(
         Paragraph::new(text)
             .style(Style::default().fg(Color::Gray))
-            .block(Block::default().borders(Borders::TOP).border_style(dim())),
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Style::default().fg(BORDER)),
+            ),
         area,
     );
 }
@@ -805,9 +782,10 @@ fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
         .split(v[1])[1]
 }
 
-/// An open dropdown: its items under the header item that opened it, the cursor
-/// in white and bold, the current value marked `●`, what is typed in `/` in the
-/// title, and a line saying so when nothing matches or the list is a stale one.
+/// An open dropdown: its items under the header item that opened it, raised off
+/// the page by its own background and a lighter border. The cursor item sits on a
+/// soft grey fill, the current value is marked `●`, what is typed in `/` is in the
+/// title, and a line says so when nothing matches or the list is a stale one.
 fn draw_pick(f: &mut Frame, area: Rect, p: &Pick) {
     let r = pick_rect(area, p);
     f.render_widget(Clear, r);
@@ -819,19 +797,19 @@ fn draw_pick(f: &mut Frame, area: Rect, p: &Pick) {
         .skip(first)
         .take(SHOWN)
         .map(|(k, &i)| {
-            let style = if k == p.at {
-                selected()
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            Line::from(vec![
-                Span::styled(if k == p.at { "▶ " } else { "  " }, style),
-                Span::styled(p.items[i].clone(), style),
+            let line = Line::from(vec![
+                Span::raw(if k == p.at { "▶ " } else { "  " }),
+                Span::raw(p.items[i].clone()),
                 Span::styled(
                     if p.current == Some(i) { "  ●" } else { "" },
                     Style::default().fg(Color::Green),
                 ),
-            ])
+            ]);
+            if k == p.at {
+                line.style(selected())
+            } else {
+                line.style(Style::default().fg(Color::Gray))
+            }
         })
         .collect();
     if shown.is_empty() {
@@ -851,15 +829,17 @@ fn draw_pick(f: &mut Frame, area: Rect, p: &Pick) {
         Some(t) => format!(" {} /{t}_ ", p.of.title()),
         None => format!(" {} ", p.of.title()),
     };
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::White)),
-        ),
-        r,
-    );
+    f.render_widget(Paragraph::new(lines).block(raised(title, RAISED_BORDER)), r);
+}
+
+/// A popup's frame: its own background, a lighter grey border, a light grey title.
+fn raised(title: String, border: Color) -> Block<'static> {
+    Block::default()
+        .title(title)
+        .title_style(Style::default().fg(Color::Gray))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(RAISED))
 }
 
 fn draw_overlay(f: &mut Frame, ui: &Ui) {
@@ -874,12 +854,10 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
             f.render_widget(Clear, r);
             f.render_widget(
                 Paragraph::new(body.as_str())
-                    .block(
-                        Block::default()
-                            .title(format!(" {title} [Esc/q close, j/k scroll] "))
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::White)),
-                    )
+                    .block(raised(
+                        format!(" {title} [Esc/q close, j/k scroll] "),
+                        RAISED_BORDER,
+                    ))
                     .scroll((*scroll, 0))
                     .wrap(Wrap { trim: false }),
                 r,
@@ -894,12 +872,7 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
                     act.label(),
                     subject.name()
                 ))
-                .block(
-                    Block::default()
-                        .title(" Confirm ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Red)),
-                )
+                .block(raised(" Confirm ".into(), Color::Red))
                 .wrap(Wrap { trim: false }),
                 r,
             );
@@ -1060,8 +1033,8 @@ mod tests {
         }
     }
 
-    fn head_of(kube: &KubeProvider) -> Head {
-        Head::of(kube, Some("hanzo"))
+    fn head_of(_: &KubeProvider) -> Head {
+        Head::of(Some("hanzo"))
     }
 
     fn render(ui: &mut Ui, board: &Board, kube: &KubeProvider, rows: &[&ResourceRow]) -> Buffer {
@@ -1147,7 +1120,7 @@ mod tests {
     }
 
     /// What the loop does when a header item asks for its dropdown.
-    fn open(of: Of, kube: &KubeProvider, b: &Board, names: &Names, ui: &mut Ui) {
+    fn open(of: Of, _kube: &KubeProvider, b: &Board, names: &Names, ui: &mut Ui) {
         let h = header(
             frame(AREA)[0],
             &head_of(kube),
@@ -1156,7 +1129,7 @@ mod tests {
             Cloud::Ok,
         );
         let anchor = h.chips.iter().find(|c| c.of == of).map(|c| c.rect);
-        ui.mode = InputMode::Pick(pick_for(of, kube, b, names, Some("hanzo"), anchor));
+        ui.mode = InputMode::Pick(pick_for(of, b, names, Some("hanzo"), anchor));
     }
 
     fn page(b: &Board) -> compute::Page {
@@ -1208,6 +1181,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn near_white(c: Color) -> bool {
+        match c {
+            Color::White | Color::Gray => true,
+            Color::Rgb(r, g, b) => r.min(g).min(b) >= 170,
+            Color::Indexed(i) => i == 7 || i == 15 || i >= 250,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn no_border_is_white_nothing_is_underlined_and_popups_are_raised() {
+        let b = board();
+        let kube = offline();
+        let p = pod("gateway-1", "dbc");
+        let borders = "─│┌┐└┘╭╮╰╯├┤┬┴┼";
+        let mut seen = 0;
+        for tab in ViewTab::ALL {
+            let mut modes = vec![
+                InputMode::Normal,
+                InputMode::Modal {
+                    title: "Machine isis".into(),
+                    body: "name      isis".into(),
+                    scroll: 0,
+                },
+            ];
+            for of in [Of::Account, Of::Namespace, Of::Machine] {
+                let mut u = ui(tab);
+                open(of, &kube, &b, &Names::default(), &mut u);
+                modes.push(u.mode);
+            }
+            for mode in modes {
+                let mut u = ui(tab);
+                u.mode = mode.clone();
+                u.table.select(Some(0));
+                let buf = render(&mut u, &b, &kube, &[&p]);
+                for c in buf.content() {
+                    assert!(
+                        !c.modifier.contains(ratatui::style::Modifier::UNDERLINED),
+                        "{tab:?}: underlined {:?}",
+                        c.symbol()
+                    );
+                    if c.symbol().chars().all(|ch| borders.contains(ch)) && !c.symbol().is_empty() {
+                        seen += 1;
+                        assert!(
+                            !near_white(c.fg),
+                            "{tab:?}: bright border {:?} {:?}",
+                            c.symbol(),
+                            c.fg
+                        );
+                    }
+                }
+                // An open dropdown is raised: its own background under a soft grey cursor row.
+                if let InputMode::Pick(pick) = &mode {
+                    let r = pick_rect(AREA, pick);
+                    let inside = &buf[(r.x + 2, r.y + 1)];
+                    assert_eq!(inside.bg, compute::RAISED, "{tab:?}: {:?}", pick.of);
+                    assert!(
+                        (r.y + 1..r.bottom() - 1).any(|y| buf[(r.x + 2, y)].bg == compute::SOFT),
+                        "the cursor row has a soft fill"
+                    );
+                }
+            }
+        }
+        assert!(seen > 500, "borders were checked: {seen}");
     }
 
     #[test]
@@ -1317,9 +1356,16 @@ mod tests {
             let buf = render(&mut u, &board(), &offline(), &[]);
             let cell = &buf[(r.x + 1, r.y)];
             assert!(
-                cell.modifier.contains(ratatui::style::Modifier::UNDERLINED)
-                    && cell.modifier.contains(ratatui::style::Modifier::BOLD),
+                cell.modifier.contains(ratatui::style::Modifier::BOLD)
+                    && cell.fg == Color::White
+                    && !cell.modifier.contains(ratatui::style::Modifier::UNDERLINED),
                 "{tab:?} is not drawn active"
+            );
+            let other = h.tabs.iter().find(|(t, _)| t != tab).unwrap().1;
+            let cell = &buf[(other.x + 1, other.y)];
+            assert!(
+                !cell.modifier.contains(ratatui::style::Modifier::BOLD) && cell.fg != Color::White,
+                "an inactive tab is dim"
             );
         }
     }
@@ -1357,7 +1403,7 @@ mod tests {
             b.account.as_deref(),
             Cloud::Ok,
         );
-        let wants = [Of::Cluster, Of::Namespace, Of::Machine, Of::Account];
+        let wants = [Of::Namespace, Of::Machine, Of::Account];
         assert_eq!(
             h.chips.iter().map(|c| c.of.clone()).collect::<Vec<_>>(),
             wants
@@ -1373,51 +1419,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn the_cluster_list_is_the_kubeconfig_contexts_and_choosing_one_updates_the_header() {
-        let mut kube = offline();
-        kube.available_contexts = vec![
-            "default".into(),
-            "zz-lab-test".into(),
-            "zz-prod-test".into(),
-        ];
-        let (mut b, mut u) = (board(), ui(ViewTab::Machines));
-        open(Of::Cluster, &kube, &b, &Names::default(), &mut u);
-        let t = text(&render(&mut u, &b, &kube, &[]));
-        for want in ["clusters", "default", "zz-lab-test", "zz-prod-test"] {
-            assert!(t.contains(want), "{want}:\n{t}");
-        }
-        // The list hangs from the cluster item.
-        let InputMode::Pick(p) = &u.mode else {
-            panic!("not open")
-        };
-        let chip = header(
-            frame(AREA)[0],
-            &head_of(&kube),
-            Some("isis"),
-            Some("hanzo/z"),
-            Cloud::Ok,
-        )
-        .chips[0]
-            .rect;
-        assert_eq!(pick_rect(AREA, p).x, chip.x);
-        // Click the second context.
-        let head = head_of(&kube);
-        let pop = pick_rect(AREA, p);
-        let got = press(click(pop.x + 3, pop.y + 3), AREA, &mut u, &mut b, &head, 0);
-        let Some(Intent::Chosen(Of::Cluster, 2, name)) = got else {
-            panic!("{got:?}")
-        };
-        assert_eq!(name, "zz-lab-test");
-        // Switching reconnects this session; the header follows, and an unreachable cluster is said so.
-        let kube = KubeProvider::connect(Some(&name));
-        let t = text(&render(&mut ui(ViewTab::Machines), &b, &kube, &[]));
-        assert!(
-            t.contains("cluster zz-lab-test") && t.contains("offline"),
-            "{t}"
-        );
     }
 
     #[test]
@@ -1444,7 +1445,7 @@ mod tests {
     #[test]
     fn a_click_outside_closes_any_dropdown_and_inside_the_frame_keeps_it() {
         let kube = offline();
-        for of in [Of::Account, Of::Cluster, Of::Namespace, Of::Machine] {
+        for of in [Of::Account, Of::Namespace, Of::Machine] {
             let (mut b, mut u) = (board(), ui(ViewTab::Machines));
             open(of, &kube, &b, &Names::default(), &mut u);
             let InputMode::Pick(p) = &u.mode else {
@@ -1470,10 +1471,13 @@ mod tests {
 
     #[test]
     fn the_filter_works_inside_a_dropdown() {
-        let mut kube = offline();
-        kube.available_contexts = vec!["default".into(), "prod".into(), "lab".into()];
+        let kube = offline();
         let (b, mut u) = (board(), ui(ViewTab::Machines));
-        open(Of::Cluster, &kube, &b, &Names::default(), &mut u);
+        let names = Names {
+            list: vec!["prod".into(), "lab".into()],
+            fresh: true,
+        };
+        open(Of::Namespace, &kube, &b, &names, &mut u);
         let InputMode::Pick(mut p) = u.mode.clone() else {
             panic!()
         };
@@ -1550,7 +1554,6 @@ mod tests {
         assert_eq!(u.table.selected(), Some(1));
         u.mode = InputMode::Pick(pick_for(
             Of::Action(vec![Act::Describe, Act::Logs]),
-            &offline(),
             &b,
             &Names::default(),
             None,
@@ -1600,11 +1603,12 @@ mod tests {
         let b = board();
         for tab in ViewTab::ALL {
             let t = text(&render(&mut ui(tab), &b, &offline(), &[]));
+            assert!(t.contains("namespace hanzo"), "{tab:?}:\n{t}");
             assert!(
-                t.contains("cluster default") && t.contains("offline"),
-                "{tab:?}:\n{t}"
+                !t.contains("connected") && !t.contains("degraded"),
+                "no status dot: {t}"
             );
-            assert!(t.contains("namespace hanzo"), "{tab:?}");
+            assert!(!t.contains("cluster default"), "no cluster item: {t}");
         }
         let t = text(&render(&mut ui(ViewTab::Workloads), &b, &offline(), &[]));
         assert!(
@@ -1875,7 +1879,7 @@ mod tests {
                 .iter()
                 .any(|(_, t)| matches!(t, Target::Tab(x) if *x == tab)));
         }
-        for of in [Of::Cluster, Of::Namespace, Of::Machine, Of::Account] {
+        for of in [Of::Namespace, Of::Machine, Of::Account] {
             assert!(hits
                 .iter()
                 .any(|(_, t)| matches!(t, Target::Chip(x) if *x == of)));

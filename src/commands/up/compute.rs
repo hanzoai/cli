@@ -2862,7 +2862,6 @@ pub fn render_page(f: &mut Frame, area: Rect, board: &Board) {
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
-                    .add_modifier(Modifier::UNDERLINED)
             } else {
                 Style::default().fg(DIM)
             };
@@ -2916,17 +2915,22 @@ fn render_cores(f: &mut Frame, area: Rect, cores: &[f64], per_row: usize) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Panel borders: a dim neutral grey, never white.
+pub const BORDER: Color = Color::Rgb(70, 74, 84);
+/// The border of the list that has the keys: a little lighter, still grey.
+pub const BORDER_FOCUS: Color = Color::Rgb(120, 126, 140);
+/// A popup or dropdown stands off the page: a lighter border on its own background.
+pub const RAISED_BORDER: Color = Color::Rgb(95, 100, 112);
+pub const RAISED: Color = Color::Rgb(24, 27, 34);
+/// The row under the cursor: a soft grey fill under bright text.
+pub const SOFT: Color = Color::Rgb(48, 53, 66);
+
 fn panel(title: String) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ))
+        .border_style(Style::default().fg(BORDER))
+        .title(Span::styled(title, Style::default().fg(Color::Gray)))
 }
 
 /// The readings of one machine, as the lines of its two halves. A line a machine
