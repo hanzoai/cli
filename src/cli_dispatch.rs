@@ -10,7 +10,7 @@ use crate::{
     first_word, iam, warn, AppCommands, AuthCommands, BotCommands, ChainCommands, Commands,
     ConfigCommands, ContributeCommands, EngineCommands, HostCommands, LinkCommands, MineCommands,
     ModelCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
-    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
+    ServiceCommands, SshKeyCommands, UpCommands, ValidateCommands, WalletCommands,
 };
 
 pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
@@ -708,6 +708,14 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         } => commands::share::run(&mut config, target, backend_mode, name).await?,
         Commands::Graph { command } => commands::graph::run(command, &mut config).await?,
         Commands::Init { template, name } => commands::init::run(template, name).await?,
+        Commands::SshKey { command } => {
+            let brand = match &command {
+                SshKeyCommands::List { brand, .. }
+                | SshKeyCommands::Add { brand, .. }
+                | SshKeyCommands::Delete { brand, .. } => brand.clone(),
+            };
+            commands::ssh_key::run(&mut config, &brand, command).await?
+        }
     }
     Ok(())
 }
