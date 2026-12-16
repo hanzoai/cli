@@ -1,0 +1,24 @@
+hanzo-lens
+Copyright (c) 2025-2026 Hanzo AI, Inc. (MIT)
+
+This crate contains code adapted from just-every/code
+(https://github.com/just-every/code), licensed under the Apache License,
+Version 2.0 (LICENSE-APACHE in this directory):
+
+    Copyright 2025 OpenAI
+
+Adapted files, and what each was adapted from:
+
+  src/graphics.rs   codex-rs/terminal-detection/src/lib.rs (terminal
+                    identification from the environment) and
+                    code-rs/tui/src/history_cell/image.rs (choosing and
+                    encoding an image protocol for a terminal cell area)
+  src/draw.rs       code-rs/tui/src/history_cell/image.rs and browser.rs
+                    (the card's rows, and the protocol cached per area)
+  src/page.rs       code-rs/tui/src/history_cell/browser.rs (a screenshot
+                    with its URL, actions and console messages)
+
+Changes: the history-cell types, themes and protocol crates are removed; the
+terminal is asked for its capabilities directly instead of through
+ratatui-image's Picker; the tmux configuration and stdin-reading side effects
+of the Picker are not used; pages, not cells, are the unit of display.

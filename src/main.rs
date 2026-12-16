@@ -264,6 +264,14 @@ enum Commands {
     /// Scan local files for exposed secrets (exits non-zero on a find)
     Scan { path: PathBuf },
 
+    /// Look at a file in the terminal: images, PDFs, documents, tables, code, video
+    Preview {
+        path: PathBuf,
+        /// Open the full-screen viewer (scroll, page, fold) instead of printing
+        #[arg(long)]
+        tui: bool,
+    },
+
     /// Serve, bundle, and preview local web SPAs, Go hanzo.ai/zip services, and static sites
     Serve(commands::serve::Args),
 
