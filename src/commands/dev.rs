@@ -83,11 +83,9 @@ fn profile_of(cfg: &Config) -> Profile {
         api: net.api,
         org: cfg.org.clone(),
         provider: cfg.auth.provider.clone(),
-        identities: cfg
-            .auth
-            .identities
-            .iter()
-            .map(|i| (i.owner.clone(), i.name.clone()))
+        identities: store::live(cfg, paths::DEFAULT_BRAND)
+            .into_iter()
+            .map(|i| (i.owner, i.name))
             .collect(),
         link: cfg.code.link,
         theme: cfg.code.theme.clone(),

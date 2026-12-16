@@ -560,10 +560,7 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
 
     // The failed read left the rows it had; the message says why in one short line.
     assert_eq!(b.cloud(), Cloud::Expired);
-    assert_eq!(
-        b.cloud().message(),
-        Some("session expired - click to sign in")
-    );
+    assert_eq!(b.cloud().message(), Some("signed out — sign in"));
     assert!(!b.cloud().message().unwrap().contains("400"));
 }
 
@@ -1251,8 +1248,8 @@ fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
     assert_eq!(
         said,
         [
-            "signed out - click to sign in",
-            "session expired - click to sign in",
+            "signed out — sign in",
+            "signed out — sign in",
             "cloud not reachable"
         ]
     );
@@ -1646,4 +1643,53 @@ fn the_cpu_list_of_the_kernel_counts_the_hardware() {
         ..Default::default()
     };
     assert!(local.logical_cpus() >= 1);
+}
+
+fn drawn(b: &Board) -> String {
+    let mut term = Terminal::new(TestBackend::new(136, 32)).unwrap();
+    term.draw(|f| render(f, f.area(), b)).unwrap();
+    term.backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+
+/// A 401 for an identity is `signed out — sign in`, never the gateway's words, and
+/// the identity the cloud refused is no account: it leaves the list.
+#[test]
+fn a_refused_credential_is_signed_out_and_leaves_the_accounts() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Accounts {
+        active: Some("hanzo/a".into()),
+        all: vec!["hanzo/a".into(), "hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    b.apply(Update::Fleet(Err(status::SIGNED_OUT.into())));
+    assert_eq!(b.cloud(), Cloud::SignedOut);
+    assert_eq!(b.cloud().message(), Some("signed out — sign in"));
+    assert!(b.account.is_none(), "the refused identity is not active");
+    assert_eq!(b.accounts, ["hanzo/z"], "the refused identity is not listed");
+    let text = drawn(&b);
+    for raw in ["401", "validated principal"] {
+        assert!(!text.contains(raw), "{raw} leaked: {text}");
+    }
+}
+
+#[test]
+fn any_other_failure_keeps_the_cloud_unreachable_and_the_accounts() {
+    let mut b = Board::default();
+    b.apply(Update::Accounts {
+        active: Some("hanzo/z".into()),
+        all: vec!["hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    b.apply(Update::Fleet(Err("503 upstream down".into())));
+    assert_eq!(b.cloud(), Cloud::Unreachable);
+    assert_eq!(b.accounts, ["hanzo/z"]);
 }

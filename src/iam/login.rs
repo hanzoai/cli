@@ -458,7 +458,8 @@ pub async fn whoami(cfg: &mut Config, brand: &str, all: bool) -> Result<()> {
 
 /// Every identity for `brand`, the active one marked, each with the address
 /// its stored token claims: the same `owner/name` that `login` reports and
-/// `use` takes, and the address a person knows it by. No network.
+/// `use` takes, and the address a person knows it by; one whose credential can
+/// no longer speak says `signed out`. No network.
 fn listing(cfg: &Config, brand: &str) -> String {
     let active = store::active(cfg, brand);
     store::list(cfg, brand)
@@ -471,11 +472,11 @@ fn listing(cfg: &Config, brand: &str) -> String {
             } else {
                 " "
             };
-            let email = store::token_for(cfg, brand, id)
-                .ok()
-                .flatten()
-                .and_then(|tokens| super::identity::email(&tokens.access_token));
-            match email {
+            let held = store::token_for(cfg, brand, id).ok().flatten();
+            if !held.as_ref().is_some_and(store::alive) {
+                return format!("  {mark} {id}  {}", "signed out".dimmed());
+            }
+            match held.and_then(|tokens| super::identity::email(&tokens.access_token)) {
                 Some(email) => format!("  {mark} {id}  {}", email.dimmed()),
                 None => format!("  {mark} {id}"),
             }

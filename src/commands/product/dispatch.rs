@@ -95,7 +95,7 @@ pub(super) fn accepted_session(Reply { status, body }: Reply) -> Result<String> 
             Value::String(s) => s.trim().to_string(),
             v => v.to_string(),
         };
-        let hint = auth_hint(status, false, &shown);
+        let hint = auth_hint(status, &shown);
         return Err(HttpStatusError {
             path: "/v1/agent/coding".to_string(),
             status,
@@ -338,7 +338,19 @@ pub(crate) async fn call(
 ) -> Result<()> {
     let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
     let query = resolve_sentinel_project(&seam, &path, query).await?;
+    let read = method == Method::GET;
     let Reply { status, body: resp } = seam.send(method, &path, &query, body).await?;
+
+    // A listing that needs a sign-in has a public one: a signed-out caller is
+    // shown that, and told so, rather than refused.
+    if let (401, true, Some(open)) = (status, read, public(&path)) {
+        let Reply { status, body } = seam.send(Method::GET, open, &[], None).await?;
+        if (200..300).contains(&status) {
+            eprintln!("{SIGNED_OUT_HINT}; the public catalog follows");
+            print_body_for_path(open, &body, output);
+            return Ok(());
+        }
+    }
 
     if (200..300).contains(&status) {
         // A 2xx is NOT proof of success. Some planes (IAM) answer an error
@@ -359,7 +371,7 @@ pub(crate) async fn call(
         Value::String(s) => s.trim().to_string(),
         v => v.to_string(),
     };
-    let hint = auth_hint(status, seam.token.is_empty(), &shown);
+    let hint = auth_hint(status, &shown);
     Err(HttpStatusError {
         path,
         status,
@@ -522,15 +534,20 @@ mod sentinel_project_tests {
     }
 }
 
+/// The public listing standing in for one that needs a sign-in: the org's skills
+/// are `/v1/tool/skills`, and the catalog anyone may read is `/v1/tool/catalog`.
+fn public(path: &str) -> Option<&'static str> {
+    (path == "/v1/tool/skills").then_some("/v1/tool/catalog")
+}
+
+/// A 401 for any identity, said once: [`status::SIGNED_OUT`] and the one command that signs in.
+pub(crate) const SIGNED_OUT_HINT: &str = "signed out — sign in: `hanzo auth login`";
+
 /// Actionable auth guidance for 401/403 refusals caused by missing/expired
 /// logins, model-only delegated tokens, or machine tokens on personal routes.
-pub(crate) fn auth_hint(status: u16, token_empty: bool, detail: &str) -> Option<&'static str> {
+pub(crate) fn auth_hint(status: u16, detail: &str) -> Option<&'static str> {
     if status == 401 {
-        return Some(if token_empty {
-            "not signed in; run `hanzo auth login`"
-        } else {
-            "session expired or invalid; sign in again with `hanzo auth login`"
-        });
+        return Some(SIGNED_OUT_HINT);
     }
     if status == 403 {
         let lower = detail.to_ascii_lowercase();
@@ -674,7 +691,10 @@ impl Seam {
                     .map(str::to_string)
             })
             .unwrap_or_else(|| reply.body.to_string());
-        if let Some(hint) = auth_hint(reply.status, self.token.is_empty(), &detail) {
+        if reply.status == 401 {
+            bail!("{action}: {SIGNED_OUT_HINT}");
+        }
+        if let Some(hint) = auth_hint(reply.status, &detail) {
             bail!(
                 "{action} failed ({}): {detail}\n  hint: {hint}",
                 reply.status
@@ -1103,33 +1123,40 @@ pub(super) fn lay(header: &[String], grid: &[Vec<String>], width: usize) -> Stri
 
 #[cfg(test)]
 mod auth_hint_tests {
-    use super::auth_hint;
+    use super::{auth_hint, public, SIGNED_OUT_HINT};
+
+    #[test]
+    fn the_hint_says_the_one_sentence_and_the_one_command() {
+        assert!(SIGNED_OUT_HINT.starts_with(crate::commands::status::SIGNED_OUT));
+        assert!(SIGNED_OUT_HINT.ends_with("`hanzo auth login`"));
+    }
+
+    #[test]
+    fn only_the_orgs_skills_have_a_public_listing() {
+        assert_eq!(public("/v1/tool/skills"), Some("/v1/tool/catalog"));
+        assert_eq!(public("/v1/tool/skills/authored"), None);
+        assert_eq!(public("/v1/tool/kit"), None);
+    }
 
     #[test]
     fn gives_actionable_hints_for_401_and_scoped_token_403() {
         assert_eq!(
-            auth_hint(401, true, "a validated principal is required"),
-            Some("not signed in; run `hanzo auth login`")
-        );
-        assert_eq!(
-            auth_hint(401, false, "a validated principal is required"),
-            Some("session expired or invalid; sign in again with `hanzo auth login`")
+            auth_hint(401, "a validated principal is required"),
+            Some("signed out — sign in: `hanzo auth login`")
         );
         assert!(auth_hint(
             403,
-            false,
             "this token was delegated for model calls only; it may not reach POST /v1/agent/coding"
         )
         .unwrap()
         .contains("HANZO_API_KEY"));
         assert!(auth_hint(
             403,
-            false,
             "sources belong to a person: a machine token cannot link or read one"
         )
         .unwrap()
         .contains("personal login"));
-        assert_eq!(auth_hint(403, false, "insufficient role"), None);
-        assert_eq!(auth_hint(500, false, "internal error"), None);
+        assert_eq!(auth_hint(403, "insufficient role"), None);
+        assert_eq!(auth_hint(500, "internal error"), None);
     }
 }

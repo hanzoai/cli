@@ -82,6 +82,19 @@ fn clear_refresh_outcome(guard: &mut crate::config::Lock) {
     let _ = guard.write_payload(b"");
 }
 
+/// The refusal of an identity whose session IAM ended: it is signed out. A
+/// caller that shows the state downcasts to this instead of reading the words.
+#[derive(Debug)]
+pub struct Ended(String);
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Ended {}
+
 fn spent_message(brand: &str, id: &Identity, detail: &str) -> String {
     let hint = relogin(brand, id);
     if detail.to_ascii_lowercase().contains("replay") {
@@ -179,7 +192,7 @@ async fn active_token_on(
     if let Some(prev) = read_refresh_outcome(&mut guard).filter(|o| o.rt_sha256 == rt_sha256) {
         match prev.kind {
             RefreshOutcomeKind::Spent => {
-                bail!("{}", spent_message(brand, &id, &prev.detail));
+                return Err(Ended(spent_message(brand, &id, &prev.detail)).into());
             }
             RefreshOutcomeKind::Transient
                 if now.saturating_sub(prev.at) < TRANSIENT_COOLDOWN_SECS =>
@@ -210,7 +223,7 @@ async fn active_token_on(
                     detail: detail.clone(),
                 },
             );
-            bail!("{}", spent_message(brand, &id, &detail));
+            return Err(Ended(spent_message(brand, &id, &detail)).into());
         }
         Err(e) => {
             // IAM did not answer (or returned 5xx/timeout). Record a bounded
@@ -544,10 +557,39 @@ pub fn list(cfg: &Config, brand: &str) -> Vec<Identity> {
     ids
 }
 
+/// Whether a held credential can still speak: its access token has not run out,
+/// or a refresh token can renew it. A credential that cannot is a sign-out, not
+/// an account. The server has the last word: a refresh that IAM refuses ends it.
+pub fn alive(held: &TokenSet) -> bool {
+    !spent(&held.access_token) || held.refresh_token.is_some()
+}
+
+/// The identities of `brand` that are signed in: indexed, with a credential held
+/// that [`alive`]. THE one reading of "signed in" every account list uses; an
+/// identity the index remembers and the vault does not hold is signed out.
+pub fn live(cfg: &Config, brand: &str) -> Vec<Identity> {
+    let Ok(v) = token::vault() else {
+        return Vec::new();
+    };
+    live_in(&*v, cfg, brand)
+}
+
+fn live_in(v: &dyn Vault, cfg: &Config, brand: &str) -> Vec<Identity> {
+    list(cfg, brand)
+        .into_iter()
+        .filter(|id| {
+            token_for_in(v, cfg, brand, id)
+                .ok()
+                .flatten()
+                .is_some_and(|held| alive(&held))
+        })
+        .collect()
+}
+
 /// Every identity for `brand` as JSON, the active one marked: `key`, `owner`,
 /// `subject` (the address its stored token claims), `expiry` (that token's, unix
-/// seconds) and `active`. The data behind `hanzo auth list -o json`; no token is
-/// in it and no network is asked.
+/// seconds), `active` and `live` (signed in: [`alive`]). The data behind `hanzo
+/// auth list -o json`; no token is in it and no network is asked.
 pub fn identities_json(cfg: &Config, brand: &str) -> Result<String> {
     identities_json_in(&*token::vault()?, cfg, brand)
 }
@@ -565,6 +607,7 @@ fn identities_json_in(v: &dyn Vault, cfg: &Config, brand: &str) -> Result<String
                 "owner": id.owner,
                 "subject": held.as_ref().and_then(|t| identity::email(&t.access_token)).unwrap_or_default(),
                 "active": Some(id) == default.as_ref(),
+                "live": held.as_ref().is_some_and(alive),
             });
             if let Some(exp) = held.as_ref().and_then(|t| jwt_exp(&t.access_token)) {
                 row["expiry"] = exp.into();
@@ -1509,11 +1552,52 @@ mod tests {
         assert_eq!(
             rows,
             serde_json::json!([
-                {"key": "hanzo/a", "owner": "hanzo", "subject": "a@hanzo.ai", "expiry": 2000000000, "active": false},
-                {"key": "hanzo/z", "owner": "hanzo", "subject": "z@hanzo.ai", "active": true},
+                {"key": "hanzo/a", "owner": "hanzo", "subject": "a@hanzo.ai", "expiry": 2000000000, "active": false, "live": true},
+                {"key": "hanzo/z", "owner": "hanzo", "subject": "z@hanzo.ai", "active": true, "live": true},
             ])
         );
         assert!(!out.contains("eyJ"), "no token in the list");
+    }
+
+    /// Signed in is a fact about the vault, not the index: an identity the index
+    /// remembers whose credential is gone, or ran out with nothing to renew it,
+    /// is signed out, and `auth list -o json` says so.
+    #[test]
+    fn an_identity_is_live_only_while_its_credential_can_speak() {
+        let (v, mut c) = (MemVault::new(), cfg());
+        let held = |who: &str, exp: i64| {
+            tokens(&claims_jwt(&format!(
+                r#"{{"owner":"hanzo","name":"{who}","sub":"u-1","exp":{exp}}}"#
+            )))
+        };
+        add_in(&v, &mut c, "hanzo", &held("fresh", 2_000_000_000)).unwrap();
+        let mut renewable = held("renewable", 1_000_000_000);
+        renewable.refresh_token = Some("rt".into());
+        file_in(&v, &mut c, "hanzo", &renewable, false).unwrap();
+        file_in(&v, &mut c, "hanzo", &held("spent", 1_000_000_000), false).unwrap();
+        let gone = file_in(&v, &mut c, "hanzo", &held("gone", 2_000_000_000), false).unwrap();
+        v.remove(&token::key("hanzo", &gone)).unwrap();
+
+        let live: Vec<String> = live_in(&v, &c, "hanzo").iter().map(|i| i.to_string()).collect();
+        assert_eq!(live, ["hanzo/fresh", "hanzo/renewable"]);
+
+        let rows: serde_json::Value =
+            serde_json::from_str(&identities_json_in(&v, &c, "hanzo").unwrap()).unwrap();
+        let flags: Vec<(String, bool)> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["key"].as_str().unwrap().into(), r["live"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("hanzo/fresh".into(), true),
+                ("hanzo/gone".into(), false),
+                ("hanzo/renewable".into(), true),
+                ("hanzo/spent".into(), false),
+            ]
+        );
     }
 
     /// A session is renewed through the client of the org it belongs to.

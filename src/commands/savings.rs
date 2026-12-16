@@ -10,6 +10,7 @@ use hanzo_client::Method;
 use serde_json::Value;
 
 use crate::commands::product::{envelope_error, Seam};
+use crate::commands::status;
 use crate::config::Config;
 
 /// How long one cloud read may take.
@@ -20,12 +21,15 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// are each a reason, never an empty document.
 pub async fn summary(cfg: &mut Config, brand: &str, query: &[String]) -> Result<Value, String> {
     let call = async {
-        let seam = Seam::open(cfg, brand).await.map_err(|e| format!("{e:#}"))?;
+        let seam = Seam::open(cfg, brand).await.map_err(|e| status::opened(&e))?;
         let reply = seam
             .send(Method::GET, "/v1/usage/summary", query, None)
             .await
             .map_err(|e| format!("{e:#}"))?;
         let body = reply.body;
+        if reply.status == 401 {
+            return Err(status::SIGNED_OUT.to_string());
+        }
         if !(200..300).contains(&reply.status) {
             let said = envelope_error(&body)
                 .or_else(|| body.get("detail").and_then(Value::as_str).map(String::from))

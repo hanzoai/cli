@@ -351,6 +351,10 @@ fn render_cloud(f: &mut Frame, area: Rect, b: &Board) {
     let mut lines: Vec<Line> = Vec::new();
     match &b.cloud {
         None => lines.push(Line::from(dim("  reading /v1/usage/summary…"))),
+        Some(Err(why)) if why == crate::commands::status::SIGNED_OUT => {
+            lines.push(Line::from(bold(format!("  {why}"), Color::Yellow)));
+            lines.push(Line::from(dim("  hanzo auth login")));
+        }
         Some(Err(why)) => {
             lines.push(Line::from(bold("  unavailable", Color::Red)));
             lines.push(Line::from(dim(format!("  {why}"))));
@@ -676,6 +680,19 @@ mod tests {
             text.contains("LLM totals: warehouse not connected"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_refused_credential_is_signed_out_and_names_the_way_in() {
+        let mut b = Board::default();
+        b.apply(Update::Cloud(Err(
+            crate::commands::status::SIGNED_OUT.to_string()
+        )));
+        let text = screen(&b);
+        assert!(text.contains("signed out — sign in"), "{text}");
+        assert!(text.contains("hanzo auth login"), "{text}");
+        assert!(!text.contains("unavailable"), "{text}");
+        assert!(!text.contains("401"), "{text}");
     }
 
     #[test]

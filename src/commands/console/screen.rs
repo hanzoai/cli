@@ -1918,12 +1918,12 @@ mod tests {
         b.apply(Update::Fleet(Err(
             "session has ended (400 Bad Request): invalid_grant".into(),
         )));
-        assert!(words(&b).contains("session expired - click to sign in"));
+        assert!(words(&b).contains("signed out — sign in"));
         assert!(matches!(click_auth(&mut b), Some(Intent::SignIn)));
         // No account held at all.
         b.accounts.clear();
         b.account = None;
-        assert!(words(&b).contains("signed out - click to sign in"));
+        assert!(words(&b).contains("signed out — sign in"));
         assert!(matches!(click_auth(&mut b), Some(Intent::SignIn)));
         // The cloud simply does not answer: said, but there is nothing to sign in to.
         let mut b = board();

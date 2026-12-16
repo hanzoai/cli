@@ -335,6 +335,7 @@ impl Cloud {
             "401",
             "unauthorized",
             "not signed in",
+            status::SIGNED_OUT,
         ]
         .iter()
         .any(|k| low.contains(k))
@@ -349,8 +350,7 @@ impl Cloud {
     pub fn message(self) -> Option<&'static str> {
         match self {
             Cloud::Ok => None,
-            Cloud::SignedOut => Some("signed out - click to sign in"),
-            Cloud::Expired => Some("session expired - click to sign in"),
+            Cloud::SignedOut | Cloud::Expired => Some(status::SIGNED_OUT),
             Cloud::Unreachable => Some("cloud not reachable"),
         }
     }
@@ -643,8 +643,9 @@ impl Board {
             });
             handle.spawn(async move {
                 let mut cfg = Config::load(None).unwrap_or_default();
-                let held = store::list(&cfg, paths::DEFAULT_BRAND);
-                let active = store::active(&cfg, paths::DEFAULT_BRAND);
+                let held = store::live(&cfg, paths::DEFAULT_BRAND);
+                let active =
+                    store::active(&cfg, paths::DEFAULT_BRAND).filter(|id| held.contains(id));
                 let api = network::active(&cfg).api.trim_end_matches('/').to_string();
                 let _ = tx.send(Update::Accounts {
                     active: active.as_ref().map(|i| format!("{}/{}", i.owner, i.name)),
@@ -756,7 +757,21 @@ impl Board {
                 self.api = api;
             }
         }
+        // A refusal outranks the vault: an identity the cloud will not hear is not
+        // signed in, whatever the file still holds, and is not listed as an account.
+        if self.refused() {
+            if let Some(gone) = self.account.take() {
+                self.accounts.retain(|a| *a != gone);
+            }
+        }
         self.selected = self.selected.min(self.units().len().saturating_sub(1));
+    }
+
+    /// Whether the cloud answered a read with the refusal of a signed-out identity.
+    fn refused(&self) -> bool {
+        [&self.fleet, &self.links, &self.models_state, &self.net]
+            .into_iter()
+            .any(|r| matches!(r, Reading::Failed(e) if e == status::SIGNED_OUT))
     }
 
     /// A sibling the cloud has no reading of is read off its own hanzod: the memory
@@ -2194,7 +2209,7 @@ async fn read(cfg: &mut Config, path: &str, key: &str) -> Result<Vec<serde_json:
     let call = async {
         let seam = Seam::open(cfg, paths::DEFAULT_BRAND)
             .await
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|e| status::opened(&e))?;
         status::read(&seam, path, key).await
     };
     tokio::time::timeout(PATIENCE, call)
