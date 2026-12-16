@@ -142,6 +142,8 @@ fn choose(env: Env, tty: bool, probe: Option<&Probe>) -> Graphics {
         || env("ZELLIJ").is_some()
         || term.starts_with("screen")
         || term.starts_with("tmux");
+    // mosh-server is started over ssh, so a mosh session carries these too; its
+    // own terminal answers neither the kitty nor the sixel query.
     let remote =
         env("SSH_CONNECTION").is_some() || env("SSH_CLIENT").is_some() || env("SSH_TTY").is_some();
     if let Some(p) = probe {

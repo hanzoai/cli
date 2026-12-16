@@ -69,11 +69,11 @@ fn page(data: &Arc<Vec<u8>>, index: usize) -> Result<DynamicImage> {
             bg_color: WHITE,
         },
     );
-    RgbaImage::from_raw(
-        u32::from(pixmap.width()),
-        u32::from(pixmap.height()),
-        pixmap.data_as_u8_slice().to_vec(),
-    )
-    .map(DynamicImage::from)
-    .ok_or_else(|| Error::Corrupt("pdf pixels".into()))
+    let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    if w == 0 || h == 0 {
+        return Err(Error::Corrupt("the page is too thin to draw".into()));
+    }
+    RgbaImage::from_raw(w, h, pixmap.data_as_u8_slice().to_vec())
+        .map(DynamicImage::from)
+        .ok_or_else(|| Error::Corrupt("pdf pixels".into()))
 }

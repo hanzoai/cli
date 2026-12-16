@@ -272,7 +272,10 @@ fn shared_strings(xml: &str) -> Result<Vec<String>> {
             Event::Start(e) => in_run = in_run || local(&e) == "t",
             Event::End(e) => match e.local_name().into_inner() {
                 "t" => in_run = false,
-                "si" => out.push(std::mem::take(&mut item)),
+                // A string is kept at the length a cell can show, so a sheet
+                // that names one long string a million times costs a million
+                // short ones.
+                "si" => out.push(cut(&std::mem::take(&mut item), limit::CELL).to_string()),
                 _ => {}
             },
             Event::Text(t) if in_run => item.push_str(&t),
@@ -334,7 +337,7 @@ fn cells(xml: &str, shared: &[String]) -> Result<(Vec<Vec<String>>, bool)> {
                             .and_then(|i| shared.get(i).cloned())
                             .unwrap_or_default(),
                         "b" => if value.trim() == "1" { "TRUE" } else { "FALSE" }.to_string(),
-                        _ => value.clone(),
+                        _ => cut(&value, limit::CELL).to_string(),
                     };
                     if col < limit::COLS {
                         if let Some(row) = rows.last_mut() {

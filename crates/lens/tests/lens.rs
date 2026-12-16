@@ -46,13 +46,18 @@ fn zip_of(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
 
 /// A valid one-page pdf, 200x100 points, black text on white.
 fn pdf_with(text: &str) -> Vec<u8> {
+    pdf_sized("0 0 200 100", text)
+}
+
+fn pdf_sized(media_box: &str, text: &str) -> Vec<u8> {
     let stream = format!("BT /F1 36 Tf 20 40 Td ({text}) Tj ET");
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
-         /Resources << /Font << /F1 5 0 R >> >> >>"
-            .to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+        ),
         format!(
             "<< /Length {} >>\nstream\n{stream}\nendstream",
             stream.len()
@@ -325,14 +330,10 @@ fn many_members_under_the_cap_are_refused_in_total() {
         members.push((n.as_str(), slide.clone().into_bytes()));
     }
     let deck = zip_of(&members);
-    assert_eq!(
-        open(deck.as_slice())
-            .map(|d| d.kind())
-            .unwrap_err()
-            .to_string()
-            .starts_with("too large"),
-        true
-    );
+    match open(deck.as_slice()) {
+        Err(Error::Limit(_)) => {}
+        other => panic!("{:?}", other.map(|d| d.kind())),
+    }
 }
 
 #[test]
@@ -386,6 +387,32 @@ fn truncated_pdfs_are_errors() {
     for cut in [pdf.len() / 2, pdf.len() - 30] {
         if let Ok(doc) = open(&pdf[..cut]) {
             let _ = doc.page(0);
+        }
+    }
+}
+
+#[test]
+fn a_pdf_page_of_absurd_proportions_is_an_error_or_an_image_never_a_panic() {
+    for media_box in [
+        "0 0 100000000 2",
+        "0 0 2 100000000",
+        "0 0 0.5 0.5",
+        "0 0 1e30 1e30",
+    ] {
+        let pdf = pdf_sized(media_box, "x");
+        let doc = match open(pdf.as_slice()) {
+            Ok(doc) => doc,
+            Err(Error::Unsupported(why)) => return eprintln!("skipping pdf: {why}"),
+            Err(_) => continue,
+        };
+        match doc.page(0) {
+            Ok(page) => {
+                if let lens::Page::Image(image) = &*page {
+                    assert!(image.width() > 0 && image.height() > 0, "{media_box}");
+                }
+                printed(&doc, Graphics::Halfblocks, 40);
+            }
+            Err(e) => assert!(!e.to_string().is_empty(), "{media_box}"),
         }
     }
 }
@@ -447,6 +474,25 @@ fn docx_xlsx_and_pptx_give_their_text() {
     let doc = open(pptx.as_slice()).unwrap();
     assert_eq!(doc.kind(), Kind::Pptx);
     assert!(without_sgr(&printed(&doc, Graphics::Text, 60)).contains("Slide 1\n\nQuarterly review"));
+}
+
+#[test]
+fn a_sheet_that_repeats_one_huge_string_stays_small() {
+    // 512 KiB of text, named by 2000 cells: a gigabyte if every cell kept a copy.
+    let shared = format!("<sst><si><t>{}</t></si></sst>", "a".repeat(512 << 10));
+    let cells: String = (1..=2000)
+        .map(|r| format!("<row r=\"{r}\"><c r=\"A{r}\" t=\"s\"><v>0</v></c></row>"))
+        .collect();
+    let book = zip_of(&[
+        ("xl/workbook.xml", b"<workbook><sheets><sheet name=\"S\" r:id=\"rId1\"/></sheets></workbook>".to_vec()),
+        ("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>".to_vec()),
+        ("xl/sharedStrings.xml", shared.into_bytes()),
+        ("xl/worksheets/sheet1.xml", format!("<worksheet><sheetData>{cells}</sheetData></worksheet>").into_bytes()),
+    ]);
+    let doc = open(book.as_slice()).unwrap();
+    let out = without_sgr(&printed(&doc, Graphics::Text, 120));
+    let widest = out.lines().map(|l| l.chars().count()).max().unwrap();
+    assert!(out.contains(&"a".repeat(40)) && widest <= 120, "{widest}");
 }
 
 // -- the pane ---------------------------------------------------------------
