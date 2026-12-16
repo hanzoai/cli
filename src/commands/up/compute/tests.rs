@@ -1614,3 +1614,24 @@ fn a_model_too_big_for_one_card_shows_its_need_against_one_cards_vram() {
     );
     assert!(!text.contains("19G >"), "{text}");
 }
+
+#[test]
+fn the_cpu_list_of_the_kernel_counts_the_hardware() {
+    assert_eq!(count_cpu_list("0-19\n"), Some(20));
+    assert_eq!(count_cpu_list("0-3,8-11"), Some(8));
+    assert_eq!(count_cpu_list("0"), Some(1));
+    assert_eq!(count_cpu_list("0-3, 6"), Some(5));
+    assert_eq!(count_cpu_list(""), None);
+    assert_eq!(
+        count_cpu_list("3-1"),
+        None,
+        "a range that runs backwards is not a count"
+    );
+    assert_eq!(count_cpu_list("a-b"), None);
+    // This machine's heading counts its hardware, not the quota of the scope it runs in.
+    let local = Unit {
+        local: true,
+        ..Default::default()
+    };
+    assert!(local.logical_cpus() >= 1);
+}

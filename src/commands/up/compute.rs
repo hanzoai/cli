@@ -2546,6 +2546,48 @@ async fn probe_versions() -> (Option<String>, Option<String>) {
     (driver, cuda)
 }
 
+/// How many CPUs a kernel range list names: `0-19` is 20, `0-3,8-11` is 8, `0` is 1.
+pub fn count_cpu_list(list: &str) -> Option<u32> {
+    let mut n = 0u32;
+    for part in list.trim().split(',') {
+        let (first, last) = match part.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?),
+            None => {
+                let v = part.trim().parse::<u32>().ok()?;
+                (v, v)
+            }
+        };
+        n += last.checked_sub(first)? + 1;
+    }
+    (n > 0).then_some(n)
+}
+
+/// The logical CPUs the hardware has, once. `available_parallelism` honours a
+/// cgroup quota or an affinity mask, which is the room this process may use and
+/// not the machine, so the kernel's online list (Linux) or `hw.logicalcpu`
+/// (macOS) is asked first.
+fn hardware_cpus() -> Option<u32> {
+    static CPUS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(|| {
+        let asked = if cfg!(target_os = "macos") {
+            std::process::Command::new("sysctl")
+                .args(["-n", "hw.logicalcpu"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        } else {
+            std::fs::read_to_string("/sys/devices/system/cpu/online")
+                .ok()
+                .and_then(|l| count_cpu_list(&l))
+        };
+        asked.or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(|n| n.get() as u32)
+        })
+    })
+}
+
 /// A version number: digits and dots, at least one digit.
 fn version(v: &str) -> Option<String> {
     (v.chars().any(|c| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
@@ -2588,8 +2630,8 @@ impl Unit {
     /// reading, else what it declared. A heading and a load figure count these.
     pub fn logical_cpus(&self) -> u32 {
         if self.local {
-            if let Ok(n) = std::thread::available_parallelism() {
-                return n.get() as u32;
+            if let Some(n) = hardware_cpus() {
+                return n;
             }
         }
         match &self.metrics.cores {
