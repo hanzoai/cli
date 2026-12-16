@@ -301,37 +301,44 @@ supervise`. Three things are worth knowing:
 - the whole cloud, one screen: `hanzo status` (see below)
 
 **`hanzo console` opens on Machines** (`commands/console/{app,screen}.rs`, panels in
-`commands/up/compute.rs`): the machine is the FIRST selector and everything under it
-follows it. The page is machines (left) and the models of the machine in focus (right),
-then its readings (CPU bar + load, MEMORY unified or RAM+VRAM, SWAP, DISK, GPU
-util/temp/power, network and disk rates), history charts (CPU, memory, swap, GPU util+temp
-or CPU temp, decode — four sparkline rows each), then what runs on it (pods first, ranked
-by CPU). A machine is named by the name it is REGISTERED under (its run-target's label),
-never the OS host name: `Unit.label` is the registered name, `Unit.host` the OS name that
-k3s nodes, pods, mesh cards and capacity are filed under, and a cloud/mesh/k3s record
-carrying the old host name folds into the same row. `Unit::runs(name)` is the one test of
-"is this on that machine", used for pods, events (`source.host` or the pod's node),
-services and workloads. There is no SERVE line: the models list says what serves
-(`● 41.2 tok/s`, `● idle`, `○ 13.0G`); Enter on a model opens its decode/prefill/ttft/kv
-detail. Lists: machines, models, workloads (`Pane`; Tab/Shift-Tab walk them, the focused
-one has the white border and the keys). `/` filters the FOCUSED list only (its text is in
-the panel title; no match reads `no match`). Enter opens the row's detail one level
-deeper; `a` or right-click opens an actions menu of only what the CLI already does
-(describe, yaml, logs, shell, events, port-forward tip, restart, delete, GPU on/off);
-restart, delete and GPU on/off need `--allow-mutations` and ask for `y` first. The mouse
-is on from entry to exit (`Raw` guard: raw mode, alternate screen, mouse capture; restored
-on every exit including a panic): left click picks a machine, model, workload, tab, table
-row, the account switcher (top right) and an item in its list; the wheel walks the
-focused list; `+`/`-` and `<`/`>` or a drag on the borders resize the charts and the
-models column. `screen.rs` holds the rectangles for drawing AND hit-testing, so a click
-lands on what was drawn. The header reads `cluster <kubeconfig context>` `namespace <ns>`
-(`hanzo` is a namespace, not an org; tenant orgs are `tenant-*`) `machine <label>`, and
-the account switcher shows the active `owner/name`; switching uses `iam::context_switch`
-(`select`, the non-printing `hanzo auth switch <owner/name>`) and restarts the board so
-its reader and heartbeat run as the new account. No light fills anywhere: the active tab
-and the cursor row are white bold text. The cluster being down renders `offline` with its
-reason; nothing blocks on it. The older `hanzo up` board uses the same panels in its own
-layout (`grid()`; the models panel follows its machine too).
+`commands/up/compute.rs`): the machine is the FIRST selector and everything follows it.
+The page is the focused machine's readings as a compact heading (sized to its content,
+never blank rows), then MACHINES over MODELS in the left column (50/50 by default) and the
+WORKLOADS down the whole right column. A machine is named by the name it is REGISTERED
+under (its run-target's label), never the OS host name: `Unit.label` is the registered
+name, `Unit.host` the OS name that k3s nodes, pods, mesh cards and capacity are filed
+under, and a cloud/mesh/k3s record carrying the old host name folds into one row.
+`Unit::runs(name)` is the one test of "is this on that machine" (pods, events, services,
+workloads). No status label restates the models panel: no SERVE line, no `live`; the
+models rows carry `● <tok/s>` / `● idle` / `○ <size>`. Memory is modelled: `MemoryKind`
+Unified (one pool: Apple, GB10, Strix Halo; one figure, no VRAM) or Discrete (VRAM per
+GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs are N
+(`2× RTX 5090`, `1× H100 + 1× L4`): this machine's come one by one from `nvidia-smi
+--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,
+power.limit,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks_throttle_reasons.active`
+(`[N/A]` is unknown, a PCIe link under x16 and a throttle reason are marked); a sibling's
+heartbeat carries one scalar set, so with several GPUs each one's figures read `—`. A
+click on the GPU line (or Enter on the machine) opens the per-GPU list. Driver/CUDA
+versions print only when they are version numbers. Filter words: plain text, `gpu:5090`,
+`mem:discrete|unified`, all of them must match. Header items are dropdowns by ONE mechanism
+(`Pick`/`Target`): namespace, machine, account (`n`, `m`, `u`, click; arrows, Enter, `/`
+filters, Esc or a click outside closes); switching the account uses
+`iam::context_switch::select`; the cluster is the kubeconfig's current context (or
+`--context`), the same at every start. The cloud's state is its own header item: `signed
+out - click to sign in` and `session expired - click to sign in` start the device login
+(`iam::login`), `cloud not reachable` is said and inert; a failed fleet read keeps the old
+rows greyed with their age, and a sibling the cloud has no reading of is read off its own
+hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel): memory and
+loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
+heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
+also a panic hook): tabs (the whole label, digit included), header items, every list row,
+right-click for the actions menu, the wheel for the focused list. Every border is a drag
+handle; the split is kept as two percentages in `config.toml` `[layout]` (`cols`, `rows`),
+`=` restores 50/50, Ctrl+arrows and `< > + -` resize the focused list, and a terminal
+under 90 columns shows one list at a time under a strip. Borders are a dim grey, a dropdown
+is raised on its own background, the selection is a soft grey fill, nothing is underlined
+or reversed. `screen.rs` holds the rectangles for drawing AND hit-testing. The older
+`hanzo up` board uses the same panels in its own layout (`grid()`).
 ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
