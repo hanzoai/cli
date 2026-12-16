@@ -1,0 +1,42 @@
+[package]
+name = "hanzo-lens"
+version = "0.1.0"
+edition = "2021"
+authors = ["Hanzo AI"]
+description = "Terminal previews of images, PDFs, documents and more, for every Hanzo CLI"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/hanzoai/cli"
+
+[lib]
+name = "lens"
+path = "src/lib.rs"
+
+# svg and pdf are in-process renderers (pure Rust); video and page shell out to
+# ffmpeg and a headless Chromium and add no dependencies.
+[features]
+default = ["svg", "pdf", "video", "page"]
+svg = ["dep:resvg"]
+pdf = ["dep:hayro"]
+video = []
+page = []
+
+[dependencies]
+base64 = "0.22"
+csv = "1.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+quick-xml = "0.42"
+ratatui = "0.29"
+ratatui-image = { version = "8", default-features = false, features = ["crossterm"] }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
+tempfile = "3.10"
+thiserror = "2"
+unicode-width = "0.2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+hayro = { version = "0.10", optional = true }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38", features = ["termios", "event", "process"] }

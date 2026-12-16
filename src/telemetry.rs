@@ -131,6 +131,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Link { .. } => "link",
         Commands::Runner { .. } => "runner",
         Commands::Scan { .. } => "scan",
+        Commands::Preview { .. } => "preview",
         Commands::Serve(..) => "serve",
         Commands::Build(..) => "build",
         Commands::Channels(..) => "channels",

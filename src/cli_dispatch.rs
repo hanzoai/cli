@@ -156,6 +156,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Connect(args) => commands::channels::run_connect(&mut config, args).await?,
         Commands::Post(args) => commands::channels::run_post(&mut config, args).await?,
         Commands::Scan { path } => commands::scan::scan(path).await?,
+        Commands::Preview { path, tui } => commands::preview::preview(path, tui)?,
         Commands::Serve(args) => {
             if matches!(
                 args.command,
