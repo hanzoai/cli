@@ -1,0 +1,275 @@
+# Hardened multi-platform release workflow for Hanzo CLI.
+# Runs exclusively on clean GitHub-hosted ubuntu-24.04 runners (no self-hosted
+# runners) and publishes with GitHub's job-scoped GITHUB_TOKEN (no GH_PAT), so
+# every release asset is uploaded as github-actions[bot] with verified provenance.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'install.sh'
+      - 'tests/test_installer.py'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  GIT_CONFIG_GLOBAL: /dev/null
+  GIT_CONFIG_NOSYSTEM: '1'
+  GIT_TERMINAL_PROMPT: '0'
+  RUSTC_WRAPPER: ''
+  CARGO_BUILD_RUSTC_WRAPPER: ''
+  CARGO_INCREMENTAL: '0'
+  ZIG_VERSION: '0.16.0'
+  ZIG_SHA256: '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
+  ZIGBUILD_VERSION: '0.23.0'
+  MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
+  MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
+
+jobs:
+  test:
+    name: Verify tag & installer tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      targets: ${{ steps.matrix.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          [ "v$v" = "${{ github.ref_name }}" ] || {
+            echo "::error::Tag ${{ github.ref_name }} != Cargo.toml v$v"
+            exit 1
+          }
+
+      - name: Run installer tests
+        run: |
+          set -euo pipefail
+          sh scripts/test-installer-strict.sh
+          python3 -m unittest tests/test_installer.py
+
+      - name: Select build matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'targets=[{"id":"linux-amd64","rust":"x86_64-unknown-linux-gnu","bin":"hanzo","apple":false}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'targets=[{"id":"linux-amd64","rust":"x86_64-unknown-linux-gnu","bin":"hanzo","apple":false},{"id":"linux-arm64","rust":"aarch64-unknown-linux-gnu","bin":"hanzo","apple":false},{"id":"windows-amd64","rust":"x86_64-pc-windows-gnu","bin":"hanzo.exe","apple":false},{"id":"darwin-amd64","rust":"x86_64-apple-darwin","bin":"hanzo","apple":true},{"id":"darwin-arm64","rust":"aarch64-apple-darwin","bin":"hanzo","apple":true}]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.target.id }}
+    needs: [test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.test.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target.rust }}
+
+      - name: Cache Cargo registry & git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Cache cross-build toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/hanzo-toolchains
+          key: toolchains-v1-zig-${{ env.ZIG_VERSION }}-zb-${{ env.ZIGBUILD_VERSION }}-apple-${{ matrix.target.apple }}
+
+      - name: Bootstrap Zig, cargo-zigbuild, and macOS SDK
+        env:
+          IS_APPLE: ${{ matrix.target.apple }}
+        run: |
+          set -euo pipefail
+          CACHE_ROOT="$HOME/.cache/hanzo-toolchains"
+          mkdir -p "$CACHE_ROOT"
+
+          ZIG_DIR="$CACHE_ROOT/zig-${ZIG_VERSION}-${ZIG_SHA256:0:12}"
+          if [ ! -f "$ZIG_DIR/.ready" ]; then
+            tmp="$(mktemp -d "$CACHE_ROOT/.zig.tmp.XXXXXX")"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "$tmp/zig.tar.xz" \
+              || curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o "$tmp/zig.tar.xz"
+            echo "${ZIG_SHA256}  $tmp/zig.tar.xz" | sha256sum -c -
+            mkdir -p "$tmp/unpacked"
+            tar -xf "$tmp/zig.tar.xz" -C "$tmp/unpacked" --strip-components=1
+            touch "$tmp/unpacked/.ready"
+            rm -rf "$ZIG_DIR"
+            mv "$tmp/unpacked" "$ZIG_DIR"
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+
+          ZIGBUILD_DIR="$CACHE_ROOT/cargo-zigbuild-${ZIGBUILD_VERSION}"
+          if [ ! -f "$ZIGBUILD_DIR/.ready" ]; then
+            tmp="$(mktemp -d "$CACHE_ROOT/.zigbuild.tmp.XXXXXX")"
+            trap 'rm -rf "$tmp"' EXIT
+            mkdir -p "$tmp/root/bin"
+            if curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -o "$tmp/zigbuild.tar.xz" \
+               && tar -xf "$tmp/zigbuild.tar.xz" -C "$tmp/root/bin" --strip-components=1 "cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild" \
+               && "$tmp/root/bin/cargo-zigbuild" --version; then
+              echo "cargo-zigbuild installed from release archive"
+            else
+              rm -rf "$tmp/root"
+              cargo install --root "$tmp/root" cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
+            fi
+            touch "$tmp/root/.ready"
+            rm -rf "$ZIGBUILD_DIR"
+            mv "$tmp/root" "$ZIGBUILD_DIR"
+          fi
+          echo "$ZIGBUILD_DIR/bin" >> "$GITHUB_PATH"
+
+          if [ "$IS_APPLE" = "true" ]; then
+            MACOS_SDK_CACHE="$CACHE_ROOT/macos-sdk-${MACOS_SDK_SHA256:0:12}"
+            if [ ! -f "$MACOS_SDK_CACHE/.ready" ]; then
+              tmp="$(mktemp -d "$CACHE_ROOT/.macsdk.tmp.XXXXXX")"
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "${MACOS_SDK_URL}" -o "$tmp/macsdk.tar.xz"
+              echo "${MACOS_SDK_SHA256}  $tmp/macsdk.tar.xz" | sha256sum -c -
+              mkdir -p "$tmp/unpacked"
+              tar -xf "$tmp/macsdk.tar.xz" -C "$tmp/unpacked"
+              test -d "$tmp/unpacked/MacOSX11.3.sdk"
+              touch "$tmp/unpacked/.ready"
+              rm -rf "$MACOS_SDK_CACHE"
+              mv "$tmp/unpacked" "$MACOS_SDK_CACHE"
+            fi
+            echo "MACOS_SDK_DIR=$MACOS_SDK_CACHE/MacOSX11.3.sdk" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and package ${{ matrix.target.id }}
+        env:
+          TARGET_ID: ${{ matrix.target.id }}
+          RUST_TARGET: ${{ matrix.target.rust }}
+          BIN_NAME: ${{ matrix.target.bin }}
+          IS_APPLE: ${{ matrix.target.apple }}
+        run: |
+          set -euo pipefail
+          zig version
+          cargo --version
+          cargo-zigbuild --version
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+
+          if [ "$IS_APPLE" = "true" ]; then
+            SDKROOT="$MACOS_SDK_DIR" cargo zigbuild --release --bin hanzo --locked --target "$RUST_TARGET"
+          else
+            cargo zigbuild --release --bin hanzo --locked --target "$RUST_TARGET"
+          fi
+
+          out="target/$RUST_TARGET/release/$BIN_NAME"
+          test -s "$out"
+
+          if [ "$TARGET_ID" = "linux-amd64" ]; then
+            "$out" --version
+          fi
+
+          mkdir -p dist
+          asset="hanzo-${TARGET_ID}.tar.gz"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
+            -czf "dist/$asset" -C "target/$RUST_TARGET/release" "$BIN_NAME"
+
+          # Verify archive contains only the expected binary and zero AppleDouble entries.
+          entries="$(tar -tzf "dist/$asset")"
+          [ "$entries" = "$BIN_NAME" ] || {
+            echo "::error::unexpected archive contents in $asset: $entries"
+            exit 1
+          }
+
+          (cd dist && sha256sum "$asset" > "${asset}.sha256")
+          cat "dist/${asset}.sha256"
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hanzo-${{ matrix.target.id }}
+          path: |
+            dist/hanzo-${{ matrix.target.id }}.tar.gz
+            dist/hanzo-${{ matrix.target.id }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hanzo-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+          for id in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
+            test -s "hanzo-${id}.tar.gz"
+            test -s "hanzo-${id}.tar.gz.sha256"
+            if tar -tzf "hanzo-${id}.tar.gz" | grep -E '(^|/)\._'; then
+              echo "::error::AppleDouble file found in hanzo-${id}.tar.gz"
+              exit 1
+            fi
+            sha256sum -c "hanzo-${id}.tar.gz.sha256"
+          done
+          LC_ALL=C sha256sum hanzo-*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create and publish release with GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --draft \
+              --title "$TAG" \
+              --generate-notes
+          fi
+          gh release upload "$TAG" \
+            --repo "$REPO" \
+            --clobber \
+            dist/hanzo-*.tar.gz \
+            dist/hanzo-*.tar.gz.sha256 \
+            dist/SHA256SUMS
+          gh release edit "$TAG" \
+            --repo "$REPO" \
+            --draft=false \
+            --latest
