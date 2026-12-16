@@ -458,5 +458,255 @@ class NpmBinLauncherTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "lazy-dev:dev status")
 
 
+class HanzodSystemIsolationTests(unittest.TestCase):
+    def setUp(self):
+        # System-mode unit generation strictly refuses /home/ paths; avoid
+        # TMPDIR=/home/... overrides by staging this fixture under /tmp when present.
+        tmp_base = "/tmp" if Path("/tmp").is_dir() else None
+        self.directory = tempfile.TemporaryDirectory(dir=tmp_base)
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.prefix = self.root / "usr-local-bin"
+        self.systemd_dir = self.root / "etc-systemd-system"
+        self.user_systemd_dir = self.root / "user-systemd"
+        self.state_dir = self.root / "var-lib-hanzo"
+        self.run_dir = self.root / "run-hanzo"
+        self.calls_log = self.root / "calls.log"
+        self.user_db = self.root / "user-db"
+
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            contents = b"#!/bin/sh\necho hanzod\n"
+            member = tarfile.TarInfo("hanzod")
+            member.size = len(contents)
+            member.mode = 0o755
+            archive.addfile(member, io.BytesIO(contents))
+        self.archive = buffer.getvalue()
+        archive_name = "hanzod-linux-amd64.tar.gz"
+        self.checksum = f"{hashlib.sha256(self.archive).hexdigest()}  {archive_name}\n"
+
+        rel_dir = self.root / "releases" / "v1.0.0"
+        rel_dir.mkdir(parents=True)
+        (rel_dir / archive_name).write_bytes(self.archive)
+        (rel_dir / f"{archive_name}.sha256").write_text(self.checksum)
+
+        sha = "a" * 40
+        lines = [
+            pkt("# service=git-upload-pack\n"),
+            "0000",
+            pkt(f"{sha} HEAD\0multi_ack thin-pack side-band ofs-delta\n"),
+            pkt(f"{sha} refs/heads/main\n"),
+            pkt(f"{sha} refs/tags/v1.0.0\n"),
+            pkt(f"{sha} refs/tags/v1.0.0^{{}}\n"),
+        ]
+        (self.root / "refs").write_text("".join(lines) + "0000")
+
+        self.executable("gh", "#!/bin/sh\nexit 1\n")
+        self.executable("uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo x86_64;; esac\n')
+        self.executable(
+            "curl",
+            FAKE_CURL.replace("hanzoai/mcp", "hanzoai/node"),
+        )
+        self.executable(
+            "systemctl",
+            f'#!/bin/sh\necho "systemctl $*" >> "{self.calls_log}"\nexit 0\n',
+        )
+        self.executable(
+            "chown",
+            f'#!/bin/sh\necho "chown $*" >> "{self.calls_log}"\nexit 0\n',
+        )
+        self.executable(
+            "getent",
+            f'''#!/bin/sh
+db="{self.user_db}"
+case "$1" in
+  group) grep -q "^account_group:$2$" "$db" 2>/dev/null ;;
+  passwd) grep -q "^account_user:$2$" "$db" 2>/dev/null ;;
+  *) exit 2 ;;
+esac
+''',
+        )
+        self.executable(
+            "groupadd",
+            f'''#!/bin/sh
+echo "groupadd $*" >> "{self.calls_log}"
+echo "account_group:hanzo" >> "{self.user_db}"
+''',
+        )
+        self.executable(
+            "useradd",
+            f'''#!/bin/sh
+echo "useradd $*" >> "{self.calls_log}"
+echo "account_user:hanzo" >> "{self.user_db}"
+''',
+        )
+
+        self.env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "FIXTURES": str(self.root),
+            "HANZO_INSTALL_REPO": "hanzoai/node",
+            "HANZO_INSTALL_BIN": "hanzod",
+            "HANZO_INSTALL_ALIAS": "hanzo-node",
+            "HANZO_INSTALL_PREFIX": str(self.prefix),
+            "HANZO_VERSION": "",
+            "HANZO_INSTALL_TOKEN": "",
+            "GH_TOKEN": "",
+            "GITHUB_TOKEN": "",
+            "HANZO_SYSTEMD_DIR": str(self.systemd_dir),
+            "HANZO_USER_SYSTEMD_DIR": str(self.user_systemd_dir),
+            "HANZO_STATE_DIR": str(self.state_dir),
+            "HANZO_RUN_DIR": str(self.run_dir),
+            "HANZO_SYSTEMD_FORCE_RELOAD": "1",
+        }
+
+    def executable(self, name, text):
+        path = self.bin / name
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def set_euid(self, uid):
+        self.executable(
+            "id",
+            f'#!/bin/sh\ncase "$1" in -u) echo {uid};; *) echo {uid};; esac\n',
+        )
+
+    def assert_hardened_unit_invariants(self, unit_text, expected_exec):
+        lines = [line.strip() for line in unit_text.splitlines() if line.strip() and not line.strip().startswith("#")]
+        for required in [
+            "User=hanzo",
+            "Group=hanzo",
+            f"ExecStart={expected_exec}",
+            "WorkingDirectory=/var/lib/hanzo",
+            "StateDirectory=hanzo",
+            "RuntimeDirectory=hanzo",
+            "ProtectHome=true",
+            "ProtectSystem=strict",
+            "PrivateTmp=true",
+            "NoNewPrivileges=true",
+            "CapabilityBoundingSet=",
+            "RestrictSUIDSGID=true",
+            "LockPersonality=true",
+            "ReadWritePaths=/var/lib/hanzo /run/hanzo",
+            'Environment="HANZO_REMOTE_EXEC_REQUIRE_VM=1"',
+            'Environment="HANZO_RESEARCH_ALLOW_WORKSPACE=0"',
+            "WantedBy=multi-user.target",
+        ]:
+            self.assertIn(required, lines, f"missing `{required}` in unit:\n{unit_text}")
+        self.assertNotIn("User=root", lines)
+        self.assertNotIn("Group=root", lines)
+        for line in lines:
+            self.assertNotIn("/home/", line, f"unexpected /home/ path in unit line: {line}")
+
+    def test_print_systemd_unit_emits_hardened_directives(self):
+        self.set_euid(1000)
+        env = {**self.env, "HANZO_INSTALL_PREFIX": "/usr/local/bin"}
+        result = subprocess.run(
+            ["sh", str(INSTALLER), "--print-systemd-unit"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_hardened_unit_invariants(result.stdout, "/usr/local/bin/hanzod")
+
+    def test_privileged_install_creates_system_user_65500_and_hardened_unit_idempotently(self):
+        self.set_euid(0)
+        first = subprocess.run(
+            ["sh", str(INSTALLER)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        unit_file = self.systemd_dir / "hanzo.service"
+        self.assertTrue(unit_file.is_file(), "hardened hanzo.service must be written")
+        self.assertEqual(unit_file.stat().st_mode & 0o777, 0o644)
+        self.assert_hardened_unit_invariants(unit_file.read_text(), f"{self.prefix}/hanzod")
+        self.assertTrue(self.state_dir.is_dir())
+        self.assertTrue(self.run_dir.is_dir())
+
+        calls = self.calls_log.read_text().splitlines()
+        self.assertIn("groupadd -g 65500 -r hanzo", calls)
+        self.assertIn(
+            "useradd -r -u 65500 -g 65500 -d /var/lib/hanzo -s /usr/sbin/nologin -M -c Hanzo Daemon hanzo",
+            calls,
+        )
+        self.assertIn(f"chown 65500:65500 {self.state_dir} {self.run_dir}", calls)
+        self.assertIn("systemctl daemon-reload", calls)
+        self.assertIn("systemctl enable hanzo.service", calls)
+        self.assertIn("systemctl restart hanzo.service", calls)
+
+        # Second run must be idempotent and not attempt duplicate user/group creation.
+        self.calls_log.unlink()
+        second = subprocess.run(
+            ["sh", str(INSTALLER)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        calls_second = self.calls_log.read_text().splitlines()
+        self.assertFalse(any(c.startswith("groupadd ") for c in calls_second))
+        self.assertFalse(any(c.startswith("useradd ") for c in calls_second))
+        self.assertEqual(list(self.systemd_dir.glob("*.tmp.*")), [])
+        self.assert_hardened_unit_invariants(unit_file.read_text(), f"{self.prefix}/hanzod")
+
+    def test_non_root_install_warns_clearly_and_skips_system_unit(self):
+        self.set_euid(1000)
+        result = subprocess.run(
+            ["sh", str(INSTALLER)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("65500:65500", result.stderr)
+        self.assertIn("--user", result.stderr)
+        self.assertFalse((self.systemd_dir / "hanzo.service").exists())
+        self.assertFalse(self.calls_log.exists())
+
+    def test_explicit_user_flag_warns_clearly_and_writes_user_unit(self):
+        self.set_euid(1000)
+        result = subprocess.run(
+            ["sh", str(INSTALLER), "--user"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("--user", result.stderr)
+        self.assertIn("65500:65500", result.stderr)
+        self.assertFalse((self.systemd_dir / "hanzo.service").exists())
+        user_unit = self.user_systemd_dir / "hanzo.service"
+        self.assertTrue(user_unit.is_file())
+        body = user_unit.read_text()
+        self.assertIn('Environment="HANZO_REMOTE_EXEC_REQUIRE_VM=1"', body)
+        self.assertIn('Environment="HANZO_RESEARCH_ALLOW_WORKSPACE=0"', body)
+        self.assertNotIn("User=", body)
+
+    def test_system_mode_refuses_home_prefix_in_hardened_unit(self):
+        self.set_euid(1000)
+        env = {**self.env, "HANZO_INSTALL_PREFIX": "/home/alice/.local/bin"}
+        result = subprocess.run(
+            ["sh", str(INSTALLER), "--print-systemd-unit"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/home", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

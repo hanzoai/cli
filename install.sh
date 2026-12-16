@@ -16,7 +16,8 @@
 #   HANZO_INSTALL_REPO   owning repo            (default hanzoai/cli)
 #   HANZO_INSTALL_BIN    binary + asset prefix  (default hanzo)
 #   HANZO_INSTALL_ALIAS  second name, same build (default hanzo-cli; "" = none)
-#   HANZO_INSTALL_PREFIX install dir            (default ~/.local/bin)
+#   HANZO_INSTALL_PREFIX install dir            (default /usr/local/bin as root on Linux, else ~/.local/bin)
+#   HANZO_INSTALL_MODE   auto | system | user   (default auto; --user / --system)
 #   HANZO_VERSION        pin a tag              (default: highest stable semver)
 #   HANZO_INSTALL_SIGNER the workflow that must have built the asset, for a tool
 #                        whose releases are attested (e.g. .github/workflows/release.yml);
@@ -32,12 +33,101 @@ BIN="${HANZO_INSTALL_BIN:-hanzo}"
 # The second name this same build installs under: what cloud's control binary
 # delegates to. One build, two names — never two versions.
 DELEGATE="${HANZO_INSTALL_ALIAS-hanzo-cli}"
-PREFIX="${HANZO_INSTALL_PREFIX:-$HOME/.local/bin}"
 SIGNER="${HANZO_INSTALL_SIGNER:-}"
 STRICT="${HANZO_INSTALL_STRICT:-0}"
+INSTALL_MODE="${HANZO_INSTALL_MODE:-auto}"
+PRINT_SYSTEMD_UNIT=0
+
+DAEMON_USER="hanzo"
+DAEMON_GROUP="hanzo"
+DAEMON_UID="65500"
+DAEMON_GID="65500"
+DAEMON_SHELL="/usr/sbin/nologin"
+SYSTEMD_DIR="${HANZO_SYSTEMD_DIR:-/etc/systemd/system}"
+STATE_DIR="${HANZO_STATE_DIR:-/var/lib/hanzo}"
+RUN_DIR="${HANZO_RUN_DIR:-/run/hanzo}"
 
 die() { printf '\n%s: %s\n' "$BIN" "$1" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "need $1 on PATH"; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --user)
+      INSTALL_MODE="user"
+      ;;
+    --system)
+      INSTALL_MODE="system"
+      ;;
+    --print-systemd-unit)
+      PRINT_SYSTEMD_UNIT=1
+      ;;
+    -h|--help)
+      printf 'Usage: %s [--system | --user] [--print-systemd-unit]\n' "$0"
+      exit 0
+      ;;
+    *)
+      die "unknown option '$1'"
+      ;;
+  esac
+  shift
+done
+
+case "$INSTALL_MODE" in
+  auto|system|user) ;;
+  *) die "HANZO_INSTALL_MODE must be auto, system, or user" ;;
+esac
+
+render_hardened_systemd_unit() {
+  _exec_bin="$1"
+  case "$_exec_bin" in
+    /*) ;;
+    *) die "hardened system unit requires an absolute binary path, got '$_exec_bin'" ;;
+  esac
+  case "$_exec_bin" in
+    /home|/home/*|*/home/*|/root|/root/*)
+      die "refusing to generate hardened system unit with /home or /root path: $_exec_bin (use /usr/local/bin or pass --user)"
+      ;;
+  esac
+  cat <<EOF
+# Hardened systemd unit for hanzod (dedicated unprivileged system user).
+[Unit]
+Description=Hanzo Daemon (hanzod)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$DAEMON_USER
+Group=$DAEMON_GROUP
+ExecStart=$_exec_bin
+WorkingDirectory=/var/lib/hanzo
+StateDirectory=hanzo
+RuntimeDirectory=hanzo
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/hanzo /run/hanzo
+Environment="HANZO_DATA_DIR=/var/lib/hanzo"
+Environment="HANZO_RUN_DIR=/run/hanzo"
+Environment="HANZO_REMOTE_EXEC_REQUIRE_VM=1"
+Environment="HANZO_RESEARCH_ALLOW_WORKSPACE=0"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+if [ "$PRINT_SYSTEMD_UNIT" = 1 ]; then
+  _print_prefix="${HANZO_INSTALL_PREFIX:-/usr/local/bin}"
+  render_hardened_systemd_unit "$_print_prefix/hanzod"
+  exit 0
+fi
 
 need curl
 need tar
@@ -121,6 +211,15 @@ case "$arch" in
 esac
 target="${os}-${arch}"
 
+euid="$(id -u 2>/dev/null || echo 1)"
+if [ -n "${HANZO_INSTALL_PREFIX:-}" ]; then
+  PREFIX="$HANZO_INSTALL_PREFIX"
+elif [ "$os" = linux ] && [ "$INSTALL_MODE" != user ] && [ "$euid" = 0 ]; then
+  PREFIX="/usr/local/bin"
+else
+  PREFIX="$HOME/.local/bin"
+fi
+
 TAG="${HANZO_VERSION:-}"
 # An attested tool ships from `vX.Y.Z` tags only: the form its release workflow
 # runs on and its tag ruleset guards. Any other tag in its repository is one no
@@ -134,7 +233,8 @@ fi
 tmp="$(mktemp -d)"
 staged_bin=""
 staged_alias=""
-trap 'rm -rf "$tmp" ${staged_bin:+"$staged_bin"} ${staged_alias:+"$staged_alias"}' EXIT
+staged_unit=""
+trap 'rm -rf "$tmp" ${staged_bin:+"$staged_bin"} ${staged_alias:+"$staged_alias"} ${staged_unit:+"$staged_unit"}' EXIT
 
 asset="${BIN}-${target}.tar.gz"
 
@@ -334,3 +434,122 @@ esac
 # agent, so it would start a session about the word "login" instead of signing
 # anyone in. HANZO_VERSION can pin such a build.
 if [ "$BIN" = hanzo ]; then printf 'hanzo: next → hanzo auth login\n'; fi
+
+group_exists() {
+  if command -v getent >/dev/null 2>&1; then
+    getent group "$1" >/dev/null 2>&1
+  else
+    grep -q "^$1:" /etc/group 2>/dev/null
+  fi
+}
+
+user_exists() {
+  if command -v getent >/dev/null 2>&1; then
+    getent passwd "$1" >/dev/null 2>&1
+  else
+    id -u "$1" >/dev/null 2>&1
+  fi
+}
+
+ensure_hanzod_system_user() {
+  if ! group_exists "$DAEMON_GROUP"; then
+    if command -v groupadd >/dev/null 2>&1; then
+      groupadd -g "$DAEMON_GID" -r "$DAEMON_GROUP"
+    elif command -v addgroup >/dev/null 2>&1; then
+      addgroup -g "$DAEMON_GID" -S "$DAEMON_GROUP"
+    else
+      die "need groupadd or addgroup to create system group '$DAEMON_GROUP'"
+    fi
+  fi
+  if ! user_exists "$DAEMON_USER"; then
+    if command -v useradd >/dev/null 2>&1; then
+      useradd -r -u "$DAEMON_UID" -g "$DAEMON_GID" -d /var/lib/hanzo -s "$DAEMON_SHELL" -M -c "Hanzo Daemon" "$DAEMON_USER"
+    elif command -v adduser >/dev/null 2>&1; then
+      adduser -S -D -H -u "$DAEMON_UID" -G "$DAEMON_GROUP" -h /var/lib/hanzo -s "$DAEMON_SHELL" "$DAEMON_USER"
+    else
+      die "need useradd or adduser to create system user '$DAEMON_USER'"
+    fi
+  fi
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  chown "${DAEMON_UID}:${DAEMON_GID}" "$STATE_DIR" "$RUN_DIR"
+  chmod 750 "$STATE_DIR" "$RUN_DIR"
+}
+
+render_user_systemd_unit() {
+  _exec_bin="$1"
+  cat <<EOF
+# User-level fallback systemd unit for hanzod.
+[Unit]
+Description=Hanzo Daemon (hanzod, user fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$_exec_bin
+NoNewPrivileges=true
+PrivateTmp=true
+Environment="HANZO_REMOTE_EXEC_REQUIRE_VM=1"
+Environment="HANZO_RESEARCH_ALLOW_WORKSPACE=0"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+setup_hanzod_systemd() {
+  if [ "$INSTALL_MODE" = user ]; then
+    printf '%s: WARNING --user fallback installs without dedicated system user %s (%s:%s) isolation; re-run without --user under sudo for hardened %s/hanzo.service\n' \
+      "$BIN" "$DAEMON_USER" "$DAEMON_UID" "$DAEMON_GID" "$SYSTEMD_DIR" >&2
+    _user_unit_dir="${HANZO_USER_SYSTEMD_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
+    mkdir -p "$_user_unit_dir"
+    staged_unit="$_user_unit_dir/.hanzo.service.tmp.$$"
+    rm -f "$staged_unit"
+    render_user_systemd_unit "$PREFIX/$BIN$ext" > "$staged_unit"
+    chmod 644 "$staged_unit"
+    mv -f "$staged_unit" "$_user_unit_dir/hanzo.service"
+    staged_unit=""
+    printf '%s: installed user systemd unit %s/hanzo.service\n' "$BIN" "$_user_unit_dir"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      systemctl --user enable hanzo.service >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+
+  if [ "$euid" -ne 0 ]; then
+    if [ "$INSTALL_MODE" = system ]; then
+      die "system install (--system) requires root/sudo to create system user $DAEMON_USER ($DAEMON_UID:$DAEMON_GID) and write $SYSTEMD_DIR/hanzo.service"
+    fi
+    printf '%s: WARNING non-root install cannot create system user %s (%s:%s) or write %s/hanzo.service; re-run with sudo for hardened system isolation, or pass --user for user-level fallback\n' \
+      "$BIN" "$DAEMON_USER" "$DAEMON_UID" "$DAEMON_GID" "$SYSTEMD_DIR" >&2
+    return 0
+  fi
+
+  _unit_body="$(render_hardened_systemd_unit "$PREFIX/$BIN$ext")"
+  ensure_hanzod_system_user
+  mkdir -p "$SYSTEMD_DIR"
+  staged_unit="$SYSTEMD_DIR/.hanzo.service.tmp.$$"
+  rm -f "$staged_unit"
+  printf '%s\n' "$_unit_body" > "$staged_unit"
+  chmod 644 "$staged_unit"
+  mv -f "$staged_unit" "$SYSTEMD_DIR/hanzo.service"
+  staged_unit=""
+  printf '%s: installed hardened systemd unit %s/hanzo.service (user=%s %s:%s)\n' \
+    "$BIN" "$SYSTEMD_DIR" "$DAEMON_USER" "$DAEMON_UID" "$DAEMON_GID"
+
+  if command -v systemctl >/dev/null 2>&1 && { [ -d /run/systemd/system ] || [ "${HANZO_SYSTEMD_FORCE_RELOAD:-0}" = 1 ]; }; then
+    systemctl daemon-reload
+    systemctl enable hanzo.service
+    systemctl restart hanzo.service
+  fi
+}
+
+if [ "$os" = linux ] && { [ "$BIN" = hanzod ] || [ "${HANZO_INSTALL_SYSTEMD:-0}" = 1 ]; }; then
+  setup_hanzod_systemd
+elif [ "$INSTALL_MODE" = user ]; then
+  printf '%s: WARNING --user mode installs without dedicated system user %s (%s:%s) isolation\n' \
+    "$BIN" "$DAEMON_USER" "$DAEMON_UID" "$DAEMON_GID" >&2
+fi
