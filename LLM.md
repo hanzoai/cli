@@ -300,19 +300,39 @@ supervise`. Three things are worth knowing:
 - local cloud: `hanzo host start|status|stop` (see "Where cloud RUNS")
 - the whole cloud, one screen: `hanzo status` (see below)
 
-**`hanzo console` opens on Compute** (`commands/up/compute.rs`), an htop for the
-estate: this machine's CPU bar + load, MEMORY (unified or RAM+VRAM), SWAP, DISK,
-GPU util/temp/power, network and disk rates, serving; a `cores` grid of one bar per
-core (`Metrics.cores`, /proc/stat `cpuN` diffs, Linux only); history charts for CPU,
-memory, swap (when the machine has any), GPU util+temp or CPU temp, decode (when it
-serves) — four sparkline rows each, the height of a block of core bars; then EVERY
-machine the person has linked, online or not, in a list that scrolls under the charts
-(the charts never give way to a long list; `↑ n more` / `↓ n more` mark the rest).
-The page is sized by hand, not by hover: drag the border under the charts to resize
-them (2–16 rows) and the border left of the side column to widen it (15–60%); `+`/`-`
-and `<`/`>` do the same from the keyboard; the wheel walks the machines. `grid()` is
-the ONE layout function, used by the renderer and the mouse handler alike, so a hit
-test never disagrees with what was drawn. ONE data model on both surfaces: a machine's `spec` +
+**`hanzo console` opens on Machines** (`commands/console/{app,screen}.rs`, panels in
+`commands/up/compute.rs`): the machine is the FIRST selector and everything under it
+follows it. The page is machines (left) and the models of the machine in focus (right),
+then its readings (CPU bar + load, MEMORY unified or RAM+VRAM, SWAP, DISK, GPU
+util/temp/power, network and disk rates), history charts (CPU, memory, swap, GPU util+temp
+or CPU temp, decode — four sparkline rows each), then what runs on it (pods first, ranked
+by CPU). A machine is named by the name it is REGISTERED under (its run-target's label),
+never the OS host name: `Unit.label` is the registered name, `Unit.host` the OS name that
+k3s nodes, pods, mesh cards and capacity are filed under, and a cloud/mesh/k3s record
+carrying the old host name folds into the same row. `Unit::runs(name)` is the one test of
+"is this on that machine", used for pods, events (`source.host` or the pod's node),
+services and workloads. There is no SERVE line: the models list says what serves
+(`● 41.2 tok/s`, `● idle`, `○ 13.0G`); Enter on a model opens its decode/prefill/ttft/kv
+detail. Lists: machines, models, workloads (`Pane`; Tab/Shift-Tab walk them, the focused
+one has the white border and the keys). `/` filters the FOCUSED list only (its text is in
+the panel title; no match reads `no match`). Enter opens the row's detail one level
+deeper; `a` or right-click opens an actions menu of only what the CLI already does
+(describe, yaml, logs, shell, events, port-forward tip, restart, delete, GPU on/off);
+restart, delete and GPU on/off need `--allow-mutations` and ask for `y` first. The mouse
+is on from entry to exit (`Raw` guard: raw mode, alternate screen, mouse capture; restored
+on every exit including a panic): left click picks a machine, model, workload, tab, table
+row, the account switcher (top right) and an item in its list; the wheel walks the
+focused list; `+`/`-` and `<`/`>` or a drag on the borders resize the charts and the
+models column. `screen.rs` holds the rectangles for drawing AND hit-testing, so a click
+lands on what was drawn. The header reads `cluster <kubeconfig context>` `namespace <ns>`
+(`hanzo` is a namespace, not an org; tenant orgs are `tenant-*`) `machine <label>`, and
+the account switcher shows the active `owner/name`; switching uses `iam::context_switch`
+(`select`, the non-printing `hanzo auth switch <owner/name>`) and restarts the board so
+its reader and heartbeat run as the new account. No light fills anywhere: the active tab
+and the cursor row are white bold text. The cluster being down renders `offline` with its
+reason; nothing blocks on it. The older `hanzo up` board uses the same panels in its own
+layout (`grid()`; the models panel follows its machine too).
+ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
 same heartbeat platform.hanzo.ai `/platform/computers` draws), the rest of the links
@@ -322,8 +342,8 @@ link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on a host: it fo
 into the host's row and keeps it online, or stands in for a host with no row of its
 own, labelled by the host — a stopgap until hanzod heartbeats under the host's own
 machine id),
-networks from `GET /v1/network`, accounts from the local identity store. `2 Machines`
-is the k3s cluster (nodes, workloads, census). The heartbeat (`target::beat`) holds
+networks from `GET /v1/network`, accounts from the local identity store; k3s nodes join the
+machine list. The heartbeat (`target::beat`) holds
 ONE `Sampler`, so every beat after the first carries rates over its 30s window. The
 console beats while open, so the machine it runs on is on the platform too. **A beat
 that found no server counters is a gap in the reading, never a measurement of zero

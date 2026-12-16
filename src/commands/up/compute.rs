@@ -28,14 +28,14 @@ use ratatui::{
 use serde::Deserialize;
 
 mod panels;
-use panels::{render_charts, render_machines, render_side, render_top};
+use panels::{render_machines, render_models, render_top, row_rects};
 
 #[cfg(test)]
 mod tests;
 
 use crate::commands::product::Seam;
 use crate::commands::{network, status};
-use crate::config::Config;
+use crate::config::{Config, ConsoleLayout};
 use crate::iam::{paths, store};
 use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
 use hanzo_gen::sample::Sampler;
@@ -46,6 +46,8 @@ const TICK: Duration = Duration::from_secs(2);
 /// Slow cloud reconcile interval (local state + mesh peers push via hanzod SSE).
 const FLEET: Duration = Duration::from_secs(30);
 const NET_EVERY: u64 = 3;
+/// How often `nvidia-smi` is asked about each GPU.
+const GPU_EVERY: Duration = Duration::from_secs(3);
 /// How long one cloud read may take before the page says so.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Points kept per series: twenty minutes of this machine at one every two seconds.
@@ -212,6 +214,8 @@ pub enum Update {
         result: Result<(Caps, bool), String>,
     },
     Models(Vec<ModelRow>),
+    /// This machine's GPUs one by one, as `nvidia-smi` reports them.
+    Gpus(Box<Gpus>),
     Networks(Result<Vec<Network>, String>),
     Accounts {
         active: Option<String>,
@@ -224,13 +228,20 @@ pub enum Update {
 #[derive(Debug, Clone, Default)]
 pub struct Unit {
     pub key: String,
+    /// The name the machine is registered under now.
     pub label: String,
+    /// The name its operating system gives it, which k3s nodes, pods and mesh
+    /// cards are filed under; it may differ from `label` once a machine is renamed.
+    pub host: String,
     pub local: bool,
     pub online: bool,
     /// Unix seconds of the reading; `None` for this machine (it is now).
     pub at: Option<i64>,
     pub spec: Spec,
     pub metrics: Metrics,
+    /// Each GPU's own readings: known for this machine only, where `nvidia-smi`
+    /// answers. A sibling's heartbeat carries one set for all of its GPUs.
+    pub gpus: Gpus,
 }
 
 /// The series sparkDash draws, newest last.
@@ -238,13 +249,9 @@ pub struct Unit {
 pub struct History {
     last: Option<i64>,
     pub gpu: VecDeque<f64>,
-    pub cpu: VecDeque<f64>,
     pub gpu_temp: VecDeque<f64>,
     pub cpu_temp: VecDeque<f64>,
     pub mem: VecDeque<f64>,
-    pub swap: VecDeque<f64>,
-    pub decode: VecDeque<f64>,
-    pub prefill: VecDeque<f64>,
 }
 
 impl History {
@@ -261,13 +268,9 @@ impl History {
             &mut self.gpu,
             (!spec.gpus.is_empty()).then_some(m.gpu_util * 100.0),
         );
-        put(&mut self.cpu, m.cpu_util.map(|c| c * 100.0));
         put(&mut self.gpu_temp, m.gpu_temp);
         put(&mut self.cpu_temp, m.cpu_temp);
         put(&mut self.mem, mem_pct(spec, m));
-        put(&mut self.swap, swap_pct(m));
-        put(&mut self.decode, m.decode);
-        put(&mut self.prefill, m.prefill);
     }
 }
 
@@ -278,6 +281,77 @@ pub enum Reading {
     Pending,
     Ok,
     Failed(String),
+}
+
+/// The lists on the machines page, in the order focus walks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    Machines,
+    Models,
+    Workloads,
+}
+
+impl Pane {
+    pub const ALL: [Pane; 3] = [Pane::Machines, Pane::Models, Pane::Workloads];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pane::Machines => "machines",
+            Pane::Models => "models",
+            Pane::Workloads => "workloads",
+        }
+    }
+}
+
+/// Where the cloud stands for the machines list: reading, or why it is not. Three
+/// different things, each with its own short message and never the raw error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cloud {
+    Ok,
+    /// No account is held.
+    SignedOut,
+    /// An account is held but its session has ended.
+    Expired,
+    /// The cloud did not answer.
+    Unreachable,
+}
+
+impl Cloud {
+    /// What a read's failure means: an ended session, or a cloud that did not answer.
+    pub fn of_error(err: &str) -> Cloud {
+        let low = err.to_ascii_lowercase();
+        if [
+            "invalid_grant",
+            "session has ended",
+            "400 bad request",
+            "401",
+            "unauthorized",
+            "not signed in",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+        {
+            Cloud::Expired
+        } else {
+            Cloud::Unreachable
+        }
+    }
+
+    /// The line that says it, or `None` when there is nothing to say.
+    pub fn message(self) -> Option<&'static str> {
+        match self {
+            Cloud::Ok => None,
+            Cloud::SignedOut => Some("signed out - click to sign in"),
+            Cloud::Expired => Some("session expired - click to sign in"),
+            Cloud::Unreachable => Some("cloud not reachable"),
+        }
+    }
+
+    /// Whether a click on its message starts a sign-in.
+    pub fn signs_in(self) -> bool {
+        matches!(self, Cloud::SignedOut | Cloud::Expired)
+    }
 }
 
 /// The compute page's state.
@@ -301,10 +375,20 @@ pub struct Board {
     pub accounts: Vec<String>,
     pub api: String,
     pub history: HashMap<String, History>,
+    /// The machine in focus: everything below it follows.
     pub selected: usize,
+    /// The list that takes the keys.
+    pub pane: Pane,
+    /// The model and the workload under the cursor, in their filtered lists.
+    pub model: usize,
+    pub work: usize,
+    /// This machine's GPUs one by one.
+    pub local_gpus: Gpus,
+    /// The focused machine's GPUs are listed one to a row under its readings.
+    pub gpus_open: bool,
     pub panes: Panes,
-    /// The live filter (`/`): narrows machines, workloads and models together.
-    pub filter: String,
+    /// What `/` typed into each list, by `Pane`: it narrows that list only.
+    pub filters: [String; 3],
     /// What runs on this host, pods first among equals; the page ranks it by CPU.
     pub top: Vec<TopRow>,
     rx: Option<Receiver<Update>>,
@@ -323,41 +407,44 @@ pub struct TopRow {
     pub bad: bool,
 }
 
-/// What the person has sized by hand: chart rows and the side column's share
-/// of the width. Dragging a border or pressing +/- and </> changes them.
+/// What the person has sized by hand: the page's split, as shares of the screen,
+/// and the border being dragged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panes {
-    pub charts: u16,
-    pub side: u16,
+    pub layout: ConsoleLayout,
     drag: Option<Handle>,
 }
 
+/// The two borders of the machines page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Handle {
-    Charts,
-    Side,
+    /// Between the left column and the workloads.
+    Cols,
+    /// Between the machines and the models.
+    Rows,
 }
 
 impl Default for Panes {
     fn default() -> Self {
         Panes {
-            charts: CHART_ROWS,
-            side: SIDE_PCT,
+            layout: ConsoleLayout::default(),
             drag: None,
         }
     }
 }
 
-/// Sparkline rows per chart: four, the height of a block of core bars.
-const CHART_ROWS: u16 = 4;
-/// Side column's share of the width.
+/// The right column's share of `hanzo up`'s width.
 const SIDE_PCT: u16 = 32;
+/// The least a pane can be squeezed to on the machines page.
+const MIN_W: u16 = 24;
+const MIN_H: u16 = 5;
+/// Below this many columns the machines page shows one pane at a time.
+const COMPACT_W: u16 = 90;
 
-/// Where the page's parts land for an area and a board.
+/// Where `hanzo up`'s parts land for an area and a board.
 pub struct Grid {
     pub unit: Rect,
     pub cores: Rect,
-    pub charts: Rect,
     pub machines: Rect,
     pub top: Rect,
     pub side: Rect,
@@ -365,8 +452,8 @@ pub struct Grid {
 }
 
 pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
-    let cores = units
-        .get(board.selected)
+    let selected = units.get(board.selected);
+    let cores = selected
         .and_then(|u| u.metrics.cores.as_ref())
         .map(|c| c.len())
         .unwrap_or(0);
@@ -376,37 +463,21 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
     } else {
         cores.div_ceil(per_row) as u16 + 2
     };
-    // The charts keep their sized height; the table takes what is left and
-    // scrolls. On a short terminal the charts shrink, then vanish.
-    let unit_h: u16 = if units
-        .get(board.selected)
-        .is_some_and(|u| u.metrics.model.is_some())
-    {
-        9
-    } else {
-        8
-    };
-    let room = area.height.saturating_sub(unit_h + cores_h + 5);
-    let charts_h = match (board.panes.charts + 2).min(room) {
-        h if h < 4 => 0,
-        h => h,
-    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(unit_h),
+            Constraint::Length(unit_height(selected, board.gpus_open)),
             Constraint::Length(cores_h),
-            Constraint::Length(charts_h),
             Constraint::Min(5),
         ])
         .split(area);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(100 - board.panes.side),
-            Constraint::Percentage(board.panes.side),
+            Constraint::Percentage(100 - SIDE_PCT),
+            Constraint::Percentage(SIDE_PCT),
         ])
-        .split(rows[3]);
+        .split(rows[2]);
     // Machines take the rows they need; the workloads panel takes the rest
     // when there is room for it, otherwise the table keeps the whole column.
     let left = cols[0];
@@ -423,12 +494,84 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
     Grid {
         unit: rows[0],
         cores: rows[1],
-        charts: rows[2],
         machines,
         top,
         side: cols[1],
         per_row,
     }
+}
+
+/// Where the machines page puts its parts: the focused machine's readings as a
+/// heading, then the machines over the models in the left column and the
+/// workloads down the whole right column. Too narrow for that, one list shows at
+/// a time under a strip that picks it; the others have no area.
+pub struct Page {
+    pub unit: Rect,
+    pub machines: Rect,
+    pub models: Rect,
+    pub workloads: Rect,
+    /// The strip that picks the list in the one-list layout.
+    pub strip: Option<Rect>,
+}
+
+pub fn page(area: Rect, board: &Board, units: &[Unit]) -> Page {
+    let unit_h = unit_height(units.get(board.selected), board.gpus_open)
+        .min(area.height.saturating_sub(MIN_H));
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(unit_h), Constraint::Min(MIN_H)])
+        .split(area);
+    let (unit, rest) = (rows[0], rows[1]);
+    let none = Rect::new(rest.x, rest.y, 0, 0);
+    if rest.width < COMPACT_W || rest.height < 2 * MIN_H {
+        let strip = Rect::new(rest.x, rest.y, rest.width, 1);
+        let list = Rect::new(
+            rest.x,
+            rest.y + 1,
+            rest.width,
+            rest.height.saturating_sub(1),
+        );
+        let of = |p: Pane| if board.pane == p { list } else { none };
+        return Page {
+            unit,
+            machines: of(Pane::Machines),
+            models: of(Pane::Models),
+            workloads: of(Pane::Workloads),
+            strip: Some(strip),
+        };
+    }
+    let l = board.panes.layout.clamped();
+    let left_w = (rest.width as u32 * l.cols as u32 / 100) as u16;
+    let left_w = left_w.clamp(MIN_W, rest.width - MIN_W);
+    let machines_h = (rest.height as u32 * l.rows as u32 / 100) as u16;
+    let machines_h = machines_h.clamp(MIN_H, rest.height - MIN_H);
+    Page {
+        unit,
+        machines: Rect::new(rest.x, rest.y, left_w, machines_h),
+        models: Rect::new(
+            rest.x,
+            rest.y + machines_h,
+            left_w,
+            rest.height - machines_h,
+        ),
+        workloads: Rect::new(rest.x + left_w, rest.y, rest.width - left_w, rest.height),
+        strip: None,
+    }
+}
+
+/// Where each list's label sits in the strip of the one-list layout: the labels
+/// meet, so a press anywhere on one lands on it.
+pub fn strip_cells(strip: Rect) -> Vec<(Pane, Rect)> {
+    let mut x = strip.x;
+    Pane::ALL
+        .iter()
+        .map(|&p| {
+            let w = p.label().chars().count() as u16 + 2;
+            let r = Rect::new(x, strip.y, w, 1).intersection(strip);
+            x += w;
+            (p, r)
+        })
+        .collect()
 }
 
 impl Board {
@@ -454,6 +597,23 @@ impl Board {
                 // instant model + mesh peer updates with zero polling. Falls back to
                 // bounded probing only if an older hanzod does not expose /v1/events.
                 stream_hanzod_events(local_probe).await;
+            });
+            let gpu_probe = tx.clone();
+            handle.spawn(async move {
+                // Each GPU's own readings, where this machine has `nvidia-smi`.
+                // The driver and CUDA versions do not change while it runs.
+                let versions = probe_versions().await;
+                while let Some(rows) = probe_gpus().await {
+                    let gpus = Gpus {
+                        rows,
+                        driver: versions.0.clone(),
+                        cuda: versions.1.clone(),
+                    };
+                    if gpu_probe.send(Update::Gpus(Box::new(gpus))).is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(GPU_EVERY).await;
+                }
             });
             handle.spawn(async move {
                 let mut cfg = Config::load(None).unwrap_or_default();
@@ -557,6 +717,7 @@ impl Board {
                 self.models = models;
                 self.models_state = Reading::Ok;
             }
+            Update::Gpus(gpus) => self.local_gpus = *gpus,
             Update::Networks(Ok(n)) => {
                 self.networks = n;
                 self.net = Reading::Ok;
@@ -571,23 +732,13 @@ impl Board {
         self.selected = self.selected.min(self.units().len().saturating_sub(1));
     }
 
-    /// Every machine, this one first: its own live reading stands in for its
-    /// target row, then the online siblings, GPU machines before the rest. A
-    /// linked machine that is not a target is on the page too, with no reading.
+    /// Every machine, this one first: its own reading stands in for its target
+    /// row, then the online siblings, GPU machines before the rest. A linked
+    /// machine that is not a target is on the page too, with no reading. A
+    /// machine carries the name it is registered under now (its target's label);
+    /// the host name it had before a rename folds into the same row.
     pub fn units(&self) -> Vec<Unit> {
         let mut out = Vec::new();
-        let mine = self.targets.iter().find(|t| t.host == self.host);
-        if let Some(m) = &self.local {
-            out.push(Unit {
-                key: "local".into(),
-                label: self.host.clone(),
-                local: true,
-                online: true,
-                at: None,
-                spec: m.spec.clone(),
-                metrics: m.metrics.clone(),
-            });
-        }
         // One row per machine: a host re-registered under a second target keeps
         // only its newest reading.
         let mut newest: HashMap<&str, &Target> = HashMap::new();
@@ -601,23 +752,56 @@ impl Board {
                 newest.insert(key, t);
             }
         }
+        let registered = |t: &Target| {
+            if t.label.is_empty() {
+                t.host.clone()
+            } else {
+                t.label.clone()
+            }
+        };
+        // Host name (lowercase) → the name its machine is registered under.
+        let renamed: HashMap<String, String> = newest
+            .values()
+            .filter(|t| !t.host.is_empty())
+            .map(|t| (t.host.to_lowercase(), registered(t)))
+            .collect();
+        let named = |host: &str| {
+            renamed
+                .get(&host.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| host.to_string())
+        };
+        let local_label = named(&self.host);
+        if let Some(m) = &self.local {
+            out.push(Unit {
+                key: "local".into(),
+                label: local_label.clone(),
+                host: self.host.clone(),
+                local: true,
+                online: true,
+                at: None,
+                spec: m.spec.clone(),
+                metrics: m.metrics.clone(),
+                gpus: self.local_gpus.clone(),
+            });
+        }
         let mut rest: Vec<Unit> = newest
             .into_values()
-            .filter(|t| {
-                self.local.is_none() || mine.map(|m| m.host.as_str()) != Some(t.host.as_str())
-            })
+            .filter(|t| self.local.is_none() || t.host != self.host)
             .map(|t| Unit {
                 key: t.id.clone(),
-                label: if t.label.is_empty() {
-                    t.host.clone()
+                label: registered(t),
+                host: if t.host.is_empty() {
+                    registered(t)
                 } else {
-                    t.label.clone()
+                    t.host.clone()
                 },
                 local: false,
                 online: t.status == "online",
                 at: seen(t),
                 spec: t.spec.clone(),
                 metrics: t.metrics.clone(),
+                gpus: Gpus::default(),
             })
             .collect();
         // One row per linked name; merge fields from cloud linked + local LAN
@@ -625,9 +809,13 @@ impl Board {
         // GPU model are preserved regardless of arrival order.
         let mut links: HashMap<String, Linked> = HashMap::new();
         for l in self.linked.iter().chain(self.cluster_nodes.iter()) {
-            let key = l.name.to_lowercase();
             let (norm_os, norm_arch) = canonical_os_arch(&l.os, &l.arch);
             let mut incoming = l.clone();
+            incoming.name = match seat(&l.name) {
+                Some(host) => format!("{}{}", named(host), &l.name[host.len()..]),
+                None => named(&l.name),
+            };
+            let key = incoming.name.to_lowercase();
             incoming.os = norm_os;
             incoming.arch = norm_arch;
             match links.get_mut(&key) {
@@ -711,7 +899,8 @@ impl Board {
                 }
             }
         }
-        let hosts: HashSet<String> = std::iter::once(self.host.to_lowercase())
+        let hosts: HashSet<String> = [self.host.to_lowercase(), local_label.to_lowercase()]
+            .into_iter()
             .chain(rest.iter().map(|u| u.label.to_lowercase()))
             .chain(machines.iter().map(|l| l.name.to_lowercase()))
             .collect();
@@ -722,7 +911,9 @@ impl Board {
         }
         let on_page = |name: &str| {
             let name = name.to_lowercase();
-            self.host.to_lowercase() == name || rest.iter().any(|u| u.label.to_lowercase() == name)
+            self.host.to_lowercase() == name
+                || local_label.to_lowercase() == name
+                || rest.iter().any(|u| u.label.to_lowercase() == name)
         };
         let mut more: Vec<Unit> = machines
             .into_iter()
@@ -760,6 +951,7 @@ impl Board {
                     .unwrap_or_default();
                 Unit {
                     key: l.id.clone(),
+                    host: label.clone(),
                     label,
                     local: false,
                     online: l.state == "online" || seat_entry.is_some_and(|s| s.0),
@@ -771,6 +963,7 @@ impl Board {
                         ..Default::default()
                     },
                     metrics: Metrics::default(),
+                    gpus: Gpus::default(),
                 }
             })
             .collect();
@@ -801,7 +994,7 @@ impl Board {
         let Some(u) = units.get(self.selected) else {
             return "no machine selected".into();
         };
-        let key = u.label.to_lowercase();
+        let key = u.host.to_lowercase();
         let label = u.label.clone();
         let Some(caps) = self.caps.get(&key).cloned() else {
             return format!("{label}: not on the hanzod mesh");
@@ -839,9 +1032,14 @@ impl Board {
         line
     }
 
+    /// The text a list is narrowed by, lowercase.
+    pub fn query(&self, pane: Pane) -> String {
+        self.filters[pane as usize].trim().to_ascii_lowercase()
+    }
+
     /// Indices of the machines that match the filter, in list order.
     pub fn visible(&self, units: &[Unit]) -> Vec<usize> {
-        let q = self.filter.trim().to_ascii_lowercase();
+        let q = self.query(Pane::Machines);
         units
             .iter()
             .enumerate()
@@ -861,19 +1059,149 @@ impl Board {
             .collect()
     }
 
-    /// Moves the selection `by` rows through the visible machines, wrapping.
-    pub fn step(&mut self, by: isize) {
+    /// Where the cloud stands: signed out, session ended, not answering, or well.
+    pub fn cloud(&self) -> Cloud {
+        // The accounts are read once at the start; until then there is nothing to say.
+        if !self.api.is_empty() && self.account.is_none() {
+            return Cloud::SignedOut;
+        }
+        match (&self.fleet, &self.links) {
+            (Reading::Failed(e), _) | (_, Reading::Failed(e)) => Cloud::of_error(e),
+            _ => Cloud::Ok,
+        }
+    }
+
+    /// The machine in focus.
+    pub fn machine(&self) -> Option<Unit> {
+        self.units().into_iter().nth(self.selected)
+    }
+
+    /// Keeps the cursors where the lists have rows: a filter that hides the
+    /// machine in focus moves focus to the first one it shows.
+    pub fn settle(&mut self) {
         let units = self.units();
         let vis = self.visible(&units);
-        if vis.is_empty() {
+        if let Some(&i) = vis.first().filter(|_| !vis.contains(&self.selected)) {
+            self.select(i);
+        }
+        let u = units.get(self.selected);
+        let models = u.map_or(0, |u| self.shown_models(u).len());
+        self.model = self.model.min(models.saturating_sub(1));
+        self.work = self.work.min(self.workloads(u).len().saturating_sub(1));
+    }
+
+    /// Puts a machine in focus; the lists under it start from their top.
+    pub fn select(&mut self, i: usize) {
+        if self.selected != i {
+            self.selected = i;
+            self.model = 0;
+            self.work = 0;
+        }
+    }
+
+    /// What `u` serves and holds: this machine's catalog, with the model its
+    /// engine reports if the catalog lacks it; a sibling has only the model it
+    /// reports. Each row says whether it is loaded.
+    pub fn models_of(&self, u: &Unit) -> Vec<ModelRow> {
+        let mut rows = if u.local {
+            self.models.clone()
+        } else {
+            Vec::new()
+        };
+        if let Some(id) = u.metrics.model.as_deref().map(canonical_model_id) {
+            if !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
+                rows.insert(
+                    0,
+                    ModelRow {
+                        id,
+                        loaded: true,
+                        port: None,
+                        size_gib: None,
+                    },
+                );
+            }
+        }
+        rows
+    }
+
+    /// `models_of`, narrowed by the models filter.
+    pub fn shown_models(&self, u: &Unit) -> Vec<ModelRow> {
+        let q = self.query(Pane::Models);
+        let mut rows = self.models_of(u);
+        rows.retain(|m| q.is_empty() || m.id.to_ascii_lowercase().contains(&q));
+        rows
+    }
+
+    /// What runs on `u` (everything when no machine is in focus), narrowed by the
+    /// workloads filter and ranked by CPU.
+    pub fn workloads(&self, u: Option<&Unit>) -> Vec<&TopRow> {
+        let q = self.query(Pane::Workloads);
+        let mut rows: Vec<&TopRow> = self
+            .top
+            .iter()
+            .filter(|w| u.is_none_or(|u| u.runs(&w.host)))
+            .filter(|w| {
+                q.is_empty()
+                    || [
+                        w.name.as_str(),
+                        w.kind.as_str(),
+                        w.host.as_str(),
+                        w.status.as_str(),
+                    ]
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&q))
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        rows
+    }
+
+    /// How many rows the focused list has, and the row its cursor is on.
+    fn cursor(&self, units: &[Unit]) -> (usize, Option<usize>) {
+        let u = units.get(self.selected);
+        match self.pane {
+            Pane::Machines => {
+                let vis = self.visible(units);
+                (vis.len(), vis.iter().position(|&i| i == self.selected))
+            }
+            Pane::Models => (
+                u.map_or(0, |u| self.shown_models(u).len()),
+                Some(self.model),
+            ),
+            Pane::Workloads => (self.workloads(u).len(), Some(self.work)),
+        }
+    }
+
+    /// Moves the focused list's cursor `by` rows, wrapping.
+    pub fn step(&mut self, by: isize) {
+        let units = self.units();
+        let (len, at) = self.cursor(&units);
+        if len == 0 {
             return;
         }
-        let at = vis.iter().position(|&i| i == self.selected);
         let to = match at {
-            Some(p) => (p as isize + by).rem_euclid(vis.len() as isize) as usize,
+            Some(p) => (p as isize + by).rem_euclid(len as isize) as usize,
             None => 0,
         };
-        self.selected = vis[to];
+        self.go(&units, to);
+    }
+
+    /// Puts the focused list's cursor on its `to`th row.
+    fn go(&mut self, units: &[Unit], to: usize) {
+        match self.pane {
+            Pane::Machines => {
+                if let Some(&i) = self.visible(units).get(to) {
+                    self.select(i);
+                }
+            }
+            Pane::Models => self.model = to,
+            Pane::Workloads => self.work = to,
+        }
     }
 
     pub fn next(&mut self) {
@@ -885,66 +1213,181 @@ impl Board {
     }
 
     pub fn first(&mut self) {
-        self.step_to(true);
+        let units = self.units();
+        self.go(&units, 0);
     }
 
     pub fn last(&mut self) {
-        self.step_to(false);
+        let units = self.units();
+        let (len, _) = self.cursor(&units);
+        self.go(&units, len.saturating_sub(1));
     }
 
-    fn step_to(&mut self, first: bool) {
+    /// Focus moves to the next list (`by` 1) or the one before (`by` -1).
+    pub fn focus(&mut self, by: isize) {
+        let at = Pane::ALL.iter().position(|&p| p == self.pane).unwrap_or(0) as isize;
+        self.pane = Pane::ALL[(at + by).rem_euclid(Pane::ALL.len() as isize) as usize];
+    }
+
+    /// Resizes the focused list by keyboard, in steps of five percent of the
+    /// screen: `dx` widens it (negative narrows), `dy` makes it taller. The
+    /// workloads fill their column, so only their width moves.
+    pub fn resize(&mut self, dx: i16, dy: i16) {
+        let l = &mut self.panes.layout;
+        let (cols, rows) = match self.pane {
+            Pane::Machines => (dx, dy),
+            Pane::Models => (dx, -dy),
+            Pane::Workloads => (-dx, 0),
+        };
+        l.cols = (l.cols as i16 + cols * 5).max(0) as u16;
+        l.rows = (l.rows as i16 + rows * 5).max(0) as u16;
+        *l = l.clamped();
+    }
+
+    /// The split the person sized, to keep.
+    pub fn layout(&self) -> ConsoleLayout {
+        self.panes.layout
+    }
+
+    /// Puts the split back to what it was kept as, or to the default.
+    pub fn set_layout(&mut self, layout: ConsoleLayout) {
+        self.panes.layout = layout.clamped();
+    }
+
+    /// Every row the machines page draws, by the cell it sits in, then each
+    /// list's frame. A row's number is the machine's place among all machines, or
+    /// the model's or workload's place in its list.
+    pub fn hits(&self, area: Rect) -> Vec<(Rect, Pane, Option<usize>)> {
         let units = self.units();
+        let g = page(area, self, &units);
+        let unit = units.get(self.selected);
         let vis = self.visible(&units);
-        if let Some(&i) = if first { vis.first() } else { vis.last() } {
-            self.selected = i;
+        let pos = vis.iter().position(|&i| i == self.selected).unwrap_or(0);
+        let models: Vec<usize> = (0..unit.map_or(0, |u| self.shown_models(u).len())).collect();
+        let work: Vec<usize> = (0..self.workloads(unit).len()).collect();
+        let mut out: Vec<(Rect, Pane, Option<usize>)> = g
+            .strip
+            .map(|r| {
+                strip_cells(r)
+                    .into_iter()
+                    .map(|(p, r)| (r, p, None))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (pane, panel, head, ids, at) in [
+            (Pane::Machines, g.machines, 1, vis, pos),
+            (Pane::Models, g.models, 0, models, self.model),
+            (Pane::Workloads, g.workloads, 1, work, self.work),
+        ] {
+            out.extend(
+                row_rects(panel, head, &ids, at)
+                    .into_iter()
+                    .map(|(r, id)| (r, pane, Some(id))),
+            );
+        }
+        out.extend(
+            [
+                (g.machines, Pane::Machines, None),
+                (g.models, Pane::Models, None),
+                (g.workloads, Pane::Workloads, None),
+            ]
+            .into_iter()
+            .filter(|(r, ..)| r.area() > 0),
+        );
+        out
+    }
+
+    /// A press on a row puts the cursor on it (on a machine, the whole page goes
+    /// to it); a press on a frame only gives that list the keys.
+    pub fn press(&mut self, pane: Pane, row: Option<usize>) {
+        self.pane = pane;
+        match (pane, row) {
+            (Pane::Machines, Some(i)) => self.select(i),
+            (Pane::Models, Some(i)) => self.model = i,
+            (Pane::Workloads, Some(i)) => self.work = i,
+            _ => {}
         }
     }
 
-    /// Chart rows, by keyboard: `+` and `-`.
-    pub fn grow(&mut self, rows: i16) {
-        self.panes.charts = (self.panes.charts as i16 + rows).clamp(2, 16) as u16;
-    }
-
-    /// Side column share, by keyboard: `<` widens it, `>` narrows it.
-    pub fn widen(&mut self, pct: i16) {
-        self.panes.side = (self.panes.side as i16 + pct).clamp(15, 60) as u16;
-    }
-
-    /// Drag the border under the charts to resize them and the border left of
-    /// the side column to widen it; the wheel walks the machine list.
-    pub fn mouse(&mut self, m: MouseEvent, area: Rect) {
+    /// The two borders of the page are handles: a press on a border or on the cell
+    /// beside it holds it, a drag moves it, and the ratio follows live. It says
+    /// what `m` was to a drag, so the caller can keep the split on release.
+    pub fn drag(&mut self, m: MouseEvent, area: Rect) -> Drag {
         let units = self.units();
-        let g = grid(area, self, &units);
+        let g = page(area, self, &units);
         let (x, y) = (m.column, m.row);
+        let rest = Rect::new(
+            area.x,
+            g.unit.bottom(),
+            area.width,
+            area.height.saturating_sub(g.unit.height),
+        );
         match m.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                let under_charts = g.charts.height > 0
-                    && (g.charts.bottom().saturating_sub(1)..=g.machines.y).contains(&y);
-                let beside =
-                    y >= g.machines.y && (g.side.x.saturating_sub(1)..=g.side.x).contains(&x);
-                self.panes.drag = if under_charts {
-                    Some(Handle::Charts)
-                } else if beside {
-                    Some(Handle::Side)
+            MouseEventKind::Down(MouseButton::Left) if g.strip.is_none() => {
+                let side = (g.workloads.x.saturating_sub(1)..=g.workloads.x).contains(&x)
+                    && (rest.y..rest.bottom()).contains(&y);
+                let between = (g.models.y.saturating_sub(1)..=g.models.y).contains(&y)
+                    && (g.machines.x..g.machines.right()).contains(&x);
+                self.panes.drag = if side {
+                    Some(Handle::Cols)
+                } else if between {
+                    Some(Handle::Rows)
                 } else {
                     None
                 };
+                if self.panes.drag.is_some() {
+                    Drag::Held
+                } else {
+                    Drag::None
+                }
             }
-            MouseEventKind::Drag(MouseButton::Left) => match self.panes.drag {
-                Some(Handle::Charts) => {
-                    self.panes.charts = (y as i16 - g.charts.y as i16 - 1).clamp(2, 16) as u16;
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(handle) = self.panes.drag else {
+                    return Drag::None;
+                };
+                let share = |at: u16, from: u16, of: u16| {
+                    (at.saturating_sub(from) as u32 * 100 / of.max(1) as u32) as u16
+                };
+                match handle {
+                    Handle::Cols => self.panes.layout.cols = share(x, rest.x, rest.width),
+                    Handle::Rows => self.panes.layout.rows = share(y, rest.y, rest.height),
                 }
-                Some(Handle::Side) => {
-                    let right = area.right().saturating_sub(x) as u32;
-                    self.panes.side = (right * 100 / area.width.max(1) as u32).clamp(15, 60) as u16;
-                }
-                None => {}
-            },
-            MouseEventKind::Up(_) => self.panes.drag = None,
-            MouseEventKind::ScrollDown => self.next(),
-            MouseEventKind::ScrollUp => self.previous(),
-            _ => {}
+                self.panes.layout = self.panes.layout.clamped();
+                Drag::Held
+            }
+            MouseEventKind::Up(_) if self.panes.drag.take().is_some() => Drag::Released,
+            _ => Drag::None,
         }
+    }
+}
+
+/// What a mouse event was to a border drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drag {
+    /// Not part of one.
+    None,
+    /// A border is held: pressed, or moving.
+    Held,
+    /// The border was let go: the split is final.
+    Released,
+}
+
+impl Unit {
+    /// Tokens a second this machine decodes for `model`, while it is the one it serves.
+    pub fn rate(&self, model: &str) -> Option<f64> {
+        self.metrics
+            .model
+            .as_deref()
+            .map(canonical_model_id)
+            .filter(|id| id == model)
+            .and(self.metrics.decode)
+            .filter(|d| *d > 0.0)
+    }
+
+    /// Whether something filed under `host` (a k3s node, a pod's node, a mesh
+    /// card) runs on this machine, under the name it had or has now.
+    pub fn runs(&self, host: &str) -> bool {
+        host.eq_ignore_ascii_case(&self.host) || host.eq_ignore_ascii_case(&self.label)
     }
 }
 
@@ -996,7 +1439,7 @@ async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
 
 /// Normalizes model display IDs to the canonical hyphenated `family-version`
 /// convention (`zen-7`, `kai-2`, `enso-1`).
-pub(super) fn canonical_model_id(raw: &str) -> String {
+pub(crate) fn canonical_model_id(raw: &str) -> String {
     let name = raw.trim().rsplit('/').next().unwrap_or("").trim();
     let name = name
         .strip_suffix(".gguf")
@@ -1654,17 +2097,9 @@ fn mem_pct(spec: &Spec, m: &Metrics) -> Option<f64> {
     (spec.memory > 0 && m.mem_used > 0).then(|| m.mem_used as f64 * 100.0 / spec.memory as f64)
 }
 
-/// Swap in use as a percentage, when the machine has any.
-fn swap_pct(m: &Metrics) -> Option<f64> {
-    match (m.swap_used, m.swap_total) {
-        (Some(used), Some(total)) if total > 0 => Some(used as f64 * 100.0 / total as f64),
-        _ => None,
-    }
-}
-
 /// Whether the GPU shares system memory: it has GPUs and no dedicated VRAM.
 pub fn unified(spec: &Spec, m: &Metrics) -> bool {
-    !spec.gpus.is_empty() && m.gpu_mem_total.is_none()
+    !spec.gpus.is_empty() && m.gpu_mem_total.is_none() && spec.gpus.iter().all(|g| g.memory == 0)
 }
 
 pub fn gib(bytes: i64) -> String {
@@ -1722,21 +2157,280 @@ pub fn age(secs: i64) -> String {
 }
 
 /// The accelerator a row is named by: "GB10", "2× RTX 4090".
-fn gpu_name(spec: &Spec) -> String {
-    match spec.gpus.first() {
-        None => "—".into(),
-        Some(g) => {
-            let model = product(&g.model);
-            let name = if model.is_empty() {
-                g.vendor.clone()
-            } else {
-                model
-            };
-            if spec.gpus.len() > 1 {
-                format!("{}× {name}", spec.gpus.len())
-            } else {
-                name
+pub fn gpu_name(spec: &Spec) -> String {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for g in &spec.gpus {
+        let name = gpu_label(g);
+        match groups.iter_mut().find(|(n, _)| *n == name) {
+            Some(group) => group.1 += 1,
+            None => groups.push((name, 1)),
+        }
+    }
+    match groups.as_slice() {
+        [] => "—".into(),
+        [(name, 1)] => name.clone(),
+        many => many
+            .iter()
+            .map(|(name, n)| format!("{n}× {name}"))
+            .collect::<Vec<_>>()
+            .join(" + "),
+    }
+}
+
+/// What one GPU is called: its product, else its vendor.
+fn gpu_label(g: &Gpu) -> String {
+    let model = product(&g.model);
+    if model.is_empty() {
+        g.vendor.clone()
+    } else {
+        model
+    }
+}
+
+/// One GPU as `nvidia-smi` reports it. A figure it answers `[N/A]` for is `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuLive {
+    pub index: usize,
+    pub name: String,
+    /// Percent busy.
+    pub util: Option<f64>,
+    /// Bytes of VRAM held and in all.
+    pub mem_used: Option<i64>,
+    pub mem_total: Option<i64>,
+    /// °C.
+    pub temp: Option<f64>,
+    /// Watts drawn and allowed.
+    pub power: Option<f64>,
+    pub power_limit: Option<f64>,
+    /// The PCIe link as negotiated now: generation and lanes.
+    pub pcie_gen: Option<u32>,
+    pub pcie_width: Option<u32>,
+    /// Percent of the fan's top speed.
+    pub fan: Option<f64>,
+    /// Why the clocks are held down, when something other than idling is doing it.
+    pub throttle: Option<String>,
+    /// The model it serves, where that is known.
+    pub model: Option<String>,
+    /// It shares the system's memory pool: there is no VRAM to give.
+    pub unified: bool,
+}
+
+/// Every GPU of this machine, and the driver they run under.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Gpus {
+    pub rows: Vec<GpuLive>,
+    pub driver: Option<String>,
+    pub cuda: Option<String>,
+}
+
+/// The `nvidia-smi` query: one line a GPU, in this order.
+const SMI_FIELDS: &str = "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks_throttle_reasons.active";
+
+/// The clock-throttle reasons that hold a GPU back (not idling, not an
+/// application's own clock setting), by their bit in `clocks_throttle_reasons`.
+const THROTTLES: [(u64, &str); 5] = [
+    (0x4, "power cap"),
+    (0x8, "hw slowdown"),
+    (0x20, "thermal"),
+    (0x40, "hw thermal"),
+    (0x80, "power brake"),
+];
+
+/// Reads `nvidia-smi --query-gpu=…,noheader,nounits` output, one GPU to a line.
+/// A field it cannot give (`[N/A]`, `N/A`, `[Not Supported]`, blank) is unknown,
+/// never zero; a line that is not a GPU's is skipped.
+pub fn parse_nvidia_smi(csv: &str) -> Vec<GpuLive> {
+    let figure = |f: &str| f.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    csv.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(',').map(str::trim).collect();
+            let index = f.first()?.parse::<usize>().ok()?;
+            let at = |i: usize| f.get(i).copied().unwrap_or("");
+            let mib = |i: usize| figure(at(i)).map(|v| (v * 1_048_576.0) as i64);
+            let throttle = u64::from_str_radix(at(11).trim_start_matches("0x"), 16)
+                .ok()
+                .map(|bits| {
+                    THROTTLES
+                        .iter()
+                        .filter(|(bit, _)| bits & bit != 0)
+                        .map(|(_, why)| *why)
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                })
+                .filter(|why| !why.is_empty());
+            Some(GpuLive {
+                index,
+                name: at(1).to_string(),
+                util: figure(at(2)),
+                mem_used: mib(3),
+                mem_total: mib(4),
+                temp: figure(at(5)),
+                power: figure(at(6)),
+                power_limit: figure(at(7)),
+                pcie_gen: figure(at(8)).map(|v| v as u32),
+                pcie_width: figure(at(9)).map(|v| v as u32),
+                fan: figure(at(10)),
+                throttle,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+/// Asks `nvidia-smi` about every GPU; `None` where this machine has none to ask.
+async fn probe_gpus() -> Option<Vec<GpuLive>> {
+    let run = |fields: &str| {
+        tokio::process::Command::new("nvidia-smi")
+            .arg(format!("--query-gpu={fields}"))
+            .arg("--format=csv,noheader,nounits")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+    };
+    let out = tokio::time::timeout(Duration::from_secs(4), run(SMI_FIELDS))
+        .await
+        .ok()?
+        .ok()?;
+    if out.status.success() {
+        return Some(parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)));
+    }
+    // A driver that has renamed the throttle field still answers for the rest.
+    let short = SMI_FIELDS.rsplit_once(',')?.0;
+    let out = tokio::time::timeout(Duration::from_secs(4), run(short))
+        .await
+        .ok()?
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The driver and CUDA versions `nvidia-smi` reports, once.
+async fn probe_versions() -> (Option<String>, Option<String>) {
+    let out = tokio::process::Command::new("nvidia-smi")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), out).await else {
+        return (None, None);
+    };
+    parse_versions(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `DRIVER version      : 570.86.16` and `CUDA Version        : 12.8`.
+pub fn parse_versions(text: &str) -> (Option<String>, Option<String>) {
+    let find = |key: &str| {
+        text.lines()
+            .find(|l| l.to_ascii_lowercase().contains(key))
+            .and_then(|l| l.rsplit_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    (find("driver version"), find("cuda version"))
+}
+
+/// How a machine's GPUs hold memory: each its own VRAM (`Discrete`), or all of
+/// them the system's one pool (`Unified`: Apple, GB10, Strix Halo). A pool is one
+/// figure; VRAM and RAM are two, never added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryKind {
+    Unified,
+    Discrete,
+}
+
+impl Unit {
+    /// Whether this unit carries a reading, or is a name with nothing known of it.
+    pub fn reading(&self) -> bool {
+        self.local || self.metrics.load1 > 0.0 || self.metrics.mem_used > 0
+    }
+
+    /// How its GPUs hold memory; `None` for a machine without one.
+    pub fn memory_kind(&self) -> Option<MemoryKind> {
+        if self.spec.gpus.is_empty() && self.gpus.rows.is_empty() {
+            return None;
+        }
+        let vram = self.metrics.gpu_mem_total.is_some()
+            || self.spec.gpus.iter().any(|g| g.memory > 0)
+            || self.gpus.rows.iter().any(|g| g.mem_total.is_some());
+        Some(if vram {
+            MemoryKind::Discrete
+        } else {
+            MemoryKind::Unified
+        })
+    }
+
+    /// Its GPUs, one row each. This machine's come from `nvidia-smi`, one by one.
+    /// A sibling's heartbeat carries one set of readings for all of them: with one
+    /// GPU they are that GPU's, with several each GPU's own are unknown (`None`).
+    /// Unknown is never drawn as zero.
+    pub fn gpu_rows(&self) -> Vec<GpuLive> {
+        let (s, m) = (&self.spec, &self.metrics);
+        let unified = self.memory_kind() == Some(MemoryKind::Unified);
+        let mut rows = if self.gpus.rows.is_empty() {
+            let only = s.gpus.len() == 1 && self.reading();
+            s.gpus
+                .iter()
+                .enumerate()
+                .map(|(index, g)| GpuLive {
+                    index,
+                    name: gpu_label(g),
+                    util: only.then_some(m.gpu_util * 100.0),
+                    temp: m.gpu_temp.filter(|_| only),
+                    mem_used: if unified {
+                        None
+                    } else {
+                        m.gpu_mem_used.filter(|_| only)
+                    },
+                    mem_total: if g.memory > 0 {
+                        Some(g.memory)
+                    } else {
+                        m.gpu_mem_total.filter(|_| only)
+                    },
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            self.gpus.rows.clone()
+        };
+        for r in &mut rows {
+            r.unified = unified;
+        }
+        if let [only] = rows.as_mut_slice() {
+            only.model = m.model.as_deref().map(canonical_model_id);
+        }
+        rows
+    }
+
+    /// The VRAM of the smallest of its GPUs, bytes: what a model must fit in
+    /// unless it is split across them.
+    pub fn vram_per_gpu(&self) -> Option<i64> {
+        if self.memory_kind() != Some(MemoryKind::Discrete) {
+            return None;
+        }
+        self.gpu_rows().iter().filter_map(|g| g.mem_total).min()
+    }
+
+    /// The memory a heading names: `64 GB VRAM + 62 GB RAM` for GPUs with their
+    /// own, `121 GB unified` for one pool, `62 GB RAM` for none. VRAM and RAM are
+    /// two figures, never added.
+    pub fn memory_summary(&self) -> String {
+        let gb = |b: i64| format!("{:.0} GB", b as f64 / (1u64 << 30) as f64);
+        let ram = self.spec.memory;
+        match self.memory_kind() {
+            Some(MemoryKind::Discrete) => {
+                let vram: i64 = self.gpu_rows().iter().filter_map(|g| g.mem_total).sum();
+                let ram = if ram > 0 {
+                    format!(" + {} RAM", gb(ram))
+                } else {
+                    String::new()
+                };
+                format!("{} VRAM{ram}", gb(vram))
             }
+            Some(MemoryKind::Unified) if ram > 0 => format!("{} unified", gb(ram)),
+            Some(MemoryKind::Unified) => "unified".into(),
+            None if ram > 0 => format!("{} RAM", gb(ram)),
+            None => String::new(),
         }
     }
 }
@@ -1857,31 +2551,77 @@ fn none() -> Span<'static> {
 pub fn render(f: &mut Frame, area: Rect, board: &Board) {
     let units = board.units();
     let g = grid(area, board, &units);
-    match units.get(board.selected) {
-        Some(u) => {
-            let empty = History::default();
-            let h = board.history.get(&u.key).unwrap_or(&empty);
-            render_unit(f, g.unit, u, h, &board.models);
-            if let Some(c) = u.metrics.cores.as_ref().filter(|_| g.cores.height > 0) {
-                render_cores(f, g.cores, c, g.per_row);
-            }
-            if g.charts.height > 0 {
-                render_charts(f, g.charts, u, h);
-            }
-        }
-        None => {
-            let block = panel(" this machine ".into());
-            f.render_widget(
-                Paragraph::new(dim("  reading this machine…")).block(block),
-                g.unit,
-            );
-        }
+    let unit = units.get(board.selected);
+    render_reading(f, g.unit, board, unit);
+    if let Some(c) = unit
+        .and_then(|u| u.metrics.cores.as_ref())
+        .filter(|_| g.cores.height > 0)
+    {
+        render_cores(f, g.cores, c, g.per_row);
     }
     render_machines(f, g.machines, board, &units);
     if g.top.height > 0 {
-        render_top(f, g.top, board);
+        render_top(f, g.top, board, unit);
     }
-    render_side(f, g.side, board);
+    render_models(f, g.side, board, unit);
+}
+
+/// The machine's readings, or a line saying they are being read.
+fn render_reading(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
+    match unit {
+        Some(u) => {
+            let empty = History::default();
+            render_unit(
+                f,
+                area,
+                u,
+                board.history.get(&u.key).unwrap_or(&empty),
+                board.gpus_open,
+            );
+        }
+        None => f.render_widget(
+            Paragraph::new(dim("  reading this machine…")).block(panel(" this machine ".into())),
+            area,
+        ),
+    }
+}
+
+/// The console's machines page: pick a machine and the models, readings and
+/// workloads around it follow it.
+pub fn render_page(f: &mut Frame, area: Rect, board: &Board) {
+    let units = board.units();
+    let g = page(area, board, &units);
+    let unit = units.get(board.selected);
+    render_reading(f, g.unit, board, unit);
+    if let Some(strip) = g.strip {
+        for (p, r) in strip_cells(strip) {
+            let style = if p == board.pane {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(DIM)
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(p.label(), style),
+                    Span::raw(" "),
+                ])),
+                r,
+            );
+        }
+    }
+    if g.machines.area() > 0 {
+        render_machines(f, g.machines, board, &units);
+    }
+    if g.models.area() > 0 {
+        render_models(f, g.models, board, unit);
+    }
+    if g.workloads.area() > 0 {
+        render_top(f, g.workloads, board, unit);
+    }
 }
 
 /// Width of one core cell in the grid: `31[████████░░░░ 67%] `.
@@ -1926,56 +2666,40 @@ fn panel(title: String) -> Block<'static> {
         ))
 }
 
-fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &[ModelRow]) {
+/// The readings of one machine, as the lines of its two halves. A line a machine
+/// has no reading for is one line saying so, never a blank one.
+fn readings(u: &Unit, h: &History, open: bool) -> Readings {
     let s = &u.spec;
     let m = &u.metrics;
-    let mut title = format!(" {} · {}", u.label, gpu_name(s));
-    if !s.os.is_empty() {
-        title.push_str(&format!(" · {}/{}", s.os, s.arch));
-    }
-    if s.cpus > 0 {
-        title.push_str(&format!(" · {} cpu", s.cpus));
-    }
-    if s.memory > 0 {
-        title.push_str(&format!(" · {}", gib(s.memory)));
-    }
-    title.push(' ');
-    let state = match (u.local, u.online, u.at) {
-        (true, _, _) => Span::styled(" ● this machine · live ", Style::default().fg(Color::Green)),
-        (false, true, _) => Span::styled(" ● online ", Style::default().fg(Color::Green)),
-        (false, false, Some(at)) => dim(format!(" ○ offline · seen {} ago ", age(now() - at))),
-        (false, false, None) => dim(" ○ offline "),
-    };
-    let block = panel(title).title(Line::from(state).right_aligned());
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let halves = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(Rect {
-            height: inner.height.min(5),
-            ..inner
-        });
     let w = TAIL;
+    let reading = u.reading();
+    let rows = u.gpu_rows();
 
     let mut left = Vec::new();
-    if s.gpus.is_empty() {
-        left.push(Line::from(vec![label("GPU"), none()]));
-        left.push(Line::from(""));
-    } else {
+    if !rows.is_empty() {
         let util = m.gpu_util * 100.0;
-        left.push(Line::from(vec![
-            label("GPU"),
-            dim("util "),
-            Span::styled(
+        let caret = match (rows.len() > 1, open) {
+            (false, _) => "",
+            (true, true) => "  ▾",
+            (true, false) => "  ▸",
+        };
+        let mut line = vec![label("GPU"), dim("util ")];
+        if reading {
+            line.push(Span::styled(
                 spark(&h.gpu, w, Some(100.0)),
                 Style::default().fg(load_color(util)),
-            ),
-            val(format!(" {util:>3.0}%"), load_color(util)),
-        ]));
-        let mut temp = vec![label(""), dim("temp ")];
-        match m.gpu_temp {
+            ));
+            line.push(val(format!(" {util:>3.0}%"), load_color(util)));
+        } else {
+            line.push(none());
+        }
+        line.push(dim(caret));
+        left.push(Line::from(line));
+        let mut temp = vec![
+            label(""),
+            dim(if rows.len() > 1 { "hot  " } else { "temp " }),
+        ];
+        match m.gpu_temp.filter(|_| reading) {
             Some(t) => {
                 temp.push(Span::styled(
                     spark(&h.gpu_temp, w, Some(100.0)),
@@ -1985,7 +2709,7 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
             }
             None => temp.push(none()),
         }
-        if let Some(p) = m.gpu_power {
+        if let Some(p) = m.gpu_power.filter(|_| reading) {
             temp.push(dim("  power "));
             temp.push(val(format!("{p:.1} W"), Color::White));
             temp.push(dim(m
@@ -2007,9 +2731,11 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
         }
         None => cpu.push(none()),
     }
-    cpu.push(dim(format!("  load {:.1}", m.load1)));
-    if s.cpus > 0 {
-        cpu.push(dim(format!(" / {}", s.cpus)));
+    if reading {
+        cpu.push(dim(format!("  load {:.1}", m.load1)));
+        if s.cpus > 0 {
+            cpu.push(dim(format!(" / {}", s.cpus)));
+        }
     }
     left.push(Line::from(cpu));
     let mut ct = vec![label(""), dim("temp ")];
@@ -2034,8 +2760,6 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
         ]),
         _ => Line::from(vec![label("NET"), none()]),
     });
-    f.render_widget(Paragraph::new(left), halves[0]);
-
     let mut right = Vec::new();
     let used_frac = |used: i64, total: i64| {
         if total > 0 {
@@ -2046,7 +2770,7 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
     };
     if s.memory > 0 && m.mem_used > 0 {
         let pct = used_frac(m.mem_used, s.memory) * 100.0;
-        if unified(s, m) {
+        if u.memory_kind() == Some(MemoryKind::Unified) {
             right.push(Line::from(vec![
                 label("MEMORY"),
                 dim("unified "),
@@ -2076,22 +2800,30 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
                 val(format!(" {pct:.0}%"), load_color(pct)),
                 dim(format!("  {} / {}", gib(m.mem_used), gib(s.memory))),
             ]));
-            right.push(match (m.gpu_mem_used, m.gpu_mem_total) {
-                (Some(used), Some(total)) => {
-                    let vp = used_frac(used, total) * 100.0;
-                    Line::from(vec![
-                        label("VRAM"),
-                        Span::styled(bar(vp / 100.0, 14), Style::default().fg(load_color(vp))),
-                        val(format!(" {vp:.0}%"), load_color(vp)),
-                        dim(format!("  {} / {}", gib(used), gib(total))),
-                    ])
-                }
-                _ => Line::from(vec![label("VRAM"), none()]),
-            });
+            if u.memory_kind().is_some() {
+                let g = u.gpu_rows();
+                let total: i64 = g.iter().filter_map(|r| r.mem_total).sum();
+                let used = g
+                    .iter()
+                    .map(|r| r.mem_used)
+                    .sum::<Option<i64>>()
+                    .or(m.gpu_mem_used);
+                right.push(match used.filter(|_| total > 0) {
+                    Some(used) => {
+                        let vp = used_frac(used, total) * 100.0;
+                        Line::from(vec![
+                            label("VRAM"),
+                            Span::styled(bar(vp / 100.0, 14), Style::default().fg(load_color(vp))),
+                            val(format!(" {vp:.0}%"), load_color(vp)),
+                            dim(format!("  {} / {}", gib(used), gib(total))),
+                        ])
+                    }
+                    None => Line::from(vec![label("VRAM"), none()]),
+                });
+            }
         }
     } else {
         right.push(Line::from(vec![label("MEMORY"), none()]));
-        right.push(Line::from(""));
     }
     right.push(match (m.swap_used, m.swap_total) {
         (Some(used), Some(total)) if total > 0 => {
@@ -2117,99 +2849,170 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, local_models: &
         }
         _ => right.push(Line::from(vec![label("DISK"), none()])),
     }
-    right.push(match (m.disk_read, m.disk_write) {
-        (Some(r), Some(w)) => Line::from(vec![
+    if let (Some(r), Some(w)) = (m.disk_read, m.disk_write) {
+        right.push(Line::from(vec![
             label(""),
             dim("read "),
             val(rate(r), Color::White),
             dim("   write "),
             val(rate(w), Color::White),
-        ]),
-        _ => Line::from(""),
-    });
-    f.render_widget(Paragraph::new(right), halves[1]);
-
-    let serve_area = Rect {
-        y: inner.y + 5,
-        height: inner.height.saturating_sub(5),
-        ..inner
+        ]));
+    }
+    // One row per GPU, under the two halves, when the list is open.
+    let gpus = if open && rows.len() > 1 {
+        rows.iter().map(|g| gpu_line(g, reading)).collect()
+    } else {
+        Vec::new()
     };
-    let serve = match &m.model {
-        Some(model) => {
-            let rate = |v: Option<f64>| {
-                v.map(|v| format!("{} tok/s", tokens(v)))
-                    .unwrap_or_else(|| "—".into())
-            };
-            vec![
-                Line::from(vec![
-                    label("SERVE"),
-                    val(canonical_model_id(model), ACCENT),
-                    dim("   decode "),
-                    Span::styled(spark(&h.decode, w, None), Style::default().fg(ACCENT)),
-                    val(rate(m.decode), Color::White),
-                    dim("   prefill "),
-                    Span::styled(spark(&h.prefill, 10, None), Style::default().fg(DIM)),
-                    val(rate(m.prefill), Color::White),
-                ]),
-                Line::from(vec![
-                    label(""),
-                    dim("ttft "),
-                    m.ttft
-                        .map(|t| val(seconds(t), Color::White))
-                        .unwrap_or_else(none),
-                    dim("   run "),
-                    m.running
-                        .map(|r| val(r.to_string(), Color::White))
-                        .unwrap_or_else(none),
-                    dim(" · wait "),
-                    m.waiting
-                        .map(|r| val(r.to_string(), Color::White))
-                        .unwrap_or_else(none),
-                    dim(" · kv "),
-                    m.kv_cache
-                        .map(|k| {
-                            val(
-                                format!("{:.1}%", k * 100.0),
-                                if k >= 0.8 {
-                                    Color::Red
-                                } else if k >= 0.5 {
-                                    Color::Yellow
-                                } else {
-                                    Color::Green
-                                },
-                            )
-                        })
-                        .unwrap_or_else(none),
-                ]),
-            ]
-        }
-        None => {
-            let loaded: Vec<&str> = if u.local {
-                local_models
-                    .iter()
-                    .filter(|m| m.loaded)
-                    .map(|m| m.id.as_str())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if loaded.is_empty() {
-                vec![Line::from(vec![
-                    label("SERVE"),
-                    dim("no model server answering /metrics"),
-                ])]
-            } else {
-                vec![Line::from(vec![
-                    label("SERVE"),
-                    Span::styled("● ", Style::default().fg(Color::Green)),
-                    val(loaded.join(" · "), ACCENT),
-                ])]
-            }
-        }
-    };
-    f.render_widget(Paragraph::new(serve), serve_area);
+    Readings { left, right, gpus }
 }
 
-fn now() -> i64 {
+/// A machine's panel: its two halves of readings, and the GPU rows under them
+/// when that list is open.
+struct Readings {
+    left: Vec<Line<'static>>,
+    right: Vec<Line<'static>>,
+    gpus: Vec<Line<'static>>,
+}
+
+impl Readings {
+    /// Lines the halves take: the longer of the two.
+    fn halves(&self) -> usize {
+        self.left.len().max(self.right.len())
+    }
+}
+
+/// One GPU's row: its number, name, util, temperature and memory, and the model
+/// it serves. What the machine did not report reads `—`.
+fn gpu_line(g: &GpuLive, reading: bool) -> Line<'static> {
+    let known = |v: Option<f64>| v.filter(|_| reading);
+    let mut line = vec![
+        dim(format!(" {:>2}  ", g.index)),
+        Span::styled(
+            format!("{:<17}", g.name.chars().take(16).collect::<String>()),
+            Style::default().fg(Color::Gray),
+        ),
+        dim(" util "),
+        match known(g.util) {
+            Some(u) => val(format!("{u:>3.0}%"), load_color(u)),
+            None => none(),
+        },
+    ];
+    line.push(dim("  "));
+    match (g.unified, g.mem_used.filter(|_| reading), g.mem_total) {
+        (true, ..) => line.push(dim("shared pool")),
+        (false, Some(used), Some(total)) => {
+            line.push(dim("vram "));
+            line.push(val(format!("{} / {}", gib(used), gib(total)), Color::White));
+        }
+        (false, None, Some(total)) => {
+            line.push(dim("vram "));
+            line.push(none());
+            line.push(dim(format!(" / {}", gib(total))));
+        }
+        (false, ..) => {
+            line.push(dim("vram "));
+            line.push(none());
+        }
+    }
+    line.push(dim("  temp "));
+    line.push(match known(g.temp) {
+        Some(t) => val(format!("{t:.0}°C"), gpu_temp_color(t)),
+        None => none(),
+    });
+    if let Some(p) = known(g.power) {
+        line.push(dim("  "));
+        line.push(val(
+            match g.power_limit {
+                Some(l) => format!("{p:.0}/{l:.0} W"),
+                None => format!("{p:.0} W"),
+            },
+            Color::White,
+        ));
+    }
+    if let Some(f) = known(g.fan) {
+        line.push(dim(format!("  fan {f:.0}%")));
+    }
+    if let (Some(gen), Some(w)) = (g.pcie_gen, g.pcie_width) {
+        // A link narrower than x16 is worth noticing: a card on x8 has half the bandwidth.
+        let narrow = w < 16;
+        line.push(dim("  pcie "));
+        line.push(Span::styled(
+            format!("{gen} x{w}"),
+            Style::default().fg(if narrow { Color::Yellow } else { Color::Gray }),
+        ));
+    }
+    if let Some(why) = g.throttle.as_ref().filter(|_| reading) {
+        line.push(Span::styled(
+            format!("  throttled: {why}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if let Some(m) = &g.model {
+        line.push(dim("  "));
+        line.push(val(m.clone(), ACCENT));
+    }
+    Line::from(line)
+}
+
+/// Rows a machine's panel needs: its longest half, the GPU rows when open, and the
+/// two borders.
+pub fn unit_height(u: Option<&Unit>, open: bool) -> u16 {
+    match u {
+        Some(u) => {
+            let r = readings(u, &History::default(), open);
+            (r.halves() + r.gpus.len()) as u16 + 2
+        }
+        None => 3,
+    }
+}
+
+fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, open: bool) {
+    let s = &u.spec;
+    let mut title = format!(" {}", u.label);
+    if !s.gpus.is_empty() || !u.gpus.rows.is_empty() {
+        title.push_str(&format!(" · {}", gpu_name(s)));
+    }
+    let mem = u.memory_summary();
+    if !mem.is_empty() {
+        title.push_str(&format!(" · {mem}"));
+    }
+    if !s.os.is_empty() {
+        title.push_str(&format!(" · {}/{}", s.os, s.arch));
+    }
+    if s.cpus > 0 {
+        title.push_str(&format!(" · {} cpu", s.cpus));
+    }
+    if let Some(d) = &u.gpus.driver {
+        title.push_str(&format!(" · driver {d}"));
+        if let Some(c) = &u.gpus.cuda {
+            title.push_str(&format!(" · CUDA {c}"));
+        }
+    }
+    title.push(' ');
+    let state = match (u.local, u.online, u.at) {
+        (true, _, _) => Span::styled(" ● this machine ", Style::default().fg(Color::Green)),
+        (false, true, _) => Span::styled(" ● online ", Style::default().fg(Color::Green)),
+        (false, false, Some(at)) => dim(format!(" ○ offline · seen {} ago ", age(now() - at))),
+        (false, false, None) => dim(" ○ offline "),
+    };
+    let block = panel(title).title(Line::from(state).right_aligned());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let r = readings(u, h, open);
+    let n = (r.halves() as u16).min(inner.height);
+    let top = Rect::new(inner.x, inner.y, inner.width, n);
+    let under = Rect::new(inner.x, inner.y + n, inner.width, inner.height - n);
+    let halves = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(top);
+    f.render_widget(Paragraph::new(r.left), halves[0]);
+    f.render_widget(Paragraph::new(r.right), halves[1]);
+    f.render_widget(Paragraph::new(r.gpus), under);
+}
+
+pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }

@@ -248,25 +248,30 @@ impl KubeProvider {
                     };
                 }
                 Err(e) => {
-                    return Self {
-                        kubeconfig_path: Some(path),
-                        context_name: requested_context.unwrap_or("default").to_string(),
-                        available_contexts: contexts,
-                        server: String::new(),
-                        client: None,
-                        health: ClusterHealth::Offline(format!("{e:#}")),
-                    };
+                    let mut down =
+                        Self::offline(requested_context.unwrap_or("default"), &format!("{e:#}"));
+                    down.kubeconfig_path = Some(path);
+                    down.available_contexts = contexts;
+                    return down;
                 }
             }
         }
 
+        Self::offline(
+            requested_context.unwrap_or("none"),
+            "no readable kubeconfig found",
+        )
+    }
+
+    /// A provider with no cluster behind it: every read fails and the health says why.
+    pub fn offline(context: &str, why: &str) -> Self {
         Self {
             kubeconfig_path: None,
-            context_name: requested_context.unwrap_or("none").to_string(),
+            context_name: context.to_string(),
             available_contexts: Vec::new(),
             server: String::new(),
             client: None,
-            health: ClusterHealth::Offline("no readable kubeconfig found".to_string()),
+            health: ClusterHealth::Offline(why.to_string()),
         }
     }
 
@@ -889,6 +894,11 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 .and_then(|v| v.as_str())
                 .unwrap_or("-");
             let count = item.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
+            let node = item
+                .pointer("/source/host")
+                .and_then(|v| v.as_str())
+                .filter(|h| !h.is_empty())
+                .unwrap_or("-");
             ResourceRow {
                 kind,
                 namespace,
@@ -896,7 +906,7 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 ready: format!("x{count}"),
                 status: format!("{etype}/{reason}"),
                 restarts: count,
-                node: "-".to_string(),
+                node: node.to_string(),
                 age,
                 detail: msg.chars().take(120).collect(),
                 unhealthy: etype.eq_ignore_ascii_case("Warning"),

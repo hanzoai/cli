@@ -327,7 +327,7 @@ fn renders_the_home_page() {
         "darwin/arm64",
         "LOAD",
         "machines · hanzo/z",
-        "models · 3 loaded",
+        "models · dgx · 3 loaded",
         "zen-7",
         "kai-2",
         "enso-1",
@@ -502,9 +502,9 @@ fn charts_hold_four_rows_and_resize_by_drag() {
     };
     b.apply(Update::Local(Box::new(spark_machine())));
     let area = Rect::new(0, 3, 200, 60);
-    let g = grid(area, &b, &b.units());
+    let g = page(area, &b, &b.units());
     assert_eq!(g.charts.height, 6, "four sparkline rows inside the border");
-    assert_eq!(g.side.width * 100 / area.width, 32);
+    assert_eq!(g.models.width * 100 / area.width, 32);
     let m = |kind, column, row| MouseEvent {
         kind,
         column,
@@ -513,28 +513,28 @@ fn charts_hold_four_rows_and_resize_by_drag() {
     };
     // Grab the border under the charts and pull it down three rows.
     b.mouse(
-        m(MouseEventKind::Down(MouseButton::Left), 10, g.machines.y),
+        m(MouseEventKind::Down(MouseButton::Left), 10, g.workloads.y),
         area,
     );
     b.mouse(
         m(
             MouseEventKind::Drag(MouseButton::Left),
             10,
-            g.machines.y + 3,
+            g.workloads.y + 3,
         ),
         area,
     );
     b.mouse(
-        m(MouseEventKind::Up(MouseButton::Left), 10, g.machines.y + 3),
+        m(MouseEventKind::Up(MouseButton::Left), 10, g.workloads.y + 3),
         area,
     );
-    let g = grid(area, &b, &b.units());
+    let g = page(area, &b, &b.units());
     assert_eq!(g.charts.height, 10);
-    // Grab the side column's border and drag it to the middle.
+    // Grab the border between the machines and the models and drag it to the middle.
     b.mouse(
         m(
             MouseEventKind::Down(MouseButton::Left),
-            g.side.x,
+            g.models.x,
             g.machines.y + 2,
         ),
         area,
@@ -553,10 +553,10 @@ fn charts_hold_four_rows_and_resize_by_drag() {
     assert_eq!(b.panes.charts, 2);
     b.widen(40);
     assert_eq!(b.panes.side, 60);
-    // Too short a terminal: charts give way before the table does.
-    let short = grid(Rect::new(0, 3, 200, 18), &b, &b.units());
+    // Too short a terminal: charts give way before the lists do.
+    let short = page(Rect::new(0, 3, 200, 18), &b, &b.units());
     assert_eq!(short.charts.height, 0);
-    assert!(short.machines.height >= 5);
+    assert!(short.machines.height >= 5 && short.workloads.height >= 5);
 }
 
 #[test]
@@ -623,11 +623,13 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     assert!(names.contains(&"dgx".to_string()));
     assert!(names.contains(&"van".to_string()));
 
-    let hint = panels::short_cloud_error(
-        "the hanzo/z session has ended (token refresh refused (400 Bad Request): invalid_grant)",
+    // The failed read left the rows it had; the message says why in one short line.
+    assert_eq!(b.cloud(), Cloud::Expired);
+    assert_eq!(
+        b.cloud().message(),
+        Some("session expired - click to sign in")
     );
-    assert!(hint.contains("hanzo auth login"));
-    assert!(!hint.contains("400 Bad Request"));
+    assert!(!b.cloud().message().unwrap().contains("400"));
 }
 
 #[test]
@@ -1072,7 +1074,7 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
     let units = b.units();
     assert!(units.len() >= 3);
     assert_eq!(b.visible(&units).len(), units.len());
-    b.filter = "evo".into();
+    b.filters[0] = "evo".into();
     let vis = b.visible(&units);
     assert_eq!(vis.len(), 1);
     assert_eq!(units[vis[0]].label, "evo");
@@ -1083,6 +1085,71 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
         units[b.selected].label, "evo",
         "one match: the selection stays on it"
     );
-    b.filter.clear();
+    b.filters[0].clear();
     assert_eq!(b.visible(&units).len(), units.len());
+}
+
+#[test]
+fn a_renamed_machine_shows_the_name_it_is_registered_under() {
+    let mut b = Board {
+        host: "dbc".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let mut t = target("tgt_isis", "dbc", "online", "2026-12-15T00:00:00Z");
+    t.label = "isis".into();
+    b.apply(Update::Fleet(Ok(vec![t])));
+    // The old host name arrives again from the cloud list, the LAN mesh, k3s and a daemon seat.
+    let stale = |id: &str, name: &str| {
+        linked(
+            id,
+            name,
+            "online",
+            "darwin",
+            "arm64",
+            "2026-12-15T00:00:00Z",
+        )
+    };
+    b.apply(Update::Linked(Ok(vec![
+        stale("src_dbc", "dbc"),
+        stale("src_seat", "dbc-hanzod"),
+    ])));
+    b.apply(Update::ClusterNodes(vec![stale("k3s:dbc", "dbc")]));
+    let units = b.units();
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(names, ["isis"], "one machine, under its registered name");
+    assert_eq!(
+        units[0].host, "dbc",
+        "its OS name still finds its pods and capacity"
+    );
+    assert!(units[0].runs("dbc") && units[0].runs("ISIS") && !units[0].runs("evo"));
+}
+
+#[test]
+fn the_compute_page_has_no_live_label_and_no_light_fill() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    let mut term = Terminal::new(TestBackend::new(136, 40)).unwrap();
+    term.draw(|f| render(f, f.area(), &b)).unwrap();
+    let buf = term.backend().buffer();
+    let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(!text.to_lowercase().contains("live"), "{text}");
+    assert!(!text.contains("SERVE"), "the models list says what serves");
+    for c in buf.content() {
+        assert!(
+            matches!(c.bg, Color::Reset | Color::Black),
+            "{:?} filled {:?}",
+            c.symbol(),
+            c.bg
+        );
+    }
 }
