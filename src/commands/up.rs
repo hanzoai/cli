@@ -47,7 +47,8 @@ use manifest::install_cmd;
 pub use supervisor::{attest, supervise};
 #[cfg(test)]
 pub(crate) use supervisor::{
-    deployed, measured, node_ready, record, run_args, run_args_in, server_argv, server_loop_script,
+    deployed, measured, node_ready, read_guest_kubeconfig_with, record, run_args, run_args_in,
+    server_argv, server_loop_script, GuestRead,
 };
 pub(crate) use supervisor::{rewrite_server, write_kubeconfig};
 
@@ -89,6 +90,7 @@ pub const CLOUD_OCI: &str = "oci.hanzo.ai/hanzoai/cloud:main";
 
 pub(crate) const DATA: &str = "/var/lib/hanzo";
 pub(crate) const KUBECONFIG: &str = "/etc/hanzo/kubeconfig";
+pub(crate) const KUBECONFIG_FALLBACK: &str = "/etc/rancher/k3s/k3s.yaml";
 pub(crate) const GROUND: &str = "/var/lib/hanzo/server/manifests/cloud-ns.yaml";
 /// Outside k3s's manifests directory on purpose: the supervisor applies it, once
 /// the pod's credentials exist (`supervisor::apply_workload`).
