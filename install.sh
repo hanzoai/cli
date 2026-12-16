@@ -177,7 +177,14 @@ has() {
 }
 
 if [ -z "$TAG" ]; then
-  tags > "$tmp/refs" || die "could not list the tags of $REPO"
+  if ! tags > "$tmp/refs"; then
+    if [ -n "$TOKEN" ]; then
+      TOKEN=""
+      tags > "$tmp/refs" || die "could not list the tags of $REPO"
+    else
+      die "could not list the tags of $REPO"
+    fi
+  fi
   # One ref per pkt-line, "<len><sha> refs/tags/<tag>", with NULs around the
   # capability list; a peeled "<tag>^{}" line fails the pattern.
   tr '\000' '\n' < "$tmp/refs" | awk -v form="$form" '
