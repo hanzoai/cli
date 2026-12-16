@@ -1123,7 +1123,7 @@ mod tests {
     fn open(of: Of, _kube: &KubeProvider, b: &Board, names: &Names, ui: &mut Ui) {
         let h = header(
             frame(AREA)[0],
-            &head_of(kube),
+            &Head::of(Some("hanzo")),
             b.machine().as_ref().map(|u| u.label.as_str()),
             b.account.as_deref(),
             Cloud::Ok,
