@@ -384,13 +384,28 @@ fn old_top_level_verbs_are_removed_and_canonical_nouns_exist() {
     }
     for present in [
         "app", "auth", "build", "code", "config", "desktop", "dev", "engine", "login", "model",
-        "ps", "run", "runner", "scan", "service", "switch", "up", "whoami",
+        "preview", "ps", "run", "runner", "scan", "service", "switch", "up", "whoami",
     ] {
         assert!(
             names.iter().any(|n| n == present),
             "`{present}` must be a top-level command"
         );
     }
+}
+
+#[test]
+fn preview_takes_a_path_and_an_optional_viewer() {
+    match Cli::try_parse_from(["hanzo", "preview", "a.png", "--tui"])
+        .expect("parses")
+        .command
+    {
+        Some(Commands::Preview { path, tui }) => {
+            assert_eq!(path.to_str(), Some("a.png"));
+            assert!(tui);
+        }
+        _ => panic!("preview is a top-level command"),
+    }
+    assert!(Cli::try_parse_from(["hanzo", "preview"]).is_err());
 }
 
 #[test]

@@ -1699,3 +1699,33 @@ PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `u
 ## Engine evidence receipt
 
 `src/commands/receipt.rs` reads the Engine's `hanzo.verification-receipt/1` (integer us, null when unmeasured, canonical-JSON digest) and migrates the legacy `hanzo.open_science.receipt.v1` as unverified. It is a mirror of hanzoai/engine `hanzo-receipt`; `tests/fixtures/receipt/` is that crate's fixture set, pinned by the manifest sha256 in the test. `eval` qualifies only on a verified receipt. `EvalReport.schema_version` still labels the CLI's own run report with the legacy id; renaming it touches what `--submit` publishes, so it is a separate decision.
+
+## preview: `crates/lens` (hanzo-lens), one terminal-preview crate for every CLI
+
+`hanzo preview PATH` prints a file; `--tui` opens the scrolling viewer. Both are
+`lens` (lib name; package `hanzo-lens`): `lens::open(path | bytes) -> Doc`,
+`lens::print(&Doc, &mut Write, width)`, `lens::tui::Pane` (a ratatui 0.29 widget)
+and `lens::tui::view(Doc)`, `lens::Graphics::detect()`. Any other Hanzo CLI
+depends on the crate by path or pinned git rev and calls the same four things.
+
+- The kind is decided from the bytes (magic for binary, content for text); a
+  file name only picks a highlighter grammar for text. Kinds: image (png, jpeg,
+  gif first frame, webp), svg (resvg), pdf (hayro, in process), markdown,
+  source (syntect, pure-Rust regex), json (folding tree), csv/tsv, docx/xlsx/pptx
+  (zip + quick-xml), video (`ffmpeg` subprocess, feature `video`), page
+  screenshot with URL/actions/console (`lens::page::Shot`, feature `page`), text,
+  hex. Features `svg`, `pdf`, `video`, `page` are all on by default.
+- Graphics are asked of the terminal on `/dev/tty` (kitty query, DA1 for sixel,
+  cell size), not through ratatui-image's `Picker` (it spawns `tmux set` and
+  leaves a thread reading stdin). Environment hints count only on a local,
+  unmultiplexed terminal; under tmux only a confirmed kitty answer (tmux needs
+  `allow-passthrough on`). Not a tty, `NO_COLOR` or `TERM=dumb` is plain text.
+- Input is hostile. Text enters a `Line` only through `Span::new`, which strips
+  CSI/OSC/DCS/APC/C0/C1/bidi; caps live in `src/limit.rs`; zip members are
+  measured while they inflate; images are refused on their header's promise;
+  pdf and svg render on a thread under a deadline; ffmpeg and Chromium run
+  with no shell, an empty environment, a scratch dir, a deadline and their
+  process group killed. The crate fetches nothing: `page::capture` takes a
+  local html file (scripts and DNS off); a caller that browsed hands over a
+  `Shot`.
+- Ported from just-every/code (Apache-2.0); attribution in `crates/lens/NOTICE`.
