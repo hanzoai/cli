@@ -743,7 +743,7 @@ fn explore_sandboxes() {
     );
     println!(
         "  {:<18} {:<18} {:<30} Metal GPU MicroVM",
-        "zen-coder", "llama.cpp/metal", "Zen Coder (Qwen 3+ series)"
+        "zen-coder", "hanzo-engine/metal", "Zen 7 Coder (MoE-35B-A3B)"
     );
     println!(
         "  {:<18} {:<18} {:<30} Bare-Metal / ROCm / CUDA",
@@ -798,30 +798,30 @@ fn explore_models() {
         hanzo_gen::reasoning::CLI_EFFORT_VALUES.join(" | ")
     );
 
-    println!("Hanzo Open AI Model Catalog (Qwen 3+ series & Zen Endpoints):\n");
+    println!("Hanzo Zen 7 Open-Weight Model Catalog (MoE-35B-A3B · Apache-2.0):\n");
     println!(
-        "  {:<36} {:<10} {:<14} {:<12} HUGGING FACE REPO",
+        "  {:<28} {:<12} {:<12} {:<12} HUGGING FACE REPO",
         "MODEL ID", "PARAMS", "CONTEXT", "VRAM REQ"
     );
     println!(
-        "  {:<36} {:<10} {:<14} {:<12} Qwen/Qwen3-27B-Instruct",
-        "qwen/qwen3.8-27b", "27B", "262k RoPE", "17.8 GB"
+        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-35b-a3b",
+        "zen7", "35B (3B act)", "262k", "~22 GB (4b)"
     );
     println!(
-        "  {:<36} {:<10} {:<14} {:<12} Qwen/Qwen3-72B-Instruct",
-        "qwen/qwen3.8-72b", "72B", "262k RoPE", "44.2 GB"
+        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-coder-35b-a3b-nvfp4",
+        "zen7-coder", "35B (3B act)", "262k", "~22 GB (4b)"
     );
     println!(
-        "  {:<36} {:<10} {:<14} {:<12} hanzoai/zen5-coder-32b",
-        "zen5-coder-32b", "32B", "128k RoPE", "21.4 GB"
+        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-cyber-35b-a3b-nvfp4",
+        "zen7-cyber", "35B (3B act)", "262k", "~22 GB (4b)"
     );
     println!(
-        "  {:<36} {:<10} {:<14} {:<12} deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-        "DeepSeek-R1-Distill-Qwen-32B", "32B", "128k RoPE", "20.1 GB"
+        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-mini-35b-a3b-GGUF",
+        "zen7-mini", "35B (3B act)", "262k", "~20 GB (4b)"
     );
     println!(
-        "  {:<36} {:<10} {:<14} {:<12} nomic-ai/nomic-embed-text-v1.5",
-        "nomic-embed-text-v1.5", "137M", "8,192", "0.6 GB"
+        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen-embedding-0.6B-GGUF",
+        "zen-embedding-0.6b", "0.6B", "32k", "0.6 GB"
     );
     println!("\nPull to this machine with: `hanzo pull <MODEL>` (or `hanzo sandbox pull <MODEL> --node <NODE>`)");
     println!("(Uses `hf` CLI when installed, or native Hugging Face Hub download)");

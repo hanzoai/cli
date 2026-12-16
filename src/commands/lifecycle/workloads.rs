@@ -326,6 +326,8 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
                 no_link: false,
                 cloud: false,
                 no_mcp: false,
+                no_tools: false,
+                output_schema: None,
                 project_mcp: false,
                 ask: false,
                 no_sandbox: false,
