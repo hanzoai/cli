@@ -31,7 +31,7 @@ mod panels;
 use panels::{render_machines, render_models, render_top, row_rects};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::commands::product::Seam;
 use crate::commands::{network, status};
@@ -419,7 +419,7 @@ pub struct TopRow {
 
 /// What the person has sized by hand: the page's split, as shares of the screen,
 /// and the border being dragged.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Panes {
     pub layout: ConsoleLayout,
     drag: Option<Handle>,
@@ -432,15 +432,6 @@ enum Handle {
     Cols,
     /// Between the machines and the models.
     Rows,
-}
-
-impl Default for Panes {
-    fn default() -> Self {
-        Panes {
-            layout: ConsoleLayout::default(),
-            drag: None,
-        }
-    }
 }
 
 /// The right column's share of `hanzo up`'s width.
@@ -488,11 +479,12 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
             Constraint::Percentage(SIDE_PCT),
         ])
         .split(rows[2]);
-    // Machines take the rows they need; the workloads panel takes the rest
-    // when there is room for it, otherwise the table keeps the whole column.
+    // Machines take the rows they need, with the line under them that says why
+    // they are not fresh; the workloads panel takes the rest when there is room
+    // for it, otherwise the table keeps the whole column.
     let left = cols[0];
     let (machines, top) = if left.height >= 12 {
-        let want = (board.visible(units).len() as u16 + 3).clamp(5, left.height - 5);
+        let want = (board.visible(units).len() as u16 + 4).clamp(5, left.height - 5);
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(want), Constraint::Min(5)])
