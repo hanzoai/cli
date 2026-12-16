@@ -95,15 +95,18 @@ impl std::fmt::Display for Ended {
 
 impl std::error::Error for Ended {}
 
+/// An identity whose session is over, said once: `signed out — sign in` and the
+/// command that signs THAT identity in. IAM's own body stays out of it.
+pub(crate) fn signed_out(brand: &str, id: &Identity) -> String {
+    format!("{} ({id}): {}", hanzo_gen::SIGNED_OUT, relogin(brand, id))
+}
+
 fn spent_message(brand: &str, id: &Identity, detail: &str) -> String {
-    let hint = relogin(brand, id);
+    let said = signed_out(brand, id);
     if detail.to_ascii_lowercase().contains("replay") {
-        format!(
-            "the {id} session has ended ({detail} — this refresh token was already rotated or a \
-             prior refresh response was lost); sign in again: {hint}"
-        )
+        format!("{said} — this refresh token was already rotated or a prior refresh response was lost")
     } else {
-        format!("the {id} session has ended ({detail}); sign in again: {hint}")
+        said
     }
 }
 
@@ -3238,7 +3241,7 @@ mod tests {
 
         for t in tasks {
             let err = t.await.unwrap().unwrap_err().to_string();
-            assert!(err.contains("session has ended"), "{err}");
+            assert!(err.starts_with("signed out — sign in (hanzo/z)"), "{err}");
             assert!(err.contains("hanzo auth login --account hanzo/z"), "{err}");
             assert!(
                 err.contains("already rotated or a prior refresh response was lost"),

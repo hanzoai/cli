@@ -383,6 +383,27 @@ fn a_sign_out_in_one_process_ends_the_session_for_all() {
     assert_eq!((iam.served, iam.replays), (0, 0), "nothing refreshed after the sign-out");
 }
 
+/// A session IAM ended (the refresh token is revoked elsewhere) is `signed out —
+/// sign in` and the command that signs that identity in, never IAM's body.
+#[test]
+fn a_session_iam_ended_reads_as_signed_out_not_as_iams_body() {
+    let rig = Rig::new();
+    rig.sign_in(now() - 3600);
+    rig.iam.lock().unwrap().current = "revoked-elsewhere".into();
+
+    let out = rig.run(&["auth", "token"], None);
+    assert!(!out.status.success(), "a token was handed out after the session ended");
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("signed out — sign in (hanzo/z): hanzo auth login --account hanzo/z"),
+        "{said}"
+    );
+    for raw in ["invalid_grant", "400", "Bad Request"] {
+        assert!(!said.contains(raw), "{raw} leaked: {said}");
+    }
+}
+
 /// A stand-in API that answers every request `200 {}` (or `403` when path ends
 /// in `/deny`) and hands each one's request line and body to the test. `serve`
 /// is the IAM and only answers a refresh, so it cannot do this.

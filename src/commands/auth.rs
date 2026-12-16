@@ -95,10 +95,7 @@ pub async fn token(cfg: &mut Config, brand: &str) -> Result<()> {
     // token with a 401 that program cannot explain. A session that could not be
     // refreshed ends here instead, saying how to sign in again.
     if store::spent(&tok.access_token) {
-        bail!(
-            "the {id} session has ended; sign in again: {}",
-            store::relogin(brand, &id)
-        );
+        bail!("{}", store::signed_out(brand, &id));
     }
     println!("{}", tok.access_token);
     Ok(())

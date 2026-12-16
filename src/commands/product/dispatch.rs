@@ -336,9 +336,17 @@ pub(crate) async fn call(
     query: Vec<String>,
     output: Option<Output>,
 ) -> Result<()> {
-    let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
-    let query = resolve_sentinel_project(&seam, &path, query).await?;
     let read = method == Method::GET;
+    let seam = match Seam::open(cfg, paths::DEFAULT_BRAND).await {
+        Ok(seam) => seam,
+        // An identity IAM ended has no credential to send, so a listing that has a
+        // public form is asked for as nobody and answers 401 into it below.
+        Err(e) if read && public(&path).is_some() && e.is::<store::Ended>() => {
+            Seam::anonymous(cfg).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let query = resolve_sentinel_project(&seam, &path, query).await?;
     let Reply { status, body: resp } = seam.send(method, &path, &query, body).await?;
 
     // A listing that needs a sign-in has a public one: a signed-out caller is
@@ -701,6 +709,16 @@ impl Seam {
             );
         }
         bail!("{action} failed ({}): {detail}", reply.status)
+    }
+
+    /// The seam with nobody behind it: a public route answers, any other says 401.
+    pub(crate) async fn anonymous(cfg: &mut Config) -> Result<Self> {
+        Ok(Self {
+            origin: host::origin(cfg).await?,
+            token: String::new(),
+            org: None,
+            wire: Http::default(),
+        })
     }
 
     pub(crate) fn is_http_origin(&self) -> bool {
