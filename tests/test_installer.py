@@ -20,7 +20,7 @@ ARCHIVE = "hanzo-mcp-linux-amd64.tar.gz"
 #                              once an address has spent its 60 anonymous calls
 # Anything missing answers 404, and -f turns 4xx into exit 22, as curl does.
 FAKE_CURL = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys
+import base64, json, os, pathlib, sys
 root = pathlib.Path(os.environ["FIXTURES"])
 args = sys.argv[1:]
 url = next(a for a in args if a.startswith("https://"))
@@ -29,6 +29,9 @@ with (root / "requests").open("a") as out: out.write(json.dumps([url, headers]) 
 releases = root / "releases"
 published = sorted((t.name, a.name) for t in releases.glob("*") for a in t.glob("*"))
 def body():
+    bad_basic = base64.b64encode(b"x-access-token:expired-token").decode()
+    if any("expired-token" in h or bad_basic in h for h in headers):
+        return None
     if url.startswith("https://api.github.com/"):
         if (root / "api-blocked").exists(): return None
         path = url.split("/repos/hanzoai/mcp/", 1)[1]
@@ -321,6 +324,19 @@ exit 1
             self.assertEqual(new_stat.st_mode & 0o777, 0o755)
             self.assertEqual(running_fd.read(), b"#!/bin/sh\necho old-binary\n")
             self.assertEqual(list(self.prefix.glob("*.tmp.*")), [])
+
+    def test_expired_gh_token_falls_back_to_anonymous_for_public_repo(self):
+        # A stale or revoked `gh auth token` returns 401 on git-upload-pack if
+        # sent; public repos should fall back to anonymous refs and downloads.
+        self.executable("gh", '#!/bin/sh\ncase "$1 $2" in\n  "auth token") echo expired-token; exit 0 ;;\nesac\nexit 1\n')
+        self.tags("v1.0.0")
+        self.release("v1.0.0", "linux-amd64")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("v1.0.0 linux-amd64", result.stdout)
+        refs = [h for u, h in self.requests() if "/info/refs" in u]
+        self.assertEqual(len(refs), 2)
+        self.assertEqual(refs[1], [])
 
 
 class NpmBinLauncherTests(unittest.TestCase):
