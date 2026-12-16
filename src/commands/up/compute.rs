@@ -216,6 +216,8 @@ pub enum Update {
     Models(Vec<ModelRow>),
     /// This machine's GPUs one by one, as `nvidia-smi` reports them.
     Gpus(Box<Gpus>),
+    /// What each sibling's own hanzod says of it, by lowercase hostname.
+    Peers(HashMap<String, PeerState>),
     Networks(Result<Vec<Network>, String>),
     Accounts {
         active: Option<String>,
@@ -242,6 +244,11 @@ pub struct Unit {
     /// Each GPU's own readings: known for this machine only, where `nvidia-smi`
     /// answers. A sibling's heartbeat carries one set for all of its GPUs.
     pub gpus: Gpus,
+    /// Why there is no reading of it, when there is none.
+    pub reason: Option<&'static str>,
+    /// It sent a full reading (this machine's own, or a heartbeat): load, CPU and
+    /// GPU figures are known. Without one they are unknown, never zero.
+    pub beat: bool,
 }
 
 /// The series sparkDash draws, newest last.
@@ -384,6 +391,9 @@ pub struct Board {
     pub work: usize,
     /// This machine's GPUs one by one.
     pub local_gpus: Gpus,
+    /// What each sibling's own hanzod last said, for machines the cloud has no
+    /// reading of.
+    pub peers: HashMap<String, PeerState>,
     /// The focused machine's GPUs are listed one to a row under its readings.
     pub gpus_open: bool,
     pub panes: Panes,
@@ -598,6 +608,30 @@ impl Board {
                 // bounded probing only if an older hanzod does not expose /v1/events.
                 stream_hanzod_events(local_probe).await;
             });
+            let peer_probe = tx.clone();
+            handle.spawn(async move {
+                // Each sibling's own hanzod, for the machines the cloud has no reading of.
+                let mut cfg = Config::load(None).unwrap_or_default();
+                let mut known = HashMap::new();
+                loop {
+                    let mesh = probe_mesh().await.unwrap_or_default();
+                    let hosts: Vec<(String, String)> = parse_mesh_caps(&mesh)
+                        .into_iter()
+                        .filter(|(_, c)| c.host != "127.0.0.1")
+                        .map(|(name, c)| {
+                            (name, format!("http://{}", authority(&c.host, HANZOD_PORT)))
+                        })
+                        .collect();
+                    let bearer = crate::commands::daemon::bearer(&mut cfg)
+                        .await
+                        .unwrap_or_default();
+                    known = probe_peers(&hosts, &bearer, &known).await;
+                    if peer_probe.send(Update::Peers(known.clone())).is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(PEER_EVERY).await;
+                }
+            });
             let gpu_probe = tx.clone();
             handle.spawn(async move {
                 // Each GPU's own readings, where this machine has `nvidia-smi`.
@@ -718,6 +752,7 @@ impl Board {
                 self.models_state = Reading::Ok;
             }
             Update::Gpus(gpus) => self.local_gpus = *gpus,
+            Update::Peers(peers) => self.peers = peers,
             Update::Networks(Ok(n)) => {
                 self.networks = n;
                 self.net = Reading::Ok;
@@ -730,6 +765,38 @@ impl Board {
             }
         }
         self.selected = self.selected.min(self.units().len().saturating_sub(1));
+    }
+
+    /// A sibling the cloud has no reading of is read off its own hanzod: the memory
+    /// it holds and the models it has loaded, with the age of the answer. What no
+    /// source gave stays unknown, and a machine with no reading says why.
+    fn fill_from_peers(&self, units: &mut [Unit]) {
+        let cloud = self.cloud();
+        for u in units.iter_mut().filter(|u| !u.beat) {
+            let state = self.peers.get(&u.host.to_lowercase());
+            if let Some(peer) = state.and_then(|s| s.last.as_ref()) {
+                u.metrics.mem_used = peer.ram_used.unwrap_or(0);
+                if u.spec.memory == 0 {
+                    u.spec.memory = peer.ram_total.unwrap_or(0);
+                }
+                if u.metrics.model.is_none() && !peer.loaded.is_empty() {
+                    u.metrics.model = Some(
+                        peer.loaded
+                            .iter()
+                            .map(|m| m.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                }
+                u.at = u.at.max(Some(peer.at));
+                u.online |= state.is_some_and(|s| s.reachable);
+            }
+            u.reason = Some(match (state, cloud) {
+                (Some(s), _) if !s.reachable => "not reachable",
+                (_, Cloud::SignedOut) => "signed out",
+                _ => "no heartbeat",
+            });
+        }
     }
 
     /// Every machine, this one first: its own reading stands in for its target
@@ -783,6 +850,8 @@ impl Board {
                 spec: m.spec.clone(),
                 metrics: m.metrics.clone(),
                 gpus: self.local_gpus.clone(),
+                reason: None,
+                beat: true,
             });
         }
         let mut rest: Vec<Unit> = newest
@@ -802,6 +871,8 @@ impl Board {
                 spec: t.spec.clone(),
                 metrics: t.metrics.clone(),
                 gpus: Gpus::default(),
+                reason: None,
+                beat: t.metrics_at.is_some(),
             })
             .collect();
         // One row per linked name; merge fields from cloud linked + local LAN
@@ -964,10 +1035,13 @@ impl Board {
                     },
                     metrics: Metrics::default(),
                     gpus: Gpus::default(),
+                    reason: None,
+                    beat: false,
                 }
             })
             .collect();
         rest.append(&mut more);
+        self.fill_from_peers(&mut rest);
         rest.sort_by(|a, b| {
             (
                 !a.online,
@@ -1037,24 +1111,17 @@ impl Board {
         self.filters[pane as usize].trim().to_ascii_lowercase()
     }
 
-    /// Indices of the machines that match the filter, in list order.
+    /// Indices of the machines that match the filter, in list order. The filter is
+    /// words that must all match: plain text matches the name, OS, GPU or model;
+    /// `gpu:5090` matches a GPU by name and `mem:discrete` (or `unified`, `none`)
+    /// matches how its GPUs hold memory.
     pub fn visible(&self, units: &[Unit]) -> Vec<usize> {
         let q = self.query(Pane::Machines);
+        let words: Vec<&str> = q.split_whitespace().collect();
         units
             .iter()
             .enumerate()
-            .filter(|(_, u)| {
-                q.is_empty()
-                    || [
-                        u.label.as_str(),
-                        u.spec.os.as_str(),
-                        u.spec.arch.as_str(),
-                        gpu_name(&u.spec).as_str(),
-                        u.metrics.model.as_deref().unwrap_or(""),
-                    ]
-                    .iter()
-                    .any(|f| f.to_ascii_lowercase().contains(&q))
-            })
+            .filter(|(_, u)| words.iter().all(|w| u.matches(w)))
             .map(|(i, _)| i)
             .collect()
     }
@@ -1297,6 +1364,29 @@ impl Board {
         out
     }
 
+    /// The two GPU lines of the focused machine's heading, when it has several:
+    /// a press on them opens or closes the list of GPUs.
+    pub fn gpus_hit(&self, area: Rect) -> Option<Rect> {
+        let units = self.units();
+        let u = units.get(self.selected)?;
+        if u.gpu_rows().len() < 2 {
+            return None;
+        }
+        let g = page(area, self, &units);
+        let inner = Rect::new(
+            g.unit.x + 1,
+            g.unit.y + 1,
+            g.unit.width.saturating_sub(2),
+            g.unit.height.saturating_sub(2),
+        );
+        Some(Rect::new(
+            inner.x,
+            inner.y,
+            inner.width / 2,
+            2.min(inner.height),
+        ))
+    }
+
     /// A press on a row puts the cursor on it (on a machine, the whole page goes
     /// to it); a press on a frame only gives that list the keys.
     pub fn press(&mut self, pane: Pane, row: Option<usize>) {
@@ -1373,6 +1463,36 @@ pub enum Drag {
 }
 
 impl Unit {
+    /// Whether one filter word (lowercase) matches this machine.
+    fn matches(&self, word: &str) -> bool {
+        let has = |text: &str| {
+            text.to_ascii_lowercase()
+                .contains(word.split_once(':').map_or(word, |w| w.1))
+        };
+        match word.split_once(':') {
+            Some(("gpu", _)) => {
+                has(&gpu_name(&self.spec)) || self.gpus.rows.iter().any(|g| has(&g.name))
+            }
+            Some(("mem", kind)) => {
+                let is = match self.memory_kind() {
+                    Some(MemoryKind::Discrete) => "discrete",
+                    Some(MemoryKind::Unified) => "unified",
+                    None => "none",
+                };
+                is == kind
+            }
+            _ => [
+                self.label.as_str(),
+                self.spec.os.as_str(),
+                self.spec.arch.as_str(),
+                gpu_name(&self.spec).as_str(),
+                self.metrics.model.as_deref().unwrap_or(""),
+            ]
+            .iter()
+            .any(|f| f.to_ascii_lowercase().contains(word)),
+        }
+    }
+
     /// Tokens a second this machine decodes for `model`, while it is the one it serves.
     pub fn rate(&self, model: &str) -> Option<f64> {
         self.metrics
@@ -2182,6 +2302,111 @@ fn gpu_label(g: &Gpu) -> String {
     }
 }
 
+/// What a sibling's own hanzod says of it (`GET /v1/events/snapshot`): the memory
+/// it holds and the models it has loaded. It has no load, GPU or token rates; those
+/// stay unknown (`—`) until the machine's heartbeat or hanzod carries them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Peer {
+    /// Unix seconds the answer arrived.
+    pub at: i64,
+    pub ram_used: Option<i64>,
+    pub ram_total: Option<i64>,
+    pub loaded: Vec<ModelRow>,
+}
+
+/// A sibling as last probed: what it last said, and whether it answered just now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeerState {
+    pub last: Option<Peer>,
+    pub reachable: bool,
+}
+
+/// Reads a hanzod snapshot (`ram_used_gib`, `ram_total_gib`, `loaded[{id, port}]`).
+pub fn parse_peer_snapshot(val: &serde_json::Value, at: i64) -> Peer {
+    let gib = |k: &str| {
+        val.get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|g| *g > 0.0)
+            .map(|g| (g * (1u64 << 30) as f64) as i64)
+    };
+    let loaded = val
+        .get("loaded")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = canonical_model_id(m.get("id")?.as_str()?);
+            (!id.is_empty() && id != "default").then(|| ModelRow {
+                id,
+                loaded: true,
+                port: m.get("port").and_then(|p| p.as_u64()).map(|p| p as u16),
+                size_gib: None,
+            })
+        })
+        .collect();
+    Peer {
+        at,
+        ram_used: gib("ram_used_gib"),
+        ram_total: gib("ram_total_gib"),
+        loaded,
+    }
+}
+
+/// How long one sibling has to answer before the page goes on without it.
+const PEER_PATIENCE: Duration = Duration::from_millis(1500);
+/// How often the siblings are asked.
+const PEER_EVERY: Duration = Duration::from_secs(5);
+
+/// Asks one sibling's hanzod about itself, with the person's bearer when there is one.
+pub async fn probe_peer(base: &str, bearer: &str) -> Option<Peer> {
+    let client = reqwest::Client::builder()
+        .timeout(PEER_PATIENCE)
+        .build()
+        .ok()?;
+    let mut req = client.get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')));
+    if !bearer.is_empty() {
+        req = req.bearer_auth(bearer);
+    }
+    let resp = req.send().await.ok()?.error_for_status().ok()?;
+    let val: serde_json::Value = resp.json().await.ok()?;
+    Some(parse_peer_snapshot(&val, now()))
+}
+
+/// Asks every sibling at once; each answers within `PEER_PATIENCE` or is left out.
+/// What a sibling said before stays, so a silent one shows its last values and age.
+pub async fn probe_peers(
+    hosts: &[(String, String)],
+    bearer: &str,
+    known: &HashMap<String, PeerState>,
+) -> HashMap<String, PeerState> {
+    let mut set = tokio::task::JoinSet::new();
+    for (name, base) in hosts.iter().cloned() {
+        let bearer = bearer.to_string();
+        set.spawn(async move { (name, probe_peer(&base, &bearer).await) });
+    }
+    let mut out: HashMap<String, PeerState> = hosts
+        .iter()
+        .map(|(n, _)| {
+            (
+                n.clone(),
+                PeerState {
+                    last: known.get(n).and_then(|k| k.last.clone()),
+                    reachable: false,
+                },
+            )
+        })
+        .collect();
+    while let Some(Ok((name, answer))) = set.join_next().await {
+        if let (Some(peer), Some(state)) = (answer, out.get_mut(&name)) {
+            *state = PeerState {
+                last: Some(peer),
+                reachable: true,
+            };
+        }
+    }
+    out
+}
+
 /// One GPU as `nvidia-smi` reports it. A figure it answers `[N/A]` for is `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuLive {
@@ -2337,7 +2562,7 @@ pub enum MemoryKind {
 impl Unit {
     /// Whether this unit carries a reading, or is a name with nothing known of it.
     pub fn reading(&self) -> bool {
-        self.local || self.metrics.load1 > 0.0 || self.metrics.mem_used > 0
+        self.beat
     }
 
     /// How its GPUs hold memory; `None` for a machine without one.
@@ -2671,6 +2896,16 @@ fn readings(u: &Unit, h: &History, open: bool) -> Readings {
     let rows = u.gpu_rows();
 
     let mut left = Vec::new();
+    if let Some(why) = u.reason {
+        left.push(Line::from(vec![
+            label("NOTE"),
+            dim(match why {
+                "not reachable" => "not reachable - the last known values".to_string(),
+                "signed out" => "signed out - no heartbeat to read".to_string(),
+                other => format!("{other} - load, GPU and tok/s are unknown"),
+            }),
+        ]));
+    }
     if !rows.is_empty() {
         let util = m.gpu_util * 100.0;
         let caret = match (rows.len() > 1, open) {
@@ -2877,6 +3112,12 @@ impl Readings {
     }
 }
 
+/// A GPU's name without the maker's prefix, which every row of a list repeats.
+fn short_gpu(name: &str) -> &str {
+    name.trim_start_matches("NVIDIA ")
+        .trim_start_matches("GeForce ")
+}
+
 /// One GPU's row: its number, name, util, temperature and memory, and the model
 /// it serves. What the machine did not report reads `—`.
 fn gpu_line(g: &GpuLive, reading: bool) -> Line<'static> {
@@ -2884,7 +3125,10 @@ fn gpu_line(g: &GpuLive, reading: bool) -> Line<'static> {
     let mut line = vec![
         dim(format!(" {:>2}  ", g.index)),
         Span::styled(
-            format!("{:<17}", g.name.chars().take(16).collect::<String>()),
+            format!(
+                "{:<17}",
+                short_gpu(&g.name).chars().take(16).collect::<String>()
+            ),
             Style::default().fg(Color::Gray),
         ),
         dim(" util "),

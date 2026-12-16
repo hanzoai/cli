@@ -150,19 +150,19 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         };
         let os: String = os.chars().take(13).collect();
         // A reading carries a load; a linked machine without one reads `—`.
-        let load = if fresh && (u.local || m.load1 > 0.0 || m.mem_used > 0) {
+        let load = if fresh && u.beat {
             format!("{:.1}", m.load1)
         } else {
             "—".into()
         };
-        let util = if u.spec.gpus.is_empty() || !fresh {
+        let util = if u.spec.gpus.is_empty() || !fresh || !u.beat {
             "—".into()
         } else {
             format!("{:.0}%", m.gpu_util * 100.0)
         };
         let temp = m
             .gpu_temp
-            .filter(|_| fresh)
+            .filter(|_| fresh && u.beat)
             .map(|t| format!("{t:.0}°C"))
             .unwrap_or_else(|| "—".into());
         let mem = mem_pct(&u.spec, m)
@@ -171,7 +171,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .unwrap_or_else(|| "—".into());
         let tps = m
             .decode
-            .filter(|_| fresh)
+            .filter(|_| fresh && u.beat)
             .map(tokens)
             .unwrap_or_else(|| "—".into());
         let model: String = m
@@ -286,7 +286,7 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
             if first > 0 {
                 lines.push(Line::from(dim(format!("   ↑ {first} more"))));
             }
-            let idw = (area.width as usize).saturating_sub(2 + 3 + 12).max(8);
+            let idw = (area.width as usize).saturating_sub(2 + 3 + 13).max(8);
             for (i, m) in shown.iter().enumerate().skip(first).take(fit) {
                 let at = i == board.model && board.pane == Pane::Models;
                 let dot = if at {
@@ -328,7 +328,7 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
                             Modifier::empty()
                         }),
                     ),
-                    dim(format!("{state:>12}")),
+                    dim(format!("{state:>13}")),
                 ]));
             }
             if shown.len() > first + fit {

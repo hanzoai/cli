@@ -101,6 +101,7 @@ pub(super) enum Act {
     Events,
     Models,
     Workloads,
+    Gpus,
     Restart,
     Delete,
     Gpu,
@@ -119,6 +120,7 @@ impl Act {
             Act::Events => "events",
             Act::Models => "models",
             Act::Workloads => "workloads",
+            Act::Gpus => "gpu list",
             Act::Restart => "restart",
             Act::Delete => "delete",
             Act::Gpu => "gpu on/off",
@@ -175,14 +177,19 @@ impl Subject {
                 acts.push(Act::Delete);
                 acts
             }
-            Subject::Machine(_) => {
-                vec![
+            Subject::Machine(u) => {
+                let mut acts = Vec::new();
+                if u.gpu_rows().len() > 1 {
+                    acts.push(Act::Gpus);
+                }
+                acts.extend([
                     Act::Open,
                     Act::Models,
                     Act::Workloads,
                     Act::Events,
                     Act::Gpu,
-                ]
+                ]);
+                acts
             }
             Subject::Model(..) | Subject::Work(_) | Subject::Service(_) => vec![Act::Open],
         }
@@ -667,6 +674,13 @@ async fn perform(
             }
         }
         (Act::Gpu, Subject::Machine(_)) => Done::Status(board.toggle_gpu()),
+        (Act::Gpus, Subject::Machine(_)) => {
+            board.gpus_open = !board.gpus_open;
+            Done::Status(format!(
+                "GPU list {}",
+                if board.gpus_open { "open" } else { "closed" }
+            ))
+        }
         _ => Done::Status(format!("{} does not apply here", act.label())),
     }
 }
@@ -1108,7 +1122,13 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         | KeyCode::End
                         | KeyCode::PageDown
                         | KeyCode::PageUp => nav(&mut ui, &mut board, list_len, key.code),
-                        KeyCode::Enter => intent = Some(Intent::Run(Act::Open)),
+                        KeyCode::Enter => {
+                            // On a machine with several GPUs Enter opens or closes their list.
+                            let several = ui.tab == ViewTab::Machines
+                                && board.pane == Pane::Machines
+                                && machine.as_ref().is_some_and(|u| u.gpu_rows().len() > 1);
+                            intent = Some(Intent::Run(if several { Act::Gpus } else { Act::Open }));
+                        }
                         KeyCode::Char('d') => intent = Some(Intent::Run(Act::Describe)),
                         KeyCode::Char('y') => intent = Some(Intent::Run(Act::Yaml)),
                         KeyCode::Char('l') => intent = Some(Intent::Run(Act::Logs)),

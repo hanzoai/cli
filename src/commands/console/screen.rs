@@ -197,6 +197,8 @@ pub(super) enum Target {
     Chip(Of),
     /// The sign-in message of the header.
     SignIn,
+    /// The focused machine's GPU lines: they open its list of GPUs.
+    Gpus,
     /// A row of a list on the machines page, or its frame (`None`).
     Row(Pane, Option<usize>),
     /// A row of the table in front.
@@ -239,6 +241,7 @@ pub(super) fn targets(
     }
     out.extend(h.tabs.into_iter().map(|(t, r)| (r, Target::Tab(t))));
     if ui.tab == ViewTab::Machines {
+        out.extend(board.gpus_hit(body).map(|r| (r, Target::Gpus)));
         out.extend(
             board
                 .hits(body)
@@ -347,6 +350,12 @@ pub(super) fn press(
                 Target::Tab(t) => left.then_some(Intent::Tab(t)),
                 Target::Chip(of) => left.then_some(Intent::Open(of)),
                 Target::SignIn => left.then_some(Intent::SignIn),
+                Target::Gpus => {
+                    if left {
+                        board.gpus_open = !board.gpus_open;
+                    }
+                    None
+                }
                 Target::Row(pane, row) => {
                     board.press(pane, row);
                     (right && row.is_some()).then_some(Intent::Menu)
@@ -1871,6 +1880,83 @@ mod tests {
                 .iter()
                 .any(|(_, t)| matches!(t, Target::Chip(x) if *x == of)));
         }
+    }
+
+    #[test]
+    fn the_sign_in_item_is_clickable_and_each_cloud_state_has_its_own_words() {
+        let head = head_of(&offline());
+        let words = |b: &Board| text(&render(&mut ui(ViewTab::Machines), b, &offline(), &[]));
+        let click_auth = |b: &mut Board| {
+            let h = header(
+                frame(AREA)[0],
+                &head,
+                Some("isis"),
+                b.account.as_deref(),
+                b.cloud(),
+            );
+            press(
+                click(h.auth.x + 3, 0),
+                AREA,
+                &mut ui(ViewTab::Machines),
+                b,
+                &head,
+                0,
+            )
+        };
+        // The session has ended: the account is held, the cloud refuses it.
+        let mut b = board();
+        b.apply(Update::Fleet(Err(
+            "session has ended (400 Bad Request): invalid_grant".into(),
+        )));
+        assert!(words(&b).contains("session expired - click to sign in"));
+        assert!(matches!(click_auth(&mut b), Some(Intent::SignIn)));
+        // No account held at all.
+        b.accounts.clear();
+        b.account = None;
+        assert!(words(&b).contains("signed out - click to sign in"));
+        assert!(matches!(click_auth(&mut b), Some(Intent::SignIn)));
+        // The cloud simply does not answer: said, but there is nothing to sign in to.
+        let mut b = board();
+        b.apply(Update::Fleet(Err("connection refused".into())));
+        let t = words(&b);
+        assert!(t.contains("cloud not reachable"), "{t}");
+        assert!(click_auth(&mut b).is_none());
+        for b in [board(), b] {
+            let t = words(&b);
+            assert!(
+                !t.contains("fleet unavailable") && !t.contains("auth:"),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_gpu_line_opens_and_closes_the_list_of_gpus() {
+        let mut m = machine();
+        m.spec.gpus.push(m.spec.gpus[0].clone());
+        let mut b = board();
+        b.apply(Update::Local(Box::new(m)));
+        let (mut u, head) = (ui(ViewTab::Machines), head_of(&offline()));
+        let line = b
+            .gpus_hit(frame(AREA)[1])
+            .expect("a machine with two GPUs has a GPU line");
+        assert!(!text(&render(&mut u, &b, &offline(), &[])).contains("▾"));
+        press(click(line.x + 2, line.y), AREA, &mut u, &mut b, &head, 0);
+        assert!(b.gpus_open);
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        assert!(t.contains("▾"), "{t}");
+        assert_eq!(
+            t.lines()
+                .filter(|l| l.contains("M3 Max") && l.contains("util"))
+                .count(),
+            2,
+            "{t}"
+        );
+        let line = b.gpus_hit(frame(AREA)[1]).unwrap();
+        press(click(line.x + 2, line.y), AREA, &mut u, &mut b, &head, 0);
+        assert!(!b.gpus_open);
+        // A machine with one GPU has no list to open.
+        assert!(board().gpus_hit(frame(AREA)[1]).is_none());
     }
 
     #[test]
