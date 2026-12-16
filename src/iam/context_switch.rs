@@ -93,6 +93,21 @@ pub(crate) fn context_org_note(cfg: &Config, id: &Identity) -> Option<String> {
     Some(format!("{} {}", org.cyan(), suffix.dimmed()))
 }
 
+/// Makes `owner/name` the active identity and clears the saved org context: the
+/// non-interactive `hanzo auth switch <owner/name>`, for a caller that draws its
+/// own outcome (the console's account switcher).
+pub fn select(cfg: &mut Config, brand: &str, target: &str) -> Result<SwitchOutcome> {
+    switch_in(
+        &LiveStore,
+        cfg,
+        brand,
+        Some(target.to_string()),
+        None,
+        false,
+        None,
+    )
+}
+
 /// `hanzo auth switch` / `hanzo auth use` / `hanzo switch` entrypoint.
 pub fn switch(
     cfg: &mut Config,

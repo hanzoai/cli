@@ -1,7 +1,6 @@
 //! Native Kubernetes provider for `hanzo console` (K9s-equivalent resource browser).
-//! Reuses `crate::commands::up::kube::KubeClient` and `crate::commands::k8s::select_kubeconfig_from`.
+//! Reuses `crate::commands::up::kube::KubeClient`.
 
-use crate::commands::k8s::select_kubeconfig_from;
 use crate::commands::up::kube::KubeClient;
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
@@ -202,27 +201,23 @@ impl KubeProvider {
     pub fn connect(requested_context: Option<&str>) -> Self {
         let env_kc = std::env::var("KUBECONFIG").ok();
         let home = dirs::home_dir();
-        let local_open = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], 6443)),
-            std::time::Duration::from_millis(250),
-        )
-        .is_ok();
 
-        // Check ~/.kube/config first when a named context is requested, else use Hanzo selector.
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(p) =
-            select_kubeconfig_from(home.as_deref(), env_kc.as_deref(), false, local_open)
-        {
-            candidates.push(p);
-        }
+        // Where the cluster comes from never depends on what answers right now: the
+        // `KUBECONFIG` files, then kubectl's own `~/.kube/config`, then the files
+        // `hanzo` writes; the first one that reads names the current context.
+        let mut candidates: Vec<PathBuf> = env_kc
+            .iter()
+            .flat_map(|v| v.split(':'))
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
         if let Some(h) = &home {
             for rel in [".kube/config", ".kube/hanzo.yaml", ".kube/hanzo-aws.yaml"] {
-                let p = h.join(rel);
-                if p.is_file() && !candidates.contains(&p) {
-                    candidates.push(p);
-                }
+                candidates.push(h.join(rel));
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|p| p.is_file() && seen.insert(p.clone()));
 
         for path in candidates {
             let yaml = match std::fs::read_to_string(&path) {
@@ -248,25 +243,30 @@ impl KubeProvider {
                     };
                 }
                 Err(e) => {
-                    return Self {
-                        kubeconfig_path: Some(path),
-                        context_name: requested_context.unwrap_or("default").to_string(),
-                        available_contexts: contexts,
-                        server: String::new(),
-                        client: None,
-                        health: ClusterHealth::Offline(format!("{e:#}")),
-                    };
+                    let mut down =
+                        Self::offline(requested_context.unwrap_or("default"), &format!("{e:#}"));
+                    down.kubeconfig_path = Some(path);
+                    down.available_contexts = contexts;
+                    return down;
                 }
             }
         }
 
+        Self::offline(
+            requested_context.unwrap_or("none"),
+            "no readable kubeconfig found",
+        )
+    }
+
+    /// A provider with no cluster behind it: every read fails and the health says why.
+    pub fn offline(context: &str, why: &str) -> Self {
         Self {
             kubeconfig_path: None,
-            context_name: requested_context.unwrap_or("none").to_string(),
+            context_name: context.to_string(),
             available_contexts: Vec::new(),
             server: String::new(),
             client: None,
-            health: ClusterHealth::Offline("no readable kubeconfig found".to_string()),
+            health: ClusterHealth::Offline(why.to_string()),
         }
     }
 
@@ -889,6 +889,11 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 .and_then(|v| v.as_str())
                 .unwrap_or("-");
             let count = item.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
+            let node = item
+                .pointer("/source/host")
+                .and_then(|v| v.as_str())
+                .filter(|h| !h.is_empty())
+                .unwrap_or("-");
             ResourceRow {
                 kind,
                 namespace,
@@ -896,7 +901,7 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 ready: format!("x{count}"),
                 status: format!("{etype}/{reason}"),
                 restarts: count,
-                node: "-".to_string(),
+                node: node.to_string(),
                 age,
                 detail: msg.chars().take(120).collect(),
                 unhealthy: etype.eq_ignore_ascii_case("Warning"),

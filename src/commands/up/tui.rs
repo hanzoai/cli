@@ -1,16 +1,15 @@
 //! Terminal UI operations dashboard for Hanzo:
-//! - [1] Compute — this machine and its siblings, live (home; `compute.rs`)
+//! - [1] Compute — this machine and its siblings (home; `compute.rs`)
 //! - [2] Sandboxes & Agent Workspaces (Isolated microVMs & containers)
 //! - [3] Local Models & Zen Engine (Qwen 3+ series, VRAM, context, inference)
 //! - [4] Cloud App Services (IAM, KMS, Gateway, Storage, PubSub, Router, MicroVM)
 //! - [5] Usage & Quota (Tokens, Request Meters, Throughput, Latencies)
 //! - [6] Savings (spend, cache and Kai, measured apart from estimated; `savings.rs`)
 
+use crate::commands::raw::Raw;
 use anyhow::{Context, Result};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -1283,6 +1282,20 @@ impl App {
         None
     }
 
+    /// A click on a view's label in the tab bar switches to it, as its digit does.
+    pub fn handle_mouse(&mut self, m: MouseEvent, area: Rect) {
+        if m.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        let at = Rect::new(m.column, m.row, 1, 1);
+        if let Some((view, _)) = view_tab_rects(page(area)[1])
+            .into_iter()
+            .find(|(_, r)| r.intersects(at))
+        {
+            self.set_view(view);
+        }
+    }
+
     pub fn set_view(&mut self, view: DashboardView) {
         self.current_view = view;
         self.set_status(format!("→ Switched to {}", view.title()));
@@ -1848,24 +1861,16 @@ impl App {
 // ── Runner & Event Loop ─────────────────────────────────────────────────────
 
 pub fn run_dashboard() -> Result<()> {
-    enable_raw_mode().context("failed to enable terminal raw mode")?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).context("failed to create ratatui terminal")?;
+    let _raw = Raw::take().context("failed to take the terminal")?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
+        .context("failed to create ratatui terminal")?;
 
     let mut app = App::new(App::store());
     // Only the interactive console reads the machine and beats; `sbx ls` and
     // friends build an App to print from and must not.
     app.compute = super::compute::Board::start();
     app.savings = super::savings::Board::start();
-    let res = run_app_loop(&mut terminal, &mut app);
-
-    disable_raw_mode().ok();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
-    terminal.show_cursor().ok();
-
-    res
+    run_app_loop(&mut terminal, &mut app)
 }
 
 fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
@@ -1886,8 +1891,13 @@ fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App
             .unwrap_or_else(|| Duration::from_millis(0));
 
         if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                app.handle_key(key);
+            match event::read()? {
+                Event::Key(key) => app.handle_key(key),
+                Event::Mouse(m) => {
+                    let s = terminal.size()?;
+                    app.handle_mouse(m, Rect::new(0, 0, s.width, s.height));
+                }
+                _ => {}
             }
         }
 
@@ -1905,10 +1915,9 @@ fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App
 
 // ── Main UI Rendering ───────────────────────────────────────────────────────
 
-pub fn ui(f: &mut Frame, app: &App) {
-    let size = f.area();
-
-    let chunks = Layout::default()
+/// Header, view tabs, body, footer.
+fn page(area: Rect) -> std::rc::Rc<[Rect]> {
+    Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Top header
@@ -1916,7 +1925,32 @@ pub fn ui(f: &mut Frame, app: &App) {
             Constraint::Min(12),   // View body
             Constraint::Length(2), // Bottom keybinding footer
         ])
-        .split(size);
+        .split(area)
+}
+
+/// Where each view's label sits in the tab bar. A label is its padding, its
+/// number and title, and the divider after it, so a click anywhere on it lands
+/// on that view; the labels meet with no gap between them.
+pub fn view_tab_rects(bar: Rect) -> Vec<(DashboardView, Rect)> {
+    let views = DashboardView::all();
+    let mut x = bar.x;
+    views
+        .iter()
+        .enumerate()
+        .map(|(i, view)| {
+            let divider = if i + 1 < views.len() { 3 } else { 0 };
+            let w = view.title().chars().count() as u16 + 2 + divider;
+            let r = Rect::new(x, bar.y, w, bar.height).intersection(bar);
+            x += w;
+            (*view, r)
+        })
+        .collect()
+}
+
+pub fn ui(f: &mut Frame, app: &App) {
+    let size = f.area();
+
+    let chunks = page(size);
 
     render_header(f, chunks[0], app);
     render_view_tabs(f, chunks[1], app);
@@ -2059,8 +2093,7 @@ fn render_view_tabs(f: &mut Frame, area: Rect, app: &App) {
         .highlight_style(
             Style::default()
                 .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED),
+                .add_modifier(Modifier::BOLD),
         )
         .divider(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
 
@@ -2329,8 +2362,7 @@ fn render_detail_pane(f: &mut Frame, area: Rect, app: &App) {
         .highlight_style(
             Style::default()
                 .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED),
+                .add_modifier(Modifier::BOLD),
         )
         .divider(Span::raw("    "));
     f.render_widget(tabs, chunks[1]);
