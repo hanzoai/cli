@@ -687,6 +687,13 @@ enum Commands {
         name: Option<String>,
     },
 
+    /// Manage SSH keys via Hanzo IAM and `api.hanzo.ai/v1/git/keys` (`list`, `add`, `delete`)
+    #[command(name = "ssh-key", visible_alias = "ssh-keys")]
+    SshKey {
+        #[command(subcommand)]
+        command: SshKeyCommands,
+    },
+
     /// Run Freehand minimal-harness evaluations and share/view distributed Hanzo Cloud results
     #[command(disable_help_flag = true, visible_alias = "fh")]
     Freehand {

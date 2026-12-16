@@ -26,6 +26,7 @@ pub mod runner;
 pub mod savings;
 pub mod scan;
 pub mod serve;
+pub mod ssh_key;
 pub mod status;
 pub mod up;
 pub mod upgrade;
