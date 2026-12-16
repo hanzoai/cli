@@ -63,6 +63,11 @@ pub struct Config {
     #[serde(default)]
     pub cluster: ClusterState,
 
+    /// The selected target device for `hanzo devices use <device-id>` and
+    /// Hanzo device routing.
+    #[serde(default)]
+    pub device: DeviceState,
+
     /// Path this config was loaded from; where `save` writes back. Not persisted.
     #[serde(skip)]
     path: PathBuf,
@@ -73,6 +78,14 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClusterState {
     /// The selected cluster name; `None` until one is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+/// Selected target device for `hanzo devices use` and Hanzo device routing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceState {
+    /// Selected target device ID; `None` until `hanzo devices use <device-id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
 }
@@ -387,6 +400,7 @@ impl Default for Config {
             wallet: WalletState::default(),
             code: CodeState::default(),
             cluster: ClusterState::default(),
+            device: DeviceState::default(),
             path: PathBuf::new(),
         }
     }
