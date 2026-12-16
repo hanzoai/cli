@@ -10,8 +10,8 @@ use super::{
     budget, clear_pid, dns, kubeconfig_path, measure_path, persist, pki, up_dir, write_pid,
     write_state, Boot, CA_CERT_FILE, CA_CERT_FILE_FALLBACK, CA_KEY_FILE, CA_KEY_FILE_FALLBACK,
     CLOUD_HTTPS_NODE_PORT, CLOUD_NODE_PORT, DATA, GROUND, K3S_PORT, KEYFILE, KEYFILE_FALLBACK,
-    KUBECONFIG, LOCAL_CA_SECRET, LOCAL_HTTPS_PORT, LOCAL_PORT, PULLFILE, PULLFILE_FALLBACK,
-    PULL_SECRET, READY_TIMEOUT, SUPERVISOR, VM, WORKLOAD,
+    KUBECONFIG, KUBECONFIG_FALLBACK, LOCAL_CA_SECRET, LOCAL_HTTPS_PORT, LOCAL_PORT, PULLFILE,
+    PULLFILE_FALLBACK, PULL_SECRET, READY_TIMEOUT, SUPERVISOR, VM, WORKLOAD,
 };
 use crate::commands::host::key;
 use crate::commands::vm::{self, Rpc};
@@ -312,6 +312,91 @@ pub(crate) fn rewrite_server(yaml: &str) -> String {
     out
 }
 
+const KUBECONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+const KUBECONFIG_POLL: Duration = Duration::from_millis(250);
+
+/// Outcome of one attempt to read a guest kubeconfig file.
+pub(crate) enum GuestRead {
+    Ok(Vec<u8>),
+    Err(anyhow::Error),
+    VmExited(String),
+}
+
+/// Read the guest k3s kubeconfig with bounded retries and fallback to k3s's
+/// default path (`/etc/rancher/k3s/k3s.yaml`).
+///
+/// k3s can answer `k3s kubectl get nodes` slightly before `--write-kubeconfig`
+/// finishes writing `/etc/hanzo/kubeconfig`, or a resumed/pre-baked runtime can
+/// serve from `/etc/rancher/k3s/k3s.yaml`. If neither file appears within the
+/// deadline, return an actionable remediation instead of a raw JSON-RPC `-32000`.
+pub(crate) fn read_guest_kubeconfig_with<F>(
+    mut probe: F,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<String>
+where
+    F: FnMut(&str) -> GuestRead,
+{
+    let candidates = [KUBECONFIG, KUBECONFIG_FALLBACK];
+    let deadline = Instant::now() + timeout;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    loop {
+        for path in candidates {
+            match probe(path) {
+                GuestRead::VmExited(status) => {
+                    bail!(
+                        "local VM exited ({status}) before writing guest kubeconfig ({KUBECONFIG}); \
+                         run `hanzo doctor` to inspect or `hanzo reset && hanzo up` to reprovision"
+                    );
+                }
+                GuestRead::Ok(bytes) => {
+                    let yaml = String::from_utf8(bytes)
+                        .with_context(|| format!("the guest kubeconfig at {path} is not utf-8"))?;
+                    if !yaml.trim().is_empty() {
+                        return Ok(yaml);
+                    }
+                    last_err = Some(anyhow::anyhow!("guest kubeconfig at {path} is empty"));
+                }
+                GuestRead::Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            let detail = last_err
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_else(|| "file not created".to_string());
+            bail!(
+                "guest kubeconfig not found at {KUBECONFIG} or {KUBECONFIG_FALLBACK} ({detail}); \
+                 the local VM may not have finished provisioning k3s — \
+                 run `hanzo doctor` to inspect or `hanzo reset && hanzo up` to reprovision"
+            );
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+fn read_guest_kubeconfig(rpc: &mut Rpc) -> Result<String> {
+    read_guest_kubeconfig_with(
+        |path| {
+            if let Some(status) = rpc.exited() {
+                return GuestRead::VmExited(status.to_string());
+            }
+            match rpc.read_file(path) {
+                Ok(bytes) => GuestRead::Ok(bytes),
+                Err(e) => match rpc.exited() {
+                    Some(status) => GuestRead::VmExited(status.to_string()),
+                    None => GuestRead::Err(e),
+                },
+            }
+        },
+        KUBECONFIG_TIMEOUT,
+        KUBECONFIG_POLL,
+    )
+}
+
 pub(crate) fn write_kubeconfig(path: &Path, yaml: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -393,6 +478,7 @@ fn drive_started(
     };
 
     write_state(dir, "k3s");
+    let _ = rpc.mkdir("/etc/hanzo");
     let loop_script = server_loop_script();
     rpc.spawn(&["sh", "-c", &loop_script])?;
     let deadline = Instant::now() + READY_TIMEOUT;
@@ -436,8 +522,7 @@ fn drive_started(
         }
     };
 
-    let yaml = String::from_utf8(rpc.read_file(KUBECONFIG)?)
-        .context("the guest kubeconfig is not utf-8")?;
+    let yaml = read_guest_kubeconfig(rpc)?;
     write_kubeconfig(&kubeconfig_path()?, &rewrite_server(&yaml))?;
     // Proves k3s runtime reachability; callers deploying or resuming Cloud wait
     // for the Deployment's observed generation and ready replicas before `ready`.

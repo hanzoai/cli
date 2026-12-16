@@ -212,7 +212,7 @@ pub fn should_capture_error(err: &anyhow::Error) -> bool {
 }
 
 fn is_http_status_message(msg: &str) -> bool {
-    for prefix in [" -> ", "HTTP "] {
+    for prefix in [" -> ", "HTTP ", "failed ("] {
         let mut rest = msg;
         while let Some(idx) = rest.find(prefix) {
             let after = &rest[idx + prefix.len()..];
@@ -304,6 +304,12 @@ mod tests {
         )));
         assert!(!should_capture_error(&anyhow::anyhow!(
             "cloud coding: HTTP 403: forbidden"
+        )));
+        assert!(!should_capture_error(&anyhow::anyhow!(
+            "revoke machine failed (404): source not found"
+        )));
+        assert!(!should_capture_error(&anyhow::anyhow!(
+            "machine heartbeat failed (503): no instance running"
         )));
     }
 
