@@ -15,6 +15,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 use crate::config::{Config, StoredIdentity};
 
@@ -562,9 +563,37 @@ pub fn list(cfg: &Config, brand: &str) -> Vec<Identity> {
 
 /// Whether a held credential can still speak: its access token has not run out,
 /// or a refresh token can renew it. A credential that cannot is a sign-out, not
-/// an account. The server has the last word: a refresh that IAM refuses ends it.
-pub fn alive(held: &TokenSet) -> bool {
-    !spent(&held.access_token) || held.refresh_token.is_some()
+/// an account. The server has the last word: a refresh IAM refuses is recorded
+/// beside the credential (`RefreshOutcome`), and from then on it is signed out
+/// for every reader of the store.
+pub fn alive(brand: &str, id: &Identity, held: &TokenSet) -> bool {
+    alive_at(credentials().as_deref(), brand, id, held)
+}
+
+fn alive_at(at: Option<&Path>, brand: &str, id: &Identity, held: &TokenSet) -> bool {
+    !spent(&held.access_token)
+        || held
+            .refresh_token
+            .as_deref()
+            .is_some_and(|rt| !refused(at, brand, id, rt))
+}
+
+/// The credential file this machine's store is, or `None` when it has none to say.
+fn credentials() -> Option<PathBuf> {
+    FileVault::resolve().ok().map(|v| v.path().to_path_buf())
+}
+
+/// Whether a refresh already learned that IAM refuses this refresh token. Read
+/// without the lock: a torn read is no outcome, and the next refresh learns it.
+fn refused(at: Option<&Path>, brand: &str, id: &Identity, refresh_token: &str) -> bool {
+    let Some(at) = at else { return false };
+    let file = hanzo_identity::lock::lock_path(&token::refresh_subject_for(at, &slot_tag(brand, id)));
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RefreshOutcome>(raw.trim()).ok())
+        .is_some_and(|o| {
+            matches!(o.kind, RefreshOutcomeKind::Spent) && o.rt_sha256 == sha256_hex(refresh_token)
+        })
 }
 
 /// The identities of `brand` that are signed in: indexed, with a credential held
@@ -574,17 +603,17 @@ pub fn live(cfg: &Config, brand: &str) -> Vec<Identity> {
     let Ok(v) = token::vault() else {
         return Vec::new();
     };
-    live_in(&*v, cfg, brand)
+    live_in(&*v, credentials().as_deref(), cfg, brand)
 }
 
-fn live_in(v: &dyn Vault, cfg: &Config, brand: &str) -> Vec<Identity> {
+fn live_in(v: &dyn Vault, at: Option<&Path>, cfg: &Config, brand: &str) -> Vec<Identity> {
     list(cfg, brand)
         .into_iter()
         .filter(|id| {
             token_for_in(v, cfg, brand, id)
                 .ok()
                 .flatten()
-                .is_some_and(|held| alive(&held))
+                .is_some_and(|held| alive_at(at, brand, id, &held))
         })
         .collect()
 }
@@ -594,10 +623,10 @@ fn live_in(v: &dyn Vault, cfg: &Config, brand: &str) -> Vec<Identity> {
 /// seconds), `active` and `live` (signed in: [`alive`]). The data behind `hanzo
 /// auth list -o json`; no token is in it and no network is asked.
 pub fn identities_json(cfg: &Config, brand: &str) -> Result<String> {
-    identities_json_in(&*token::vault()?, cfg, brand)
+    identities_json_in(&*token::vault()?, credentials().as_deref(), cfg, brand)
 }
 
-fn identities_json_in(v: &dyn Vault, cfg: &Config, brand: &str) -> Result<String> {
+fn identities_json_in(v: &dyn Vault, at: Option<&Path>, cfg: &Config, brand: &str) -> Result<String> {
     let brand: &str = &realm(cfg, brand)?;
     oauth::server_url(brand)?; // reject unknown brands before touching the keychain
     let default = active(cfg, brand);
@@ -610,7 +639,7 @@ fn identities_json_in(v: &dyn Vault, cfg: &Config, brand: &str) -> Result<String
                 "owner": id.owner,
                 "subject": held.as_ref().and_then(|t| identity::email(&t.access_token)).unwrap_or_default(),
                 "active": Some(id) == default.as_ref(),
-                "live": held.as_ref().is_some_and(alive),
+                "live": held.as_ref().is_some_and(|t| alive_at(at, brand, id, t)),
             });
             if let Some(exp) = held.as_ref().and_then(|t| jwt_exp(&t.access_token)) {
                 row["expiry"] = exp.into();
@@ -1550,7 +1579,7 @@ mod tests {
         ] {
             add_in(&v, &mut cfg, "hanzo", &tokens(&claims_jwt(who))).unwrap();
         }
-        let out = identities_json_in(&v, &cfg, "hanzo").unwrap();
+        let out = identities_json_in(&v, None, &cfg, "hanzo").unwrap();
         let rows: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             rows,
@@ -1581,11 +1610,11 @@ mod tests {
         let gone = file_in(&v, &mut c, "hanzo", &held("gone", 2_000_000_000), false).unwrap();
         v.remove(&token::key("hanzo", &gone)).unwrap();
 
-        let live: Vec<String> = live_in(&v, &c, "hanzo").iter().map(|i| i.to_string()).collect();
+        let live: Vec<String> = live_in(&v, None, &c, "hanzo").iter().map(|i| i.to_string()).collect();
         assert_eq!(live, ["hanzo/fresh", "hanzo/renewable"]);
 
         let rows: serde_json::Value =
-            serde_json::from_str(&identities_json_in(&v, &c, "hanzo").unwrap()).unwrap();
+            serde_json::from_str(&identities_json_in(&v, None, &c, "hanzo").unwrap()).unwrap();
         let flags: Vec<(String, bool)> = rows
             .as_array()
             .unwrap()
@@ -1601,6 +1630,40 @@ mod tests {
                 ("hanzo/spent".into(), false),
             ]
         );
+    }
+
+    /// A refresh IAM refused is learned once and is a sign-out for every reader of
+    /// the store: the identity stops being live, until a new sign-in brings a new
+    /// refresh token.
+    #[test]
+    fn a_refresh_iam_refused_signs_the_identity_out_for_every_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("credentials");
+        let id = ident(ORG);
+        let mut held = tokens(&claims_jwt(
+            r#"{"owner":"hanzo","name":"z","sub":"u-1","exp":1000000000}"#,
+        ));
+        held.refresh_token = Some("rt-1".into());
+        assert!(alive_at(Some(&at), "hanzo", &id, &held), "nothing learned yet");
+
+        let outcome = RefreshOutcome {
+            rt_sha256: sha256_hex("rt-1"),
+            at: 1,
+            kind: RefreshOutcomeKind::Spent,
+            detail: "invalid_grant".into(),
+        };
+        let file = hanzo_identity::lock::lock_path(&token::refresh_subject_for(&at, &slot_tag("hanzo", &id)));
+        std::fs::write(&file, serde_json::to_vec(&outcome).unwrap()).unwrap();
+        assert!(!alive_at(Some(&at), "hanzo", &id, &held), "refused: signed out");
+
+        held.refresh_token = Some("rt-2".into());
+        assert!(alive_at(Some(&at), "hanzo", &id, &held), "a new sign-in is a new refresh token");
+        held.access_token = tokens(&claims_jwt(
+            r#"{"owner":"hanzo","name":"z","sub":"u-1","exp":4000000000}"#,
+        ))
+        .access_token;
+        held.refresh_token = Some("rt-1".into());
+        assert!(alive_at(Some(&at), "hanzo", &id, &held), "an access token that still speaks");
     }
 
     /// A session is renewed through the client of the org it belongs to.
@@ -2252,7 +2315,7 @@ mod tests {
         fn new(inner: &'a MemVault, cfg: &Config) -> Self {
             Self {
                 inner,
-                lock_file: crate::config::lock_path(&cfg.effective_path()),
+                lock_file: hanzo_identity::lock::lock_path(&cfg.effective_path()),
                 lock_was_held: std::cell::Cell::new(false),
             }
         }

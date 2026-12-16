@@ -473,7 +473,7 @@ fn listing(cfg: &Config, brand: &str) -> String {
                 " "
             };
             let held = store::token_for(cfg, brand, id).ok().flatten();
-            if !held.as_ref().is_some_and(store::alive) {
+            if !held.as_ref().is_some_and(|t| store::alive(brand, id, t)) {
                 return format!("  {mark} {id}  {}", "signed out".dimmed());
             }
             match held.and_then(|tokens| super::identity::email(&tokens.access_token)) {

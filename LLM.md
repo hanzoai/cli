@@ -1278,7 +1278,9 @@ moving the active one (`--as owner/name` is exactly that identity, `store::pin`,
 memory only; `--as owner` is the org's active one as everywhere); `hanzo auth list
 -o json` prints `[{key, owner, subject, expiry, active, live}]` (`store::identities_json`, no
 network; `live` is `store::alive`: the vault holds a credential whose access token has not
-run out or that still carries a refresh token, and every account list shows only those);
+run out or whose refresh token IAM has not refused (a refused refresh is recorded beside the
+credential, so the first process to learn a session ended signs it out for every reader);
+every account list shows only those);
 `hanzo auth switch <identity>` is `auth use`, the one change that is global to every
 tool on the machine. A 401 for an identity is said once, `signed out — sign in`
 (`hanzo_gen::SIGNED_OUT`, with `hanzo auth login` as the action), never the status or the

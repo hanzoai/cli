@@ -402,6 +402,8 @@ fn a_session_iam_ended_reads_as_signed_out_not_as_iams_body() {
     for raw in ["invalid_grant", "400", "Bad Request"] {
         assert!(!said.contains(raw), "{raw} leaked: {said}");
     }
+    // What the refresh learned is the store's, so every reader sees the identity out.
+    assert_eq!(rig.listed()[0]["live"], false, "an ended session still lists as signed in");
 }
 
 /// A stand-in API that answers every request `200 {}` (or `403` when path ends
