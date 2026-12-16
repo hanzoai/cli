@@ -793,7 +793,7 @@ mod dispatch;
 pub use dispatch::dispatch;
 #[cfg(test)]
 use dispatch::*;
-pub(crate) use dispatch::{auth_hint, call, envelope_error, request_id, Seam};
+pub(crate) use dispatch::{auth_hint, call, enc, envelope_error, request_id, Seam};
 
 #[cfg(test)]
 mod tests;

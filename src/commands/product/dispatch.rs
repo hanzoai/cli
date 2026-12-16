@@ -307,7 +307,7 @@ pub(super) fn enc_path(s: &str) -> Result<String> {
 /// Percent-encode one URL path segment: everything outside the RFC 3986
 /// unreserved set becomes `%XX`, so a value with `/`, `?` or `#` addresses the
 /// segment the user meant, never a different route.
-pub(super) fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -611,6 +611,76 @@ impl Seam {
             org: cfg.org.clone(),
             wire: Http::default(),
         })
+    }
+
+    /// Open a cloud seam that also honors `HANZO_API_TOKEN` when `HANZO_API_KEY`
+    /// and a stored session are absent.
+    pub(crate) async fn open_with_token_fallback(cfg: &mut Config, brand: &str) -> Result<Self> {
+        let mut seam = Self::open(cfg, brand).await?;
+        if seam.token.is_empty() {
+            if let Some(tok) = machine_key(std::env::var_os("HANZO_API_TOKEN")) {
+                seam.token = tok;
+            }
+        }
+        Ok(seam)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_http_test(
+        base_url: impl Into<String>,
+        token: impl Into<String>,
+        org: Option<String>,
+    ) -> Self {
+        Self {
+            origin: Origin::Http(base_url.into().trim_end_matches('/').to_string()),
+            token: token.into(),
+            org,
+            wire: Http::default(),
+        }
+    }
+
+    /// Send a request (honoring `HANZO_API_URL` override when set) and decode a
+    /// 2xx JSON payload, surfacing envelope errors and actionable auth hints.
+    pub(crate) async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[String],
+        body: Option<Value>,
+        action: &str,
+    ) -> Result<Value> {
+        let reply = match std::env::var("HANZO_API_URL")
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+        {
+            Some(base) => self.send_at(&base, method, path, query, body).await?,
+            None => self.send(method, path, query, body).await?,
+        };
+        if (200..300).contains(&reply.status) {
+            if let Some(msg) = envelope_error(&reply.body) {
+                bail!("{action} failed: {msg}");
+            }
+            return Ok(reply.body);
+        }
+        let detail = envelope_error(&reply.body)
+            .or_else(|| {
+                reply
+                    .body
+                    .get("detail")
+                    .or_else(|| reply.body.get("message"))
+                    .or_else(|| reply.body.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| reply.body.to_string());
+        if let Some(hint) = auth_hint(reply.status, self.token.is_empty(), &detail) {
+            bail!(
+                "{action} failed ({}): {detail}\n  hint: {hint}",
+                reply.status
+            );
+        }
+        bail!("{action} failed ({}): {detail}", reply.status)
     }
 
     pub(crate) fn is_http_origin(&self) -> bool {
