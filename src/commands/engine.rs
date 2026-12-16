@@ -107,12 +107,18 @@ pub const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
         architecture: "MoE-35B-A3B",
         revision: "main",
         checksum: None,
-        hf_repo: Some("zenlm/zen7-coder"),
+        hf_repo: Some("zenlm/zen7-coder-35b-a3b-nvfp4"),
         license: "Apache-2.0",
         capabilities: &["chat", "code", "agentic-engineering", "tool-use"],
         context_length: 262_144,
-        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
-        availability: "remote",
+        backend_compatibility: &[
+            "hanzo-engine",
+            "mlx",
+            "vllm",
+            "hanzo-gateway",
+            "openai-compatible",
+        ],
+        availability: "downloadable",
         deprecated: false,
         hidden_in_picker: false,
     },
@@ -123,12 +129,34 @@ pub const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
         architecture: "MoE-35B-A3B",
         revision: "main",
         checksum: None,
-        hf_repo: Some("zenlm/zen7-cyber"),
+        hf_repo: Some("zenlm/zen7-cyber-35b-a3b-nvfp4"),
         license: "Apache-2.0",
         capabilities: &["chat", "code", "security", "reasoning"],
         context_length: 262_144,
-        backend_compatibility: &["hanzo-gateway", "openai-compatible"],
-        availability: "remote",
+        backend_compatibility: &[
+            "hanzo-engine",
+            "mlx",
+            "vllm",
+            "hanzo-gateway",
+            "openai-compatible",
+        ],
+        availability: "downloadable",
+        deprecated: false,
+        hidden_in_picker: false,
+    },
+    CanonicalModelSpec {
+        id: "zen7-mini",
+        family: "Zen",
+        picker_group: "zen-flagship",
+        architecture: "MoE-35B-A3B",
+        revision: "main",
+        checksum: None,
+        hf_repo: Some("zenlm/zen7-mini-35b-a3b-GGUF"),
+        license: "Apache-2.0",
+        capabilities: &["chat", "code", "local", "fast"],
+        context_length: 262_144,
+        backend_compatibility: &["hanzo-engine", "gguf", "hanzo-gateway", "openai-compatible"],
+        availability: "downloadable",
         deprecated: false,
         hidden_in_picker: false,
     },
@@ -269,8 +297,9 @@ pub fn resolve_canonical_model(input: &str) -> Option<&'static CanonicalModelSpe
 pub fn resolve_model_id(input: &str) -> &str {
     match input.trim() {
         "zen7" => "zenlm/zen7-35b-a3b",
-        "zen7-coder" => "zenlm/zen7-coder",
-        "zen7-cyber" => "zenlm/zen7-cyber",
+        "zen7-coder" | "zen-coder" => "zenlm/zen7-coder-35b-a3b-nvfp4",
+        "zen7-cyber" => "zenlm/zen7-cyber-35b-a3b-nvfp4",
+        "zen7-mini" => "zenlm/zen7-mini-35b-a3b-GGUF",
         "zen6-nano" | "zen6-nano-4b" => "zenlm/zen6-nano-4b",
         "zen6-nano-2b" => "zenlm/zen6-nano-2b",
         "zen6-nano-9b" => "zenlm/zen6-nano-9b",
@@ -321,6 +350,72 @@ const ZEN7_TOKENIZER: &[&str] = &[
 /// `gguf-{q2_k,q3_k_m,q4_k_m,q6_k,q8_0}`.
 pub fn local_plan(input: &str, apple_silicon: bool) -> Option<LocalPlan> {
     let want = input.trim().to_ascii_lowercase();
+    match want.as_str() {
+        "zen7-coder" | "zen-coder" if apple_silicon => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-coder-35b-a3b-mlx-4bit",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        "zen7-coder" | "zen-coder" | "zen7-coder:nvfp4" => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-coder-35b-a3b-nvfp4",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        "zen7-coder:mlx-4bit" => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-coder-35b-a3b-mlx-4bit",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        "zen7-cyber" if apple_silicon => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-cyber-35b-a3b-mlx-4bit",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        "zen7-cyber" | "zen7-cyber:nvfp4" => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-cyber-35b-a3b-nvfp4",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        "zen7-cyber:mlx-4bit" => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-cyber-35b-a3b-mlx-4bit",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        "zen7:nvfp4" => {
+            return Some(LocalPlan {
+                fetches: vec![Fetch {
+                    repo: "zenlm/zen7-35b-a3b-nvfp4",
+                    include: Vec::new(),
+                }],
+                gguf: None,
+            });
+        }
+        _ => {}
+    }
     let variant = match want.as_str() {
         "zen7" if apple_silicon => "mlx-4bit",
         "zen7" => "gguf-q4_k_m",
@@ -900,8 +995,10 @@ mod tests {
 
         // Canonical Zen 7 & Zen 6 Nano resolution
         assert_eq!(resolve_model_id("zen7"), "zenlm/zen7-35b-a3b");
-        assert_eq!(resolve_model_id("zen7-coder"), "zenlm/zen7-coder");
-        assert_eq!(resolve_model_id("zen7-cyber"), "zenlm/zen7-cyber");
+        assert_eq!(resolve_model_id("zen7-coder"), "zenlm/zen7-coder-35b-a3b-nvfp4");
+        assert_eq!(resolve_model_id("zen-coder"), "zenlm/zen7-coder-35b-a3b-nvfp4");
+        assert_eq!(resolve_model_id("zen7-cyber"), "zenlm/zen7-cyber-35b-a3b-nvfp4");
+        assert_eq!(resolve_model_id("zen7-mini"), "zenlm/zen7-mini-35b-a3b-GGUF");
         assert_eq!(resolve_model_id("zen6-nano-2b"), "zenlm/zen6-nano-2b");
         assert_eq!(resolve_model_id("zen6-nano-4b"), "zenlm/zen6-nano-4b");
         assert_eq!(resolve_model_id("zen6-nano-9b"), "zenlm/zen6-nano-9b");
@@ -950,7 +1047,22 @@ mod tests {
             "zenlm/zen7-35b-a3b-mlx-8bit"
         );
         assert!(local_plan("zen7:gguf-q9", true).is_none());
-        assert!(local_plan("zen7-coder", true).is_none());
+        assert_eq!(
+            local_plan("zen7-coder", true).unwrap().fetches[0].repo,
+            "zenlm/zen7-coder-35b-a3b-mlx-4bit"
+        );
+        assert_eq!(
+            local_plan("zen7-coder", false).unwrap().fetches[0].repo,
+            "zenlm/zen7-coder-35b-a3b-nvfp4"
+        );
+        assert_eq!(
+            local_plan("zen7-cyber", true).unwrap().fetches[0].repo,
+            "zenlm/zen7-cyber-35b-a3b-mlx-4bit"
+        );
+        assert_eq!(
+            local_plan("zen7:nvfp4", false).unwrap().fetches[0].repo,
+            "zenlm/zen7-35b-a3b-nvfp4"
+        );
         assert!(local_plan("zen6", true).is_none());
     }
 
