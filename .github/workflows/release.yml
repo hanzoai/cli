@@ -39,6 +39,8 @@ jobs:
     name: Verify tag & installer tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      targets: ${{ steps.matrix.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +60,16 @@ jobs:
           sh scripts/test-installer-strict.sh
           python3 -m unittest tests/test_installer.py
 
+      - name: Select build matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'targets=[{"id":"linux-amd64","rust":"x86_64-unknown-linux-gnu","bin":"hanzo","apple":false}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'targets=[{"id":"linux-amd64","rust":"x86_64-unknown-linux-gnu","bin":"hanzo","apple":false},{"id":"linux-arm64","rust":"aarch64-unknown-linux-gnu","bin":"hanzo","apple":false},{"id":"windows-amd64","rust":"x86_64-pc-windows-gnu","bin":"hanzo.exe","apple":false},{"id":"darwin-amd64","rust":"x86_64-apple-darwin","bin":"hanzo","apple":true},{"id":"darwin-arm64","rust":"aarch64-apple-darwin","bin":"hanzo","apple":true}]' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.target.id }}
     needs: [test]
@@ -66,13 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - { id: linux-amd64,   rust: x86_64-unknown-linux-gnu,  bin: hanzo,     apple: false }
-          - { id: linux-arm64,   rust: aarch64-unknown-linux-gnu, bin: hanzo,     apple: false }
-          - { id: windows-amd64, rust: x86_64-pc-windows-gnu,     bin: hanzo.exe, apple: false }
-          - { id: darwin-amd64,  rust: x86_64-apple-darwin,       bin: hanzo,     apple: true  }
-          - { id: darwin-arm64,  rust: aarch64-apple-darwin,      bin: hanzo,     apple: true  }
-    if: github.event_name != 'pull_request' || matrix.target.id == 'linux-amd64'
+        target: ${{ fromJSON(needs.test.outputs.targets) }}
     steps:
       - uses: actions/checkout@v4
 
