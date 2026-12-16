@@ -6,8 +6,64 @@ use crate::limit;
 use crate::plain::cut;
 use crate::text::{Line, DIM};
 use ratatui::style::{Color, Style};
-use serde_json::Value;
 use std::collections::HashSet;
+
+/// A parsed value that keeps object keys in document order. `serde_json::Value` sorts them unless
+/// the `preserve_order` feature is on, and that feature is global to the build.
+enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    Str(String),
+    Object(Vec<(String, Json)>),
+    Array(Vec<Json>),
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Reader;
+        impl<'de> serde::de::Visitor<'de> for Reader {
+            type Value = Json;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a json value")
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_bool<E>(self, b: bool) -> std::result::Result<Json, E> {
+                Ok(Json::Bool(b))
+            }
+            fn visit_i64<E>(self, n: i64) -> std::result::Result<Json, E> {
+                Ok(Json::Number(n.to_string()))
+            }
+            fn visit_u64<E>(self, n: u64) -> std::result::Result<Json, E> {
+                Ok(Json::Number(n.to_string()))
+            }
+            fn visit_f64<E>(self, f: f64) -> std::result::Result<Json, E> {
+                let n = serde_json::Number::from_f64(f).map_or_else(|| f.to_string(), |n| n.to_string());
+                Ok(Json::Number(n))
+            }
+            fn visit_str<E>(self, s: &str) -> std::result::Result<Json, E> {
+                Ok(Json::Str(s.to_string()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Json, A::Error> {
+                let mut items = Vec::new();
+                while let Some(v) = a.next_element()? {
+                    items.push(v);
+                }
+                Ok(Json::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> std::result::Result<Json, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(kv) = m.next_entry::<String, Json>()? {
+                    entries.push(kv);
+                }
+                Ok(Json::Object(entries))
+            }
+        }
+        d.deserialize_any(Reader)
+    }
+}
 
 pub struct Tree {
     nodes: Vec<Node>,
@@ -38,7 +94,7 @@ pub struct Row {
 }
 
 pub fn open(body: &str) -> Result<Vec<Page>> {
-    let value: Value = serde_json::from_str(body).map_err(|e| Error::Corrupt(e.to_string()))?;
+    let value: Json = serde_json::from_str(body).map_err(|e| Error::Corrupt(e.to_string()))?;
     let mut tree = Tree {
         nodes: Vec::new(),
         cut: false,
@@ -48,7 +104,7 @@ pub fn open(body: &str) -> Result<Vec<Page>> {
 }
 
 impl Tree {
-    fn push(&mut self, key: Option<String>, value: &Value, depth: usize) {
+    fn push(&mut self, key: Option<String>, value: &Json, depth: usize) {
         if self.nodes.len() >= limit::NODES {
             self.cut = true;
             return;
@@ -56,12 +112,12 @@ impl Tree {
         let at = self.nodes.len();
         let deep = depth >= limit::DEPTH;
         let val = match value {
-            Value::Null => Val::Null,
-            Value::Bool(b) => Val::Bool(*b),
-            Value::Number(n) => Val::Number(n.to_string()),
-            Value::String(s) => Val::Str(cut(s, 200).to_string()),
-            Value::Object(o) => Val::Object(o.len()),
-            Value::Array(a) => Val::Array(a.len()),
+            Json::Null => Val::Null,
+            Json::Bool(b) => Val::Bool(*b),
+            Json::Number(n) => Val::Number(n.clone()),
+            Json::Str(s) => Val::Str(cut(s, 200).to_string()),
+            Json::Object(o) => Val::Object(o.len()),
+            Json::Array(a) => Val::Array(a.len()),
         };
         self.nodes.push(Node {
             depth,
@@ -71,12 +127,12 @@ impl Tree {
         });
         if !deep {
             match value {
-                Value::Object(o) => {
+                Json::Object(o) => {
                     for (k, v) in o {
                         self.push(Some(k.clone()), v, depth + 1);
                     }
                 }
-                Value::Array(a) => {
+                Json::Array(a) => {
                     for v in a {
                         self.push(None, v, depth + 1);
                     }
