@@ -1362,6 +1362,18 @@ fn nvidia_smi_is_read_defensively_per_gpu() {
         (driver.as_deref(), cuda.as_deref()),
         (Some("570.86.16"), Some("12.8"))
     );
+    // The header of the plain command.
+    let header = "| NVIDIA-SMI 570.86.16   Driver Version: 570.86.16   CUDA Version: 12.8     |";
+    assert_eq!(
+        parse_versions(header),
+        (Some("570.86.16".into()), Some("12.8".into()))
+    );
+    // A driver that prints prose where a number goes: unknown, never printed.
+    let prose =
+        "Driver Version: Deprecated, see \"KMD version\" instead\nCUDA Version: Deprecated\n";
+    assert_eq!(parse_versions(prose), (None, None));
+    let proc = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  570.86.16  Tue Jan 14 2025\n";
+    assert_eq!(parse_proc_driver(proc).as_deref(), Some("570.86.16"));
 }
 
 #[test]

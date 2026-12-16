@@ -711,7 +711,7 @@ fn machine_detail(u: &Unit, caps: Option<&compute::Caps>) -> String {
             "{}/{} · {} cpu · {}",
             s.os,
             s.arch,
-            s.cpus,
+            u.logical_cpus(),
             compute::gib(s.memory)
         ),
     );

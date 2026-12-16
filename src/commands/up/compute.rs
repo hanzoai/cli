@@ -2525,29 +2525,53 @@ async fn probe_gpus() -> Option<Vec<GpuLive>> {
         .then(|| parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// The driver and CUDA versions `nvidia-smi` reports, once.
+/// The driver and CUDA versions, once: from `nvidia-smi`'s own header, else the
+/// kernel module's `/proc/driver/nvidia/version`. A field that is not a version
+/// number (a driver that prints `Deprecated, see …`) is unknown and left out.
 async fn probe_versions() -> (Option<String>, Option<String>) {
     let out = tokio::process::Command::new("nvidia-smi")
-        .arg("--version")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output();
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), out).await else {
-        return (None, None);
+    let text = match tokio::time::timeout(Duration::from_secs(4), out).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).to_string(),
+        _ => String::new(),
     };
-    parse_versions(&String::from_utf8_lossy(&out.stdout))
+    let (driver, cuda) = parse_versions(&text);
+    let driver = driver.or_else(|| {
+        std::fs::read_to_string("/proc/driver/nvidia/version")
+            .ok()
+            .and_then(|v| parse_proc_driver(&v))
+    });
+    (driver, cuda)
 }
 
-/// `DRIVER version      : 570.86.16` and `CUDA Version        : 12.8`.
+/// A version number: digits and dots, at least one digit.
+fn version(v: &str) -> Option<String> {
+    (v.chars().any(|c| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .then(|| v.to_string())
+}
+
+/// `Driver Version: 570.86.16   CUDA Version: 12.8` on the header of `nvidia-smi`, or
+/// `DRIVER version : 570.86.16` of `nvidia-smi --version`.
 pub fn parse_versions(text: &str) -> (Option<String>, Option<String>) {
     let find = |key: &str| {
-        text.lines()
-            .find(|l| l.to_ascii_lowercase().contains(key))
-            .and_then(|l| l.rsplit_once(':'))
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        text.lines().find_map(|l| {
+            let at = l.to_ascii_lowercase().find(key)?;
+            let rest = l[at + key.len()..].trim_start_matches([' ', ':']);
+            version(rest.split(|c: char| c.is_whitespace() || c == '|').next()?)
+        })
     };
     (find("driver version"), find("cuda version"))
+}
+
+/// `NVRM version: NVIDIA UNIX x86_64 Kernel Module  570.86.16  Tue …`.
+pub fn parse_proc_driver(text: &str) -> Option<String> {
+    text.lines()
+        .next()?
+        .split_whitespace()
+        .find(|t| t.contains('.') && version(t).is_some())
+        .map(str::to_string)
 }
 
 /// How a machine's GPUs hold memory: each its own VRAM (`Discrete`), or all of
@@ -2560,6 +2584,20 @@ pub enum MemoryKind {
 }
 
 impl Unit {
+    /// Logical CPUs: what `nproc` says for this machine, the cores of a sibling's
+    /// reading, else what it declared. A heading and a load figure count these.
+    pub fn logical_cpus(&self) -> u32 {
+        if self.local {
+            if let Ok(n) = std::thread::available_parallelism() {
+                return n.get() as u32;
+            }
+        }
+        match &self.metrics.cores {
+            Some(c) if !c.is_empty() => c.len() as u32,
+            _ => self.spec.cpus,
+        }
+    }
+
     /// Whether this unit carries a reading, or is a name with nothing known of it.
     pub fn reading(&self) -> bool {
         self.beat
@@ -2570,9 +2608,14 @@ impl Unit {
         if self.spec.gpus.is_empty() && self.gpus.rows.is_empty() {
             return None;
         }
-        let vram = self.metrics.gpu_mem_total.is_some()
-            || self.spec.gpus.iter().any(|g| g.memory > 0)
-            || self.gpus.rows.iter().any(|g| g.mem_total.is_some());
+        // A reading says which: a machine that reports its VRAM has VRAM, one that
+        // does not shares the system's pool. Without a reading, what it declared.
+        let vram = if self.beat || !self.gpus.rows.is_empty() {
+            self.metrics.gpu_mem_total.is_some()
+                || self.gpus.rows.iter().any(|g| g.mem_total.is_some())
+        } else {
+            self.spec.gpus.iter().any(|g| g.memory > 0)
+        };
         Some(if vram {
             MemoryKind::Discrete
         } else {
@@ -2963,8 +3006,8 @@ fn readings(u: &Unit, h: &History, open: bool) -> Readings {
     }
     if reading {
         cpu.push(dim(format!("  load {:.1}", m.load1)));
-        if s.cpus > 0 {
-            cpu.push(dim(format!(" / {}", s.cpus)));
+        if u.logical_cpus() > 0 {
+            cpu.push(dim(format!(" / {}", u.logical_cpus())));
         }
     }
     left.push(Line::from(cpu));
@@ -3219,8 +3262,8 @@ fn render_unit(f: &mut Frame, area: Rect, u: &Unit, h: &History, open: bool) {
     if !s.os.is_empty() {
         title.push_str(&format!(" · {}/{}", s.os, s.arch));
     }
-    if s.cpus > 0 {
-        title.push_str(&format!(" · {} cpu", s.cpus));
+    if u.logical_cpus() > 0 {
+        title.push_str(&format!(" · {} cpu", u.logical_cpus()));
     }
     if let Some(d) = &u.gpus.driver {
         title.push_str(&format!(" · driver {d}"));

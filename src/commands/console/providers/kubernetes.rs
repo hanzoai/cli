@@ -1,7 +1,6 @@
 //! Native Kubernetes provider for `hanzo console` (K9s-equivalent resource browser).
-//! Reuses `crate::commands::up::kube::KubeClient` and `crate::commands::k8s::select_kubeconfig_from`.
+//! Reuses `crate::commands::up::kube::KubeClient`.
 
-use crate::commands::k8s::select_kubeconfig_from;
 use crate::commands::up::kube::KubeClient;
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
@@ -202,27 +201,23 @@ impl KubeProvider {
     pub fn connect(requested_context: Option<&str>) -> Self {
         let env_kc = std::env::var("KUBECONFIG").ok();
         let home = dirs::home_dir();
-        let local_open = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], 6443)),
-            std::time::Duration::from_millis(250),
-        )
-        .is_ok();
 
-        // Check ~/.kube/config first when a named context is requested, else use Hanzo selector.
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(p) =
-            select_kubeconfig_from(home.as_deref(), env_kc.as_deref(), false, local_open)
-        {
-            candidates.push(p);
-        }
+        // Where the cluster comes from never depends on what answers right now: the
+        // `KUBECONFIG` files, then kubectl's own `~/.kube/config`, then the files
+        // `hanzo` writes; the first one that reads names the current context.
+        let mut candidates: Vec<PathBuf> = env_kc
+            .iter()
+            .flat_map(|v| v.split(':'))
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
         if let Some(h) = &home {
             for rel in [".kube/config", ".kube/hanzo.yaml", ".kube/hanzo-aws.yaml"] {
-                let p = h.join(rel);
-                if p.is_file() && !candidates.contains(&p) {
-                    candidates.push(p);
-                }
+                candidates.push(h.join(rel));
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|p| p.is_file() && seen.insert(p.clone()));
 
         for path in candidates {
             let yaml = match std::fs::read_to_string(&path) {
