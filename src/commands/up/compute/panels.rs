@@ -297,9 +297,16 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
                     dim(" ○ ")
                 };
                 let rate = unit.and_then(|u| u.rate(&m.id));
+                // A model is held to one GPU's VRAM, not to the sum of them.
+                let vram = unit
+                    .and_then(|u| u.vram_per_gpu())
+                    .map(|b| b as f64 / (1u64 << 30) as f64);
                 let state = match (m.loaded, rate, m.size_gib) {
                     (true, Some(d), _) => format!("{} tok/s", tokens(d)),
                     (true, None, _) => "idle".into(),
+                    (false, _, Some(g)) if vram.is_some_and(|v| g > v) => {
+                        format!("{g:.0}G > {:.0}G/GPU", vram.unwrap_or_default())
+                    }
                     (false, _, Some(g)) if g >= 0.1 => format!("{g:.1}G"),
                     (false, _, _) => String::new(),
                 };

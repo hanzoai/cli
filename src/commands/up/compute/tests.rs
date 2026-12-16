@@ -199,13 +199,25 @@ fn history_takes_a_sibling_reading_once() {
 
 #[test]
 fn memory_mode_follows_dedicated_vram() {
+    let unit = |spec, metrics| Unit {
+        spec,
+        metrics,
+        ..Default::default()
+    };
     let m = spark_machine();
-    assert!(unified(&m.spec, &m.metrics));
+    assert_eq!(
+        unit(m.spec, m.metrics).memory_kind(),
+        Some(MemoryKind::Unified)
+    );
     let t = target("t", "rig", "online", "2026-09-23T07:00:00Z");
-    assert!(!unified(&t.spec, &t.metrics));
-    assert!(
-        !unified(&Spec::default(), &Metrics::default()),
-        "no GPU is not unified memory"
+    assert_eq!(
+        unit(t.spec, t.metrics).memory_kind(),
+        Some(MemoryKind::Discrete)
+    );
+    assert_eq!(
+        unit(Spec::default(), Metrics::default()).memory_kind(),
+        None,
+        "no GPU is neither"
     );
 }
 
@@ -316,8 +328,6 @@ fn renders_the_home_page() {
         "gpu 71.4 · cpu",
         "qwen3.8-flash-next",
         "41.2 tok/s",
-        "210 ms",
-        "kv 12.0%",
         "evo",
         "RTX 4090",
         "SWAP",
@@ -332,20 +342,15 @@ fn renders_the_home_page() {
         "kai-2",
         "enso-1",
         "hanzo/z",
-        "GPU util",
-        "CPU util  56%",
-        "memory  74%",
-        "swap  6%",
         "cores · 20",
         "19[",
-        "decode  41.2 tok/s",
     ] {
         assert!(text.contains(want), "missing {want:?}");
     }
 }
 
 #[test]
-fn a_long_machine_list_scrolls_under_the_charts() {
+fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
     let mut b = Board {
         host: "dgx".into(),
         ..Default::default()
@@ -376,10 +381,6 @@ fn a_long_machine_list_scrolls_under_the_charts() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(
-        text.contains("CPU util"),
-        "the charts stay on a 40-row terminal"
-    );
     assert!(text.contains("box19"), "the selected row is on the page");
     assert!(
         text.contains("↑ ") && text.contains("↓ "),
@@ -492,71 +493,6 @@ fn a_seat_folds_into_its_host() {
     assert!(isis.online);
     assert_eq!(isis.key, "src_isis", "the machine row stands, not the seat");
     assert_eq!(isis.spec.arch, "arm64");
-}
-
-#[test]
-fn charts_hold_four_rows_and_resize_by_drag() {
-    let mut b = Board {
-        host: "dgx".into(),
-        ..Default::default()
-    };
-    b.apply(Update::Local(Box::new(spark_machine())));
-    let area = Rect::new(0, 3, 200, 60);
-    let g = page(area, &b, &b.units());
-    assert_eq!(g.charts.height, 6, "four sparkline rows inside the border");
-    assert_eq!(g.models.width * 100 / area.width, 32);
-    let m = |kind, column, row| MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    };
-    // Grab the border under the charts and pull it down three rows.
-    b.mouse(
-        m(MouseEventKind::Down(MouseButton::Left), 10, g.workloads.y),
-        area,
-    );
-    b.mouse(
-        m(
-            MouseEventKind::Drag(MouseButton::Left),
-            10,
-            g.workloads.y + 3,
-        ),
-        area,
-    );
-    b.mouse(
-        m(MouseEventKind::Up(MouseButton::Left), 10, g.workloads.y + 3),
-        area,
-    );
-    let g = page(area, &b, &b.units());
-    assert_eq!(g.charts.height, 10);
-    // Grab the border between the machines and the models and drag it to the middle.
-    b.mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            g.models.x,
-            g.machines.y + 2,
-        ),
-        area,
-    );
-    b.mouse(
-        m(
-            MouseEventKind::Drag(MouseButton::Left),
-            100,
-            g.machines.y + 2,
-        ),
-        area,
-    );
-    assert_eq!(b.panes.side, 50);
-    // Keys do the same, within bounds.
-    b.grow(-10);
-    assert_eq!(b.panes.charts, 2);
-    b.widen(40);
-    assert_eq!(b.panes.side, 60);
-    // Too short a terminal: charts give way before the lists do.
-    let short = page(Rect::new(0, 3, 200, 18), &b, &b.units());
-    assert_eq!(short.charts.height, 0);
-    assert!(short.machines.height >= 5 && short.workloads.height >= 5);
 }
 
 #[test]

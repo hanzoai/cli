@@ -6,7 +6,7 @@
 use super::app::{nav, InputMode, Intent, Of, Pick, Ui, ViewTab};
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
-use crate::commands::up::compute::{self, Board, ModelRow, Pane, Unit};
+use crate::commands::up::compute::{self, Board, Cloud, Drag, ModelRow, Pane, Unit};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -330,8 +330,12 @@ pub(super) fn press(
                 );
                 return None;
             }
-            if ui.tab == ViewTab::Machines && board.drag(m, body) {
-                return None;
+            if ui.tab == ViewTab::Machines {
+                match board.drag(m, body) {
+                    Drag::Held => return None,
+                    Drag::Released => return Some(Intent::Keep),
+                    Drag::None => {}
+                }
             }
             if !(left || right) {
                 return None;
@@ -728,19 +732,19 @@ fn legend(ui: &Ui, board: &Board) -> &'static str {
         (InputMode::Modal { .. }, _) => "↑/↓ scroll  Esc close",
         (_, ViewTab::Machines) => match board.pane {
             Pane::Machines => {
-                "↑/↓ machine  Enter detail  a actions  / filter  Tab pane  c cluster  n namespace  A account  ? help"
+                "↑/↓ machine  Enter detail  a actions  / filter  Tab pane  c cluster  n namespace  u account  ? help"
             }
             Pane::Models => {
-                "↑/↓ model  Enter detail  a actions  / filter  Tab pane  c cluster  n namespace  A account  ? help"
+                "↑/↓ model  Enter detail  a actions  / filter  Tab pane  c cluster  n namespace  u account  ? help"
             }
             Pane::Workloads => {
                 "↑/↓ workload  Enter detail  l logs  a actions  / filter  Tab pane  c cluster  n namespace  ? help"
             }
         },
         (_, ViewTab::Models | ViewTab::Services) => {
-            "↑/↓ select  Enter detail  a actions  / filter  m machine  c cluster  n namespace  A account  ? help"
+            "↑/↓ select  Enter detail  a actions  / filter  m machine  c cluster  n namespace  u account  ? help"
         }
-        (_, ViewTab::Usage) => "←/→ view  m machine  c cluster  n namespace  A account  ? help",
+        (_, ViewTab::Usage) => "←/→ view  m machine  c cluster  n namespace  u account  ? help",
         _ => "↑/↓ select  Enter describe  y yaml  l logs  s shell  a actions  / filter  m machine  c cluster  n namespace  ? help",
     }
 }
@@ -902,7 +906,7 @@ mod tests {
     use super::*;
     use crate::commands::console::providers::kubernetes::ResourceKind;
     use crate::commands::console::providers::workloads::CensusSnapshot;
-    use crate::commands::up::compute::{Linked, Target, TopRow, Update};
+    use crate::commands::up::compute::{Linked, Target as Registered, TopRow, Update};
     use crate::config::ConsoleLayout;
     use crossterm::event::KeyModifiers;
     use hanzo_gen::context::{Gpu, Machine, Metrics, Spec};
@@ -948,7 +952,7 @@ mod tests {
         }
     }
 
-    fn target(id: &str, label: &str, host: &str) -> Target {
+    fn target(id: &str, label: &str, host: &str) -> Registered {
         serde_json::from_value(serde_json::json!({
             "id": id, "label": label, "kind": "gpu", "status": "online", "host": host,
             "spec": {"os": "linux", "arch": "amd64", "cpus": 32, "memory": 68719476736i64},

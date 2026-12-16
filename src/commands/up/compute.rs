@@ -2097,11 +2097,6 @@ fn mem_pct(spec: &Spec, m: &Metrics) -> Option<f64> {
     (spec.memory > 0 && m.mem_used > 0).then(|| m.mem_used as f64 * 100.0 / spec.memory as f64)
 }
 
-/// Whether the GPU shares system memory: it has GPUs and no dedicated VRAM.
-pub fn unified(spec: &Spec, m: &Metrics) -> bool {
-    !spec.gpus.is_empty() && m.gpu_mem_total.is_none() && spec.gpus.iter().all(|g| g.memory == 0)
-}
-
 pub fn gib(bytes: i64) -> String {
     let g = bytes as f64 / (1u64 << 30) as f64;
     if g >= 1024.0 {
