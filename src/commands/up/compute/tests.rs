@@ -1263,7 +1263,7 @@ fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
     assert!(!text.contains("auth:"), "{text}");
 }
 
-const GIB: i64 = 1 << 30;
+const GIGA: i64 = 1 << 30;
 
 fn gpu(model: &str, memory: i64) -> Gpu {
     Gpu {
@@ -1286,10 +1286,10 @@ fn machine_with(gpus: Vec<Gpu>, ram: i64, vram_total: Option<i64>) -> Machine {
         },
         metrics: Metrics {
             load1: 3.0,
-            mem_used: 10 * GIB,
+            mem_used: 10 * GIGA,
             gpu_util: 0.5,
             gpu_temp: Some(64.0),
-            gpu_mem_used: vram_total.map(|_| 20 * GIB),
+            gpu_mem_used: vram_total.map(|_| 20 * GIGA),
             gpu_mem_total: vram_total,
             cpu_util: Some(0.2),
             ..Default::default()
@@ -1305,11 +1305,11 @@ fn van() -> Board {
     };
     b.apply(Update::Local(Box::new(machine_with(
         vec![
-            gpu("NVIDIA GeForce RTX 5090", 32 * GIB),
-            gpu("NVIDIA GeForce RTX 5090", 32 * GIB),
+            gpu("NVIDIA GeForce RTX 5090", 32 * GIGA),
+            gpu("NVIDIA GeForce RTX 5090", 32 * GIGA),
         ],
-        62 * GIB,
-        Some(64 * GIB),
+        62 * GIGA,
+        Some(64 * GIGA),
     ))));
     b
 }
@@ -1481,7 +1481,7 @@ fn a_sibling_with_several_gpus_and_scalar_readings_shows_each_gpu_unknown() {
     let mut b = Board::default();
     b.apply(Update::Fleet(Ok(vec![{
         let mut t = target("t", "van", "online", "2026-12-15T00:00:00Z");
-        t.spec.gpus = vec![gpu("RTX 5090", 32 * GIB), gpu("RTX 5090", 32 * GIB)];
+        t.spec.gpus = vec![gpu("RTX 5090", 32 * GIGA), gpu("RTX 5090", 32 * GIGA)];
         t
     }])));
     let u = b.units().remove(0);
@@ -1493,7 +1493,7 @@ fn a_sibling_with_several_gpus_and_scalar_readings_shows_each_gpu_unknown() {
         "{rows:?}"
     );
     assert!(
-        rows.iter().all(|g| g.mem_total == Some(32 * GIB)),
+        rows.iter().all(|g| g.mem_total == Some(32 * GIGA)),
         "the card's own VRAM is known"
     );
     assert_ne!(rows[0].index, rows[1].index, "never duplicated");
@@ -1510,9 +1510,9 @@ fn zero_one_two_and_eight_gpus_size_the_heading_to_their_content() {
             ..Default::default()
         };
         b.apply(Update::Local(Box::new(machine_with(
-            (0..gpus).map(|_| gpu("RTX 5090", 32 * GIB)).collect(),
-            62 * GIB,
-            (gpus > 0).then_some(32 * GIB * gpus as i64),
+            (0..gpus).map(|_| gpu("RTX 5090", 32 * GIGA)).collect(),
+            62 * GIGA,
+            (gpus > 0).then_some(32 * GIGA * gpus as i64),
         ))));
         b
     };
