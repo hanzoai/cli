@@ -102,6 +102,13 @@ enum Commands {
     #[command(alias = "machine")]
     Machines(commands::machines::MachinesArgs),
 
+    /// Hanzo fleet devices, provider accounts, usage, and target selection
+    #[command(alias = "device")]
+    Devices(commands::devices::DevicesArgs),
+
+    /// Hanzo inbox, execution requests, and approval workflows
+    Inbox(commands::inbox::InboxArgs),
+
     /// Run or configure the local Hanzo MCP server (`hanzo mcp`, `doctor`, `install`, `pair`)
     #[command(args_conflicts_with_subcommands = true)]
     Mcp {

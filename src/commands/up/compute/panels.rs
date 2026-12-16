@@ -1,127 +1,74 @@
-use std::collections::VecDeque;
-
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Sparkline},
+    widgets::Paragraph,
     Frame,
 };
 
 use super::{
-    age, canonical_os_arch, cpu_temp_color, dim, gpu_name, gpu_temp_color, load_color, mem_pct,
-    now, panel, swap_pct, tokens, val, Board, History, Reading, Unit, ACCENT, DIM,
+    age, canonical_os_arch, dim, gpu_name, mem_pct, now, panel, tokens, Board, Pane, Reading, Unit,
+    BORDER, BORDER_FOCUS, DIM, SOFT,
 };
 
-/// The history row: sparkDash's area charts over everything kept, newest at the
-/// right edge. CPU and memory always; swap when the machine has any; GPU util and
-/// temperature when it has one, else CPU temperature; decode when it serves.
-pub(super) fn render_charts(f: &mut Frame, area: Rect, u: &Unit, h: &History) {
-    let m = &u.metrics;
-    let pct = |v: Option<f64>| v.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".into());
-    let deg = |v: Option<f64>| v.map(|v| format!("{v:.0}°C")).unwrap_or_else(|| "—".into());
-    let gpu = !u.spec.gpus.is_empty();
-    let mut cells: Vec<(String, &VecDeque<f64>, Option<f64>, Color)> = vec![
-        (
-            format!(" CPU util  {} ", pct(m.cpu_util.map(|c| c * 100.0))),
-            &h.cpu,
-            Some(100.0),
-            m.cpu_util.map(|c| load_color(c * 100.0)).unwrap_or(DIM),
-        ),
-        (
-            format!(" memory  {} ", pct(mem_pct(&u.spec, m))),
-            &h.mem,
-            Some(100.0),
-            mem_pct(&u.spec, m).map(load_color).unwrap_or(DIM),
-        ),
-    ];
-    if swap_pct(m).is_some() {
-        cells.push((
-            format!(" swap  {} ", pct(swap_pct(m))),
-            &h.swap,
-            Some(100.0),
-            swap_pct(m).map(load_color).unwrap_or(DIM),
-        ));
-    }
-    if gpu {
-        cells.push((
-            format!(" GPU util  {} ", pct(Some(m.gpu_util * 100.0))),
-            &h.gpu,
-            Some(100.0),
-            load_color(m.gpu_util * 100.0),
-        ));
-        cells.push((
-            format!(" GPU temp  {} ", deg(m.gpu_temp)),
-            &h.gpu_temp,
-            Some(100.0),
-            m.gpu_temp.map(gpu_temp_color).unwrap_or(DIM),
-        ));
+/// A list's panel: its border is a lighter grey while it has the keys.
+fn pane(title: String, board: &Board, which: Pane) -> ratatui::widgets::Block<'static> {
+    let on = board.pane == which;
+    panel(title).border_style(Style::default().fg(if on { BORDER_FOCUS } else { BORDER }))
+}
+
+/// The rows of a list that fit in `room` lines around the cursor `at`: where the
+/// window starts and how many rows it holds. A list that overflows gives two
+/// lines to its `↑ n more` and `↓ n more` markers.
+pub(super) fn window(len: usize, at: usize, room: usize) -> (usize, usize) {
+    let fit = if len > room {
+        room.saturating_sub(2)
     } else {
-        cells.push((
-            format!(" CPU temp  {} ", deg(m.cpu_temp)),
-            &h.cpu_temp,
-            Some(100.0),
-            m.cpu_temp.map(cpu_temp_color).unwrap_or(DIM),
-        ));
+        room
     }
-    if m.model.is_some() || !h.decode.is_empty() {
-        cells.push((
-            format!(
-                " decode  {} ",
-                m.decode
-                    .map(|d| format!("{} tok/s", tokens(d)))
-                    .unwrap_or_else(|| "—".into())
-            ),
-            &h.decode,
-            None,
-            ACCENT,
-        ));
-    }
-    let n = cells.len() as u32;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(vec![Constraint::Ratio(1, n); n as usize])
-        .split(area);
-    for (i, (title, series, max, color)) in cells.into_iter().enumerate() {
-        let block = panel(title);
-        let inner = block.inner(cols[i]);
-        f.render_widget(block, cols[i]);
-        let width = inner.width as usize;
-        let tail: Vec<f64> = series
-            .iter()
-            .skip(series.len().saturating_sub(width))
-            .copied()
-            .collect();
-        let top = max
-            .unwrap_or_else(|| tail.iter().copied().fold(0.0, f64::max))
-            .max(1.0);
-        let mut data = vec![0u64; width - tail.len()];
-        data.extend(
-            tail.iter()
-                .map(|v| (v.clamp(0.0, top) * 100.0 / top).round() as u64),
-        );
-        f.render_widget(
-            Sparkline::default()
-                .data(&data)
-                .max(100)
-                .style(Style::default().fg(color)),
-            inner,
-        );
-    }
+    .max(1);
+    let first = at.saturating_sub(fit - 1).min(len.saturating_sub(fit));
+    (first, fit)
+}
+
+/// The cell of each row of a list that is on screen, with the row's number in
+/// `ids`: a panel at `panel` with `head` lines above its first row and the
+/// cursor on row `at`.
+pub(super) fn row_rects(panel: Rect, head: u16, ids: &[usize], at: usize) -> Vec<(Rect, usize)> {
+    let inner = Rect::new(
+        panel.x + 1,
+        panel.y + 1,
+        panel.width.saturating_sub(2),
+        panel.height.saturating_sub(2),
+    );
+    let (first, fit) = window(ids.len(), at, inner.height.saturating_sub(head) as usize);
+    let top = inner.y + head + u16::from(first > 0);
+    ids.iter()
+        .enumerate()
+        .skip(first)
+        .take(fit)
+        .map(|(n, &id)| {
+            (
+                Rect::new(inner.x, top + (n - first) as u16, inner.width, 1),
+                id,
+            )
+        })
+        .collect()
 }
 
 pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &[Unit]) {
-    let title = match (&board.account, board.filter.trim()) {
+    let title = match (&board.account, board.filters[0].trim()) {
         (Some(a), "") => format!(" machines · {a} "),
         (Some(a), q) => format!(" machines · {a} · /{q} "),
         (None, "") => " machines ".into(),
         (None, q) => format!(" machines · /{q} "),
     };
-    let block = panel(title);
-    // The model column goes first when the panel is narrow, then the capacity
-    // column, then the GPU name shrinks. A GPU the capacity policy holds back
-    // reads `off` in the GPU column at every width.
+    let block = pane(title, board, Pane::Machines);
+    // Columns go as the panel narrows: the model first, then the capacity, then
+    // the temperature and token rate, the OS, the GPU, and the GPU name shrinks.
+    // A GPU the capacity policy holds back reads `off` in the GPU column.
     let inner = area.width.saturating_sub(2) as usize;
+    let (os_on, gpu_on, temp_on) = (inner >= 68, inner >= 50, inner >= 84);
     let capped = inner >= 110;
     let wide = inner >= 134;
     let gw = if inner >= 90 || wide { 18 } else { 12 };
@@ -136,8 +83,18 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                cap: &str,
                model: &str,
                when: &str| {
-        let mut s =
-            format!("{name:<14}{os:<14}{load:>6}{mem:>6}  {gpu:<gw$}{util:>6}{temp:>7}{tps:>9}");
+        let mut s = format!("{name:<14}");
+        if os_on {
+            s.push_str(&format!("{os:<14}"));
+        }
+        s.push_str(&format!("{load:>6}{mem:>6}"));
+        if gpu_on {
+            s.push_str(&format!("  {gpu:<gw$}"));
+        }
+        s.push_str(&format!("{util:>6}"));
+        if temp_on {
+            s.push_str(&format!("{temp:>7}{tps:>9}"));
+        }
         if capped {
             s.push_str(&format!("  {cap:<20}"));
         }
@@ -164,22 +121,12 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     let room = area.height.saturating_sub(3) as usize;
     let vis = board.visible(units);
     let pos = vis.iter().position(|&i| i == board.selected).unwrap_or(0);
-    let fit = if vis.len() > room {
-        room.saturating_sub(2)
-    } else {
-        room
-    }
-    .max(1);
-    let first = pos
-        .saturating_sub(fit - 1)
-        .min(vis.len().saturating_sub(fit));
+    let (first, fit) = window(vis.len(), pos, room);
     if first > 0 {
         lines.push(Line::from(dim(format!("  ↑ {first} more"))));
     }
     if vis.is_empty() && !units.is_empty() {
-        lines.push(Line::from(dim(
-            "  no machine matches the filter — Esc clears it",
-        )));
+        lines.push(Line::from(dim("  no match — Esc clears the filter")));
     }
     for &i in vis.iter().skip(first).take(fit) {
         let u = &units[i];
@@ -203,19 +150,19 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         };
         let os: String = os.chars().take(13).collect();
         // A reading carries a load; a linked machine without one reads `—`.
-        let load = if fresh && (u.local || m.load1 > 0.0 || m.mem_used > 0) {
+        let load = if fresh && u.beat {
             format!("{:.1}", m.load1)
         } else {
             "—".into()
         };
-        let util = if u.spec.gpus.is_empty() || !fresh {
+        let util = if u.spec.gpus.is_empty() || !fresh || !u.beat {
             "—".into()
         } else {
             format!("{:.0}%", m.gpu_util * 100.0)
         };
         let temp = m
             .gpu_temp
-            .filter(|_| fresh)
+            .filter(|_| fresh && u.beat)
             .map(|t| format!("{t:.0}°C"))
             .unwrap_or_else(|| "—".into());
         let mem = mem_pct(&u.spec, m)
@@ -224,7 +171,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .unwrap_or_else(|| "—".into());
         let tps = m
             .decode
-            .filter(|_| fresh)
+            .filter(|_| fresh && u.beat)
             .map(tokens)
             .unwrap_or_else(|| "—".into());
         let model: String = m
@@ -236,12 +183,12 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .take(21)
             .collect();
         let when = if u.local {
-            "live".into()
+            age(0)
         } else {
             u.at.map(|a| age(now() - a)).unwrap_or_else(|| "—".into())
         };
         let name: String = u.label.chars().take(13).collect();
-        let caps = board.caps.get(&u.label.to_lowercase());
+        let caps = board.caps.get(&u.host.to_lowercase());
         let off = caps.is_some_and(|c| c.gpu_off());
         let gpu: String = match (off, u.spec.gpus.is_empty()) {
             (true, true) => "off".into(),
@@ -261,13 +208,23 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         let text = row(
             &name, &os, &load, &mem, &gpu, &util, &temp, &tps, &cap, &model, &when,
         );
-        let mut style = Style::default().fg(if fresh { Color::White } else { Color::DarkGray });
+        // Rows the cloud last gave are grey while it is not answering.
+        let stale = !u.local && board.cloud() != super::Cloud::Ok;
+        let mut style = Style::default().fg(if fresh && !stale {
+            Color::Gray
+        } else {
+            Color::DarkGray
+        });
         if i == board.selected {
-            style = style
-                .bg(Color::Rgb(40, 44, 58))
+            style = Style::default()
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD);
         }
-        lines.push(Line::from(vec![dot, Span::styled(text, style)]));
+        let mut line = Line::from(vec![dot, Span::styled(text, style)]);
+        if i == board.selected {
+            line = line.style(Style::default().bg(SOFT));
+        }
+        lines.push(line);
     }
     let rest = vis.len().saturating_sub(first + fit);
     if rest > 0 {
@@ -277,12 +234,15 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         (Reading::Pending, _) | (_, Reading::Pending) => {
             lines.push(Line::from(dim("  reading the org's machines…")))
         }
-        (Reading::Failed(e), _) | (_, Reading::Failed(e)) => {
-            let hint = short_cloud_error(e);
-            lines.push(Line::from(vec![
-                Span::styled("  auth: ", Style::default().fg(Color::Yellow)),
-                dim(hint),
-            ]));
+        (Reading::Failed(_), _) | (_, Reading::Failed(_)) => {
+            // The rows above are the last the cloud gave, greyed; say why they are not fresh.
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {} - these are the last known values",
+                    board.cloud().message().unwrap_or("cloud not reachable")
+                ),
+                Style::default().fg(Color::Yellow),
+            )));
         }
         (Reading::Ok, Reading::Ok)
             if board.targets.is_empty()
@@ -298,190 +258,185 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Condenses verbose OAuth/HTTP refresh failures into a crisp 1-line hint so
-/// `machines` never looks like it has a broken host named `cloud`.
-pub(super) fn short_cloud_error(err: &str) -> String {
-    let low = err.to_ascii_lowercase();
-    if low.contains("invalid_grant")
-        || low.contains("session has ended")
-        || low.contains("400 bad request")
-        || low.contains("401 unauthorized")
-        || low.contains("not signed in")
-    {
-        "session expired — run `hanzo auth login` to sync cloud fleet".into()
-    } else {
-        format!("cloud fleet unavailable ({err})")
-    }
-}
-
-pub(super) fn render_side(f: &mut Frame, area: Rect, board: &Board) {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),
-            Constraint::Length(board.accounts.len().max(1) as u16 + 2),
-        ])
-        .split(area);
-
-    let loaded_cnt = board.models.iter().filter(|m| m.loaded).count();
-    let title = if loaded_cnt > 0 {
-        format!(" models · {loaded_cnt} loaded ")
-    } else {
-        " models ".into()
+/// What the machine in focus serves and holds, one row per model: `●` loaded
+/// with its decode rate while it generates, else `idle`; `○` on disk with its
+/// size. The cursor row is the one a click or Enter opens.
+pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
+    let q = board.filters[Pane::Models as usize].trim();
+    let shown = unit.map(|u| board.shown_models(u)).unwrap_or_default();
+    let loaded = shown.iter().filter(|m| m.loaded).count();
+    let who = unit.map(|u| u.label.as_str()).unwrap_or("");
+    let title = match (q.is_empty(), loaded) {
+        (false, _) => format!(" models · {who} · /{q} "),
+        (true, 0) => format!(" models · {who} "),
+        (true, n) => format!(" models · {who} · {n} loaded "),
     };
-    let mut model_lines = Vec::new();
-    let max_rows = rows[0].height.saturating_sub(2) as usize;
-    match &board.models_state {
-        Reading::Pending if board.models.is_empty() => {
-            model_lines.push(Line::from(dim(" scanning local models…")));
+    let block = pane(title, board, Pane::Models);
+    let room = area.height.saturating_sub(2) as usize;
+    let mut lines = Vec::new();
+    match (&board.models_state, shown.is_empty()) {
+        (Reading::Pending, true) if unit.is_some_and(|u| u.local) => {
+            lines.push(Line::from(dim(" scanning local models…")));
         }
-        _ if board.models.is_empty() => {
-            model_lines.push(Line::from(dim(" none loaded — `hanzo engine serve`")));
+        (_, true) if !q.is_empty() => {
+            lines.push(Line::from(dim(" no match — Esc clears the filter")))
         }
+        (_, true) if unit.is_some_and(|u| u.local) => {
+            lines.push(Line::from(dim(" nothing loaded")));
+        }
+        (_, true) => lines.push(Line::from(dim(" no model reported"))),
         _ => {
-            let q = board.filter.trim().to_ascii_lowercase();
-            let shown: Vec<&super::ModelRow> = board
-                .models
-                .iter()
-                .filter(|m| q.is_empty() || m.id.to_ascii_lowercase().contains(&q))
-                .collect();
-            let total = shown.len();
-            let fit = if total > max_rows && max_rows > 1 {
-                max_rows - 1
-            } else {
-                max_rows
-            };
-            for m in shown.iter().take(fit) {
-                let dot = if m.loaded {
+            let (first, fit) = window(shown.len(), board.model, room);
+            if first > 0 {
+                lines.push(Line::from(dim(format!("   ↑ {first} more"))));
+            }
+            let idw = (area.width as usize).saturating_sub(2 + 3 + 13).max(8);
+            for (i, m) in shown.iter().enumerate().skip(first).take(fit) {
+                let at = i == board.model && board.pane == Pane::Models;
+                let dot = if at {
+                    Span::styled(" ▶ ", Style::default().fg(Color::White))
+                } else if m.loaded {
                     Span::styled(" ● ", Style::default().fg(Color::Green))
                 } else {
                     dim(" ○ ")
                 };
-                let meta = match (m.loaded, m.port, m.size_gib) {
-                    (true, Some(p), _) => format!("  :{p}"),
-                    (true, None, _) => "  loaded".into(),
-                    (false, _, Some(g)) if g >= 0.1 => format!("  {g:.1}G"),
+                let rate = unit.and_then(|u| u.rate(&m.id));
+                // A model is held to one GPU's VRAM, not to the sum of them.
+                let vram = unit
+                    .and_then(|u| u.vram_per_gpu())
+                    .map(|b| b as f64 / (1u64 << 30) as f64);
+                let state = match (m.loaded, rate, m.size_gib) {
+                    (true, Some(d), _) => format!("{} tok/s", tokens(d)),
+                    (true, None, _) => "idle".into(),
+                    (false, _, Some(g)) if vram.is_some_and(|v| g > v) => {
+                        format!("{g:.0}G > {:.0}G/GPU", vram.unwrap_or_default())
+                    }
+                    (false, _, Some(g)) if g >= 0.1 => format!("{g:.1}G"),
                     (false, _, _) => String::new(),
                 };
-                model_lines.push(Line::from(vec![
+                let id: String = m.id.chars().take(idw).collect();
+                let color = if at {
+                    Color::White
+                } else if m.loaded {
+                    Color::Gray
+                } else {
+                    DIM
+                };
+                let mut line = Line::from(vec![
                     dot,
-                    val(m.id.clone(), if m.loaded { Color::White } else { DIM }),
-                    dim(meta),
-                ]));
+                    Span::styled(
+                        format!("{id:<idw$}"),
+                        Style::default().fg(color).add_modifier(if at {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ),
+                    dim(format!("{state:>13}")),
+                ]);
+                if at {
+                    line = line.style(Style::default().bg(SOFT));
+                }
+                lines.push(line);
             }
-            if total > fit {
-                model_lines.push(Line::from(dim(format!("   +{} more on disk", total - fit))));
+            if shown.len() > first + fit {
+                lines.push(Line::from(dim(format!(
+                    "   ↓ {} more",
+                    shown.len() - first - fit
+                ))));
             }
         }
     }
-    f.render_widget(Paragraph::new(model_lines).block(panel(title)), rows[0]);
-
-    let mut accts = Vec::new();
-    if board.accounts.is_empty() {
-        accts.push(Line::from(dim(" not signed in — `hanzo auth login`")));
-    }
-    for a in &board.accounts {
-        let active = board.account.as_deref() == Some(a.as_str());
-        accts.push(Line::from(vec![
-            if active {
-                Span::styled(" * ", Style::default().fg(ACCENT))
-            } else {
-                dim("   ")
-            },
-            val(a.clone(), if active { Color::White } else { DIM }),
-        ]));
-    }
-    f.render_widget(
-        Paragraph::new(accts).block(panel(" accounts ".into())),
-        rows[1],
-    );
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// What runs on this host under the machine table: pods, services and
-/// inference workers ranked by CPU, narrowed by the same `/` filter.
-pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board) {
-    let q = board.filter.trim().to_ascii_lowercase();
-    let mut rows: Vec<&super::TopRow> = board
-        .top
-        .iter()
-        .filter(|w| {
-            q.is_empty()
-                || [
-                    w.name.as_str(),
-                    w.kind.as_str(),
-                    w.host.as_str(),
-                    w.status.as_str(),
-                ]
-                .iter()
-                .any(|f| f.to_ascii_lowercase().contains(&q))
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        b.cpu
-            .partial_cmp(&a.cpu)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+/// What runs on the machine in focus, ranked by CPU, narrowed by the
+/// workloads filter.
+pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
+    let rows = board.workloads(unit);
+    let q = board.filters[Pane::Workloads as usize].trim();
+    let who = unit.map(|u| u.label.as_str()).unwrap_or("");
     let title = if q.is_empty() {
-        format!(" workloads · {} by cpu ", rows.len())
+        format!(" workloads · {who} · {} by cpu ", rows.len())
     } else {
-        format!(" workloads · {} match /{q} ", rows.len())
+        format!(" workloads · {who} · {} match /{q} ", rows.len())
     };
     let inner = area.width.saturating_sub(2) as usize;
-    let name_w = inner.saturating_sub(2 + 10 + 11 + 14 + 6 + 6).clamp(12, 40);
-    let line = |name: &str, kind: &str, host: &str, status: &str, cpu: &str, mem: &str| {
-        format!("{name:<name_w$}{kind:<10}{host:<11}{status:<14}{cpu:>6}{mem:>6}")
+    let name_w = inner.saturating_sub(2 + 10 + 14 + 6 + 6).clamp(12, 40);
+    let line = |name: &str, kind: &str, status: &str, cpu: &str, mem: &str| {
+        format!("{name:<name_w$}{kind:<10}{status:<14}{cpu:>6}{mem:>6}")
     };
     let mut lines = vec![Line::from(Span::styled(
-        format!(
-            "  {}",
-            line("WORKLOAD", "KIND", "HOST", "STATUS", "CPU", "MEM")
-        ),
+        format!("  {}", line("WORKLOAD", "KIND", "STATUS", "CPU", "MEM")),
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),
     ))];
     let room = area.height.saturating_sub(3) as usize;
-    let fit = if rows.len() > room {
-        room.saturating_sub(1)
-    } else {
-        room
-    };
+    let (first, fit) = window(rows.len(), board.work, room);
     if rows.is_empty() {
-        lines.push(Line::from(dim(if board.top.is_empty() {
+        lines.push(Line::from(dim(if !q.is_empty() {
+            "  no match — Esc clears the filter"
+        } else if board.top.is_empty() {
             "  reading what runs here…"
         } else {
-            "  no workload matches the filter — Esc clears it"
+            "  nothing known runs here"
         })));
     }
-    for w in rows.iter().take(fit) {
-        let color = if w.bad { Color::Yellow } else { Color::White };
+    if first > 0 {
+        lines.push(Line::from(dim(format!("  ↑ {first} more"))));
+    }
+    for (i, w) in rows.iter().enumerate().skip(first).take(fit) {
+        let at = i == board.work && board.pane == Pane::Workloads;
+        let color = if at {
+            Color::White
+        } else if w.bad {
+            Color::Yellow
+        } else {
+            Color::Gray
+        };
         let name: String = w.name.chars().take(name_w - 1).collect();
         let cpu = format!("{:.1}", w.cpu);
         let mem = format!("{:.1}", w.mem);
-        lines.push(Line::from(vec![
+        let mut line = Line::from(vec![
             Span::styled(
-                if w.bad { "▲ " } else { "  " },
-                Style::default().fg(Color::Yellow),
+                if at {
+                    "▶ "
+                } else if w.bad {
+                    "▲ "
+                } else {
+                    "  "
+                },
+                Style::default().fg(if at { Color::White } else { Color::Yellow }),
             ),
             Span::styled(
                 line(
                     &name,
                     &w.kind.chars().take(9).collect::<String>(),
-                    &w.host.chars().take(10).collect::<String>(),
                     &w.status.chars().take(13).collect::<String>(),
                     &cpu,
                     &mem,
                 ),
-                Style::default().fg(color),
+                Style::default().fg(color).add_modifier(if at {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
             ),
-        ]));
+        ]);
+        if at {
+            line = line.style(Style::default().bg(SOFT));
+        }
+        lines.push(line);
     }
-    if rows.len() > fit {
+    if rows.len() > first + fit {
         lines.push(Line::from(dim(format!(
-            "  ↓ {} more — 5 Services lists them all",
-            rows.len() - fit
+            "  ↓ {} more",
+            rows.len() - first - fit
         ))));
     }
-    f.render_widget(Paragraph::new(lines).block(panel(title)), area);
+    f.render_widget(
+        Paragraph::new(lines).block(pane(title, board, Pane::Workloads)),
+        area,
+    );
 }

@@ -63,9 +63,46 @@ pub struct Config {
     #[serde(default)]
     pub cluster: ClusterState,
 
+    /// How `hanzo console` divides its machines page.
+    #[serde(default)]
+    pub layout: ConsoleLayout,
+
+    /// The selected target device for `hanzo devices use <device-id>` and
+    /// Hanzo device routing.
+    #[serde(default)]
+    pub device: DeviceState,
+
     /// Path this config was loaded from; where `save` writes back. Not persisted.
     #[serde(skip)]
     path: PathBuf,
+}
+
+/// How `hanzo console` divides its machines page, as shares of the screen rather
+/// than sizes, so the split survives a resize of the terminal. These two numbers
+/// are all that is kept of the page: no names, hosts or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsoleLayout {
+    /// The left column's share of the width, percent.
+    pub cols: u16,
+    /// The machines' share of the left column's height, percent.
+    pub rows: u16,
+}
+
+impl Default for ConsoleLayout {
+    fn default() -> Self {
+        ConsoleLayout { cols: 50, rows: 50 }
+    }
+}
+
+impl ConsoleLayout {
+    /// The shares kept inside what a pane can be squeezed to.
+    pub fn clamped(self) -> Self {
+        ConsoleLayout {
+            cols: self.cols.clamp(15, 85),
+            rows: self.rows.clamp(15, 85),
+        }
+    }
 }
 
 /// The default dedicated cloud cluster. Non-secret, mirrors how
@@ -73,6 +110,14 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClusterState {
     /// The selected cluster name; `None` until one is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+/// Selected target device for `hanzo devices use` and Hanzo device routing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceState {
+    /// Selected target device ID; `None` until `hanzo devices use <device-id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
 }
@@ -387,6 +432,8 @@ impl Default for Config {
             wallet: WalletState::default(),
             code: CodeState::default(),
             cluster: ClusterState::default(),
+            layout: ConsoleLayout::default(),
+            device: DeviceState::default(),
             path: PathBuf::new(),
         }
     }

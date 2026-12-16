@@ -199,13 +199,25 @@ fn history_takes_a_sibling_reading_once() {
 
 #[test]
 fn memory_mode_follows_dedicated_vram() {
+    let unit = |spec, metrics| Unit {
+        spec,
+        metrics,
+        ..Default::default()
+    };
     let m = spark_machine();
-    assert!(unified(&m.spec, &m.metrics));
+    assert_eq!(
+        unit(m.spec, m.metrics).memory_kind(),
+        Some(MemoryKind::Unified)
+    );
     let t = target("t", "rig", "online", "2026-09-23T07:00:00Z");
-    assert!(!unified(&t.spec, &t.metrics));
-    assert!(
-        !unified(&Spec::default(), &Metrics::default()),
-        "no GPU is not unified memory"
+    assert_eq!(
+        unit(t.spec, t.metrics).memory_kind(),
+        Some(MemoryKind::Discrete)
+    );
+    assert_eq!(
+        unit(Spec::default(), Metrics::default()).memory_kind(),
+        None,
+        "no GPU is neither"
     );
 }
 
@@ -311,13 +323,10 @@ fn renders_the_home_page() {
         .collect();
     for want in [
         "dgx · GB10",
-        "this machine",
         "unified",
         "gpu 71.4 · cpu",
         "qwen3.8-flash-next",
         "41.2 tok/s",
-        "210 ms",
-        "kv 12.0%",
         "evo",
         "RTX 4090",
         "SWAP",
@@ -327,31 +336,26 @@ fn renders_the_home_page() {
         "darwin/arm64",
         "LOAD",
         "machines · hanzo/z",
-        "models · 3 loaded",
+        "models · dgx · 4 loaded",
         "zen-7",
         "kai-2",
         "enso-1",
         "hanzo/z",
-        "GPU util",
-        "CPU util  56%",
-        "memory  74%",
-        "swap  6%",
         "cores · 20",
         "19[",
-        "decode  41.2 tok/s",
     ] {
         assert!(text.contains(want), "missing {want:?}");
     }
 }
 
 #[test]
-fn a_long_machine_list_scrolls_under_the_charts() {
+fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
     let mut b = Board {
         host: "dgx".into(),
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
-    let links = (0..30)
+    let links = (0..60)
         .map(|i| {
             linked(
                 &format!("src_{i}"),
@@ -364,7 +368,7 @@ fn a_long_machine_list_scrolls_under_the_charts() {
         })
         .collect();
     b.apply(Update::Linked(Ok(links)));
-    for _ in 0..20 {
+    for _ in 0..45 {
         b.next();
     }
     let mut term = Terminal::new(TestBackend::new(136, 40)).unwrap();
@@ -376,11 +380,7 @@ fn a_long_machine_list_scrolls_under_the_charts() {
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(
-        text.contains("CPU util"),
-        "the charts stay on a 40-row terminal"
-    );
-    assert!(text.contains("box19"), "the selected row is on the page");
+    assert!(text.contains("box44"), "the selected row is on the page");
     assert!(
         text.contains("↑ ") && text.contains("↓ "),
         "rows scroll both ways: {text}"
@@ -495,71 +495,6 @@ fn a_seat_folds_into_its_host() {
 }
 
 #[test]
-fn charts_hold_four_rows_and_resize_by_drag() {
-    let mut b = Board {
-        host: "dgx".into(),
-        ..Default::default()
-    };
-    b.apply(Update::Local(Box::new(spark_machine())));
-    let area = Rect::new(0, 3, 200, 60);
-    let g = grid(area, &b, &b.units());
-    assert_eq!(g.charts.height, 6, "four sparkline rows inside the border");
-    assert_eq!(g.side.width * 100 / area.width, 32);
-    let m = |kind, column, row| MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: crossterm::event::KeyModifiers::empty(),
-    };
-    // Grab the border under the charts and pull it down three rows.
-    b.mouse(
-        m(MouseEventKind::Down(MouseButton::Left), 10, g.machines.y),
-        area,
-    );
-    b.mouse(
-        m(
-            MouseEventKind::Drag(MouseButton::Left),
-            10,
-            g.machines.y + 3,
-        ),
-        area,
-    );
-    b.mouse(
-        m(MouseEventKind::Up(MouseButton::Left), 10, g.machines.y + 3),
-        area,
-    );
-    let g = grid(area, &b, &b.units());
-    assert_eq!(g.charts.height, 10);
-    // Grab the side column's border and drag it to the middle.
-    b.mouse(
-        m(
-            MouseEventKind::Down(MouseButton::Left),
-            g.side.x,
-            g.machines.y + 2,
-        ),
-        area,
-    );
-    b.mouse(
-        m(
-            MouseEventKind::Drag(MouseButton::Left),
-            100,
-            g.machines.y + 2,
-        ),
-        area,
-    );
-    assert_eq!(b.panes.side, 50);
-    // Keys do the same, within bounds.
-    b.grow(-10);
-    assert_eq!(b.panes.charts, 2);
-    b.widen(40);
-    assert_eq!(b.panes.side, 60);
-    // Too short a terminal: charts give way before the table does.
-    let short = grid(Rect::new(0, 3, 200, 18), &b, &b.units());
-    assert_eq!(short.charts.height, 0);
-    assert!(short.machines.height >= 5);
-}
-
-#[test]
 fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     let enso = serde_json::json!({
         "data": [
@@ -623,11 +558,13 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     assert!(names.contains(&"dgx".to_string()));
     assert!(names.contains(&"van".to_string()));
 
-    let hint = panels::short_cloud_error(
-        "the hanzo/z session has ended (token refresh refused (400 Bad Request): invalid_grant)",
+    // The failed read left the rows it had; the message says why in one short line.
+    assert_eq!(b.cloud(), Cloud::Expired);
+    assert_eq!(
+        b.cloud().message(),
+        Some("session expired - click to sign in")
     );
-    assert!(hint.contains("hanzo auth login"));
-    assert!(!hint.contains("400 Bad Request"));
+    assert!(!b.cloud().message().unwrap().contains("400"));
 }
 
 #[test]
@@ -1072,7 +1009,7 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
     let units = b.units();
     assert!(units.len() >= 3);
     assert_eq!(b.visible(&units).len(), units.len());
-    b.filter = "evo".into();
+    b.filters[0] = "evo".into();
     let vis = b.visible(&units);
     assert_eq!(vis.len(), 1);
     assert_eq!(units[vis[0]].label, "evo");
@@ -1083,6 +1020,630 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
         units[b.selected].label, "evo",
         "one match: the selection stays on it"
     );
-    b.filter.clear();
+    b.filters[0].clear();
     assert_eq!(b.visible(&units).len(), units.len());
+}
+
+#[test]
+fn a_renamed_machine_shows_the_name_it_is_registered_under() {
+    let mut b = Board {
+        host: "dbc".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let mut t = target("tgt_isis", "dbc", "online", "2026-12-15T00:00:00Z");
+    t.label = "isis".into();
+    b.apply(Update::Fleet(Ok(vec![t])));
+    // The old host name arrives again from the cloud list, the LAN mesh, k3s and a daemon seat.
+    let stale = |id: &str, name: &str| {
+        linked(
+            id,
+            name,
+            "online",
+            "darwin",
+            "arm64",
+            "2026-12-15T00:00:00Z",
+        )
+    };
+    b.apply(Update::Linked(Ok(vec![
+        stale("src_dbc", "dbc"),
+        stale("src_seat", "dbc-hanzod"),
+    ])));
+    b.apply(Update::ClusterNodes(vec![stale("k3s:dbc", "dbc")]));
+    let units = b.units();
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(names, ["isis"], "one machine, under its registered name");
+    assert_eq!(
+        units[0].host, "dbc",
+        "its OS name still finds its pods and capacity"
+    );
+    assert!(units[0].runs("dbc") && units[0].runs("ISIS") && !units[0].runs("evo"));
+}
+
+/// A colour that reads as white or bright on a dark terminal, by its luminance.
+pub(crate) fn light(c: Color) -> bool {
+    match c {
+        Color::White
+        | Color::Gray
+        | Color::LightRed
+        | Color::LightGreen
+        | Color::LightYellow
+        | Color::LightBlue
+        | Color::LightMagenta
+        | Color::LightCyan => true,
+        Color::Rgb(r, g, b) => (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000 > 140,
+        Color::Indexed(i) => i == 7 || i == 15 || i >= 244,
+        _ => false,
+    }
+}
+
+#[test]
+fn the_compute_page_has_no_live_label_and_no_light_fill() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    let mut term = Terminal::new(TestBackend::new(136, 40)).unwrap();
+    term.draw(|f| render(f, f.area(), &b)).unwrap();
+    let buf = term.backend().buffer();
+    let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(!text.to_lowercase().contains("live"), "{text}");
+    assert!(!text.contains("SERVE"), "the models list says what serves");
+    for c in buf.content() {
+        assert!(!light(c.bg), "{:?} filled {:?}", c.symbol(), c.bg);
+    }
+}
+
+/// A hanzod that answers every request with `body`, after `wait`.
+async fn fake_hanzod(body: &'static str, wait: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(wait).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+const SNAPSHOT: &str = r#"{"seq":7,"node":"van","ram_used_gib":12.5,"ram_total_gib":62.0,"loaded":[{"id":"zen7","port":36900,"source":"engine"}],"peers":[]}"#;
+
+#[test]
+fn a_hanzod_snapshot_reads_into_memory_and_loaded_models() {
+    let p = parse_peer_snapshot(&serde_json::from_str(SNAPSHOT).unwrap(), 100);
+    assert_eq!(p.at, 100);
+    assert_eq!(p.ram_used, Some(13421772800));
+    assert_eq!(p.ram_total, Some(66571993088));
+    assert_eq!(p.loaded.len(), 1);
+    assert_eq!(
+        (p.loaded[0].id.as_str(), p.loaded[0].port),
+        ("zen-7", Some(36900))
+    );
+    // What it does not say is unknown, not zero.
+    let bare = parse_peer_snapshot(&serde_json::json!({}), 1);
+    assert_eq!(
+        (bare.ram_used, bare.ram_total, bare.loaded.len()),
+        (None, None, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
+    let van = fake_hanzod(SNAPSHOT, Duration::from_millis(0)).await;
+    let slow = fake_hanzod(SNAPSHOT, Duration::from_secs(30)).await;
+    let known = HashMap::new();
+    let started = std::time::Instant::now();
+    let got = probe_peers(
+        &[
+            ("van".into(), van),
+            ("slow".into(), slow),
+            ("gone".into(), "http://127.0.0.1:9".into()),
+        ],
+        "",
+        &known,
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(got["van"].reachable && got["van"].last.as_ref().unwrap().loaded.len() == 1);
+    assert!(
+        !got["slow"].reachable && got["slow"].last.is_none(),
+        "a slow sibling is left out"
+    );
+    assert!(!got["gone"].reachable);
+
+    // The machine page shows what van said, with its age, and says why the rest is blank.
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Linked(Ok(vec![
+        linked(
+            "src_van",
+            "van",
+            "online",
+            "linux",
+            "x86_64",
+            "2026-12-15T00:00:00Z",
+        ),
+        linked(
+            "src_gone",
+            "gone",
+            "online",
+            "linux",
+            "x86_64",
+            "2026-12-15T00:00:00Z",
+        ),
+    ])));
+    b.apply(Update::Peers(got));
+    let units = b.units();
+    let van = units.iter().find(|u| u.label == "van").unwrap();
+    assert!(van.online && !van.beat);
+    assert_eq!(van.metrics.mem_used, 13421772800);
+    assert_eq!(van.spec.memory, 66571993088);
+    assert_eq!(van.metrics.model.as_deref(), Some("zen-7"));
+    assert!(van.at.is_some(), "the answer has an age");
+    assert_eq!(van.reason, Some("no heartbeat"));
+    let gone = units.iter().find(|u| u.label == "gone").unwrap();
+    assert_eq!(gone.reason, Some("not reachable"));
+    assert!(gone.metrics.mem_used == 0, "never invented");
+}
+
+#[test]
+fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
+    let mut b = Board {
+        host: "dgx".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Accounts {
+        active: Some("hanzo/z".into()),
+        all: vec!["hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    b.apply(Update::Linked(Ok(vec![])));
+    assert_eq!(b.cloud(), Cloud::Ok);
+    let rows = b.units().len();
+
+    b.apply(Update::Fleet(Err("connection refused".into())));
+    assert_eq!(b.units().len(), rows, "the old table is kept, not replaced");
+    assert_eq!(b.cloud(), Cloud::Unreachable);
+    b.apply(Update::Fleet(Err(
+        "the hanzo/z session has ended (token refresh refused (400 Bad Request): invalid_grant)"
+            .into(),
+    )));
+    assert_eq!(b.cloud(), Cloud::Expired);
+    b.accounts.clear();
+    b.account = None;
+    assert_eq!(b.cloud(), Cloud::SignedOut);
+
+    let said: Vec<&str> = [Cloud::SignedOut, Cloud::Expired, Cloud::Unreachable]
+        .iter()
+        .map(|c| c.message().unwrap())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "signed out - click to sign in",
+            "session expired - click to sign in",
+            "cloud not reachable"
+        ]
+    );
+    assert!(
+        Cloud::SignedOut.signs_in() && Cloud::Expired.signs_in() && !Cloud::Unreachable.signs_in()
+    );
+
+    // The machines list greys the last known rows and says so; it never prints the raw error.
+    b.apply(Update::Fleet(Err("connection refused".into())));
+    let mut term = Terminal::new(TestBackend::new(136, 32)).unwrap();
+    term.draw(|f| render(f, f.area(), &b)).unwrap();
+    let buf = term.backend().buffer();
+    let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("last known values"), "{text}");
+    assert!(
+        !text.contains("fleet unavailable") && !text.contains("connection refused"),
+        "{text}"
+    );
+    assert!(!text.contains("auth:"), "{text}");
+}
+
+const GIGA: i64 = 1 << 30;
+
+fn gpu(model: &str, memory: i64) -> Gpu {
+    Gpu {
+        vendor: "nvidia".into(),
+        model: model.into(),
+        memory,
+    }
+}
+
+/// A machine with `gpus` on `ram` bytes of memory, its hanzo reading in.
+fn machine_with(gpus: Vec<Gpu>, ram: i64, vram_total: Option<i64>) -> Machine {
+    Machine {
+        spec: Spec {
+            os: "linux".into(),
+            arch: "amd64".into(),
+            cpus: 56,
+            memory: ram,
+            gpus,
+            ..Default::default()
+        },
+        metrics: Metrics {
+            load1: 3.0,
+            mem_used: 10 * GIGA,
+            gpu_util: 0.5,
+            gpu_temp: Some(64.0),
+            gpu_mem_used: vram_total.map(|_| 20 * GIGA),
+            gpu_mem_total: vram_total,
+            cpu_util: Some(0.2),
+            ..Default::default()
+        },
+    }
+}
+
+/// `van`: two RTX 5090s of 32 GB each, 62 GB of RAM.
+fn van() -> Board {
+    let mut b = Board {
+        host: "van".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(machine_with(
+        vec![
+            gpu("NVIDIA GeForce RTX 5090", 32 * GIGA),
+            gpu("NVIDIA GeForce RTX 5090", 32 * GIGA),
+        ],
+        62 * GIGA,
+        Some(64 * GIGA),
+    ))));
+    b
+}
+
+/// `nvidia-smi` as van would answer: one busy and hot on x16, one idle and throttled on x8.
+const SMI_VAN: &str = "0, NVIDIA GeForce RTX 5090, 97, 20500, 32607, 71, 412.30, 575.00, 5, 16, 55, 0x0000000000000000\n1, NVIDIA GeForce RTX 5090, 3, 1200, 32607, 40, [N/A], 575.00, 5, 8, [N/A], 0x0000000000000004\n";
+
+fn page_text(b: &Board, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| render_page(f, f.area(), b)).unwrap();
+    term.backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<Vec<_>>()
+        .chunks(w as usize)
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn nvidia_smi_is_read_defensively_per_gpu() {
+    let rows = parse_nvidia_smi(SMI_VAN);
+    assert_eq!(rows.len(), 2);
+    let (a, b) = (&rows[0], &rows[1]);
+    assert_eq!((a.index, a.util, a.temp), (0, Some(97.0), Some(71.0)));
+    assert_eq!(a.mem_used, Some(20500 * 1_048_576));
+    assert_eq!(a.mem_total, Some(32607 * 1_048_576));
+    assert_eq!((a.power, a.power_limit), (Some(412.3), Some(575.0)));
+    assert_eq!(
+        (a.pcie_gen, a.pcie_width, a.fan),
+        (Some(5), Some(16), Some(55.0))
+    );
+    assert_eq!(a.throttle, None, "nothing holds it back");
+    // `[N/A]` is unknown, never zero; a link of x8 and a power cap are kept.
+    assert_eq!((b.power, b.fan), (None, None));
+    assert_eq!(
+        (b.pcie_width, b.throttle.as_deref()),
+        (Some(8), Some("power cap"))
+    );
+    // Idling and an application's own clocks are not throttling.
+    let idle = parse_nvidia_smi("0, X, 0, 1, 2, 30, 5, 100, 4, 16, 30, 0x0000000000000003\n");
+    assert_eq!(idle[0].throttle, None);
+    // Lines that are not a GPU's are skipped.
+    assert!(parse_nvidia_smi("NVIDIA-SMI has failed\n").is_empty());
+    let (driver, cuda) = parse_versions("NVIDIA-SMI version  : 570.86.16\nNVML version        : 12.8\nDRIVER version      : 570.86.16\nCUDA Version        : 12.8\n");
+    assert_eq!(
+        (driver.as_deref(), cuda.as_deref()),
+        (Some("570.86.16"), Some("12.8"))
+    );
+    // The header of the plain command.
+    let header = "| NVIDIA-SMI 570.86.16   Driver Version: 570.86.16   CUDA Version: 12.8     |";
+    assert_eq!(
+        parse_versions(header),
+        (Some("570.86.16".into()), Some("12.8".into()))
+    );
+    // A driver that prints prose where a number goes: unknown, never printed.
+    let prose =
+        "Driver Version: Deprecated, see \"KMD version\" instead\nCUDA Version: Deprecated\n";
+    assert_eq!(parse_versions(prose), (None, None));
+    let proc = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  570.86.16  Tue Jan 14 2025\n";
+    assert_eq!(parse_proc_driver(proc).as_deref(), Some("570.86.16"));
+}
+
+#[test]
+fn gpus_are_counted_named_and_remembered_as_discrete_or_unified() {
+    let spec = |gpus: Vec<Gpu>| Spec {
+        gpus,
+        ..Default::default()
+    };
+    assert_eq!(gpu_name(&spec(vec![])), "—");
+    assert_eq!(
+        gpu_name(&spec(vec![gpu("NVIDIA GeForce RTX 5090", 0)])),
+        "NVIDIA GeForce RTX 5090"
+    );
+    assert_eq!(
+        gpu_name(&spec(vec![gpu("RTX 6000", 0), gpu("RTX 6000", 0)])),
+        "2× RTX 6000"
+    );
+    assert_eq!(
+        gpu_name(&spec((0..8).map(|_| gpu("H100", 0)).collect())),
+        "8× H100"
+    );
+    assert_eq!(
+        gpu_name(&spec(vec![gpu("H100", 0), gpu("L4", 0)])),
+        "1× H100 + 1× L4"
+    );
+
+    let van = van().units().remove(0);
+    assert_eq!(van.memory_kind(), Some(MemoryKind::Discrete));
+    assert_eq!(
+        van.memory_summary(),
+        "64 GB VRAM + 62 GB RAM",
+        "two figures, never added"
+    );
+    let dgx = Board {
+        host: "dgx".into(),
+        local: Some(spark_machine()),
+        ..Default::default()
+    }
+    .units()
+    .remove(0);
+    assert_eq!(dgx.memory_kind(), Some(MemoryKind::Unified));
+    assert_eq!(
+        dgx.memory_summary(),
+        "122 GB unified",
+        "one pool, no fake VRAM"
+    );
+    let cpu = Unit {
+        spec: spec(vec![]),
+        ..Default::default()
+    };
+    assert_eq!(cpu.memory_kind(), None);
+}
+
+#[test]
+fn the_heading_for_van_names_two_gpus_and_lists_each_when_opened() {
+    let mut b = van();
+    b.apply(Update::Gpus(Box::new(Gpus {
+        rows: parse_nvidia_smi(SMI_VAN),
+        driver: Some("570.86.16".into()),
+        cuda: Some("12.8".into()),
+    })));
+    let closed = page_text(&b, 140, 40);
+    assert!(
+        closed.contains("van · 2× NVIDIA GeForce RTX 5090 · 64 GB VRAM + 62 GB RAM"),
+        "{closed}"
+    );
+    assert!(
+        closed.contains("driver 570.86.16") && closed.contains("CUDA 12.8"),
+        "{closed}"
+    );
+    assert!(closed.contains("▸"), "a list that can be opened says so");
+    assert!(
+        !closed.contains("pcie"),
+        "one aggregate line until it is opened"
+    );
+    assert!(
+        closed.contains("VRAM") && closed.contains("RAM"),
+        "two memory lines"
+    );
+
+    b.gpus_open = true;
+    let open = page_text(&b, 140, 40);
+    assert!(open.contains("▾"));
+    for want in [
+        "util  97%",
+        "util   3%",
+        "412/575 W",
+        "fan 55%",
+        "pcie 5 x16",
+        "pcie 5 x8",
+        "throttled: power cap",
+    ] {
+        assert!(open.contains(want), "{want}:\n{open}");
+    }
+    // Two rows, one per GPU, and the opened list does not squeeze the heading's halves.
+    let rows = open
+        .lines()
+        .filter(|l| l.contains("RTX 5090") && l.contains("pcie"))
+        .count();
+    assert_eq!(rows, 2, "{open}");
+}
+
+#[test]
+fn a_sibling_with_several_gpus_and_scalar_readings_shows_each_gpu_unknown() {
+    let mut b = Board::default();
+    b.apply(Update::Fleet(Ok(vec![{
+        let mut t = target("t", "van", "online", "2026-12-15T00:00:00Z");
+        t.spec.gpus = vec![gpu("RTX 5090", 32 * GIGA), gpu("RTX 5090", 32 * GIGA)];
+        t
+    }])));
+    let u = b.units().remove(0);
+    let rows = u.gpu_rows();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|g| g.util.is_none() && g.temp.is_none() && g.mem_used.is_none()),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().all(|g| g.mem_total == Some(32 * GIGA)),
+        "the card's own VRAM is known"
+    );
+    assert_ne!(rows[0].index, rows[1].index, "never duplicated");
+    b.gpus_open = true;
+    let text = page_text(&b, 140, 40);
+    assert_eq!(text.matches("util —").count(), 2, "{text}");
+}
+
+#[test]
+fn zero_one_two_and_eight_gpus_size_the_heading_to_their_content() {
+    let heading = |gpus: usize| {
+        let mut b = Board {
+            host: "box".into(),
+            ..Default::default()
+        };
+        b.apply(Update::Local(Box::new(machine_with(
+            (0..gpus).map(|_| gpu("RTX 5090", 32 * GIGA)).collect(),
+            62 * GIGA,
+            (gpus > 0).then_some(32 * GIGA * gpus as i64),
+        ))));
+        b
+    };
+    let h = |n: usize, open: bool| unit_height(heading(n).units().first(), open);
+    // No GPU: CPU and memory only, no GPU line.
+    let b0 = heading(0);
+    let none = page_text(&b0, 120, 40);
+    let g = page(Rect::new(0, 0, 120, 40), &b0, &b0.units());
+    let unit: String = none
+        .lines()
+        .skip(g.unit.y as usize + 1)
+        .take(g.unit.height as usize - 2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!unit.contains("GPU") && !unit.contains("VRAM"), "{unit}");
+    assert!(unit.contains("CPU") && unit.contains("RAM"), "{unit}");
+    assert!(h(0, false) < h(1, false), "a GPU adds its two lines");
+    assert_eq!(h(1, true), h(1, false), "one GPU has nothing to list");
+    assert_eq!(h(2, true), h(2, false) + 2);
+    assert_eq!(h(8, true), h(8, false) + 8);
+    let mut eight = heading(8);
+    eight.gpus_open = true;
+    let text = page_text(&eight, 120, 40);
+    assert!(text.contains("8× RTX 5090"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.contains("RTX 5090") && l.contains("vram"))
+            .count(),
+        8,
+        "{text}"
+    );
+}
+
+#[test]
+fn machines_filter_by_gpu_and_by_how_they_hold_memory() {
+    let mut b = van();
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_gb10",
+        "dgx",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    // `dgx` here is a discrete RTX 4090 target; make a unified one by hand.
+    let mut dgx = b.targets[0].clone();
+    dgx.spec.gpus = vec![gpu("GB10", 0)];
+    dgx.metrics.gpu_mem_total = None;
+    b.apply(Update::Fleet(Ok(vec![dgx])));
+    let units = b.units();
+    assert_eq!(units.len(), 2);
+    let who = |b: &Board, q: &str| {
+        let mut b2 = Board {
+            host: b.host.clone(),
+            targets: b.targets.clone(),
+            local: b.local.clone(),
+            ..Default::default()
+        };
+        b2.filters[0] = q.into();
+        b2.visible(&units)
+            .iter()
+            .map(|&i| units[i].label.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(who(&b, "gpu:5090"), ["van"]);
+    assert_eq!(who(&b, "gpu:gb10"), ["dgx"]);
+    assert_eq!(who(&b, "mem:discrete"), ["van"]);
+    assert_eq!(who(&b, "mem:unified"), ["dgx"]);
+    assert_eq!(
+        who(&b, "mem:discrete gpu:gb10"),
+        Vec::<String>::new(),
+        "every word must match"
+    );
+    assert_eq!(who(&b, "van"), ["van"]);
+}
+
+#[test]
+fn a_model_too_big_for_one_card_shows_its_need_against_one_cards_vram() {
+    let mut b = van();
+    b.apply(Update::Models(vec![
+        ModelRow {
+            id: "qwen3-32b".into(),
+            loaded: false,
+            port: None,
+            size_gib: Some(19.0),
+        },
+        ModelRow {
+            id: "qwen3-72b".into(),
+            loaded: false,
+            port: None,
+            size_gib: Some(40.0),
+        },
+    ]));
+    b.apply(Update::Gpus(Box::new(Gpus {
+        rows: parse_nvidia_smi(SMI_VAN),
+        ..Default::default()
+    })));
+    let text = page_text(&b, 140, 40);
+    assert!(
+        text.contains("40G > 32G/GPU"),
+        "against one card, not the 64 GB sum:\n{text}"
+    );
+    assert!(!text.contains("19G >"), "{text}");
+}
+
+#[test]
+fn the_cpu_list_of_the_kernel_counts_the_hardware() {
+    assert_eq!(count_cpu_list("0-19\n"), Some(20));
+    assert_eq!(count_cpu_list("0-3,8-11"), Some(8));
+    assert_eq!(count_cpu_list("0"), Some(1));
+    assert_eq!(count_cpu_list("0-3, 6"), Some(5));
+    assert_eq!(count_cpu_list(""), None);
+    assert_eq!(
+        count_cpu_list("3-1"),
+        None,
+        "a range that runs backwards is not a count"
+    );
+    assert_eq!(count_cpu_list("a-b"), None);
+    // This machine's heading counts its hardware, not the quota of the scope it runs in.
+    let local = Unit {
+        local: true,
+        ..Default::default()
+    };
+    assert!(local.logical_cpus() >= 1);
 }

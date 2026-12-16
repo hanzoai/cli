@@ -23,6 +23,7 @@ pub mod man;
 pub mod mcp;
 pub mod monitor;
 pub mod preview;
+pub mod raw;
 pub mod runner;
 pub mod savings;
 pub mod scan;
@@ -39,7 +40,9 @@ pub mod cloud_sessions;
 pub mod daemon;
 pub mod dev;
 pub mod dev_server;
+pub mod devices;
 pub mod freehand;
+pub mod inbox;
 pub mod machines;
 pub mod prompt;
 

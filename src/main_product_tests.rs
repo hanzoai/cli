@@ -237,3 +237,103 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
         assert_eq!(op.path, expected, "{argv:?}");
     }
 }
+
+#[test]
+fn hanzo_inbox_and_devices_parse_cleanly_without_conflicts() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
+
+    for argv in [
+        ["hanzo", "inbox"].as_slice(),
+        ["hanzo", "inbox", "--json"].as_slice(),
+        ["hanzo", "inbox", "list", "--json"].as_slice(),
+        [
+            "hanzo", "inbox", "approve", "apr_1", "--note", "ok", "--json",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "inbox", "continue", "apr_1", "--note", "resume", "--json",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "inbox", "deny", "apr_1", "--reason", "no", "--json",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "inbox",
+            "request",
+            "--title",
+            "Train Zen7",
+            "--class",
+            "cuda",
+            "--device",
+            "dev_dgx01",
+            "--arch",
+            "arm64",
+            "--schedule",
+            "2026-12-16T12:00:00Z",
+            "--command",
+            "python train.py",
+            "--summary",
+            "LoRA",
+            "--priority",
+            "high",
+            "--json",
+        ]
+        .as_slice(),
+        ["hanzo", "devices"].as_slice(),
+        [
+            "hanzo", "devices", "--class", "cuda", "--state", "online", "--json",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "devices", "list", "--class", "metal", "--state", "offline", "--json",
+        ]
+        .as_slice(),
+        ["hanzo", "devices", "accounts", "--json"].as_slice(),
+        ["hanzo", "devices", "usage", "--json"].as_slice(),
+        ["hanzo", "devices", "use", "dev_dgx01", "--json"].as_slice(),
+        ["hanzo", "machines", "list"].as_slice(),
+        ["hanzo", "link", "status"].as_slice(),
+    ] {
+        let m = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        assert!(
+            commands::product::resolve(&hand, &m).is_none(),
+            "{argv:?} must resolve locally"
+        );
+    }
+
+    // Absorbed generated `/v1/devices/{id}` op stays reachable under `hanzo devices get`.
+    let absorbed = merged
+        .try_get_matches_from(["hanzo", "devices", "get", "dev_dgx01"])
+        .expect("absorbed `hanzo devices get` must parse");
+    let Some(commands::product::Resolved::Leaf { op, .. }) =
+        commands::product::resolve(&hand, &absorbed)
+    else {
+        panic!("`hanzo devices get` must resolve to /v1/devices/{{id}}");
+    };
+    assert_eq!(op.path, "/v1/devices/{id}");
+
+    // Invalid enum values are rejected at parse time.
+    assert!(Cli::try_parse_from(["hanzo", "devices", "--state", "unknown"]).is_err());
+    assert!(
+        Cli::try_parse_from(["hanzo", "inbox", "request", "--title", "Bad", "--class", "tpu"])
+            .is_err()
+    );
+    assert!(Cli::try_parse_from([
+        "hanzo",
+        "inbox",
+        "request",
+        "--title",
+        "Bad",
+        "--class",
+        "cuda",
+        "--priority",
+        "critical"
+    ])
+    .is_err());
+}
