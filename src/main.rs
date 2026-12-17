@@ -352,9 +352,11 @@ enum Commands {
         /// Explicitly target Hanzo mainnet / production (never implicit on `hanzo up`)
         #[arg(long, visible_alias = "production")]
         mainnet: bool,
-        /// Use native Linux host runtime (`k3s` + `containerd`) instead of a microVM
+        /// Select host k3s (also HANZO_RUNTIME=native). Requires --allow-runc
         #[arg(long)]
         native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
     },
 
     /// Stop workloads in the selected environment while keeping the local runtime warm
@@ -381,9 +383,11 @@ enum Commands {
         /// Disk size (e.g. `32GiB`, `8192MiB`, or plain MiB integer `32768`)
         #[arg(long, visible_alias = "disk", default_value = "32768", value_parser = parse_disk_mb)]
         disk_size: u64,
-        /// Use native Linux host runtime (`k3s` + `containerd`) instead of a microVM
+        /// Select host k3s (also HANZO_RUNTIME=native). Requires --allow-runc
         #[arg(long)]
         native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
         /// Refuse non-Hanzo container registries (`ghcr.io`, Docker Hub) and require `oci.hanzo.ai`
         #[arg(long, env = "HANZO_STRICT_REGISTRY")]
         strict_registry: bool,
@@ -418,9 +422,11 @@ enum Commands {
         /// Refuse non-Hanzo container registries
         #[arg(long, env = "HANZO_STRICT_REGISTRY")]
         strict_registry: bool,
-        /// Use native Linux host runtime (`k3s` + `containerd`) instead of a microVM
+        /// Select host k3s (also HANZO_RUNTIME=native). Requires --allow-runc
         #[arg(long)]
         native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
     },
 
     /// Explicitly reset local Hanzo dev environment state (stop runtime, remove ~/.hanzo/up & kubeconfig)
@@ -488,6 +494,8 @@ enum Commands {
 
     /// Roll back the local runtime to the last blueprint that completed on this machine
     Rollback {
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
         /// Preview the rollback target blueprint without applying changes
         #[arg(long)]
         dry_run: bool,
@@ -501,9 +509,11 @@ enum Commands {
         /// Compute and display infrastructure drift without applying changes
         #[arg(long, visible_alias = "plan")]
         dry_run: bool,
-        /// Use native Linux host runtime (`k3s` + `containerd`) instead of a microVM
+        /// Select host k3s (also HANZO_RUNTIME=native). Requires --allow-runc
         #[arg(long)]
         native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,

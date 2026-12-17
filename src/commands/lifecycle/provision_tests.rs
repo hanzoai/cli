@@ -421,10 +421,13 @@ fn each_os_gets_the_runtime_it_can_run_and_a_blocker_it_can_act_on() {
     p.kvm = KvmState::Unreadable;
     let why = Platform::of(&p, false).blocker().unwrap();
     assert!(why.contains("kvm") && why.contains("usermod"), "{why}");
-    // ... and --native, or a host k3s already up, needs no KVM.
+    // An explicit native request needs no KVM. Detection alone cannot select it.
     assert_eq!(Platform::of(&p, true).runtime, Runtime::NativeK3s);
     p.native_k3s = true;
-    assert!(Platform::of(&p, false).blocker().is_none());
+    let occupied = Platform::of(&p, false);
+    assert!(matches!(occupied.runtime, Runtime::LinuxVm { .. }));
+    assert!(occupied.blocker().unwrap().contains("6443"));
+    assert!(Platform::of(&p, true).blocker().is_none());
 
     let win = Platform::of(&probe("windows", "x86_64"), false);
     assert_eq!(win.runtime, Runtime::WindowsHost);

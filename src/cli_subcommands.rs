@@ -393,9 +393,14 @@ pub(crate) enum SandboxCommands {
     Run(Box<commands::cloud_sessions::SessionArgs>),
     /// Execute a command inside the Seatbelt kernel sandbox (or `--vm` Linux microVM)
     Exec {
+        /// Boot a disposable Linux guest without project mounts or guest networking by default
         #[arg(long)]
         vm: bool,
-        #[arg(short = 'C', long)]
+        /// Enable network access for the guest
+        #[arg(long, requires = "vm")]
+        allow_net: bool,
+        /// Change the Seatbelt working directory. For guest mounts use `hanzo vm run --mount`
+        #[arg(short = 'C', long, conflicts_with = "vm")]
         cd: Option<PathBuf>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,

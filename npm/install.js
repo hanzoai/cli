@@ -257,7 +257,7 @@ async function fetchVm({ key, dest, ext }) {
   if (!vmTarget) {
     throw new Error(`no prebuilt hanzo-vm binary for ${key}`);
   }
-  let tag = "v2.0.2";
+  let tag = "v2.2.0";
   try {
     const res = await fetch("https://api.github.com/repos/hanzoai/vm/releases/latest", {
       headers: { "User-Agent": "@hanzo/cli" },
@@ -267,7 +267,7 @@ async function fetchVm({ key, dest, ext }) {
       if (rel && rel.tag_name) tag = rel.tag_name;
     }
   } catch {
-    // Fall back to v2.0.2
+    // Fall back to v2.2.0
   }
   const asset = `hanzo-vm-${tag}-${vmTarget}.tar.gz`;
   const base = `https://github.com/hanzoai/vm/releases/download/${tag}`;

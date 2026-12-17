@@ -11,6 +11,8 @@ pub mod platform;
 pub mod project;
 pub mod provision;
 pub mod resources;
+pub mod runtime;
+pub use runtime::RuntimeChoice;
 pub mod status;
 pub mod units;
 pub mod workloads;
@@ -134,10 +136,14 @@ pub async fn runtime_start(
     cpus: u32,
     memory_mb: u64,
     disk_mb: u64,
-    native: bool,
+    runtime: RuntimeChoice,
     strict_registry: bool,
 ) -> Result<()> {
-    let backend = if native { "native-linux" } else { "auto" };
+    let native = runtime.authorize(UpMode::CloudOnly)?;
+    if !native {
+        vm::check_installed_isolation()?;
+    }
+    let backend = if native { "native-linux" } else { "managed-vm" };
     let mut state = load_state().unwrap_or_default();
     state.runtime.cpus = cpus;
     state.runtime.memory_mb = memory_mb;
@@ -223,7 +229,15 @@ pub async fn runtime_stop(cfg: &mut Config) -> Result<()> {
 /// `hanzo restart` — restart Layer 1 runtime and restore ALL workloads (Cloud,
 /// Engine, and every user app in `~/.hanzo/lifecycle/state.json` with
 /// `desired_running == true`) that were active prior to restart.
-pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> Result<()> {
+pub async fn runtime_restart(
+    cfg: &mut Config,
+    boot: up::Boot,
+    runtime: RuntimeChoice,
+) -> Result<()> {
+    let native = runtime.authorize(UpMode::CloudOnly)?;
+    if !native {
+        vm::check_installed_isolation()?;
+    }
     let mut state = load_state().unwrap_or_default();
     let live_cloud = match local_kube_client() {
         Some(k) => k
@@ -260,7 +274,7 @@ pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> 
         .cloned()
         .collect();
 
-    let backend = if native { "native-linux" } else { "auto" };
+    let backend = if native { "native-linux" } else { "managed-vm" };
     state.runtime.cpus = boot.cpus;
     state.runtime.memory_mb = boot.memory_mb;
     state.runtime.disk_mb = boot.disk_mb;
@@ -304,7 +318,10 @@ pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> 
             }
             _ => boot,
         };
-        up::up(cfg, boot, None, false, true).await?;
+        if native {
+            up::start(cfg, boot.clone(), true).await?;
+        }
+        up::up(cfg, boot, None, false, true, native).await?;
     } else {
         up::start(cfg, boot, native).await?;
     }
@@ -323,7 +340,7 @@ pub async fn runtime_restart(cfg: &mut Config, boot: up::Boot, native: bool) -> 
     }
 
     for app in &restore_apps {
-        deploy_or_spawn_app(&mut state, app).await?;
+        deploy_or_spawn_app(&mut state, app, native).await?;
     }
     save_state(&state)?;
     Ok(())
@@ -341,6 +358,14 @@ pub async fn runtime_resize(
         anyhow::bail!("specify at least one of `--cpus`, `--memory`, or `--disk`");
     }
     let mut state = load_state().unwrap_or_default();
+    // A shape change is a managed VM operation. A saved host preference
+    // must never trigger a host restart or a native resize request.
+    if state.runtime.backend == "native-linux" || up::host_native_k3s_active() {
+        anyhow::bail!("host k3s cannot be resized by `hanzo vm resize`");
+    }
+    if up::managed_vm_active() {
+        vm::check_installed_isolation()?;
+    }
     if let Some(c) = cpus {
         state.runtime.cpus = c.max(1);
     }
@@ -394,8 +419,7 @@ pub async fn runtime_resize(
     }
 
     let boot = boot_from_state(&state);
-    let native = state.runtime.backend == "native-linux";
-    runtime_restart(cfg, boot, native).await?;
+    runtime_restart(cfg, boot, RuntimeChoice::saved(false, false)).await?;
     println!(
         "{} resized & restarted Hanzo Runtime → {} CPUs · {} RAM · {} disk",
         "✓".green(),
@@ -415,10 +439,15 @@ pub async fn env_up(
     link: Option<String>,
     ui: bool,
     no_ui: bool,
-    native: bool,
+    runtime: RuntimeChoice,
     local: Option<String>,
 ) -> Result<()> {
+    let native = runtime.authorize(mode)?;
     if let Some(arg) = local {
+        if native {
+            anyhow::bail!("--local requires the managed microVM. Unset HANZO_RUNTIME.");
+        }
+        vm::check_installed_isolation()?;
         return env_up_local(cfg, boot, &arg, link, ui, no_ui).await;
     }
     let cwd = std::env::current_dir().ok();
@@ -459,16 +488,33 @@ pub async fn env_up(
         ai_base_url: boot.ai_base_url.clone(),
         strict_registry: Some(boot.strict_registry),
     };
-    let _ = call_lifecycle(
-        Some(cfg),
-        Method::POST,
-        "environment",
-        Some(serde_json::to_value(&req)?),
-        true,
-    )
-    .await?;
-
+    // Older daemons start their own default backend on "environment up",
+    // even for AI-only requests. The CLI owns launch. Notify only after a
+    // successful apply and name the backend before the environment.
     run_apply(cfg, &mut state, &bp, boot, link, &path).await?;
+    if native || (mode != UpMode::AiOnly && up::managed_vm_active()) {
+        let backend = hanzod_backend_for(&state.runtime.backend);
+        let reply = call_lifecycle(
+            Some(cfg),
+            Method::POST,
+            "runtime",
+            Some(serde_json::json!({"action":"start","backend":backend})),
+            true,
+        )
+        .await?;
+        if matches!(reply, client::HanzodOutcome::Handled(ref body)
+            if body.pointer("/runtime/backend").and_then(|b| b.as_str()) == Some(backend))
+        {
+            let _ = call_lifecycle(
+                Some(cfg),
+                Method::POST,
+                "environment",
+                Some(serde_json::to_value(&req)?),
+                false,
+            )
+            .await?;
+        }
+    }
     // The apply is over; the dashboard is not part of it.
     drop(lock);
 
@@ -493,8 +539,8 @@ fn record_desired(state: &mut project::DesiredState, boot: &up::Boot, mode: UpMo
     state.runtime.disk_mb = boot.disk_mb;
     state.runtime.strict_registry = boot.strict_registry;
     state.runtime.desired_running = true;
-    if native {
-        state.runtime.backend = "native-linux".to_string();
+    if native || mode != UpMode::AiOnly {
+        state.runtime.backend = if native { "native-linux" } else { "managed-vm" }.to_string();
     }
     match mode {
         UpMode::AiOnly => state.platform.engine_enabled = true,
@@ -526,6 +572,7 @@ async fn run_apply(
 ) -> Result<()> {
     println!("{} {}", "applying".bold(), bp.digest().dimmed());
     let mut exec = apply::LocalOs {
+        native: bp.native,
         cfg,
         state,
         boot,
@@ -537,7 +584,8 @@ async fn run_apply(
 
 /// `hanzo up plan` — the blueprint, steps, downloads and privileges `hanzo up`
 /// with the same flags would use here. Reads only.
-pub fn env_plan(boot: up::Boot, mode: UpMode, native: bool, json: bool) -> Result<()> {
+pub fn env_plan(boot: up::Boot, mode: UpMode, runtime: RuntimeChoice, json: bool) -> Result<()> {
+    let native = runtime.native;
     let cwd = std::env::current_dir().ok();
     let app = match (mode, cwd.as_deref()) {
         (UpMode::Full, Some(dir)) => detect_project(dir)?.map(|p| p.slug),
@@ -545,17 +593,18 @@ pub fn env_plan(boot: up::Boot, mode: UpMode, native: bool, json: bool) -> Resul
     };
     let boot = up::with_app_manifest(boot)?;
     let bp = apply::blueprint(&boot, mode, native, app.as_deref());
-    apply::print_plan(&bp, &platform::Platform::detect(native), json)
+    apply::print_plan(&bp, &platform::Platform::detect(native), runtime, json)
 }
 
 /// `hanzo up rollback` — apply the last blueprint that completed on this
 /// machine, through the same journaled apply. Changes what runs, deletes
 /// nothing.
-pub async fn env_rollback(cfg: &mut Config) -> Result<()> {
+pub async fn env_rollback(cfg: &mut Config, allow_runc: bool) -> Result<()> {
     let path = provision::journal_path()?;
     let _lock = provision::ApplyLock::take(&path)?;
     let target = provision::rollback_target(&path)?;
     let (boot, mode) = apply::boot_of(&target);
+    RuntimeChoice::saved(target.native, allow_runc).authorize(mode)?;
     // What runs is this release's vm and checkpoint with the target's choices,
     // so that is what is journaled — never a digest naming software not running.
     let bp = apply::blueprint(&boot, mode, target.native, target.app.as_deref());
@@ -609,6 +658,7 @@ async fn env_up_local(
     let mut state = load_state().unwrap_or_default();
     state.runtime.desired_running = true;
     state.platform.cloud_enabled = true;
+    state.runtime.backend = "managed-vm".into();
     state.platform.cloud_local = Some(layout);
     if boot.staged.is_some() {
         state.platform.staged = boot.staged.clone();
