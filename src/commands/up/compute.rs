@@ -44,7 +44,7 @@ use hanzo_gen::{target, Root};
 /// How often this machine's local CPU/GPU gauges sample in-memory.
 const TICK: Duration = Duration::from_secs(2);
 /// Slow cloud reconcile interval (local state + mesh peers push via hanzod SSE).
-const FLEET: Duration = Duration::from_secs(30);
+pub(crate) const FLEET: Duration = Duration::from_secs(30);
 const NET_EVERY: u64 = 3;
 /// How often `nvidia-smi` is asked about each GPU.
 const GPU_EVERY: Duration = Duration::from_secs(3);

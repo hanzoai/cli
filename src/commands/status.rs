@@ -67,7 +67,7 @@ pub(crate) const SANDBOXES_ROUTE: &str = "/v1/sandbox";
 
 pub async fn run(cfg: &mut Config, infer_only: bool, local_only: bool) -> Result<()> {
     if infer_only {
-        let telem = crate::commands::monitor::collect_telemetry().await;
+        let telem = crate::commands::monitor::collect_telemetry(cfg).await?;
         crate::commands::monitor::render_dashboard(&telem);
         return Ok(());
     }
