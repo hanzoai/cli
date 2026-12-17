@@ -248,9 +248,11 @@ async fn register(
 
 /// The caller's record that holds this machine's key, with the reply to the
 /// heartbeat that proved it: only the key's holder signs a beat the record
-/// accepts. `own` (config's `[device] id`) is tried first, then the caller's
+/// verifies. `own` (config's `[device] id`) is tried first, then the caller's
 /// other unrevoked records. A record that refuses the signature (401), is not
-/// the caller's (404) or is revoked (410) is not this machine's; any other
+/// the caller's (404) or is revoked (410) is not this machine's. Cloud answers
+/// 409 (not newer than the last beat) and 429 (too soon after it) only once the
+/// signature verified, so either names the holder, with no reply. Any other
 /// refusal ends the search with its error, so no record is linked over it.
 async fn holder(
     seam: &Seam,
@@ -273,10 +275,11 @@ async fn holder(
             0,
         )
         .await?;
-        if matches!(reply.status, 401 | 404 | 410) {
-            continue;
-        }
-        let body = expect_ok(reply, "device heartbeat")?;
+        let body = match reply.status {
+            401 | 404 | 410 => continue,
+            409 | 429 => Value::Null,
+            _ => expect_ok(reply, "device heartbeat")?,
+        };
         return Ok(Some((record, body)));
     }
     Ok(None)
@@ -905,12 +908,14 @@ mod tests {
     use super::*;
     use ring::signature::{UnparsedPublicKey, ED25519};
 
-    /// One record of the fake registry: its id, name and device key.
+    /// One record of the fake registry: its id, name and device key, and the
+    /// status it answers a heartbeat its key verifies with.
     #[derive(Clone, Debug)]
     struct Held {
         id: String,
         name: String,
         key: String,
+        beat: u16,
     }
 
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
@@ -978,6 +983,7 @@ mod tests {
                                         id: "dev_new".into(),
                                         name,
                                         key,
+                                        beat: 200,
                                     });
                                     "dev_new".into()
                                 }
@@ -1000,8 +1006,11 @@ mod tests {
                                     match UnparsedPublicKey::new(&ED25519, key)
                                         .verify(heartbeat_signing_message(id, doc).as_bytes(), &sig)
                                     {
+                                        Ok(()) if h.beat == 200 => {
+                                            (200, json!({ "interval": 60, "level": "normal" }))
+                                        }
                                         Ok(()) => {
-                                            (200, json!({ "interval": 30, "level": "normal" }))
+                                            (h.beat, json!({ "error": "heartbeat too soon" }))
                                         }
                                         Err(_) => {
                                             (401, json!({ "error": "heartbeat signature invalid" }))
@@ -1042,6 +1051,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             key: key_of(kp),
+            beat: 200,
         }
     }
 
@@ -1094,6 +1104,44 @@ mod tests {
             "the recorded id is tried first"
         );
         assert_eq!(records.lock().unwrap()[1].name, "isis");
+    }
+
+    /// 409 and 429 come only after the signature verified: the record answering
+    /// one holds this key, and is this machine's, at the default interval.
+    #[tokio::test]
+    async fn a_beat_refused_as_too_soon_or_not_newer_still_names_the_holder() {
+        for status in [409u16, 429] {
+            let me = keypair();
+            let (base, records, log) = fake_registry(vec![
+                held("dev_dgx", "dgx", &keypair()),
+                Held {
+                    beat: status,
+                    ..held("dev_isis", "isis", &me)
+                },
+            ])
+            .await;
+            let seam = Seam::for_http_test(&base, "test-jwt", None);
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let mut cfg = Config::default();
+            cfg.set_path_for_test(path.clone());
+
+            let got = register(&seam, &me, &mut cfg, None, None, &[])
+                .await
+                .unwrap();
+            assert_eq!(got.id, "dev_isis", "{status}");
+            assert_eq!(got.interval_secs, 30, "{status}");
+            assert_eq!(records.lock().unwrap()[1].name, "isis", "{status}");
+            assert!(
+                !log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"),
+                "{status}: no link"
+            );
+            assert_eq!(
+                Config::load(Some(path)).unwrap().device.id.as_deref(),
+                Some("dev_isis"),
+                "{status}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -599,7 +599,6 @@ impl Board {
             let peer_probe = tx.clone();
             handle.spawn(async move {
                 // Each sibling's own hanzod, for the machines the cloud has no reading of.
-                let mut cfg = Config::load(None).unwrap_or_default();
                 let mut known = HashMap::new();
                 loop {
                     let mesh = probe_mesh().await.unwrap_or_default();
@@ -610,10 +609,7 @@ impl Board {
                             (name, format!("http://{}", authority(&c.host, HANZOD_PORT)))
                         })
                         .collect();
-                    let bearer = crate::commands::daemon::bearer(&mut cfg)
-                        .await
-                        .unwrap_or_default();
-                    known = probe_peers(&hosts, &bearer, &known).await;
+                    known = probe_peers(&hosts, &known).await;
                     if peer_probe.send(Update::Peers(known.clone())).is_err() {
                         break;
                     }
@@ -957,17 +953,21 @@ impl Board {
         }
     }
 
-    /// `g`: flips the selected machine's GPU between available and offline on
-    /// its hanzod (see [`flip_gpu`]). Returns the line to show now; the answer
-    /// arrives as a notice.
+    /// `g`: flips this machine's GPU between available and offline on its own
+    /// hanzod, on loopback (see [`flip_gpu`]). A sibling is refused: its address
+    /// comes from a mesh card nobody signed, and the PUT carries the person's
+    /// bearer. Returns the line to show now; the answer arrives as a notice.
     pub fn toggle_gpu(&mut self) -> String {
         let units = self.units();
         let Some(u) = units.get(self.selected) else {
             return "no machine selected".into();
         };
-        let key = u.host.to_lowercase();
         let label = u.label.clone();
-        let Some(caps) = self.caps.get(&key).cloned() else {
+        if !u.local {
+            return format!("{label}: GPU toggle is local only until hanzod signs its cards");
+        }
+        let key = u.host.to_lowercase();
+        let Some(caps) = self.caps.get(&key).filter(|c| loopback(&c.host)).cloned() else {
             return format!("{label}: not on the hanzod mesh");
         };
         if caps.physical.gpus == 0 {
@@ -1763,6 +1763,15 @@ async fn probe_mesh() -> Option<serde_json::Value> {
 /// hanzod's HTTP port on every machine.
 const HANZOD_PORT: u16 = 3690;
 
+/// Whether `host` is a loopback IP: this machine's own hanzod, the only one
+/// the person's bearer is sent to.
+fn loopback(host: &str) -> bool {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// `host:port`, with an IPv6 host in brackets.
 fn authority(host: &str, port: u16) -> String {
     if host.contains(':') {
@@ -1839,9 +1848,9 @@ pub(super) fn parse_mesh_caps(val: &serde_json::Value) -> HashMap<String, Caps> 
 
 /// Flips a machine's GPU between available and offline: reads its hanzod's
 /// capacity policy (`GET`), sets the policy's own `gpu`, and puts the whole
-/// policy back (`PUT`, which needs the person's bearer). A window still
-/// overrides it while active. Returns the capacity after the change and
-/// whether the policy now has the GPU available.
+/// policy back (`PUT`, which needs the person's bearer, attached only when `url`
+/// names a loopback IP). A window still overrides it while active. Returns the
+/// capacity after the change and whether the policy now has the GPU available.
 pub(super) async fn flip_gpu(
     url: &str,
     bearer: &str,
@@ -1878,7 +1887,11 @@ pub(super) async fn flip_gpu(
     let on = policy.get("gpu").and_then(|v| v.as_bool()) != Some(false);
     policy["gpu"] = serde_json::json!(!on);
     let mut put = client.put(url).json(&policy);
-    if !bearer.is_empty() {
+    let to_self = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(loopback))
+        .unwrap_or(false);
+    if to_self && !bearer.is_empty() {
         put = put.bearer_auth(bearer);
     }
     let resp = put.send().await.map_err(unreachable)?;
@@ -2295,17 +2308,21 @@ const PEER_PATIENCE: Duration = Duration::from_millis(1500);
 /// How often the siblings are asked.
 const PEER_EVERY: Duration = Duration::from_secs(5);
 
-/// Asks one sibling's hanzod about itself, with the person's bearer when there is one.
-pub async fn probe_peer(base: &str, bearer: &str) -> Option<Peer> {
+/// Asks one sibling's hanzod about itself (`GET /v1/events/snapshot`, which
+/// hanzod answers without a bearer). The address comes from a mesh card nobody
+/// signed, so no credential is sent.
+pub async fn probe_peer(base: &str) -> Option<Peer> {
     let client = reqwest::Client::builder()
         .timeout(PEER_PATIENCE)
         .build()
         .ok()?;
-    let mut req = client.get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')));
-    if !bearer.is_empty() {
-        req = req.bearer_auth(bearer);
-    }
-    let resp = req.send().await.ok()?.error_for_status().ok()?;
+    let resp = client
+        .get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
     let val: serde_json::Value = resp.json().await.ok()?;
     Some(parse_peer_snapshot(&val, now()))
 }
@@ -2314,13 +2331,11 @@ pub async fn probe_peer(base: &str, bearer: &str) -> Option<Peer> {
 /// What a sibling said before stays, so a silent one shows its last values and age.
 pub async fn probe_peers(
     hosts: &[(String, String)],
-    bearer: &str,
     known: &HashMap<String, PeerState>,
 ) -> HashMap<String, PeerState> {
     let mut set = tokio::task::JoinSet::new();
     for (name, base) in hosts.iter().cloned() {
-        let bearer = bearer.to_string();
-        set.spawn(async move { (name, probe_peer(&base, &bearer).await) });
+        set.spawn(async move { (name, probe_peer(&base).await) });
     }
     let mut out: HashMap<String, PeerState> = hosts
         .iter()

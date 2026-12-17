@@ -1147,7 +1147,6 @@ async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
             ("slow".into(), slow),
             ("gone".into(), "http://127.0.0.1:9".into()),
         ],
-        "",
         &known,
     )
     .await;
@@ -1752,7 +1751,7 @@ fn review_a_mesh_card_cannot_take_another_records_name() {
     b.selected = isis;
     assert_eq!(
         b.toggle_gpu(),
-        "isis: not on the hanzod mesh",
+        "isis: GPU toggle is local only until hanzod signs its cards",
         "g on isis reaches no address the card gave"
     );
 }
@@ -1837,4 +1836,66 @@ fn review_an_upgrade_without_relink_learns_this_machines_id() {
         "one row once the link names this machine"
     );
     assert!(b.notice.is_none());
+}
+
+#[tokio::test]
+async fn review_g_never_sends_the_bearer_to_an_address_a_card_gave() {
+    let (tx, rx) = channel();
+    let mut b = Board {
+        host: "dbc".into(),
+        device: Some("dev_isis".into()),
+        tx: Some(tx),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    b.apply(registry(&["isis", "evo"]));
+    // A card claiming this machine's host name from a foreign address, with no
+    // card of this machine's own, and a sibling's card.
+    b.apply(Update::Caps(parse_mesh_caps(
+        &serde_json::json!({ "peers": [
+            {"hostname": "dbc", "mesh_addr": "192.0.2.66:3691", "gpus": 1, "physical": {"gpus": 1}},
+            {"hostname": "evo", "mesh_addr": "192.0.2.20:3691", "gpus": 1, "physical": {"gpus": 1}},
+        ]}),
+    )));
+    assert_eq!(b.caps["dbc"].host, "192.0.2.66");
+    let units = b.units();
+    b.selected = units.iter().position(|u| u.local).unwrap();
+    assert_eq!(b.toggle_gpu(), "isis: not on the hanzod mesh");
+    b.selected = units.iter().position(|u| u.label == "evo").unwrap();
+    assert_eq!(
+        b.toggle_gpu(),
+        "evo: GPU toggle is local only until hanzod signs its cards"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rx.try_recv().is_err(), "no toggle was started");
+}
+
+#[tokio::test]
+async fn review_flip_gpu_attaches_the_bearer_to_a_loopback_address_only() {
+    let (url, mut sent) = capacity_server(serde_json::json!({})).await;
+    flip_gpu(&url, "tok").await.unwrap();
+    assert_eq!(sent.recv().await.unwrap().0, "Bearer tok");
+    // The same hanzod by a name rather than a loopback IP gets no bearer.
+    let (url, mut sent) = capacity_server(serde_json::json!({})).await;
+    flip_gpu(&url.replacen("127.0.0.1", "localhost", 1), "tok")
+        .await
+        .unwrap();
+    assert_eq!(sent.recv().await.unwrap().0, "");
+    for (host, ok) in [
+        ("127.0.0.1", true),
+        ("::1", true),
+        ("[::1]", true),
+        ("192.0.2.66", false),
+        ("fe80::1", false),
+        ("localhost", false),
+        ("", false),
+    ] {
+        assert_eq!(loopback(host), ok, "{host}");
+    }
 }

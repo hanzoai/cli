@@ -346,7 +346,8 @@ filters, Esc or a click outside closes); switching the account uses
 out - click to sign in` and `session expired - click to sign in` start the device login
 (`iam::login`), `cloud not reachable` is said and inert; a failed fleet read keeps the old
 rows greyed with their age, and a sibling the cloud has no reading of is read off its own
-hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel): memory and
+hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel, with no
+bearer: hanzod answers it without one, and the address is an unsigned card's): memory and
 loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
 heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
 also a panic hook): tabs (the whole label, digit included), header items, every list row,
@@ -402,11 +403,12 @@ no machine name, address, hardware, model or figure is written in the CLI.
 Node capacity on the machines list comes from local hanzod's `/v1/mesh` cards
 (`cpus`/`gpus`/`memory_bytes` are what its capacity policy lets schedulers use,
 `physical` the machine): the CAP column shows what a policy holds back (`cpu 8/20
-mem 48/128G`, `full`), and a GPU held back reads `off · <gpu>`. `g` on the selected
-machine reads `GET /v1/node/capacity` from its hanzod (loopback for this machine,
-the card's mesh IP:3690 for a peer), flips the policy's `gpu`, and `PUT`s the whole
-policy back with the person's bearer; `hanzo console` needs `--allow-mutations` for
-it. A peer's hanzod answers only when its `http_addr` is not loopback.
+mem 48/128G`, `full`), and a GPU held back reads `off · <gpu>`. `g` works on this
+machine only: it reads `GET /v1/node/capacity` from its own hanzod on loopback (its
+`self` card), flips the policy's `gpu`, and `PUT`s the whole policy back with the
+person's bearer; `hanzo console` needs `--allow-mutations` for it. On a sibling it says
+`GPU toggle is local only until hanzod signs its cards`: a sibling's address comes from
+an unsigned mesh card, and `flip_gpu` attaches the bearer only to a loopback IP.
 
 **Savings: what a session used, read three ways and never added together**
 (`gen:src/savings.rs` shared, the meter read in `commands/savings.rs`; `gen:src/summary.rs` the end-of-session block;
