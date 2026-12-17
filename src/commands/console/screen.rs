@@ -960,10 +960,12 @@ mod tests {
             target("tgt_dgx", "dgx", "dgx"),
             target("tgt_evo", "evo", "evo"),
         ])));
-        b.apply(Update::ClusterNodes(vec![serde_json::from_value::<Linked>(
-            serde_json::json!({"id": "mesh:dbc", "name": "dbc", "state": "online", "device_id": "dev_isis"}),
-        )
-        .unwrap()]));
+        b.apply(Update::ClusterNodes(vec![
+            serde_json::from_value::<Linked>(
+                serde_json::json!({"id": "mesh:dbc", "name": "dbc", "state": "online"}),
+            )
+            .unwrap(),
+        ]));
         let record = |name: &str| {
             serde_json::from_value::<Linked>(
                 serde_json::json!({"id": format!("dev_{name}"), "name": name, "state": "online"}),

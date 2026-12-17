@@ -71,19 +71,13 @@ fn is_signed_in(cfg: &Config) -> bool {
 }
 
 /// Best-effort auto-link: if signed in, register/heartbeat this machine on
-/// `/v1/devices` using its persistent Ed25519 device keypair. Never fails the
-/// caller; emits a non-fatal warning when offline or unreachable.
+/// `/v1/devices` using its persistent Ed25519 device keypair, renaming no record
+/// (see [`register`]). Never fails the caller; emits a non-fatal warning when
+/// offline or unreachable.
 pub async fn ensure_linked(cfg: &mut Config) {
-    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
-        return;
-    }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        register_and_heartbeat(cfg, None, None, false),
-    )
-    .await
-    {
-        Ok(Ok(out)) => {
+    match relink(cfg).await {
+        None => {}
+        Some(Ok(out)) => {
             println!(
                 "  {} {} ({}) — {} provider(s)",
                 "machine:".dimmed(),
@@ -92,13 +86,46 @@ pub async fn ensure_linked(cfg: &mut Config) {
                 out.providers.len()
             );
         }
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             crate::warn(&format!("could not auto-link machine: {e:#}"));
         }
-        Err(_) => {
-            crate::warn("could not auto-link machine: timed out reaching cloud");
-        }
     }
+}
+
+/// This machine's `/v1/devices` id from a link, as `ensure_linked` makes it but
+/// printing nothing; the link records the id in config `[device] id` and renames
+/// no record. `None` while signed out and in a hermetic test.
+pub async fn device_id(cfg: &mut Config) -> Option<Result<String>> {
+    relink(cfg).await.map(|out| out.map(|o| o.id))
+}
+
+/// Link this machine under the signed-in identity, five seconds at most. `None`
+/// while signed out and in a hermetic test.
+async fn relink(cfg: &mut Config) -> Option<Result<LinkOutcome>> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
+        return None;
+    }
+    Some(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            register_and_heartbeat(cfg, None, None, false),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("timed out reaching cloud"))),
+    )
+}
+
+/// Record `id` as this machine's own in config `[device] id`, writing only when
+/// it changed.
+fn record_id(cfg: &mut Config, id: &str) -> Result<()> {
+    if cfg.device.id.as_deref() == Some(id) {
+        return Ok(());
+    }
+    cfg.update(|fresh| {
+        fresh.device.id = Some(id.to_string());
+        Ok(())
+    })
+    .context("record this machine's device id")
 }
 
 async fn register_and_heartbeat(
@@ -108,29 +135,92 @@ async fn register_and_heartbeat(
     share_providers: bool,
 ) -> Result<LinkOutcome> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
-    let key_path = machine_key_path()?;
-    let kp = load_or_create_keypair(&key_path)?;
-    let pub_b64 = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
+    let kp = load_or_create_keypair(&machine_key_path()?)?;
+    let providers = discover_local_providers(share_providers).await;
+    let Registered {
+        id,
+        host_name,
+        interval_secs,
+        effective_zap,
+        linked,
+        beat_reply,
+    } = register(&seam, &kp, cfg, name, zap, &providers).await?;
+    Ok(LinkOutcome {
+        seam,
+        kp,
+        id,
+        host_name,
+        version: VERSION.to_string(),
+        interval_secs,
+        effective_zap,
+        linked,
+        beat_reply,
+        providers,
+    })
+}
 
-    let host_name = name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(default_hostname);
-    let version = env!("CARGO_PKG_VERSION").to_string();
-    let os = canonical_os();
-    let arch = canonical_arch();
+/// The version every link and heartbeat reports.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What a link settled: this machine's record and its first beat.
+struct Registered {
+    id: String,
+    host_name: String,
+    interval_secs: u64,
+    effective_zap: String,
+    linked: Value,
+    beat_reply: Value,
+}
+
+/// This machine's record under the caller, beaten once, its id recorded in
+/// config `[device] id`. With `name` the record is linked under that name:
+/// created, or renamed as asked. Without one, the record that already holds this
+/// machine's key keeps its name: it is found by a heartbeat only that key can
+/// sign ([`holder`]), and a record named for the host is linked only when none
+/// holds the key. Cloud's link overwrites a record's name, so it is never sent
+/// over a record found that way.
+async fn register(
+    seam: &Seam,
+    kp: &Ed25519KeyPair,
+    cfg: &mut Config,
+    name: Option<String>,
+    zap: Option<String>,
+    providers: &[MachineProvider],
+) -> Result<Registered> {
+    let name = name.filter(|s| !s.trim().is_empty());
+    if name.is_none() {
+        let own = cfg.device.id.clone();
+        if let Some((record, beat_reply)) =
+            holder(seam, kp, own.as_deref(), zap.as_deref(), providers).await?
+        {
+            record_id(cfg, &record.id)?;
+            return Ok(Registered {
+                interval_secs: interval(&beat_reply),
+                effective_zap: zap_for(zap.as_deref(), &record.id),
+                host_name: if record.name.trim().is_empty() {
+                    record.id.clone()
+                } else {
+                    record.name.clone()
+                },
+                linked: serde_json::to_value(&record)?,
+                id: record.id,
+                beat_reply,
+            });
+        }
+    }
+
+    let host_name = name.unwrap_or_else(default_hostname);
     let mut link_body = json!({
         "kind": "desktop",
         "name": host_name,
-        "os": os,
-        "arch": arch,
-        "version": version,
-        "key": pub_b64,
+        "os": canonical_os(),
+        "arch": canonical_arch(),
+        "version": VERSION,
+        "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
     });
     if let Some(z) = zap.as_deref().filter(|s| !s.trim().is_empty()) {
         link_body["zap"] = json!(z);
     }
-
     let reply = seam
         .send(Method::POST, "/v1/devices", &[], Some(link_body))
         .await?;
@@ -143,36 +233,89 @@ async fn register_and_heartbeat(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("cloud did not return a device id"))?
         .to_string();
-    if cfg.device.id.as_deref() != Some(id.as_str()) {
-        cfg.update(|fresh| {
-            fresh.device.id = Some(id.clone());
-            Ok(())
-        })
-        .context("record this machine's device id")?;
-    }
-    let interval_secs = linked
-        .get("interval")
-        .and_then(Value::as_u64)
-        .unwrap_or(30)
-        .max(5);
-    let effective_zap = zap.unwrap_or_else(|| format!("https://zap.hanzo.ai/v1/dev/zap/{id}"));
-
-    let providers = discover_local_providers(share_providers).await;
-    let beat_reply =
-        send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &providers, 0).await?;
-
-    Ok(LinkOutcome {
-        seam,
-        kp,
+    record_id(cfg, &id)?;
+    let effective_zap = zap_for(zap.as_deref(), &id);
+    let beat_reply = send_heartbeat(seam, kp, &id, VERSION, &effective_zap, providers, 0).await?;
+    Ok(Registered {
+        interval_secs: interval(&linked),
         id,
         host_name,
-        version,
-        interval_secs,
         effective_zap,
         linked,
         beat_reply,
-        providers,
     })
+}
+
+/// What cloud's device app answers a heartbeat whose signature verified but
+/// which came too soon after the last (429) or is not newer than it (409)
+/// (cloud `apps/device/device.go` `heartbeat`).
+const TOO_SOON: &str = "heartbeat too soon";
+const NOT_NEWER: &str = "heartbeat is not newer than the last";
+
+/// The caller's record that holds this machine's key, with the reply to the
+/// heartbeat that proved it: only the key's holder signs a beat the record
+/// verifies. `own` (config's `[device] id`) is tried first, then the caller's
+/// other unrevoked records. A record that refuses the signature (401), is not
+/// the caller's (404) or is revoked (410) is not this machine's. A 429 saying
+/// [`TOO_SOON`] or a 409 saying [`NOT_NEWER`] comes only after the signature
+/// verified, so it names the holder, with no reply; a 409 or 429 saying
+/// anything else (a gateway's) proves nothing, and if no record proves itself
+/// the search fails with it rather than let a link rename the record it hid.
+/// Any other refusal ends the search with its error.
+async fn holder(
+    seam: &Seam,
+    kp: &Ed25519KeyPair,
+    own: Option<&str>,
+    zap: Option<&str>,
+    providers: &[MachineProvider],
+) -> Result<Option<(super::Device, Value)>> {
+    let (_, mut records) = super::fetch_devices(seam, None, None).await?;
+    records.retain(|d| d.owned && d.state != "revoked");
+    records.sort_by_key(|d| Some(d.id.as_str()) != own);
+    let mut unproven = None;
+    for record in records {
+        let reply = beat(
+            seam,
+            kp,
+            &record.id,
+            VERSION,
+            &zap_for(zap, &record.id),
+            providers,
+            0,
+        )
+        .await?;
+        let body = match (reply.status, refusal(&reply.body).as_deref()) {
+            (401 | 404 | 410, _) => continue,
+            (429, Some(TOO_SOON)) | (409, Some(NOT_NEWER)) => Value::Null,
+            (409 | 429, _) => {
+                unproven = expect_ok(reply, "device heartbeat").err();
+                continue;
+            }
+            _ => expect_ok(reply, "device heartbeat")?,
+        };
+        return Ok(Some((record, body)));
+    }
+    match unproven {
+        Some(e) => Err(e.context("no record proved it holds this machine's key")),
+        None => Ok(None),
+    }
+}
+
+/// The ZAP endpoint a device advertises: the one asked for, else its own on
+/// zap.hanzo.ai.
+fn zap_for(zap: Option<&str>, id: &str) -> String {
+    zap.map(str::to_string)
+        .unwrap_or_else(|| format!("https://zap.hanzo.ai/v1/dev/zap/{id}"))
+}
+
+/// The heartbeat period cloud asks for, in seconds: 30 when it names none, 5 at
+/// least.
+fn interval(reply: &Value) -> u64 {
+    reply
+        .get("interval")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .max(5)
 }
 
 pub async fn link(
@@ -294,6 +437,24 @@ async fn send_heartbeat(
     providers: &[MachineProvider],
     busy: i32,
 ) -> Result<Value> {
+    let reply = beat(seam, kp, id, version, zap, providers, busy).await?;
+    if reply.status == 410 {
+        return Err(Revoked.into());
+    }
+    expect_ok(reply, "device heartbeat")
+}
+
+/// One heartbeat for the record `id`, signed by this machine's key, with cloud's
+/// answer as it came.
+async fn beat(
+    seam: &Seam,
+    kp: &Ed25519KeyPair,
+    id: &str,
+    version: &str,
+    zap: &str,
+    providers: &[MachineProvider],
+    busy: i32,
+) -> Result<Reply> {
     let doc = beat_document(
         &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         version,
@@ -305,18 +466,13 @@ async fn send_heartbeat(
         kp.sign(heartbeat_signing_message(id, &doc).as_bytes())
             .as_ref(),
     );
-    let reply = seam
-        .send(
-            Method::POST,
-            &format!("/v1/devices/{id}/heartbeat"),
-            &[],
-            Some(json!({ "beat": doc, "sig": sig })),
-        )
-        .await?;
-    if reply.status == 410 {
-        return Err(Revoked.into());
-    }
-    expect_ok(reply, "device heartbeat")
+    seam.send(
+        Method::POST,
+        &format!("/v1/devices/{id}/heartbeat"),
+        &[],
+        Some(json!({ "beat": doc, "sig": sig })),
+    )
+    .await
 }
 
 /// The heartbeat document, written once: its exact bytes are what the signature
@@ -448,19 +604,21 @@ pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A refusal's message: an envelope's, else an RFC 9457 problem's `detail`, the
+/// shape cloud's zip routes answer in.
+fn refusal(body: &Value) -> Option<String> {
+    envelope_error(body).or_else(|| {
+        body.get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+}
+
 fn expect_ok(reply: Reply, action: &str) -> Result<Value> {
     if (200..300).contains(&reply.status) {
         return Ok(reply.body);
     }
-    let detail = envelope_error(&reply.body)
-        .or_else(|| {
-            reply
-                .body
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| reply.body.to_string());
+    let detail = refusal(&reply.body).unwrap_or_else(|| reply.body.to_string());
     if reply.status == 401 {
         bail!("{action}: {}", crate::commands::product::SIGNED_OUT_HINT);
     }
@@ -623,12 +781,12 @@ async fn probe_hanzod_engine(url: &str, shared: bool) -> Option<MachineProvider>
             models.push(id.to_string());
         }
     }
+    models.truncate(MAX_MODELS);
     let plan = if models.is_empty() {
         String::new()
     } else {
         format!("{} models", models.len())
     };
-    models.truncate(MAX_MODELS);
     Some(MachineProvider {
         provider: "hanzod".into(),
         instance: "hanzod-engine".into(),
@@ -767,6 +925,362 @@ fn canonical_arch() -> &'static str {
 mod tests {
     use super::*;
     use ring::signature::{UnparsedPublicKey, ED25519};
+
+    /// One record of the fake registry: its id, name and device key, the status
+    /// it answers a heartbeat its key verifies with, and whether a gateway in
+    /// front answers its heartbeats 429 before the device app sees them.
+    #[derive(Clone, Debug)]
+    struct Held {
+        id: String,
+        name: String,
+        key: String,
+        beat: u16,
+        gated: bool,
+    }
+
+    /// A refusal as cloud's zip routes write it (RFC 9457).
+    fn problem(status: u16, detail: &str) -> Value {
+        json!({ "type": "about:blank", "status": status, "detail": detail })
+    }
+
+    type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
+
+    /// A fake `/v1/devices` answering the routes a link uses as cloud's device
+    /// app does: a link by a held key overwrites that record's name, and a
+    /// heartbeat is accepted only when the record's key verifies it. Returns its
+    /// base URL, the records, and each request as `METHOD /path`.
+    async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state: Shared<Vec<Held>> = Default::default();
+        state.lock().unwrap().extend(held);
+        let log: Shared<Vec<String>> = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (records, seen) = (state.clone(), log.clone());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < head_end + len {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&raw[head_end..head_end + len]).unwrap_or(Value::Null);
+                let line = head.lines().next().unwrap().rsplit_once(' ').unwrap().0;
+                seen.lock().unwrap().push(line.to_string());
+                let (status, reply) = {
+                    let mut held = records.lock().unwrap();
+                    match line.split_once(' ').unwrap() {
+                        ("GET", "/v1/devices") => (
+                            200,
+                            json!({ "devices": held.iter().map(|h| json!({
+                            "id": h.id, "kind": "desktop", "name": h.name,
+                            "state": "online", "owned": true,
+                        })).collect::<Vec<_>>() }),
+                        ),
+                        ("POST", "/v1/devices") => {
+                            let key = body["key"].as_str().unwrap().to_string();
+                            let name = body["name"].as_str().unwrap().to_string();
+                            let id = match held.iter_mut().find(|h| h.key == key) {
+                                Some(h) => {
+                                    h.name = name;
+                                    h.id.clone()
+                                }
+                                None => {
+                                    held.push(Held {
+                                        id: "dev_new".into(),
+                                        name,
+                                        key,
+                                        beat: 200,
+                                        gated: false,
+                                    });
+                                    "dev_new".into()
+                                }
+                            };
+                            (200, json!({ "id": id, "interval": 30 }))
+                        }
+                        ("POST", path) => {
+                            let id = path
+                                .strip_prefix("/v1/devices/")
+                                .and_then(|p| p.strip_suffix("/heartbeat"))
+                                .unwrap();
+                            match held.iter().find(|h| h.id == id) {
+                                None => (404, problem(404, "source not found")),
+                                Some(h) if h.gated => (429, json!({ "error": "rate limited" })),
+                                Some(h) => {
+                                    let doc = body["beat"].as_str().unwrap();
+                                    let sig = URL_SAFE_NO_PAD
+                                        .decode(body["sig"].as_str().unwrap())
+                                        .unwrap();
+                                    let key = URL_SAFE_NO_PAD.decode(&h.key).unwrap();
+                                    match UnparsedPublicKey::new(&ED25519, key)
+                                        .verify(heartbeat_signing_message(id, doc).as_bytes(), &sig)
+                                    {
+                                        Ok(()) if h.beat == 200 => {
+                                            (200, json!({ "interval": 60, "level": "normal" }))
+                                        }
+                                        Ok(()) if h.beat == 429 => (429, problem(429, TOO_SOON)),
+                                        Ok(()) => (h.beat, problem(h.beat, NOT_NEWER)),
+                                        Err(_) => {
+                                            (401, problem(401, "heartbeat signature invalid"))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    }
+                };
+                let text = reply.to_string();
+                // A 429 names a wait past the client's hold, so it is answered
+                // at once rather than tried again.
+                let wait = if status == 429 {
+                    "retry-after: 3600\r\n"
+                } else {
+                    ""
+                };
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{wait}content-length: {}\r\nconnection: close\r\n\r\n{text}",
+                            text.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (base, state, log)
+    }
+
+    fn keypair() -> Ed25519KeyPair {
+        let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+    }
+
+    fn key_of(kp: &Ed25519KeyPair) -> String {
+        URL_SAFE_NO_PAD.encode(kp.public_key().as_ref())
+    }
+
+    fn held(id: &str, name: &str, kp: &Ed25519KeyPair) -> Held {
+        Held {
+            id: id.into(),
+            name: name.into(),
+            key: key_of(kp),
+            beat: 200,
+            gated: false,
+        }
+    }
+
+    /// The start-up link (`device_id`, through `register` with no name) on an
+    /// install whose config holds no `[device] id`: the record renamed by hand
+    /// from the host name to `isis` keeps `isis`.
+    #[tokio::test]
+    async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
+        let me = keypair();
+        let (base, records, log) = fake_registry(vec![
+            held("dev_dgx", "dgx", &keypair()),
+            held("dev_isis", "isis", &me),
+        ])
+        .await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(path.clone());
+
+        let got = register(&seam, &me, &mut cfg, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            (got.id.as_str(), got.host_name.as_str()),
+            ("dev_isis", "isis")
+        );
+        assert_eq!(records.lock().unwrap()[1].name, "isis");
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            [
+                "GET /v1/devices",
+                "POST /v1/devices/dev_dgx/heartbeat",
+                "POST /v1/devices/dev_isis/heartbeat",
+            ],
+            "the record is found by the beat only its key signs; no link sends a name"
+        );
+        assert_eq!(
+            Config::load(Some(path)).unwrap().device.id.as_deref(),
+            Some("dev_isis")
+        );
+
+        log.lock().unwrap().clear();
+        register(&seam, &me, &mut cfg, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["GET /v1/devices", "POST /v1/devices/dev_isis/heartbeat"],
+            "the recorded id is tried first"
+        );
+        assert_eq!(records.lock().unwrap()[1].name, "isis");
+    }
+
+    /// 409 and 429 come only after the signature verified: the record answering
+    /// one holds this key, and is this machine's, at the default interval.
+    #[tokio::test]
+    async fn a_beat_refused_as_too_soon_or_not_newer_still_names_the_holder() {
+        for status in [409u16, 429] {
+            let me = keypair();
+            let (base, records, log) = fake_registry(vec![
+                held("dev_dgx", "dgx", &keypair()),
+                Held {
+                    beat: status,
+                    ..held("dev_isis", "isis", &me)
+                },
+            ])
+            .await;
+            let seam = Seam::for_http_test(&base, "test-jwt", None);
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("config.toml");
+            let mut cfg = Config::default();
+            cfg.set_path_for_test(path.clone());
+
+            let got = register(&seam, &me, &mut cfg, None, None, &[])
+                .await
+                .unwrap();
+            assert_eq!(got.id, "dev_isis", "{status}");
+            assert_eq!(got.interval_secs, 30, "{status}");
+            assert_eq!(records.lock().unwrap()[1].name, "isis", "{status}");
+            assert!(
+                !log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"),
+                "{status}: no link"
+            );
+            assert_eq!(
+                Config::load(Some(path)).unwrap().device.id.as_deref(),
+                Some("dev_isis"),
+                "{status}"
+            );
+        }
+    }
+
+    /// A gateway's 429 says nothing about the key: the search goes on past it,
+    /// and when it hid the only record that could hold the key, nothing is
+    /// linked (a link would rename that record).
+    #[tokio::test]
+    async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
+        let me = keypair();
+        let gated = |h: Held| Held { gated: true, ..h };
+        let (base, records, _) = fake_registry(vec![
+            gated(held("dev_dgx", "dgx", &keypair())),
+            held("dev_isis", "isis", &me),
+        ])
+        .await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("config.toml"));
+        let got = register(&seam, &me, &mut cfg, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(got.id, "dev_isis", "the search went on past the gateway");
+        assert_eq!(records.lock().unwrap().len(), 2);
+
+        let (base, records, log) = fake_registry(vec![gated(held("dev_isis", "isis", &me))]).await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("other.toml"));
+        let Err(err) = register(&seam, &me, &mut cfg, None, None, &[]).await else {
+            panic!("a record was taken without proof");
+        };
+        assert!(
+            format!("{err:#}").contains("no record proved it holds this machine's key"),
+            "{err:#}"
+        );
+        assert_eq!(records.lock().unwrap()[0].name, "isis");
+        assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+        assert_eq!(cfg.device.id, None);
+    }
+
+    #[tokio::test]
+    async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
+        let me = keypair();
+        let (base, records, log) = fake_registry(vec![held("dev_dgx", "dgx", &keypair())]).await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("config.toml"));
+
+        // No record holds this key: one is linked, named for the host.
+        let got = register(&seam, &me, &mut cfg, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(got.id, "dev_new");
+        assert_eq!(records.lock().unwrap()[1].name, default_hostname());
+        assert_eq!(records.lock().unwrap()[0].name, "dgx");
+        assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+
+        // `hanzo devices link --name isis` renames it, as asked.
+        let got = register(&seam, &me, &mut cfg, Some("isis".into()), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            (got.id.as_str(), got.host_name.as_str()),
+            ("dev_new", "isis")
+        );
+        assert_eq!(records.lock().unwrap()[1].name, "isis");
+        assert_eq!(records.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_link_records_this_machines_id_under_device_and_keeps_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(path.clone());
+        cfg.update(|c| {
+            c.device.active = Some("dev_target".into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !std::fs::read_to_string(&path).unwrap().contains("id ="),
+            "no id is written before a link answers one"
+        );
+
+        record_id(&mut cfg, "dev_isis").unwrap();
+        assert_eq!(cfg.device.id.as_deref(), Some("dev_isis"));
+        let back = Config::load(Some(path.clone())).unwrap();
+        assert_eq!(back.device.id.as_deref(), Some("dev_isis"));
+        assert_eq!(
+            back.device.active.as_deref(),
+            Some("dev_target"),
+            "the selected target is kept"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        record_id(&mut cfg, "dev_isis").unwrap();
+        assert!(!path.exists(), "an unchanged id writes nothing");
+        record_id(&mut cfg, "dev_new").unwrap();
+        assert_eq!(
+            Config::load(Some(path)).unwrap().device.id.as_deref(),
+            Some("dev_new")
+        );
+    }
 
     #[test]
     fn heartbeat_signing_message_matches_cloud_wire_format() {
@@ -911,21 +1425,16 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn probe_hanzod_engine_reports_a_local_ai_provider_with_its_models() {
+    /// A loopback server that answers one request with `body` as JSON; its
+    /// `/v1/ai/models` URL and the thread to join.
+    fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
         use std::io::Write;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = std::io::Read::read(&mut stream, &mut buf);
-                let long = "m".repeat(MAX_MODEL_ID + 1);
-                let body = format!(
-                    r#"{{"object":"list","data":[{{"id":"zen-nano","loaded":true}},{{"id":"zen-pro","loaded":false}},{{"id":"zen-pro-draft","is_drafter":true}},{{"id":"zen-nano"}},{{"id":" "}},{{"id":"{long}"}}]}}"#
-                );
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -933,8 +1442,17 @@ mod tests {
                 );
             }
         });
+        (format!("http://{addr}/v1/ai/models"), handle)
+    }
 
-        let url = format!("http://{addr}/v1/ai/models");
+    #[tokio::test]
+    async fn probe_hanzod_engine_reports_a_local_ai_provider_with_its_models() {
+        use std::net::TcpListener;
+
+        let long = "m".repeat(MAX_MODEL_ID + 1);
+        let (url, handle) = serve_once(format!(
+            r#"{{"object":"list","data":[{{"id":"zen-nano","loaded":true}},{{"id":"zen-pro","loaded":false}},{{"id":"zen-pro-draft","is_drafter":true}},{{"id":"zen-nano"}},{{"id":" "}},{{"id":"{long}"}}]}}"#
+        ));
         let prov = probe_hanzod_engine(&url, true).await.unwrap();
         handle.join().unwrap();
 
@@ -961,6 +1479,25 @@ mod tests {
             probe_hanzod_engine(&format!("http://{dead_addr}/v1/ai/models"), false)
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_hanzod_engine_plans_the_models_it_sends() {
+        let data: Vec<String> = (0..MAX_MODELS + 2)
+            .map(|i| format!(r#"{{"id":"m{i}"}}"#))
+            .collect();
+        let (url, handle) = serve_once(format!(
+            r#"{{"object":"list","data":[{}]}}"#,
+            data.join(",")
+        ));
+        let prov = probe_hanzod_engine(&url, false).await.unwrap();
+        handle.join().unwrap();
+        assert_eq!(prov.models.len(), MAX_MODELS);
+        assert_eq!(
+            prov.plan,
+            format!("{MAX_MODELS} models"),
+            "the plan counts what the heartbeat carries"
         );
     }
 
