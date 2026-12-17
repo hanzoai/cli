@@ -1,5 +1,5 @@
 //! `hanzo machines` — HIP-1350 unified linked machines, provider accounts, and
-//! usage (`/v1/machines`, `/v1/machines/accounts`, `/v1/machines/usage`).
+//! usage (`/v1/devices`, `/v1/devices/accounts`, `/v1/devices/usage`).
 //!
 //! Links this machine under the signed-in person with a persistent Ed25519
 //! device keypair, signs heartbeats using the exact `hanzo-source-heartbeat/1`
@@ -34,7 +34,7 @@ pub struct MachinesArgs {
 
 #[derive(Subcommand, Clone)]
 pub enum MachinesCommand {
-    /// List your linked machines (`GET /v1/machines`)
+    /// List your linked machines (`GET /v1/devices`)
     List {
         /// Emit raw JSON
         #[arg(long)]
@@ -58,7 +58,7 @@ pub enum MachinesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke a linked machine (`DELETE /v1/machines/:id`)
+    /// Revoke a linked machine (`DELETE /v1/devices/:id`)
     #[command(alias = "rm")]
     Revoke {
         /// Machine id (`src_...`)
@@ -69,7 +69,7 @@ pub enum MachinesCommand {
         #[command(subcommand)]
         command: Option<AccountsCommand>,
     },
-    /// Show unified usage across machines and providers (`GET /v1/machines/usage`)
+    /// Show unified usage across machines and providers (`GET /v1/devices/usage`)
     Usage {
         /// Grouping dimension: machine | provider | model | user | day
         #[arg(long, default_value = "provider", value_parser = ["machine", "provider", "model", "user", "day", "source"])]
@@ -88,12 +88,12 @@ pub enum MachinesCommand {
 
 #[derive(Subcommand, Clone)]
 pub enum AccountsCommand {
-    /// List unified provider accounts (`GET /v1/machines/accounts`)
+    /// List unified provider accounts (`GET /v1/devices/accounts`)
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Seal a provider API key into Hanzo KMS (`POST /v1/machines/accounts`)
+    /// Seal a provider API key into Hanzo KMS (`POST /v1/devices/accounts`)
     Add {
         /// Provider catalog name (e.g. `anthropic`, `openai`, `google`, `openrouter`)
         #[arg(long)]
@@ -107,7 +107,7 @@ pub enum AccountsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a KMS-sealed provider account (`DELETE /v1/machines/accounts/:id`)
+    /// Delete a KMS-sealed provider account (`DELETE /v1/devices/accounts/:id`)
     #[command(alias = "delete")]
     Rm { id: String },
 }
@@ -156,7 +156,7 @@ pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
 async fn list(cfg: &mut Config, as_json: bool) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let val = expect_ok(
-        seam.send(Method::GET, "/v1/machines", &[], None).await?,
+        seam.send(Method::GET, "/v1/devices", &[], None).await?,
         "list machines",
     )?;
     if as_json {
@@ -164,8 +164,7 @@ async fn list(cfg: &mut Config, as_json: bool) -> Result<()> {
         return Ok(());
     }
     let machines = val
-        .get("machines")
-        .or_else(|| val.get("sources"))
+        .get("devices")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -234,7 +233,7 @@ fn is_signed_in(cfg: &Config) -> bool {
 }
 
 /// Best-effort auto-link: if signed in, register/heartbeat this machine on
-/// `/v1/machines` using its persistent Ed25519 device keypair. Never fails the
+/// `/v1/devices` using its persistent Ed25519 device keypair. Never fails the
 /// caller; emits a non-fatal warning when offline or unreachable.
 pub async fn ensure_linked(cfg: &mut Config) {
     if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
@@ -295,7 +294,7 @@ async fn register_and_heartbeat(
     }
 
     let linked = expect_ok(
-        seam.send(Method::POST, "/v1/machines", &[], Some(link_body))
+        seam.send(Method::POST, "/v1/devices", &[], Some(link_body))
             .await?,
         "link machine",
     )?;
@@ -459,7 +458,7 @@ async fn send_heartbeat(
     expect_ok(
         seam.send(
             Method::POST,
-            &format!("/v1/machines/{id}/heartbeat"),
+            &format!("/v1/devices/{id}/heartbeat"),
             &[],
             Some(body),
         )
@@ -480,7 +479,7 @@ fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
 async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let reply = seam
-        .send(Method::DELETE, &format!("/v1/machines/{id}"), &[], None)
+        .send(Method::DELETE, &format!("/v1/devices/{id}"), &[], None)
         .await?;
     if reply.status == 404 {
         let detail = envelope_error(&reply.body)
@@ -502,7 +501,7 @@ async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
 async fn list_accounts(cfg: &mut Config, as_json: bool) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let val = expect_ok(
-        seam.send(Method::GET, "/v1/machines/accounts", &[], None)
+        seam.send(Method::GET, "/v1/devices/accounts", &[], None)
             .await?,
         "list provider accounts",
     )?;
@@ -565,7 +564,7 @@ async fn add_account(
         "value": value,
     });
     let val = expect_ok(
-        seam.send(Method::POST, "/v1/machines/accounts", &[], Some(body))
+        seam.send(Method::POST, "/v1/devices/accounts", &[], Some(body))
             .await?,
         "add provider account",
     )?;
@@ -587,7 +586,7 @@ async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
     expect_ok(
         seam.send(
             Method::DELETE,
-            &format!("/v1/machines/accounts/{id}"),
+            &format!("/v1/devices/accounts/{id}"),
             &[],
             None,
         )
@@ -615,7 +614,7 @@ async fn usage(
         query.push(format!("to={t}"));
     }
     let val = expect_ok(
-        seam.send(Method::GET, "/v1/machines/usage", &query, None)
+        seam.send(Method::GET, "/v1/devices/usage", &query, None)
             .await?,
         "machines usage",
     )?;

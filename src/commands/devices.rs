@@ -1,8 +1,8 @@
 //! `hanzo devices` — Hanzo fleet devices, provider accounts, usage, and
 //! target device selection.
 //!
-//! Talks to Hanzo Cloud (`/v1/devices`, `/v1/machines/accounts`,
-//! `/v1/sources/usage`) through [`Seam`] using the active Hanzo IAM Bearer
+//! Talks to Hanzo Cloud (`/v1/devices`, `/v1/devices/accounts`,
+//! `/v1/devices/usage`) through [`Seam`] using the active Hanzo IAM Bearer
 //! session (`HANZO_API_KEY`, `HANZO_API_TOKEN`, or keyring) and `--as <org>`.
 
 use anyhow::{bail, Context, Result};
@@ -50,13 +50,13 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List unified provider accounts (`GET /v1/machines/accounts`)
+    /// List unified provider accounts (`GET /v1/devices/accounts`)
     Accounts {
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
     },
-    /// Show device and model usage summary (`GET /v1/sources/usage`)
+    /// Show device and model usage summary (`GET /v1/devices/usage`)
     Usage {
         /// Optional grouping dimension (`source`, `machine`, `provider`, `model`, `user`, `day`)
         #[arg(long, value_parser = ["source", "machine", "provider", "model", "user", "day"])]
@@ -187,7 +187,7 @@ async fn fetch_devices(
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
     seam.send_json(
         Method::GET,
-        "/v1/machines/accounts",
+        "/v1/devices/accounts",
         &[],
         None,
         "list provider accounts",
@@ -204,7 +204,7 @@ async fn fetch_usage(
     let query = usage_query(by, from, to);
     seam.send_json(
         Method::GET,
-        "/v1/sources/usage",
+        "/v1/devices/usage",
         &query,
         None,
         "fetch device usage",
@@ -591,7 +591,7 @@ mod tests {
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;
         let (base, srv) =
-            spawn_mock_server("GET", "/v1/machines/accounts", "200 OK", accounts_body).await;
+            spawn_mock_server("GET", "/v1/devices/accounts", "200 OK", accounts_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let acc_val = fetch_accounts(&seam).await.unwrap();
         assert_eq!(acc_val["accounts"][0]["id"], "acc_1");
@@ -599,7 +599,7 @@ mod tests {
         srv.await.unwrap();
 
         let usage_body = r#"{"totals":{"requests":42,"tokens":10000},"sources":[]}"#;
-        let (base, srv) = spawn_mock_server("GET", "/v1/sources/usage", "200 OK", usage_body).await;
+        let (base, srv) = spawn_mock_server("GET", "/v1/devices/usage", "200 OK", usage_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let usage_val = fetch_usage(&seam, None, None, None).await.unwrap();
         assert_eq!(usage_val["totals"]["requests"], 42);

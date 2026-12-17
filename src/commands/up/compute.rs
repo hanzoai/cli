@@ -4,7 +4,7 @@
 //! every two seconds by a [`Sampler`]; its siblings are the org's run-targets
 //! (`GET /v1/agent/targets`), each carrying the SAME `spec` + `metrics` its own
 //! heartbeat sent — the rows platform.hanzo.ai draws — and every other machine
-//! the person has linked (`GET /v1/machines`), which has no reading but is on
+//! the person has linked (`GET /v1/devices`), which has no reading but is on
 //! the page, online or not. Networks are the org's zero-trust overlay
 //! (`GET /v1/network`); accounts are the identities this CLI holds. While the
 //! console is open the machine beats, so it is on the platform too.
@@ -79,7 +79,7 @@ pub struct Network {
     pub nodes: i64,
 }
 
-/// One linked machine as `GET /v1/machines` answers it: a device the person
+/// One linked machine as `GET /v1/devices` answers it: a device the person
 /// linked, whether or not it beats as a run-target.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -1541,7 +1541,7 @@ fn linked_at(l: &Linked) -> Option<i64> {
 }
 
 async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    let rows = read(cfg, "/v1/machines", "machines").await?;
+    let rows = read(cfg, "/v1/devices", "devices").await?;
     Ok(rows
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
