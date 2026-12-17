@@ -1,9 +1,9 @@
 //! Terminal UI operations dashboard for Hanzo:
 //! - [1] Compute — this machine and its siblings (home; `compute.rs`)
 //! - [2] Sandboxes & Agent Workspaces (Isolated microVMs & containers)
-//! - [3] Local Models & Zen Engine (Qwen 3+ series, VRAM, context, inference)
+//! - [3] Models the fleet's `local_ai` engines report on `/v1/devices`
 //! - [4] Cloud App Services (IAM, KMS, Gateway, Storage, PubSub, Router, MicroVM)
-//! - [5] Usage & Quota (Tokens, Request Meters, Throughput, Latencies)
+//! - [5] Usage: fleet counts; engine figures read `—` until a record carries them
 //! - [6] Savings (spend, cache and Kai, measured apart from estimated; `savings.rs`)
 
 use crate::commands::raw::Raw;
@@ -56,7 +56,7 @@ impl DashboardView {
             DashboardView::Sandboxes => "2: Sandboxes",
             DashboardView::LocalModels => "3: Local Models",
             DashboardView::CloudServices => "4: Cloud Services",
-            DashboardView::Usage => "5: Usage & Quota",
+            DashboardView::Usage => "5: Usage",
             DashboardView::Savings => "6: Savings",
         }
     }
@@ -67,11 +67,11 @@ impl DashboardView {
             DashboardView::Compute => {
                 "This machine and its siblings: GPU, memory, disk, network, serving"
             }
-            DashboardView::LocalModels => "Local LLMs, Zen engines & accelerated model runtimes",
+            DashboardView::LocalModels => "Models the fleet's engines report on /v1/devices",
             DashboardView::CloudServices => {
                 "Unified cloud subsystems, microVMs & zero-trust transport"
             }
-            DashboardView::Usage => "Resource consumption, inference tokens & quota limits",
+            DashboardView::Usage => "Fleet counts, engine throughput & latency",
             DashboardView::Savings => "Usage and savings, measured vs estimated",
         }
     }
@@ -147,18 +147,14 @@ pub enum FocusedPane {
 
 // ── Local Models Data Models ────────────────────────────────────────────────
 
+/// One model a fleet machine's `/v1/devices` record says its engine exposes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalModel {
     pub id: String,
     pub target_node: String,
     pub backend: String,
-    pub parameters: String,
-    pub context_window: String,
-    pub quantization: String,
-    pub memory: String,
-    pub speed: String,
+    pub hardware: String,
     pub status: String,
-    pub endpoint: String,
     pub is_active: bool,
 }
 
@@ -175,19 +171,10 @@ pub struct CloudService {
     pub description: String,
 }
 
-// ── Usage & Quota Data Models ───────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageItem {
-    pub category: String,
-    pub metric: String,
-    pub consumed: String,
-    pub quota: String,
-    pub percentage: u32,
-    pub trend: String,
-}
-
 // ── Main App State ──────────────────────────────────────────────────────────
+
+/// One fleet read: the registry's rows, or why there are none (the error's own text).
+pub type Fleet = std::result::Result<crate::commands::monitor::ClusterTelemetry, String>;
 
 pub struct App {
     pub current_view: DashboardView,
@@ -215,21 +202,16 @@ pub struct App {
     pub cloud_services: Vec<CloudService>,
     pub selected_service_row: usize,
 
-    // [5] Usage
-    pub usage_items: Vec<UsageItem>,
-    pub selected_usage_row: usize,
-
     // Diagnostics & Meta
-    pub spark_online: bool,
-    pub evo_online: bool,
     pub router_online: bool,
-    pub coderouter_online: bool,
+    /// The fleet machine models deploy to, by its registered name; empty until picked.
     pub target_node: String,
     pub status_message: Option<(String, Instant)>,
     pub should_quit: bool,
     pub next_id: usize,
-    pub cluster_telemetry: Option<crate::commands::monitor::ClusterTelemetry>,
-    pub telemetry_rx: Option<std::sync::mpsc::Receiver<crate::commands::monitor::ClusterTelemetry>>,
+    /// The last fleet read off `/v1/devices`, or the sentence it failed with.
+    pub fleet: Option<Fleet>,
+    pub fleet_rx: Option<std::sync::mpsc::Receiver<Fleet>>,
     /// Where the sandbox list is kept (`~/.hanzo/sandboxes.json`), or nowhere:
     /// an App built to print from, or in a test, persists nothing.
     store: Option<PathBuf>,
@@ -249,17 +231,20 @@ impl App {
     }
 
     pub fn new(store: Option<PathBuf>) -> Self {
-        let (spark_live, evo_live, router_live, coderouter_live) = Self::probe_network_services();
+        let router_live = Self::probe_router();
 
         let (tx, rx) = std::sync::mpsc::channel();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let mut cfg = crate::config::Config::load(None).unwrap_or_default();
                 loop {
-                    let telem = crate::commands::monitor::collect_telemetry().await;
-                    if tx.send(telem).is_err() {
+                    let fleet = crate::commands::monitor::collect_telemetry(&mut cfg)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    if tx.send(fleet).is_err() {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(super::compute::FLEET).await;
                 }
             });
         }
@@ -278,25 +263,19 @@ impl App {
             compute: super::compute::Board::default(),
             savings: super::savings::Board::default(),
 
-            local_models: Self::seed_local_models(spark_live, evo_live, router_live),
+            local_models: Vec::new(),
             selected_model_row: 0,
 
             cloud_services: Self::seed_cloud_services(router_live),
             selected_service_row: 0,
 
-            usage_items: Self::seed_usage_items(),
-            selected_usage_row: 0,
-
-            spark_online: spark_live,
-            evo_online: evo_live,
             router_online: router_live,
-            coderouter_online: coderouter_live,
-            target_node: "lab-cluster (DGX + Evo Mesh)".into(),
+            target_node: String::new(),
             status_message: None,
             should_quit: false,
             next_id: 1,
-            cluster_telemetry: None,
-            telemetry_rx: Some(rx),
+            fleet: None,
+            fleet_rx: Some(rx),
             store,
         };
 
@@ -329,46 +308,42 @@ impl App {
         false
     }
 
-    /// Fast non-blocking probes to detect live cluster & gateway services.
-    fn probe_network_services() -> (bool, bool, bool, bool) {
-        let spark_online = Self::probe_addr("10.0.0.19:18300")
-            || Self::probe_addr("192.168.77.2:18300")
-            || Self::probe_addr("spark.local:18300");
-        let evo_online = Self::probe_addr("127.0.0.1:8731")
-            || Self::probe_addr("192.168.77.1:8731")
-            || Self::probe_addr("10.0.0.21:8731");
-        let router_online =
-            Self::probe_addr("127.0.0.1:1235") || Self::probe_addr("10.0.0.19:1235");
-        let coderouter_online = Self::probe_addr("127.0.0.1:8088");
-        (spark_online, evo_online, router_online, coderouter_online)
+    /// This host's `hanzo-router` service (`hanzo engine up` keeps it on :1235).
+    fn probe_router() -> bool {
+        Self::probe_addr("127.0.0.1:1235")
     }
 
     pub fn poll_telemetry(&mut self) {
-        if let Some(rx) = &self.telemetry_rx {
-            let mut latest = None;
-            while let Ok(telem) = rx.try_recv() {
-                latest = Some(telem);
-            }
-            if let Some(telem) = latest {
-                self.apply_telemetry(telem);
+        if let Some(rx) = &self.fleet_rx {
+            if let Some(fleet) = rx.try_iter().last() {
+                self.apply_telemetry(fleet);
             }
         }
     }
 
-    pub fn apply_telemetry(&mut self, telem: crate::commands::monitor::ClusterTelemetry) {
-        let spark_live = telem.nodes.iter().any(|n| n.name == "dgx" && n.online);
-        let evo_live = telem.nodes.iter().any(|n| n.name == "evo" && n.online);
-        let router_live = telem.router_online;
+    /// Takes one fleet read: the models list is rebuilt from it, and a failed read
+    /// empties the list and keeps its reason for the views to say.
+    pub fn apply_telemetry(&mut self, fleet: Fleet) {
+        self.local_models = Self::build_local_models(fleet.as_ref().ok());
+        if self.selected_model_row >= self.local_models.len() {
+            self.selected_model_row = 0;
+        }
+        self.fleet = Some(fleet);
+    }
 
-        self.spark_online = spark_live;
-        self.evo_online = evo_live;
-        self.router_online = router_live;
+    /// The fleet read, if one succeeded.
+    pub fn telemetry(&self) -> Option<&crate::commands::monitor::ClusterTelemetry> {
+        self.fleet.as_ref().and_then(|f| f.as_ref().ok())
+    }
 
-        self.local_models =
-            Self::build_local_models(Some(&telem), spark_live, evo_live, router_live);
-        self.usage_items = Self::build_usage_items(Some(&telem));
-        self.cloud_services = Self::seed_cloud_services(router_live);
-        self.cluster_telemetry = Some(telem);
+    /// Why the engine figures read `—`: the fleet read's own failure, or that no
+    /// device record carries engine metrics.
+    pub fn fleet_note(&self) -> String {
+        match &self.fleet {
+            None => "reading /v1/devices".into(),
+            Some(Err(e)) => e.clone(),
+            Some(Ok(_)) => crate::commands::monitor::NO_ENGINE_METRICS.into(),
+        }
     }
 
     // ── Seed Data Generators ────────────────────────────────────────────────
@@ -860,181 +835,38 @@ impl App {
         ]
     }
 
+    /// One row per model a fleet record's `local_ai` engine exposes (one `—` row
+    /// for an engine that lists none). Nothing is added that a record did not say.
     pub fn build_local_models(
         telem: Option<&crate::commands::monitor::ClusterTelemetry>,
-        spark_live: bool,
-        evo_live: bool,
-        router_live: bool,
     ) -> Vec<LocalModel> {
-        let dgx = telem.and_then(|t| t.nodes.iter().find(|n| n.name == "dgx"));
-        let evo = telem.and_then(|t| t.nodes.iter().find(|n| n.name == "evo"));
-
-        let total_prefill = dgx.map(|d| d.prefill_tok_s).unwrap_or(0.0)
-            + evo.map(|e| e.prefill_tok_s).unwrap_or(0.0);
-        let total_decode =
-            dgx.map(|d| d.decode_tok_s).unwrap_or(0.0) + evo.map(|e| e.decode_tok_s).unwrap_or(0.0);
-
-        let router_speed = if total_prefill > 0.0 || total_decode > 0.0 {
-            format!("{:.0} prefill / {:.1} gen t/s", total_prefill, total_decode)
-        } else {
-            "2,863 prefill / 48 gen t/s".into()
-        };
-
-        let dgx_speed = if let Some(d) = dgx {
-            if d.prefill_tok_s > 0.0 || d.decode_tok_s > 0.0 {
-                format!(
-                    "{:.0} t/s prefill · {:.1} t/s dec",
-                    d.prefill_tok_s, d.decode_tok_s
-                )
-            } else {
-                "2,772 t/s prefill · 4.1 t/s dec".into()
+        let mut out = Vec::new();
+        for n in telem.into_iter().flat_map(|t| &t.nodes) {
+            if n.engines.is_empty() {
+                continue;
             }
-        } else {
-            "2,772 t/s prefill · 4.1 t/s dec".into()
-        };
-
-        let evo_speed = if let Some(e) = evo {
-            if e.prefill_tok_s > 0.0 || e.decode_tok_s > 0.0 {
-                format!(
-                    "{:.0} t/s prefill · {:.1} t/s dec",
-                    e.prefill_tok_s, e.decode_tok_s
-                )
+            let dash = ["—".to_string()];
+            let ids: &[String] = if n.models.is_empty() {
+                &dash
             } else {
-                "1,134 t/s prefill · 15.5 t/s dec".into()
+                &n.models
+            };
+            for id in ids {
+                out.push(LocalModel {
+                    id: id.clone(),
+                    target_node: n.name.clone(),
+                    backend: crate::commands::monitor::listed(&n.engines),
+                    hardware: n.hardware.clone().unwrap_or_else(|| "—".into()),
+                    status: if n.online {
+                        "● online".into()
+                    } else {
+                        "○ offline".into()
+                    },
+                    is_active: n.online,
+                });
             }
-        } else {
-            "1,134 t/s prefill · 15.5 t/s dec".into()
-        };
-
-        let dgx_status = if let Some(d) = dgx {
-            if d.online {
-                format!(
-                    "● Active ({:.1}% KV · {:.0}% hit)",
-                    d.kv_usage_pct, d.prefix_hit_rate
-                )
-            } else {
-                "○ Standby".into()
-            }
-        } else if spark_live {
-            "● Loaded (Active)".into()
-        } else {
-            "○ Standby".into()
-        };
-
-        let evo_status = if let Some(e) = evo {
-            if e.online {
-                format!("● Active ({:.1}% KV · ROCm)", e.kv_usage_pct)
-            } else {
-                "○ Standby".into()
-            }
-        } else if evo_live {
-            "● Loaded (Active)".into()
-        } else {
-            "○ Standby".into()
-        };
-
-        let engine_live = Self::probe_addr("127.0.0.1:1234");
-
-        vec![
-            LocalModel {
-                id: "zen6-nano".into(),
-                target_node: "local-dev-host (Apple Silicon Metal)".into(),
-                backend: "hanzo-engine (:1234)".into(),
-                parameters: "2B QAT (Bonsai-2)".into(),
-                context_window: "32,768 / 262k Tokens".into(),
-                quantization: "2-bit Affine MLX".into(),
-                memory: "1.2 GB Unified GPU".into(),
-                speed: if engine_live {
-                    "198 prefill · 35 t/s".into()
-                } else {
-                    "—".into()
-                },
-                status: if engine_live {
-                    "● Loaded (Active)".into()
-                } else {
-                    "○ Standby".into()
-                },
-                endpoint: "http://127.0.0.1:1234/v1".into(),
-                is_active: engine_live,
-            },
-            LocalModel {
-                id: "zen5.8 / zen6 / default".into(),
-                target_node: "lab-cluster (DGX + Evo Mesh)".into(),
-                backend: "hanzo-router (:1235)".into(),
-                parameters: "Flash-Next NVFP4/W4B".into(),
-                context_window: "1,000,000 (1M DGX) / 262k (Evo)".into(),
-                quantization: "NVFP4 + Halogen W4B".into(),
-                memory: "DGX 24GB + Evo 76GB".into(),
-                speed: router_speed,
-                status: if router_live {
-                    "● Active (Cluster Mesh)".into()
-                } else {
-                    "○ Standby".into()
-                },
-                endpoint: "http://127.0.0.1:1235/v1".into(),
-                is_active: router_live,
-            },
-            LocalModel {
-                id: "qwen3.8-flash-next (vLLM NVFP4)".into(),
-                target_node: "spark.local (DGX Blackwell GB10)".into(),
-                backend: "vLLM (NVFP4 Tensor Cores)".into(),
-                parameters: "Flash-Next (2-tok MTP Head)".into(),
-                context_window: "1,000,000 (1M Tokens)".into(),
-                quantization: "NVFP4 Safetensors".into(),
-                memory: "24.0 GB VRAM".into(),
-                speed: dgx_speed,
-                status: dgx_status,
-                endpoint: "http://10.0.0.19:18300/v1".into(),
-                is_active: spark_live,
-            },
-            LocalModel {
-                id: "halogen-qwen3.8-flash-next".into(),
-                target_node: "evo.local (AMD Strix Halo)".into(),
-                backend: "Halogen (Flash Server ROCm)".into(),
-                parameters: "Flash-Next W4B".into(),
-                context_window: "262,144 (262k Tokens)".into(),
-                quantization: "W4B Halogen Native".into(),
-                memory: "76.4 GB Unified RAM".into(),
-                speed: evo_speed,
-                status: evo_status,
-                endpoint: "http://192.168.77.1:8731/v1".into(),
-                is_active: evo_live,
-            },
-            LocalModel {
-                id: "hanzo-iam/security-vault".into(),
-                target_node: "local-dev-host (127.0.0.1:3690)".into(),
-                backend: "Hanzo IAM (OIDC PKCE S256)".into(),
-                parameters: "Multi-tenant Auth".into(),
-                context_window: "Bearer Token Injection".into(),
-                quantization: "Ed25519 / RS256".into(),
-                memory: "18 MB RAM".into(),
-                speed: "< 0.3 ms latency".into(),
-                status: "● Active (Secure)".into(),
-                endpoint: "http://127.0.0.1:3690".into(),
-                is_active: true,
-            },
-            LocalModel {
-                id: "coderouter/subagent-mesh".into(),
-                target_node: "local-dev-host (127.0.0.1)".into(),
-                backend: "CodeRouter (:8088)".into(),
-                parameters: "Fleet Mesh".into(),
-                context_window: "Anthropic Wire -> OpenAI".into(),
-                quantization: "local-spark.* / local-halo.*".into(),
-                memory: "Host Daemon".into(),
-                speed: "Sub-ms routing".into(),
-                status: "● Listening (:8088)".into(),
-                endpoint: "http://127.0.0.1:8088/v1".into(),
-                is_active: true,
-            },
-        ]
-    }
-
-    pub fn seed_local_models(
-        spark_live: bool,
-        evo_live: bool,
-        router_live: bool,
-    ) -> Vec<LocalModel> {
-        Self::build_local_models(None, spark_live, evo_live, router_live)
+        }
+        out
     }
 
     pub fn seed_cloud_services(router_live: bool) -> Vec<CloudService> {
@@ -1087,7 +919,7 @@ impl App {
             CloudService {
                 name: "hanzo-router".into(),
                 subsystem: "Network Edge Router".into(),
-                port_or_socket: "10.0.0.19:1235".into(),
+                port_or_socket: "127.0.0.1:1235".into(),
                 protocol: "HTTP / ZAP".into(),
                 latency: "0.5 ms".into(),
                 status: if router_live {
@@ -1095,7 +927,7 @@ impl App {
                 } else {
                     "○ Standby".into()
                 },
-                description: "Spark edge proxy routing LLM and cluster traffic".into(),
+                description: "This host's model router (`hanzo engine up`)".into(),
             },
             CloudService {
                 name: "k3s-microvm".into(),
@@ -1107,136 +939,6 @@ impl App {
                 description: "Hanzo VM supervisor with measurement & attestation".into(),
             },
         ]
-    }
-
-    pub fn build_usage_items(
-        telem: Option<&crate::commands::monitor::ClusterTelemetry>,
-    ) -> Vec<UsageItem> {
-        let dgx = telem.and_then(|t| t.nodes.iter().find(|n| n.name == "dgx"));
-        let evo = telem.and_then(|t| t.nodes.iter().find(|n| n.name == "evo"));
-
-        let dgx_kv_pct = dgx.map(|d| d.kv_usage_pct).unwrap_or(0.0) as u32;
-        let evo_kv_pct = evo.map(|e| e.kv_usage_pct).unwrap_or(0.0) as u32;
-        let dgx_hit_pct = dgx.map(|d| d.prefix_hit_rate).unwrap_or(0.0) as u32;
-        let dgx_spec_pct = dgx.map(|d| d.spec_draft_acc).unwrap_or(0.0) as u32;
-        let evo_spec_pct = evo.map(|e| e.spec_draft_acc).unwrap_or(0.0) as u32;
-
-        let dgx_prefix_queries = dgx.map(|d| d.prefix_queries).unwrap_or(0);
-        let dgx_prefix_hits = dgx.map(|d| d.prefix_hits).unwrap_or(0);
-        let dgx_draft_total = dgx.map(|d| d.draft_tokens_total).unwrap_or(0);
-        let evo_draft_total = evo.map(|e| e.draft_tokens_total).unwrap_or(0);
-        let dgx_kv_tokens = dgx.map(|d| d.kv_tokens).unwrap_or(0);
-        let dgx_kv_total = dgx.map(|d| d.kv_total).unwrap_or(1_000_000);
-        let evo_kv_tokens = evo.map(|e| e.kv_tokens).unwrap_or(0);
-        let evo_kv_total = evo.map(|e| e.kv_total).unwrap_or(262_144);
-        let router_routes = telem.map(|t| t.router_routes).unwrap_or(0);
-
-        let dgx_prefix_desc = if dgx_prefix_queries > 0 {
-            format!(
-                "Prefix KV cache hit rate ({:.1}M queries)",
-                dgx_prefix_queries as f64 / 1_000_000.0
-            )
-        } else {
-            "Prefix KV cache hit rate (Live vLLM)".into()
-        };
-
-        let dgx_prefix_consumed = if dgx_prefix_hits > 0 {
-            format!(
-                "{}% ({:.1}M hits)",
-                dgx_hit_pct,
-                dgx_prefix_hits as f64 / 1_000_000.0
-            )
-        } else {
-            format!("{}%", dgx_hit_pct)
-        };
-
-        let dgx_draft_desc = if dgx_draft_total > 0 {
-            format!("2-token draft head ({} draft tokens)", dgx_draft_total)
-        } else {
-            "2-token draft head acceptance rate".into()
-        };
-
-        let evo_draft_desc = if evo_draft_total > 0 {
-            format!(
-                "Strix Halo draft acceptance ({} draft tokens)",
-                evo_draft_total
-            )
-        } else {
-            "Strix Halo draft acceptance rate".into()
-        };
-
-        vec![
-            UsageItem {
-                category: "DGX Prefix Cache".into(),
-                metric: dgx_prefix_desc,
-                consumed: dgx_prefix_consumed,
-                quota: "100% (Instant TTFT)".into(),
-                percentage: dgx_hit_pct.min(100),
-                trend: if dgx.map(|d| d.online).unwrap_or(false) {
-                    "active".into()
-                } else {
-                    "offline".into()
-                },
-            },
-            UsageItem {
-                category: "DGX Speculative MTP".into(),
-                metric: dgx_draft_desc,
-                consumed: format!("{}% accepted", dgx_spec_pct),
-                quota: "100% (2.1x speedup)".into(),
-                percentage: dgx_spec_pct.min(100),
-                trend: "vLLM MTP".into(),
-            },
-            UsageItem {
-                category: "DGX KV Cache VRAM".into(),
-                metric: format!(
-                    "vLLM FP8 cache usage ({}/{} tokens)",
-                    dgx_kv_tokens, dgx_kv_total
-                ),
-                consumed: format!("{}% ({} tokens)", dgx_kv_pct, dgx_kv_tokens),
-                quota: "1,000,000 tokens (1M)".into(),
-                percentage: dgx_kv_pct.min(100),
-                trend: if dgx_kv_pct > 80 {
-                    "near cap".into()
-                } else {
-                    "healthy".into()
-                },
-            },
-            UsageItem {
-                category: "Evo Unified Memory".into(),
-                metric: format!(
-                    "Halogen FP16 KV pool ({}/{} tokens)",
-                    evo_kv_tokens, evo_kv_total
-                ),
-                consumed: format!("{}% ({} tokens)", evo_kv_pct, evo_kv_tokens),
-                quota: "262,144 tokens (262K)".into(),
-                percentage: evo_kv_pct.min(100),
-                trend: "zero-OOM".into(),
-            },
-            UsageItem {
-                category: "Evo Speculative Draft".into(),
-                metric: evo_draft_desc,
-                consumed: format!("{}% accepted", evo_spec_pct),
-                quota: "100% (1.8x speedup)".into(),
-                percentage: evo_spec_pct.min(100),
-                trend: "Halogen ROCm".into(),
-            },
-            UsageItem {
-                category: "Router Mesh Routing".into(),
-                metric: "Session-pinned least-loaded routes".into(),
-                consumed: format!("{} active routes", router_routes),
-                quota: "64 routes max".into(),
-                percentage: ((router_routes as f64 / 64.0) * 100.0).round() as u32,
-                trend: if telem.map(|t| t.router_online).unwrap_or(false) {
-                    "balanced".into()
-                } else {
-                    "offline".into()
-                },
-            },
-        ]
-    }
-
-    pub fn seed_usage_items() -> Vec<UsageItem> {
-        Self::build_usage_items(None)
     }
 
     // ── Persistence ─────────────────────────────────────────────────────────
@@ -1346,15 +1048,7 @@ impl App {
                     }
                 }
             }
-            DashboardView::Usage => {
-                if !self.usage_items.is_empty() {
-                    if self.selected_usage_row == 0 {
-                        self.selected_usage_row = self.usage_items.len() - 1;
-                    } else {
-                        self.selected_usage_row -= 1;
-                    }
-                }
-            }
+            DashboardView::Usage => {}
         }
     }
 
@@ -1378,12 +1072,7 @@ impl App {
                         (self.selected_service_row + 1) % self.cloud_services.len();
                 }
             }
-            DashboardView::Usage => {
-                if !self.usage_items.is_empty() {
-                    self.selected_usage_row =
-                        (self.selected_usage_row + 1) % self.usage_items.len();
-                }
-            }
+            DashboardView::Usage => {}
         }
     }
 
@@ -1608,12 +1297,22 @@ impl App {
         let _ = self.save_persisted();
     }
 
+    /// Steps the deploy target to the next machine the fleet read names.
     pub fn toggle_target_node(&mut self) {
-        if self.target_node.contains("spark.local") {
-            self.target_node = "lab-cluster (DGX + Evo Mesh)".into();
-        } else {
-            self.target_node = "spark.local (10.0.0.19 Blackwell)".into();
+        let names: Vec<String> = self
+            .telemetry()
+            .map(|t| t.nodes.iter().map(|n| n.name.clone()).collect())
+            .unwrap_or_default();
+        if names.is_empty() {
+            let note = self.fleet_note();
+            self.set_status(format!("→ No machine to target: {note}"));
+            return;
         }
+        let next = names
+            .iter()
+            .position(|n| *n == self.target_node)
+            .map_or(0, |i| (i + 1) % names.len());
+        self.target_node = names[next].clone();
         self.set_status(format!("→ Target node: {}", self.target_node));
     }
 
@@ -1623,7 +1322,7 @@ impl App {
             let node = self.target_node.clone();
             m.status = "↓ Downloading...".into();
             self.set_status(format!(
-                "↓ Downloading {model_id} to {node} via `hf download` (17.8 GB)"
+                "↓ Downloading {model_id} to {node} via `hf download`"
             ));
         }
     }
@@ -1632,11 +1331,9 @@ impl App {
         if let Some(m) = self.local_models.get_mut(self.selected_model_row) {
             m.is_active = true;
             m.status = "● Loaded (Active)".into();
-            m.memory = "17.8 GB VRAM".into();
-            m.speed = "46.2 t/s".into();
             let id = m.id.clone();
             let node = self.target_node.clone();
-            self.set_status(format!("✓ Model {id} loaded into Metal GPU VRAM on {node}"));
+            self.set_status(format!("✓ Model {id} loaded on {node}"));
         }
     }
 
@@ -1684,19 +1381,9 @@ impl App {
         if !live.is_empty() {
             self.sandboxes = live;
         }
-        let (spark_live, evo_live, router_live, coderouter_live) = Self::probe_network_services();
-        self.spark_online = spark_live;
-        self.evo_online = evo_live;
-        self.router_online = router_live;
-        self.coderouter_online = coderouter_live;
-        self.local_models = Self::build_local_models(
-            self.cluster_telemetry.as_ref(),
-            spark_live,
-            evo_live,
-            router_live,
-        );
-        self.cloud_services = Self::seed_cloud_services(router_live);
-        self.usage_items = Self::build_usage_items(self.cluster_telemetry.as_ref());
+        self.router_online = Self::probe_router();
+        self.local_models = Self::build_local_models(self.telemetry());
+        self.cloud_services = Self::seed_cloud_services(self.router_online);
         self.set_status("✓ Telemetry refreshed: discovered live host agents & fleet");
     }
 
@@ -1807,22 +1494,11 @@ impl App {
                     self.refresh_all();
                 }
             }
-            (_, KeyCode::Char('p')) => match self.current_view {
-                DashboardView::LocalModels => {
-                    if let Some(model) = self.local_models.get(self.selected_model_row) {
-                        self.set_status(format!(
-                            "→ Pinging model {}: endpoint ready ({})",
-                            model.id, model.endpoint
-                        ));
-                    }
+            (_, KeyCode::Char('p')) if self.current_view == DashboardView::CloudServices => {
+                if let Some(svc) = self.cloud_services.get(self.selected_service_row) {
+                    self.set_status(format!("→ Probed service {}: {}", svc.name, svc.status));
                 }
-                DashboardView::CloudServices => {
-                    if let Some(svc) = self.cloud_services.get(self.selected_service_row) {
-                        self.set_status(format!("→ Probed service {}: {}", svc.name, svc.status));
-                    }
-                }
-                _ => {}
-            },
+            }
             (_, KeyCode::Enter) => match self.current_view {
                 DashboardView::Sandboxes => {
                     if let Some(sbx) = self.current_sandbox() {
@@ -1835,20 +1511,12 @@ impl App {
                 DashboardView::LocalModels => {
                     self.launch_selected_model();
                 }
-                DashboardView::Compute | DashboardView::Savings => {}
+                DashboardView::Compute | DashboardView::Savings | DashboardView::Usage => {}
                 DashboardView::CloudServices => {
                     if let Some(svc) = self.cloud_services.get(self.selected_service_row) {
                         self.set_status(format!(
                             "→ Service details: {} ({})",
                             svc.name, svc.subsystem
-                        ));
-                    }
-                }
-                DashboardView::Usage => {
-                    if let Some(u) = self.usage_items.get(self.selected_usage_row) {
-                        self.set_status(format!(
-                            "→ Quota: {} — {} of {}",
-                            u.category, u.consumed, u.quota
                         ));
                     }
                 }
@@ -2031,20 +1699,18 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let (spark_status, spark_color) = if app.spark_online {
-        ("● dgx:18300", Color::Green)
-    } else {
-        ("○ dgx", Color::DarkGray)
+    let (fleet_status, fleet_color) = match app.telemetry() {
+        Some(t) if t.online() > 0 => (
+            format!("● fleet {}/{}", t.online(), t.nodes.len()),
+            Color::Green,
+        ),
+        Some(t) => (format!("○ fleet 0/{}", t.nodes.len()), Color::DarkGray),
+        None => ("○ fleet —".to_string(), Color::DarkGray),
     };
     let (router_status, router_color) = if app.router_online {
         ("● router:1235", Color::Green)
     } else {
         ("○ router", Color::DarkGray)
-    };
-    let (evo_status, evo_color) = if app.evo_online {
-        ("● evo:8731", Color::Green)
-    } else {
-        ("○ evo", Color::DarkGray)
     };
     let iam_online = App::probe_addr("127.0.0.1:3690");
     let (iam_status, iam_color) = if iam_online {
@@ -2054,11 +1720,9 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let right_line = Line::from(vec![
-        Span::styled(spark_status, Style::default().fg(spark_color)),
+        Span::styled(fleet_status, Style::default().fg(fleet_color)),
         Span::raw(" · "),
         Span::styled(router_status, Style::default().fg(router_color)),
-        Span::raw(" · "),
-        Span::styled(evo_status, Style::default().fg(evo_color)),
         Span::raw("   "),
         Span::styled(iam_status, Style::default().fg(iam_color)),
         Span::raw("   "),
@@ -2651,48 +2315,38 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
         ])
         .split(chunks[0]);
 
-    let (total_prefill, total_decode) = if let Some(t) = &app.cluster_telemetry {
-        let p: f64 = t.nodes.iter().map(|n| n.prefill_tok_s).sum();
-        let d: f64 = t.nodes.iter().map(|n| n.decode_tok_s).sum();
-        (p, d)
-    } else {
-        (3906.0, 19.6)
-    };
-
-    let speed_summary = format!("{:.0} prefill · {:.1} gen t/s", total_prefill, total_decode);
-    render_kpi_card(
-        f,
-        kpi_chunks[0],
-        "Active Model",
-        "qwen3.8-flash-next",
-        Color::Green,
+    let telem = app.telemetry();
+    let counted = |n: Option<usize>| n.map_or_else(|| "—".to_string(), |n| n.to_string());
+    let engines = telem.map(|t| t.nodes.iter().filter(|n| !n.engines.is_empty()).count());
+    let mut ids: Vec<&String> = app.local_models.iter().map(|m| &m.id).collect();
+    ids.sort();
+    ids.dedup();
+    let models = telem.map(|_| ids.len());
+    let online = telem.map_or_else(
+        || "—".to_string(),
+        |t| format!("{}/{}", t.online(), t.nodes.len()),
     );
+    render_kpi_card(f, kpi_chunks[0], "Machines Online", &online, Color::Green);
     render_kpi_card(
         f,
         kpi_chunks[1],
-        "Context Length",
-        "1,000,000 (1M) / 262k",
+        "Engines Reported",
+        &counted(engines),
         Color::Cyan,
     );
     render_kpi_card(
         f,
         kpi_chunks[2],
-        "Inference Engines",
-        "vLLM NVFP4 + Halogen ROCm",
+        "Models Reported",
+        &counted(models),
         Color::Yellow,
     );
-    render_kpi_card(
-        f,
-        kpi_chunks[3],
-        "Cluster Speed",
-        &speed_summary,
-        Color::White,
-    );
+    render_kpi_card(f, kpi_chunks[3], "Engine Speed", "—", Color::White);
 
     // Models Table
     let model_block = Block::default()
         .title(Span::styled(
-            " Local Models Inventory (OpenAI-compatible & Zen Endpoints) ",
+            " Fleet Models (engines on /v1/devices records) ",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -2703,15 +2357,10 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
 
     let header = Row::new(vec![
         Span::styled("Model ID", Style::default().fg(Color::DarkGray)),
-        Span::styled("Backend Engine", Style::default().fg(Color::DarkGray)),
-        Span::styled("Target Node", Style::default().fg(Color::DarkGray)),
-        Span::styled("Params", Style::default().fg(Color::DarkGray)),
-        Span::styled("Context", Style::default().fg(Color::DarkGray)),
-        Span::styled("Quantization", Style::default().fg(Color::DarkGray)),
-        Span::styled("Memory Footprint", Style::default().fg(Color::DarkGray)),
-        Span::styled("Speed", Style::default().fg(Color::DarkGray)),
+        Span::styled("Engine", Style::default().fg(Color::DarkGray)),
+        Span::styled("Machine", Style::default().fg(Color::DarkGray)),
+        Span::styled("Hardware", Style::default().fg(Color::DarkGray)),
         Span::styled("Status", Style::default().fg(Color::DarkGray)),
-        Span::styled("Endpoint", Style::default().fg(Color::DarkGray)),
     ])
     .bottom_margin(1);
 
@@ -2733,12 +2382,6 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 Color::DarkGray
             };
-            let node_color = if m.target_node.contains("spark") {
-                Color::Cyan
-            } else {
-                Color::Yellow
-            };
-
             Row::new(vec![
                 Span::styled(
                     hanzo_gen::enso::format_model_id(&m.id),
@@ -2747,14 +2390,9 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(&m.backend, Style::default().fg(Color::Cyan)),
-                Span::styled(&m.target_node, Style::default().fg(node_color)),
-                Span::styled(&m.parameters, Style::default().fg(Color::Gray)),
-                Span::styled(&m.context_window, Style::default().fg(Color::Gray)),
-                Span::styled(&m.quantization, Style::default().fg(Color::DarkGray)),
-                Span::styled(&m.memory, Style::default().fg(Color::Gray)),
-                Span::styled(&m.speed, Style::default().fg(Color::Gray)),
+                Span::styled(&m.target_node, Style::default().fg(Color::Yellow)),
+                Span::styled(&m.hardware, Style::default().fg(Color::Gray)),
                 Span::styled(&m.status, Style::default().fg(status_color)),
-                Span::styled(&m.endpoint, Style::default().fg(Color::DarkGray)),
             ])
             .style(row_style)
         })
@@ -2764,17 +2402,23 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
         Constraint::Min(24),
         Constraint::Length(16),
         Constraint::Length(18),
-        Constraint::Length(8),
+        Constraint::Length(28),
         Constraint::Length(12),
-        Constraint::Length(10),
-        Constraint::Length(14),
-        Constraint::Length(9),
-        Constraint::Length(16),
-        Constraint::Length(22),
     ];
 
-    let table = Table::new(rows, widths).header(header).column_spacing(2);
-    f.render_widget(table, model_block.inner(chunks[1]));
+    if rows.is_empty() {
+        let note = match &app.fleet {
+            Some(Ok(_)) => "No device record reports a local_ai engine.".to_string(),
+            _ => app.fleet_note(),
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(note, Style::default().fg(Color::DarkGray))),
+            model_block.inner(chunks[1]),
+        );
+    } else {
+        let table = Table::new(rows, widths).header(header).column_spacing(2);
+        f.render_widget(table, model_block.inner(chunks[1]));
+    }
     f.render_widget(model_block, chunks[1]);
 
     // Model Architecture Details & HIP Policies
@@ -2790,27 +2434,20 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
         .border_style(Style::default().fg(Color::DarkGray));
 
     let diag_inner = diag_block.inner(chunks[2]);
+    let target = if app.target_node.is_empty() {
+        "—"
+    } else {
+        app.target_node.as_str()
+    };
     let diag_text = vec![
         Line::from(vec![
             Span::styled("Deployment Target:  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(&app.target_node, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::styled("   [ 'n': toggle node · 'd': pull via `hf` · 'l'/Enter: load VRAM ]", Style::default().fg(Color::Cyan)),
+            Span::styled(target, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled("   [ 'n': next machine · 'd': pull via `hf` · 'l'/Enter: load ]", Style::default().fg(Color::Cyan)),
         ]),
         Line::from(vec![
-            Span::styled("Model Architecture: ", Style::default().fg(Color::DarkGray)),
-            Span::styled("Qwen 3.8 Flash-Next with 1,000,000 (DGX vLLM) & 262,144 (Evo Halogen) context", Style::default().fg(Color::White)),
-        ]),
-        Line::from(vec![
-            Span::styled("Inference Routing:  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("hanzo-router (127.0.0.1:1235) -> DGX Blackwell (:18300) & Evo Strix Halo (:8731)", Style::default().fg(Color::Cyan)),
-        ]),
-        Line::from(vec![
-            Span::styled("Speculative Head:   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("2-token MTP speculative decoding active on DGX (62.4% acceptance) & Halogen (59.2%)", Style::default().fg(Color::Yellow)),
-        ]),
-        Line::from(vec![
-            Span::styled("ENGRAFT Overlays:   ", Style::default().fg(Color::DarkGray)),
-            Span::styled("Per-request .pleo token-addressed memory overlays supported with prefix-cache affinity", Style::default().fg(Color::Green)),
+            Span::styled("Engine Metrics:     ", Style::default().fg(Color::DarkGray)),
+            Span::styled(app.fleet_note(), Style::default().fg(Color::White)),
         ]),
         Line::from(vec![
             Span::styled("Enso Cloud Tiers:   ", Style::default().fg(Color::DarkGray)),
@@ -2958,15 +2595,17 @@ fn render_cloud_services_view(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(svc_block, chunks[1]);
 }
 
-// ── [5] Usage & Quota View ──────────────────────────────────────────────────
+// ── [5] Usage View ──────────────────────────────────────────────────────────
 
+/// Usage: the fleet's counts off `/v1/devices`, and the engine figures, which read
+/// `—` with the reason: no device record carries engine metrics, or the fleet
+/// read failed (its own sentence, e.g. signed out).
 fn render_usage_view(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Top KPI
-            Constraint::Length(8), // Usage Table with Bars
-            Constraint::Min(6),    // Throughput & Latency Gauges
+            Constraint::Min(6),    // Throughput & Latency
         ])
         .split(area);
 
@@ -2980,133 +2619,25 @@ fn render_usage_view(f: &mut Frame, area: Rect, app: &App) {
         ])
         .split(chunks[0]);
 
-    let telem = app.cluster_telemetry.as_ref();
-    let total_reqs = telem.map(|t| t.total_requests).unwrap_or(0);
-    let total_tokens = telem.map(|t| t.total_tokens).unwrap_or(0);
-    let reqs_str = format!("{} Completed", total_reqs);
-    let tokens_str = if total_tokens >= 1_000_000 {
-        format!("{:.2}M Tokens (Total)", total_tokens as f64 / 1_000_000.0)
-    } else if total_tokens >= 1_000 {
-        format!("{:.1}K Tokens (Total)", total_tokens as f64 / 1_000.0)
-    } else {
-        format!("{} Tokens (Total)", total_tokens)
-    };
-    let billing_meter = telem
-        .map(|t| t.billing_meter.as_str())
-        .unwrap_or("Local GPU Mesh");
-    let billing_credits = telem
-        .map(|t| t.billing_credits.as_str())
-        .unwrap_or("Unmetered (Zero Cloud Cost)");
-
+    let telem = app.telemetry();
+    let count = |n: Option<usize>| n.map_or_else(|| "—".to_string(), |n| n.to_string());
     render_kpi_card(
         f,
         kpi_chunks[0],
-        "Cluster Inferences",
-        &reqs_str,
+        "Machines",
+        &count(telem.map(|t| t.nodes.len())),
         Color::Green,
     );
     render_kpi_card(
         f,
         kpi_chunks[1],
-        "Tokens Consumed",
-        &tokens_str,
+        "Online",
+        &count(telem.map(|t| t.online())),
         Color::Cyan,
     );
-    render_kpi_card(
-        f,
-        kpi_chunks[2],
-        "Billing Meter",
-        billing_meter,
-        Color::Yellow,
-    );
-    render_kpi_card(
-        f,
-        kpi_chunks[3],
-        "Credits Remaining",
-        billing_credits,
-        Color::White,
-    );
+    render_kpi_card(f, kpi_chunks[2], "Requests", "—", Color::Yellow);
+    render_kpi_card(f, kpi_chunks[3], "Tokens", "—", Color::White);
 
-    let usage_block = Block::default()
-        .title(Span::styled(
-            " Subsystem Quotas & Consumption Metrics ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray));
-
-    let header = Row::new(vec![
-        Span::styled("Category", Style::default().fg(Color::DarkGray)),
-        Span::styled("Metric Description", Style::default().fg(Color::DarkGray)),
-        Span::styled("Consumed", Style::default().fg(Color::DarkGray)),
-        Span::styled("Monthly Quota", Style::default().fg(Color::DarkGray)),
-        Span::styled("Utilization Bar", Style::default().fg(Color::DarkGray)),
-        Span::styled("Trend", Style::default().fg(Color::DarkGray)),
-    ])
-    .bottom_margin(1);
-
-    let rows: Vec<Row> = app
-        .usage_items
-        .iter()
-        .enumerate()
-        .map(|(idx, u)| {
-            let is_sel = idx == app.selected_usage_row;
-            let row_style = if is_sel {
-                Style::default().bg(Color::Rgb(30, 40, 50)).fg(Color::White)
-            } else {
-                Style::default().fg(Color::White)
-            };
-
-            let bar_filled = (u.percentage as usize / 5).min(20);
-            let bar_empty = 20usize.saturating_sub(bar_filled);
-            let bar = format!(
-                "[{}{}] {}%",
-                "█".repeat(bar_filled),
-                "░".repeat(bar_empty),
-                u.percentage
-            );
-
-            Row::new(vec![
-                Span::styled(
-                    &u.category,
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(&u.metric, Style::default().fg(Color::DarkGray)),
-                Span::styled(&u.consumed, Style::default().fg(Color::Cyan)),
-                Span::styled(&u.quota, Style::default().fg(Color::Gray)),
-                Span::styled(
-                    bar,
-                    Style::default().fg(if u.percentage > 80 {
-                        Color::Red
-                    } else {
-                        Color::Green
-                    }),
-                ),
-                Span::styled(&u.trend, Style::default().fg(Color::DarkGray)),
-            ])
-            .style(row_style)
-        })
-        .collect();
-
-    let widths = [
-        Constraint::Length(22),
-        Constraint::Min(24),
-        Constraint::Length(16),
-        Constraint::Length(18),
-        Constraint::Length(26),
-        Constraint::Length(14),
-    ];
-
-    let table = Table::new(rows, widths).header(header).column_spacing(2);
-    f.render_widget(table, usage_block.inner(chunks[1]));
-    f.render_widget(usage_block, chunks[1]);
-
-    // Bottom Performance & Latency Telemetry
     let perf_block = Block::default()
         .title(Span::styled(
             " Realtime Throughput & SLA Metrics ",
@@ -3118,64 +2649,30 @@ fn render_usage_view(f: &mut Frame, area: Rect, app: &App) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    let perf_inner = perf_block.inner(chunks[2]);
-    let p50 = telem.map(|t| t.cluster_p50_latency_ms).unwrap_or(12.0);
-    let p95 = telem.map(|t| t.cluster_p95_latency_ms).unwrap_or(27.6);
-    let p99 = telem.map(|t| t.cluster_p99_latency_ms).unwrap_or(54.0);
-    let prefill_spd = telem.map(|t| t.cluster_prefill_tok_s).unwrap_or(0.0);
-    let decode_spd = telem.map(|t| t.cluster_decode_tok_s).unwrap_or(0.0);
-    let inflight = telem.map(|t| t.total_inflight).unwrap_or(0);
-    let queued = telem.map(|t| t.total_queued).unwrap_or(0);
-
-    let throughput_str = if prefill_spd > 0.0 || decode_spd > 0.0 {
-        format!(
-            "{:.0} tok/s prefill · {:.1} tok/s dec",
-            prefill_spd, decode_spd
-        )
-    } else {
-        "idle (ready)".to_string()
-    };
-    let inflight_str = format!("{} in-flight, {} queued", inflight, queued);
-
+    let label = |s: &'static str| Span::styled(s, Style::default().fg(Color::DarkGray));
+    let value = |s: &'static str| Span::styled(s, Style::default().fg(Color::White));
     let perf_lines = vec![
         Line::from(vec![
-            Span::styled("Cluster Speed:      ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                throughput_str,
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            label("Cluster Speed:      "),
+            value("—"),
             Span::raw("   "),
-            Span::styled("P50 Latency: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{:.1} ms", p50), Style::default().fg(Color::White)),
+            label("P50 Latency: "),
+            value("—"),
             Span::raw("   "),
-            Span::styled("P95 Latency: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{:.1} ms", p95), Style::default().fg(Color::White)),
+            label("P95 Latency: "),
+            value("—"),
             Span::raw("   "),
-            Span::styled("P99 Latency: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{:.1} ms", p99), Style::default().fg(Color::White)),
+            label("P99 Latency: "),
+            value("—"),
         ]),
+        Line::from(vec![label("Cluster Workload:   "), value("—")]),
         Line::from(vec![
-            Span::styled("Cluster Workload:   ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                inflight_str,
-                Style::default().fg(if inflight > 0 {
-                    Color::Cyan
-                } else {
-                    Color::Green
-                }),
-            ),
-            Span::raw("   "),
-            Span::styled("Zero-Copy Overlays: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "Active (.pleo token-addressed memory mesh)",
-                Style::default().fg(Color::LightCyan),
-            ),
+            label("Why:                "),
+            Span::styled(app.fleet_note(), Style::default().fg(Color::Yellow)),
         ]),
     ];
-    f.render_widget(Paragraph::new(perf_lines), perf_inner);
-    f.render_widget(perf_block, chunks[2]);
+    f.render_widget(Paragraph::new(perf_lines), perf_block.inner(chunks[1]));
+    f.render_widget(perf_block, chunks[1]);
 }
 
 // ── Shared Widgets ──────────────────────────────────────────────────────────
@@ -3320,6 +2817,29 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
 mod tests {
     use super::*;
 
+    /// Two registry records: `isis` online with an engine exposing two models, `ra`
+    /// offline with none.
+    fn fleet_fixture() -> Fleet {
+        let devices = crate::commands::devices::decode_devices(&serde_json::json!({
+            "devices": [
+                {"id": "dev_isis", "name": "isis", "os": "darwin", "arch": "arm64",
+                 "state": "online", "accelerator": "Apple M4 Max", "memory_gb": 128,
+                 "providers": [
+                    {"provider": "ollama", "instance": "ollama-local", "kind": "local_ai",
+                     "state": "ready", "shared": false, "models": ["zen5-mini", "qwen3-8b"]}
+                 ]},
+                {"id": "dev_ra", "name": "ra", "os": "darwin", "arch": "arm64", "state": "offline"}
+            ]
+        }))
+        .unwrap();
+        Ok(crate::commands::monitor::ClusterTelemetry {
+            nodes: devices
+                .iter()
+                .map(crate::commands::monitor::node_stats)
+                .collect(),
+        })
+    }
+
     #[test]
     fn test_app_initialization() {
         let app = App::new(None);
@@ -3328,14 +2848,14 @@ mod tests {
             "seed sandboxes should be present"
         );
         assert!(
-            !app.local_models.is_empty(),
-            "local models should be present"
+            app.local_models.is_empty(),
+            "no model is listed before the fleet is read"
         );
+        assert!(app.fleet.is_none());
         assert!(
             !app.cloud_services.is_empty(),
             "cloud services should be present"
         );
-        assert!(!app.usage_items.is_empty(), "usage items should be present");
         assert_eq!(
             app.current_view,
             DashboardView::Compute,
@@ -3412,6 +2932,7 @@ mod tests {
     #[test]
     fn test_navigation_across_views() {
         let mut app = App::new(None);
+        app.apply_telemetry(fleet_fixture());
 
         // LocalModels navigation
         app.set_view(DashboardView::LocalModels);
@@ -3428,14 +2949,6 @@ mod tests {
         assert_eq!(app.selected_service_row, 1);
         app.move_up();
         assert_eq!(app.selected_service_row, 0);
-
-        // Usage navigation
-        app.set_view(DashboardView::Usage);
-        assert_eq!(app.selected_usage_row, 0);
-        app.move_down();
-        assert_eq!(app.selected_usage_row, 1);
-        app.move_up();
-        assert_eq!(app.selected_usage_row, 0);
     }
 
     #[test]
@@ -3518,9 +3031,81 @@ mod tests {
     #[test]
     fn test_refresh_all() {
         let mut app = App::new(None);
+        app.apply_telemetry(fleet_fixture());
         app.refresh_all();
-        assert!(!app.local_models.is_empty());
+        assert_eq!(app.local_models.len(), 2);
         assert!(!app.cloud_services.is_empty());
+    }
+
+    #[test]
+    fn models_come_from_the_fleet_records_and_nothing_else() {
+        let mut app = App::new(None);
+        app.apply_telemetry(fleet_fixture());
+        let rows: Vec<(&str, &str, &str, &str)> = app
+            .local_models
+            .iter()
+            .map(|m| {
+                (
+                    m.id.as_str(),
+                    m.target_node.as_str(),
+                    m.backend.as_str(),
+                    m.hardware.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("zen5-mini", "isis", "ollama", "Apple M4 Max · 128GB"),
+                ("qwen3-8b", "isis", "ollama", "Apple M4 Max · 128GB"),
+            ]
+        );
+
+        // A failed read lists nothing and says why, in its own words.
+        app.apply_telemetry(Err("signed out — sign in: `hanzo auth login`".into()));
+        assert!(app.local_models.is_empty());
+        assert_eq!(app.fleet_note(), "signed out — sign in: `hanzo auth login`");
+    }
+
+    #[test]
+    fn usage_and_models_views_show_dashes_and_the_reason_never_invented_figures() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(None);
+        app.apply_telemetry(fleet_fixture());
+        let mut terminal = Terminal::new(TestBackend::new(160, 36)).unwrap();
+        let mut screen = |app: &App| {
+            terminal.draw(|f| ui(f, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        app.set_view(DashboardView::Usage);
+        let usage = screen(&app);
+        assert!(usage.contains("fleet 1/2"), "{usage}");
+        assert!(usage.contains(crate::commands::monitor::NO_ENGINE_METRICS));
+        app.set_view(DashboardView::LocalModels);
+        let models = screen(&app);
+        assert!(models.contains("isis") && models.contains("zen5-mini"));
+        for text in [&usage, &models] {
+            for fake in [
+                "Unmetered",
+                "Zero Cloud Cost",
+                "27.6",
+                "dgx",
+                "evo",
+                "spark",
+                "18300",
+                "8731",
+                "10.0.0",
+                "qwen3.8",
+            ] {
+                assert!(!text.contains(fake), "{fake:?} on screen");
+            }
+        }
     }
 
     #[test]
@@ -3540,11 +3125,22 @@ mod tests {
     #[test]
     fn test_model_and_container_actions() {
         let mut app = App::new(None);
-        let initial_node = app.target_node.clone();
+        // No fleet read yet: there is no machine to target.
         app.toggle_target_node();
-        assert_ne!(app.target_node, initial_node);
+        assert_eq!(app.target_node, "");
+        assert!(app
+            .current_status()
+            .unwrap_or_default()
+            .contains("No machine to target"));
+
+        // The target steps through the machines the registry names.
+        app.apply_telemetry(fleet_fixture());
         app.toggle_target_node();
-        assert_eq!(app.target_node, initial_node);
+        assert_eq!(app.target_node, "isis");
+        app.toggle_target_node();
+        assert_eq!(app.target_node, "ra");
+        app.toggle_target_node();
+        assert_eq!(app.target_node, "isis");
 
         app.download_selected_model();
         assert_eq!(

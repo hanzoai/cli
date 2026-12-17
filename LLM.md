@@ -345,7 +345,7 @@ ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
 same heartbeat platform.hanzo.ai `/platform/computers` draws), the rest of the links
-from `GET /v1/machines` (`/v1/devices` is a subset; a link carries no reading, so its
+from `GET /v1/devices` (a link carries no reading, so its
 row is os/arch + last seen and `—` elsewhere; one row per name, newest link wins; a
 link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on a host: it folds
 into the host's row and keeps it online, or stands in for a host with no row of its
@@ -372,6 +372,16 @@ absent rate, never `0.0`. Model serving is found, not configured: the listeners 
 whatever holds the GPU (nvidia compute-app pids and their parents) plus
 :8000/:30000, read as vLLM or SGLang Prometheus. Cloud reads run on their own task
 with a 10s ceiling: a slow API never stalls the local board.
+
+**The fleet table** (`commands/monitor.rs`: `hanzo status --infer`, `hanzo engine
+status`, `hanzo sandbox models`, the `hanzo up` board's Models/Usage pages) is `GET /v1/devices` read
+through `devices::open` + `devices::fetch_devices`, the same path as `hanzo devices
+list`: signed out, it fails with that command's sentence and exits non-zero (the
+board shows the sentence instead). One `NodeStats` per record (`node_stats`): name,
+state, os/arch, version, hardware = `accelerator` + `memory_gb`, engines = providers
+of kind `local_ai` and their `models`. The record names no engine metrics endpoint,
+so throughput, latency, tokens and billing read `—` with `monitor::NO_ENGINE_METRICS`;
+no machine name, address, hardware, model or figure is written in the CLI.
 
 Node capacity on the machines list comes from local hanzod's `/v1/mesh` cards
 (`cpus`/`gpus`/`memory_bytes` are what its capacity policy lets schedulers use,

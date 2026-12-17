@@ -1,8 +1,13 @@
-//! `hanzo monitor` — Real-time event-driven (SSE) telemetry & fleet monitor.
+//! `hanzo monitor` — this machine's `hanzod`, live, and the fleet table.
 //!
-//! Subscribes directly to `hanzod`'s coalesced Server-Sent Events stream
-//! (`GET http://127.0.0.1:3690/v1/events`) so the dashboard updates instantaneously
-//! on state changes without polling loops or cache pressure.
+//! `hanzo monitor` subscribes to the local `hanzod`'s coalesced Server-Sent Events
+//! stream (`GET /v1/events`) and redraws on each state change.
+//!
+//! The fleet (`hanzo status --infer`, `hanzo engine status`, the `hanzo up`
+//! board) is the org's device registry, `GET /v1/devices`, read through the seam
+//! `hanzo devices list` reads through: one row per record, named by the record,
+//! hardware and engines as the device reported them. Nothing about a machine is
+//! written here; what the record does not carry reads `—`.
 
 use anyhow::Result;
 use colored::*;
@@ -11,7 +16,10 @@ use serde_json::Value;
 use std::io::IsTerminal;
 use std::time::Duration;
 
+use crate::commands::devices::{self, host::MachineProvider, Device};
+use crate::commands::product::Seam;
 use crate::commands::up::compute::{canonical_os_arch, drain_sse_frames, parse_event_snapshot};
+use crate::config::Config;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct Args {
@@ -36,153 +44,167 @@ pub struct Args {
     pub hanzod: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// One machine of the fleet, as its `/v1/devices` record states it. The record
+/// names no engine metrics endpoint, so nothing here is a live engine reading:
+/// a figure the record does not carry is absent and renders `—`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeStats {
     pub name: String,
     pub online: bool,
-    pub model: String,
-    pub engine: String,
-    pub hardware: String,
-    pub context_str: String,
-    pub context_raw: usize,
-    pub prefill_tok_s: f64,
-    pub decode_tok_s: f64,
-    pub kv_usage_pct: f64,
-    pub kv_tokens: usize,
-    pub kv_total: usize,
-    pub spec_draft_acc: f64,
-    pub in_flight: usize,
-    pub queued: usize,
-    pub prefix_hit_rate: f64,
-    pub overlay_enabled: bool,
-    pub total_tokens: u64,
-    pub prompt_tokens: u64,
-    pub gen_tokens: u64,
-    pub requests_completed: u64,
-    pub prefix_queries: u64,
-    pub prefix_hits: u64,
-    pub draft_tokens_total: u64,
-    pub draft_tokens_accepted: u64,
-    pub p50_latency_ms: f64,
-    pub p95_latency_ms: f64,
-    pub p99_latency_ms: f64,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    /// The accelerator and memory the device reported; `None` when it reported neither.
+    pub hardware: Option<String>,
+    /// Its `local_ai` providers (local inference engines), by provider name.
+    pub engines: Vec<String>,
+    /// The model ids those engines expose, first seen first.
+    pub models: Vec<String>,
+    /// The last accepted heartbeat, RFC 3339.
+    pub last_seen: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// The fleet: one [`NodeStats`] per `/v1/devices` record, in the registry's order.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClusterTelemetry {
     pub nodes: Vec<NodeStats>,
-    pub router_online: bool,
-    pub router_url: String,
-    pub router_routes: usize,
-    pub router_balancing: String,
-    pub router_overlay_routing: bool,
-    pub total_requests: u64,
-    pub total_tokens: u64,
-    pub total_inflight: usize,
-    pub total_queued: usize,
-    pub cluster_p50_latency_ms: f64,
-    pub cluster_p95_latency_ms: f64,
-    pub cluster_p99_latency_ms: f64,
-    pub cluster_prefill_tok_s: f64,
-    pub cluster_decode_tok_s: f64,
-    pub billing_org: String,
-    pub billing_meter: String,
-    pub billing_credits: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<MonitorSnapshot>,
 }
 
-/// Converts a live `hanzod` event snapshot into `ClusterTelemetry` for `hanzo status` / `hanzo up`.
-pub fn telemetry_from_snapshot(snap: MonitorSnapshot) -> ClusterTelemetry {
-    let loaded_label = if snap.loaded.is_empty() {
-        "—".to_string()
-    } else {
-        snap.loaded
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+impl ClusterTelemetry {
+    pub fn online(&self) -> usize {
+        self.nodes.iter().filter(|n| n.online).count()
+    }
+}
+
+/// What every engine throughput, latency and token figure reads: no device record
+/// carries an engine metrics endpoint to read them from.
+pub const NO_ENGINE_METRICS: &str = "— (no device record carries engine metrics)";
+
+/// A `/v1/devices` record as a fleet row.
+pub fn node_stats(d: &Device) -> NodeStats {
+    let accelerator = d
+        .accelerator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let memory = d.memory_gb.filter(|gb| *gb > 0.0).map(devices::memory);
+    let hardware = match (accelerator, memory) {
+        (Some(a), Some(m)) => Some(format!("{a} · {m}")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, m) => m,
     };
-    let nodes: Vec<NodeStats> = snap
-        .peers
+    let engines: Vec<&MachineProvider> = d
+        .providers
         .iter()
-        .map(|p| NodeStats {
-            name: p.hostname.clone(),
-            online: p.state == "online",
-            model: if p.is_self {
-                loaded_label.clone()
-            } else {
-                String::new()
-            },
-            engine: format!("hanzod ({}/{})", p.os, p.arch),
-            hardware: if p.gpu_model.is_empty() {
-                format!("{}/{}", p.os, p.arch)
-            } else {
-                p.gpu_model.clone()
-            },
-            ..Default::default()
-        })
+        .filter(|p| p.kind == "local_ai")
         .collect();
-    let router_online = snap
-        .services
-        .iter()
-        .any(|s| s.unit.contains("router") && s.active);
-    let router_routes = snap.loaded.len();
-    ClusterTelemetry {
-        nodes,
-        router_online,
-        router_url: format!("http://{}", snap.http_addr),
-        router_routes,
-        router_balancing: "hanzod-sse".into(),
-        router_overlay_routing: true,
-        snapshot: Some(snap),
-        ..Default::default()
+    let mut models: Vec<String> = Vec::new();
+    for m in engines.iter().flat_map(|p| &p.models) {
+        if !models.contains(m) {
+            models.push(m.clone());
+        }
+    }
+    let (os, arch) = canonical_os_arch(&d.os, &d.arch);
+    NodeStats {
+        name: d.name.clone(),
+        online: d.state == "online",
+        os,
+        arch,
+        version: d.version.clone(),
+        hardware,
+        engines: engines.iter().map(|p| p.provider.clone()).collect(),
+        models,
+        last_seen: Some(d.last_seen.clone()).filter(|s| !s.is_empty()),
     }
 }
 
-/// Reads the single cached daemon snapshot (`GET /v1/events/snapshot`) without polling loops.
-pub async fn collect_telemetry() -> ClusterTelemetry {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return ClusterTelemetry::default(),
-    };
-    match fallback_snapshot(&client, "http://127.0.0.1:3690").await {
-        Ok(snap) => telemetry_from_snapshot(snap),
-        Err(_) => ClusterTelemetry::default(),
+/// The fleet off `GET /v1/devices`, read through the seam `hanzo devices list`
+/// reads through: a refusal is that command's error, word for word.
+pub async fn fleet(seam: &Seam) -> Result<ClusterTelemetry> {
+    let (_, records) = devices::fetch_devices(seam, None, None).await?;
+    Ok(ClusterTelemetry {
+        nodes: records.iter().map(node_stats).collect(),
+    })
+}
+
+/// The signed-in caller's fleet. Signed out, it fails with the sentence
+/// `hanzo devices list` prints, and the command exits non-zero.
+pub async fn collect_telemetry(cfg: &mut Config) -> Result<ClusterTelemetry> {
+    fleet(&devices::open(cfg).await?).await
+}
+
+/// `—` for an empty list, else its items joined.
+pub fn listed(items: &[String]) -> String {
+    if items.is_empty() {
+        "—".into()
+    } else {
+        items.join(", ")
     }
 }
 
-/// Renders either the live `hanzod` snapshot (preferred) or legacy `ClusterTelemetry`.
+/// `os/arch`, or `—` when the record names neither.
+fn platform(n: &NodeStats) -> String {
+    if n.os.is_empty() && n.arch.is_empty() {
+        "—".into()
+    } else {
+        format!("{}/{}", n.os, n.arch)
+    }
+}
+
+/// The fleet table, every column straight off the record.
 pub fn render_dashboard(telem: &ClusterTelemetry) {
-    if let Some(ref snap) = telem.snapshot {
-        render_snapshot(snap);
-        return;
+    print!("{}", dashboard(telem));
+}
+
+fn dashboard(telem: &ClusterTelemetry) -> String {
+    let mut out = format!(
+        "{} ({} machines · {} online)\n",
+        "Fleet".bold(),
+        telem.nodes.len(),
+        telem.online()
+    );
+    if telem.nodes.is_empty() {
+        out.push_str("  no devices found — run `hanzo devices link` to link this host\n");
+        return out;
     }
-    let snap = MonitorSnapshot {
-        node: "local".into(),
-        cloud_url: "https://hanzo.app".into(),
-        http_addr: telem.router_url.clone(),
-        transport: "snapshot".into(),
-        peers: telem
-            .nodes
-            .iter()
-            .map(|n| PeerRow {
-                hostname: n.name.clone(),
-                gpu_model: n.hardware.clone(),
-                state: if n.online {
-                    "online".into()
-                } else {
-                    "offline".into()
-                },
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    };
-    render_snapshot(&snap);
+    out.push_str(&format!(
+        "  {:<14} {:<8} {:<13} {:<26} {:<16} {:<28} {:<12} {}\n",
+        "NAME".dimmed(),
+        "STATE".dimmed(),
+        "PLATFORM".dimmed(),
+        "HARDWARE".dimmed(),
+        "ENGINE".dimmed(),
+        "MODELS".dimmed(),
+        "VERSION".dimmed(),
+        "LAST SEEN".dimmed()
+    ));
+    for n in &telem.nodes {
+        let dot = if n.online {
+            "●".green()
+        } else {
+            "○".dimmed()
+        };
+        out.push_str(&format!(
+            "{dot} {:<14} {:<8} {:<13} {:<26} {:<16} {:<28} {:<12} {}\n",
+            n.name,
+            if n.online { "online" } else { "offline" },
+            platform(n),
+            n.hardware.as_deref().unwrap_or("—"),
+            listed(&n.engines),
+            listed(&n.models),
+            if n.version.is_empty() {
+                "—"
+            } else {
+                n.version.as_str()
+            },
+            n.last_seen.as_deref().unwrap_or("—")
+        ));
+    }
+    out.push_str(&format!(
+        "  {} {NO_ENGINE_METRICS}\n",
+        "engine metrics:".dimmed()
+    ));
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -568,6 +590,139 @@ pub async fn run(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::product::SIGNED_OUT_HINT;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Three `/v1/devices` records as the cloud returns them: `isis` online with a
+    /// login and a `local_ai` engine (one model listed twice), `ra` offline with
+    /// nothing reported, `van` with memory but no accelerator.
+    const DEVICES: &str = r#"{"devices":[
+        {"id":"dev_isis","kind":"desktop","name":"isis","os":"macos","arch":"aarch64",
+         "version":"8.5.1526","state":"online","routable":true,
+         "last_seen":"2026-12-17T08:00:00Z","linked_at":"2026-12-01T00:00:00Z",
+         "owned":true,"accelerator":"Apple M4 Max","memory_gb":128,
+         "providers":[
+           {"provider":"claude","instance":"claude","kind":"login","state":"ready","shared":false},
+           {"provider":"ollama","instance":"ollama-local","kind":"local_ai","state":"ready",
+            "shared":false,"models":["zen5-mini","qwen3-8b","zen5-mini"]}
+         ]},
+        {"id":"dev_ra","kind":"desktop","name":"ra","os":"darwin","arch":"arm64",
+         "version":"","state":"offline","routable":false,"last_seen":"",
+         "linked_at":"2026-12-01T00:00:00Z","owned":true,"providers":null},
+        {"id":"dev_van","kind":"node","name":"van","os":"linux","arch":"amd64",
+         "version":"8.5.1526","state":"online","routable":false,
+         "linked_at":"2026-12-01T00:00:00Z","owned":false,"memory_gb":62.5}
+    ]}"#;
+
+    /// Answers one request with `status` and `body`, handing back the request line.
+    async fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            req.lines().next().unwrap_or("").to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn node_stats_reads_the_record_and_invents_nothing() {
+        let records = devices::decode_devices(&serde_json::from_str(DEVICES).unwrap()).unwrap();
+        let nodes: Vec<NodeStats> = records.iter().map(node_stats).collect();
+
+        assert_eq!(
+            nodes[0],
+            NodeStats {
+                name: "isis".into(),
+                online: true,
+                os: "darwin".into(),
+                arch: "arm64".into(),
+                version: "8.5.1526".into(),
+                hardware: Some("Apple M4 Max · 128GB".into()),
+                engines: vec!["ollama".into()],
+                models: vec!["zen5-mini".into(), "qwen3-8b".into()],
+                last_seen: Some("2026-12-17T08:00:00Z".into()),
+            }
+        );
+        // A record that reports nothing reads as nothing: no hardware, engine,
+        // model, version or heartbeat is supplied for it.
+        assert_eq!(
+            nodes[1],
+            NodeStats {
+                name: "ra".into(),
+                online: false,
+                os: "darwin".into(),
+                arch: "arm64".into(),
+                ..NodeStats::default()
+            }
+        );
+        assert_eq!(nodes[2].hardware.as_deref(), Some("62.5GB"));
+        assert!(nodes[2].engines.is_empty());
+
+        let telem = ClusterTelemetry { nodes };
+        assert_eq!(telem.online(), 2);
+        let text = dashboard(&telem);
+        assert!(text.contains("3 machines · 2 online"), "{text}");
+        assert!(text.contains("isis") && text.contains("ra") && text.contains("van"));
+        assert!(text.contains("Apple M4 Max · 128GB"));
+        assert!(text.contains("zen5-mini, qwen3-8b"));
+        assert!(text.contains("2026-12-17T08:00:00Z"));
+        assert!(text.contains(NO_ENGINE_METRICS));
+        for absent in ["dbc", "claude", "Unmetered", "tok/s", " ms"] {
+            assert!(!text.contains(absent), "{absent:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_registry_says_so() {
+        let text = dashboard(&ClusterTelemetry::default());
+        assert!(text.contains("0 machines · 0 online"));
+        assert!(text.contains("hanzo devices link"));
+    }
+
+    #[tokio::test]
+    async fn fleet_is_one_row_per_v1_devices_record() {
+        let (base, srv) = serve_once("200 OK", DEVICES).await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let telem = fleet(&seam).await.unwrap();
+        let names: Vec<&str> = telem.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["isis", "ra", "van"]);
+        assert!(srv.await.unwrap().starts_with("GET /v1/devices "));
+    }
+
+    #[tokio::test]
+    async fn signed_out_fleet_fails_with_the_devices_list_sentence() {
+        const REFUSED: &str = r#"{"error":"validated principal is required"}"#;
+        let (base, srv) = serve_once("401 Unauthorized", REFUSED).await;
+        let console = fleet(&Seam::for_http_test(&base, "", None))
+            .await
+            .expect_err("a signed-out fleet read is an error, never an empty fleet");
+        srv.await.unwrap();
+
+        let (base, srv) = serve_once("401 Unauthorized", REFUSED).await;
+        let list = devices::fetch_devices(&Seam::for_http_test(&base, "", None), None, None)
+            .await
+            .unwrap_err();
+        srv.await.unwrap();
+
+        assert_eq!(format!("{console:#}"), format!("{list:#}"));
+        assert_eq!(
+            format!("{console:#}"),
+            format!("list devices: {SIGNED_OUT_HINT}")
+        );
+    }
 
     #[test]
     fn parses_monitor_snapshot_from_hanzod_sse_event() {

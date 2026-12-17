@@ -445,7 +445,7 @@ enum Commands {
 
     /// Show local 3-layer system status and cloud fleet health: unhealthy first, then clusters, applications & machines
     Status {
-        /// Show the local GPU inference cluster instead of the cloud
+        /// Show the fleet as the device registry (`/v1/devices`) states it
         #[arg(
             long,
             visible_alias = "nodes",

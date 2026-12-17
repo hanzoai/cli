@@ -914,9 +914,6 @@ pub async fn up() -> Result<()> {
     } else {
         println!("  {} hanzo-router is active (:1235)", "●".green());
     }
-
-    let telem = crate::commands::monitor::collect_telemetry().await;
-    crate::commands::monitor::render_dashboard(&telem);
     Ok(())
 }
 
@@ -937,9 +934,9 @@ pub async fn down() -> Result<()> {
     Ok(())
 }
 
-/// `hanzo engine status` — non-interactive inference telemetry snapshot
-pub async fn status() -> Result<()> {
-    let telem = crate::commands::monitor::collect_telemetry().await;
+/// `hanzo engine status` — the fleet off the device registry
+pub async fn status(cfg: &mut Config) -> Result<()> {
+    let telem = crate::commands::monitor::collect_telemetry(cfg).await?;
     crate::commands::monitor::render_dashboard(&telem);
     Ok(())
 }

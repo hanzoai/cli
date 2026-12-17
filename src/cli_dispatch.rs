@@ -93,7 +93,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             } => commands::engine::serve(&config, model, overlay, passthrough).await?,
             EngineCommands::Up => commands::engine::up().await?,
             EngineCommands::Down => commands::engine::down().await?,
-            EngineCommands::Status => commands::engine::status().await?,
+            EngineCommands::Status => commands::engine::status(&mut config).await?,
         },
         Commands::Eval(args) => commands::eval::run(&mut config, args).await?,
         Commands::Model { command } => match command {
@@ -434,7 +434,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(SandboxCommands::Stop { name }) => {
                 resources::sandbox_stop(&mut config, name).await?
             }
-            Some(SandboxCommands::Models) => list_models(),
+            Some(SandboxCommands::Models) => list_models(&mut config).await?,
             Some(SandboxCommands::Pull { model, node }) => {
                 commands::engine::pull(&model, &node).await?
             }
@@ -770,26 +770,32 @@ fn explore_sandboxes() {
     explore_models();
 }
 
-fn list_models() {
-    let app = commands::up::tui::App::new(commands::up::tui::App::store());
+/// `hanzo sandbox models`: the models the fleet's engines report on `/v1/devices`.
+async fn list_models(cfg: &mut crate::config::Config) -> Result<()> {
+    let telem = commands::monitor::collect_telemetry(cfg).await?;
+    let models = commands::up::tui::App::build_local_models(Some(&telem));
+    if models.is_empty() {
+        println!("no device record reports a local_ai engine");
+        return Ok(());
+    }
     println!(
-        "{:<36} {:<16} {:<24} {:<10} {:<18} ENDPOINT",
-        "MODEL ID", "BACKEND", "TARGET NODE", "PARAMS", "STATUS"
+        "{:<36} {:<16} {:<16} {:<28} STATUS",
+        "MODEL ID", "ENGINE", "MACHINE", "HARDWARE"
     );
-    for m in &app.local_models {
+    for m in &models {
         if hanzo_gen::enso::is_hidden_enso_model(&m.id) {
             continue;
         }
         println!(
-            "{:<36} {:<16} {:<24} {:<10} {:<18} {}",
+            "{:<36} {:<16} {:<16} {:<28} {}",
             hanzo_gen::enso::format_model_id(&m.id),
             m.backend,
             m.target_node,
-            m.parameters,
+            m.hardware,
             m.status,
-            m.endpoint,
         );
     }
+    Ok(())
 }
 
 fn explore_models() {

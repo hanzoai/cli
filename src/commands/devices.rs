@@ -176,6 +176,12 @@ pub struct Device {
     pub accelerator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_gb: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub providers: Vec<host::MachineProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -240,7 +246,14 @@ pub(crate) fn usage_query(by: Option<&str>, from: Option<&str>, to: Option<&str>
     query
 }
 
-async fn fetch_devices(
+/// The seam every `/v1/devices` read opens. `hanzo devices` and the console's
+/// fleet both open it here and read through [`fetch_devices`], so a signed-out
+/// caller gets the same sentence from each.
+pub(crate) async fn open(cfg: &mut Config) -> Result<Seam> {
+    Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await
+}
+
+pub(crate) async fn fetch_devices(
     seam: &Seam,
     class: Option<&str>,
     state: Option<&str>,
@@ -309,8 +322,7 @@ async fn list(
     state: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let (val, devices) = fetch_devices(&seam, class, state).await?;
+    let (val, devices) = fetch_devices(&open(cfg).await?, class, state).await?;
     if as_json {
         println!("{}", format_json(&val)?);
         return Ok(());
@@ -320,6 +332,15 @@ async fn list(
         render_devices_table(&devices, cfg.device.active.as_deref())
     );
     Ok(())
+}
+
+/// A device's reported memory, `128GB` or `15.5GB`.
+pub(crate) fn memory(gb: f64) -> String {
+    if gb.fract().abs() < f64::EPSILON {
+        format!("{gb:.0}GB")
+    } else {
+        format!("{gb:.1}GB")
+    }
 }
 
 pub(crate) fn render_devices_table(devices: &[Device], active_id: Option<&str>) -> String {
@@ -355,16 +376,7 @@ pub(crate) fn render_devices_table(devices: &[Device], active_id: Option<&str>) 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("-");
-        let mem = d
-            .memory_gb
-            .map(|gb| {
-                if (gb.fract()).abs() < f64::EPSILON {
-                    format!("{gb:.0}GB")
-                } else {
-                    format!("{gb:.1}GB")
-                }
-            })
-            .unwrap_or_else(|| "-".to_string());
+        let mem = d.memory_gb.map(memory).unwrap_or_else(|| "-".to_string());
         let route_label = if d.routable { "routable" } else { "direct" };
         let owner = if d.owner_label.is_empty() {
             String::new()
@@ -380,7 +392,7 @@ pub(crate) fn render_devices_table(devices: &[Device], active_id: Option<&str>) 
 }
 
 async fn accounts(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let seam = open(cfg).await?;
     let val = fetch_accounts(&seam).await?;
     if as_json {
         println!("{}", format_json(&val)?);
@@ -427,7 +439,7 @@ async fn usage(
     to: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let seam = open(cfg).await?;
     let val = fetch_usage(&seam, by, from, to).await?;
     if as_json {
         println!("{}", format_json(&val)?);

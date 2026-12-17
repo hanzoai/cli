@@ -23,6 +23,9 @@ use crate::commands::product::{envelope_error, Seam};
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, provider};
 
+/// One provider instance's state on a device, as the heartbeat sends it and
+/// `/v1/devices` returns it (cloud `SourceProvider`): `kind` is `login`, `key` or
+/// `local_ai` (a local inference engine), `models` the model ids it exposes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineProvider {
     pub provider: String,
@@ -32,6 +35,8 @@ pub struct MachineProvider {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan: String,
     pub shared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 const HANZOD_ENGINE_CATALOG_URL: &str = "http://127.0.0.1:3690/v1/engine/catalog";
@@ -564,20 +569,14 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|dir| {
-        if is_executable_file(&dir.join(bin)) {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                if is_executable_file(&dir.join(format!("{bin}.{ext}"))) {
-                    return true;
-                }
-            }
-        }
-        false
-    })
+    #[cfg(windows)]
+    let names: Vec<String> = std::iter::once(bin.to_string())
+        .chain(["exe", "cmd", "bat"].map(|ext| format!("{bin}.{ext}")))
+        .collect();
+    #[cfg(not(windows))]
+    let names = [bin.to_string()];
+    dirs.iter()
+        .any(|dir| names.iter().any(|n| is_executable_file(&dir.join(n))))
 }
 
 fn binary_installed(bin: &str) -> bool {
@@ -614,6 +613,7 @@ async fn probe_hanzod_engine(url: &str, shared: bool) -> Option<MachineProvider>
         state: "ready".into(),
         plan,
         shared,
+        models: Vec::new(),
     })
 }
 
@@ -627,6 +627,7 @@ async fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
         state: "ready".into(),
         plan: "unified".into(),
         shared,
+        models: Vec::new(),
     }];
 
     // Local provider API keys stored in the CLI's portable Vault.
@@ -642,6 +643,7 @@ async fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
                 state: "ready".into(),
                 plan: String::new(),
                 shared,
+                models: Vec::new(),
             });
         }
     }
@@ -665,6 +667,7 @@ async fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
                 state: "ready".into(),
                 plan: String::new(),
                 shared,
+                models: Vec::new(),
             });
         }
     }
@@ -768,6 +771,7 @@ mod tests {
             state: "ready".into(),
             plan: String::new(),
             shared: true,
+            models: Vec::new(),
         }];
         let doc = beat_document("2026-11-22T05:00:00Z", "8.5.1336", "", &provs, 2).unwrap();
         let v: Value = serde_json::from_str(&doc).unwrap();
