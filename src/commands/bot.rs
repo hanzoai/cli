@@ -434,11 +434,45 @@ pub async fn status(engine_url: String, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Supply an explicit empty config so the companion cannot pick up network,
+/// mount or secret settings from a project's ./vm.json. Keep it until exit.
+fn sandbox_vm_args(
+    allow_net: bool,
+    command: Vec<String>,
+) -> Result<(tempfile::NamedTempFile, Vec<String>)> {
+    use std::io::Write;
+
+    let mut config = tempfile::NamedTempFile::new().context("creating isolated VM config")?;
+    config
+        .write_all(b"{}")
+        .context("writing isolated VM config")?;
+    let path = config
+        .path()
+        .to_str()
+        .context("VM config path is not UTF-8")?;
+    let mut argv = vec![
+        "run".into(),
+        "--config".into(),
+        path.to_owned(),
+        "--cpus".into(),
+        "2".into(),
+        "--memory".into(),
+        "2048".into(),
+    ];
+    if allow_net {
+        argv.push("--allow-net".into());
+    }
+    argv.push("--".into());
+    argv.extend(command);
+    Ok((config, argv))
+}
+
 /// `hanzo sandbox exec` — execute a command inside the kernel Seatbelt sandbox (`dev sandbox`)
 /// or inside a hardware-virtualized `hanzo-vm` Linux microVM (`--vm`).
 pub async fn sandbox_exec(
     cfg: &Config,
     use_vm: bool,
+    allow_net: bool,
     cd: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<()> {
@@ -450,16 +484,8 @@ pub async fn sandbox_exec(
     let title = format!("hanzo sandbox exec -- {}", command.join(" "));
     if use_vm {
         let vm_bin = vm::resolve_or_install().await?;
-        let mut argv = vec![
-            "run".to_string(),
-            "--allow-net".to_string(),
-            "--cpus".to_string(),
-            "2".to_string(),
-            "--memory".to_string(),
-            "2048".to_string(),
-            "--".to_string(),
-        ];
-        argv.extend(command);
+        vm::preflight_boot(&vm_bin)?;
+        let (_config, argv) = sandbox_vm_args(allow_net, command)?;
         return launch::exec_linked(cfg, "sandbox", &title, &vm_bin, &argv, Vec::new()).await;
     }
 
@@ -653,6 +679,37 @@ fn strip_html_tags(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_vm_ignores_project_config_and_preserves_guest_argv() {
+        let guest = vec!["echo".into(), "--allow-net".into(), "a b".into()];
+        let (config, argv) = sandbox_vm_args(false, guest.clone()).unwrap();
+        assert_eq!(argv[..2], ["run", "--config"]);
+        assert_eq!(std::path::Path::new(&argv[2]), config.path());
+        assert_eq!(std::fs::read_to_string(&argv[2]).unwrap(), "{}");
+        assert_eq!(argv[3..8], ["--cpus", "2", "--memory", "2048", "--"]);
+        assert_eq!(&argv[8..], guest.as_slice());
+        let (_config, argv) = sandbox_vm_args(true, vec!["ls".into()]).unwrap();
+        assert_eq!(argv[7..], ["--allow-net", "--", "ls"]);
+    }
+
+    #[test]
+    fn sandbox_exec_rejects_conflicting_host_and_guest_options() {
+        use clap::Parser;
+
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["hanzo", "sandbox", "exec"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--vm", "--", "ls"]).is_ok());
+        assert!(parse(&["--vm", "--allow-net", "--", "ls"]).is_ok());
+        assert!(parse(&["--allow-net", "--", "ls"]).is_err());
+        assert!(parse(&["--vm", "-C", ".", "--", "ls"]).is_err());
+        assert!(parse(&["-C", ".", "--", "ls"]).is_ok());
+    }
 
     #[test]
     fn extracts_title_and_h1_from_rendered_dom() {

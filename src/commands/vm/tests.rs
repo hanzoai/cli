@@ -386,3 +386,26 @@ fn a_failed_create_says_what_it_printed_last() {
         "checkpoint create failed (exit status: 1) and printed nothing on stderr"
     );
 }
+
+#[test]
+fn arm64_requires_a_positive_capability_and_preserves_nonboot_commands() {
+    assert!(exclusive_guest_cid(br#"{"exclusive_guest_cid":true}"#));
+    for data in [
+        "",
+        "invalid",
+        "{}",
+        r#"{"exclusive_guest_cid":false}"#,
+        r#"{"exclusive_guest_cid":"true"}"#,
+    ] {
+        assert!(!exclusive_guest_cid(data.as_bytes()));
+    }
+    for command in ["measure", "capabilities", "init", "upgrade", "prune"] {
+        assert!(!args_need_virtualization(&[command.into()]));
+    }
+    assert!(!args_need_virtualization(&["run".into(), "--help".into()]));
+    assert!(args_need_virtualization(&[
+        "run".into(),
+        "--".into(),
+        "--help".into()
+    ]));
+}

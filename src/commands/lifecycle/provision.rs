@@ -94,16 +94,16 @@ impl Blueprint {
             format!("hanzo-vm {} k3s runtime", self.vm)
         };
         let mut steps = Vec::new();
+        if self.native {
+            steps.push(step("runtime", &[], runtime.clone()));
+        }
         if self.mode == "ai-only" {
-            if self.native {
-                steps.push(step("runtime", &[], runtime));
-            }
             steps.push(step("engine", &[], "local AI engine and router".into()));
             return steps;
         }
         steps.push(step(
             "cloud",
-            &[],
+            if self.native { &["runtime"] } else { &[] },
             format!(
                 "{runtime}, then Cloud ({}) until its Deployment is ready",
                 self.cloud

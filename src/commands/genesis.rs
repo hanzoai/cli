@@ -1003,6 +1003,7 @@ pub async fn reconcile(
     cfg: &mut Config,
     dry_run: bool,
     native: bool,
+    allow_runc: bool,
     json_out: bool,
 ) -> Result<()> {
     let state = project::load_state().unwrap_or_default();
@@ -1012,7 +1013,14 @@ pub async fn reconcile(
     let drift = compute_reconcile_drift(&state, &rows);
     let converged = drift.is_empty();
 
+    let runtime = lifecycle::RuntimeChoice::from_flags(
+        native || state.runtime.backend == "native-linux",
+        allow_runc,
+    );
     if dry_run || converged {
+        if runtime.native {
+            eprintln!("{}", lifecycle::runtime::RUNC_WARNING);
+        }
         let out = json!({
             "dry_run": dry_run,
             "converged": converged,
@@ -1053,20 +1061,27 @@ pub async fn reconcile(
         return Ok(());
     }
 
-    // Attempt hanzod reconciliation first, then apply local blueprint if needed.
-    let hanzod_outcome = lc_client::call_lifecycle(
-        Some(cfg),
-        Method::POST,
-        "reconcile",
-        Some(json!({ "native": native })),
-        false,
-    )
-    .await;
-
-    let handled_by_hanzod = matches!(hanzod_outcome, Ok(lc_client::HanzodOutcome::Handled(_)));
+    // A cold daemon may choose its own default Linux backend. Let the
+    // checked local apply own startup, including native and saved requests.
+    let handled_by_hanzod = if !runtime.native && crate::commands::up::managed_vm_active() {
+        runtime.authorize(lifecycle::UpMode::CloudOnly)?;
+        crate::commands::vm::check_installed_isolation()?;
+        matches!(
+            lc_client::call_lifecycle(
+                Some(cfg),
+                Method::POST,
+                "reconcile",
+                Some(json!({ "native": false })),
+                false,
+            )
+            .await,
+            Ok(lc_client::HanzodOutcome::Handled(_))
+        )
+    } else {
+        false
+    };
     if !handled_by_hanzod {
         let boot = resources::boot_from_state(&state);
-        let use_native = native || state.runtime.backend == "native-linux";
         let mode = if state.platform.engine_enabled && !state.platform.cloud_enabled {
             lifecycle::UpMode::AiOnly
         } else if !state.apps.is_empty() {
@@ -1074,7 +1089,7 @@ pub async fn reconcile(
         } else {
             lifecycle::UpMode::CloudOnly
         };
-        lifecycle::env_up(cfg, boot, mode, None, false, true, use_native, None).await?;
+        lifecycle::env_up(cfg, boot, mode, None, false, true, runtime, None).await?;
     }
 
     let post_rows = lifecycle::status::build_local_ps_rows()
@@ -1104,13 +1119,21 @@ pub async fn reconcile(
     Ok(())
 }
 
-pub async fn rollback(cfg: &mut Config, dry_run: bool, json_out: bool) -> Result<()> {
+pub async fn rollback(
+    cfg: &mut Config,
+    dry_run: bool,
+    json_out: bool,
+    allow_runc: bool,
+) -> Result<()> {
     if !dry_run {
-        return lifecycle::env_rollback(cfg).await;
+        return lifecycle::env_rollback(cfg, allow_runc).await;
     }
     let path = provision::journal_path()?;
     match provision::rollback_target(&path) {
         Ok(target) => {
+            if target.native {
+                eprintln!("{}", lifecycle::runtime::RUNC_WARNING);
+            }
             let out = json!({
                 "dry_run": true,
                 "available": true,
