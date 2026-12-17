@@ -250,7 +250,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                 && board.cluster_nodes.is_empty() =>
         {
             lines.push(Line::from(dim(
-                "  no other machines linked — `hanzo machines link` on one",
+                "  no other machines linked — `hanzo devices link` on one",
             )))
         }
         (Reading::Ok, Reading::Ok) => {}
