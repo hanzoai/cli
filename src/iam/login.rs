@@ -336,6 +336,9 @@ async fn report(cfg: &Config, brand: &str, filed: &Filed, want: Option<&Wanted>)
     let id = &filed.id;
     let tokens = store::token_for(cfg, brand, id).ok().flatten();
     let label = match &tokens {
+        Some(tokens) if crate::commands::lifecycle::client::hermetic_test_mode() => {
+            super::identity::email(&tokens.access_token).unwrap_or_else(|| id.name.clone())
+        }
         Some(tokens) => match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             oauth::userinfo(brand, &tokens.access_token),
@@ -443,6 +446,13 @@ pub async fn whoami(cfg: &mut Config, brand: &str, all: bool) -> Result<()> {
     );
     if let Some(note) = super::context_switch::context_org_note(cfg, &id) {
         println!("{} {note}", "context org:".dimmed());
+    }
+
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        if let Some(email) = super::identity::email(&tokens.access_token) {
+            println!("{} {}", "email:".dimmed(), email);
+        }
+        return Ok(());
     }
 
     let who = oauth::userinfo(brand, &tokens.access_token).await?;
@@ -597,6 +607,9 @@ pub async fn logout(
 ///
 /// A brand with no IAM origin has no session to end.
 async fn revoke_all(brand: &str, removed: &[store::Removed]) {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return;
+    }
     let Some(origin) = super::paths::server_url_for_brand(brand) else {
         return;
     };
