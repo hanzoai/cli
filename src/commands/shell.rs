@@ -201,30 +201,38 @@ async fn daemon(cfg: &Config) -> Result<()> {
     let config_path = cfg.effective_path();
     let mut previous = None;
     let mut beat = None;
+    let hermetic = crate::commands::lifecycle::client::hermetic_test_mode();
+    let poll = if hermetic {
+        std::time::Duration::from_millis(200)
+    } else {
+        std::time::Duration::from_secs(2)
+    };
     // The OS releases the singleton lock on every exit, including crashes.
     while enabled.exists() {
         // Login/account changes in another terminal must reach this long-lived
         // process too. The configuration index holds no credential secrets.
-        let current = std::fs::read(&config_path).ok();
-        if beat.is_none() || current != previous {
-            if let (Ok(fresh), Ok(root)) = (
-                Config::load(Some(config_path.clone())),
-                hanzo_gen::Root::need(),
-            ) {
-                let api = crate::commands::network::active(&fresh).api;
-                let host = crate::commands::dev::Store::host(fresh);
-                beat = Some(hanzo_gen::target::beat_and_serve(
-                    host,
-                    &root,
-                    crate::iam::paths::DEFAULT_BRAND,
-                    &api,
-                    &hanzo_gen::context::machine_id(&root),
-                    &hanzo_gen::context::hostname(&root),
-                ));
-                previous = current;
+        if !hermetic {
+            let current = std::fs::read(&config_path).ok();
+            if beat.is_none() || current != previous {
+                if let (Ok(fresh), Ok(root)) = (
+                    Config::load(Some(config_path.clone())),
+                    hanzo_gen::Root::need(),
+                ) {
+                    let api = crate::commands::network::active(&fresh).api;
+                    let host = crate::commands::dev::Store::host(fresh);
+                    beat = Some(hanzo_gen::target::beat_and_serve(
+                        host,
+                        &root,
+                        crate::iam::paths::DEFAULT_BRAND,
+                        &api,
+                        &hanzo_gen::context::machine_id(&root),
+                        &hanzo_gen::context::hostname(&root),
+                    ));
+                    previous = current;
+                }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(poll).await;
     }
     Ok(())
 }
