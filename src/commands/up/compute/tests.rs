@@ -47,9 +47,11 @@ fn spark_machine() -> Machine {
     }
 }
 
+/// A heartbeat from `host` that names its registry record, `dev_<host>`.
 fn target(id: &str, host: &str, status: &str, at: &str) -> Target {
     let mut t: Target = serde_json::from_value(serde_json::json!({
         "id": id, "label": host, "kind": "gpu", "status": status, "host": host,
+        "deviceId": format!("dev_{host}"),
         "spec": {"os": "linux", "arch": "amd64", "cpus": 32, "memory": 68719476736i64,
                  "gpus": [{"vendor": "nvidia", "model": "RTX 4090", "memory": 25757220864i64}]},
         "metrics": {"load1": 1.0, "memUsed": 34359738368i64, "gpuUtil": 0.5, "gpuTemp": 61.0,
@@ -61,10 +63,31 @@ fn target(id: &str, host: &str, status: &str, at: &str) -> Target {
     t
 }
 
+/// The registry: one record `dev_<name>` per name, as `/v1/devices` answers.
+fn registry(names: &[&str]) -> Update {
+    Update::Linked(Ok(names
+        .iter()
+        .map(|n| linked(&format!("dev_{n}"), n, "offline", "", "", ""))
+        .collect()))
+}
+
+/// A hanzod mesh card for `host`, carrying `device` when it names its record.
+fn mesh(host: &str, device: Option<&str>) -> Linked {
+    Linked {
+        id: format!("mesh:{host}"),
+        name: host.into(),
+        kind: "mesh".into(),
+        state: "online".into(),
+        device_id: device.map(str::to_string),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn this_machine_leads_and_replaces_its_own_target() {
     let mut b = Board {
         host: "dgx".into(),
+        device: Some("dev_dgx".into()),
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
@@ -74,6 +97,7 @@ fn this_machine_leads_and_replaces_its_own_target() {
         target("tgt_me", "dgx", "online", "2026-09-23T07:00:00Z"),
         target("tgt_live", "rig", "online", "2026-09-23T07:00:00Z"),
     ])));
+    b.apply(registry(&["dgx", "evo", "rig"]));
     let units = b.units();
     let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
     assert_eq!(
@@ -98,20 +122,18 @@ fn linked(id: &str, name: &str, state: &str, os: &str, arch: &str, seen: &str) -
 }
 
 #[test]
-fn linked_machines_join_the_page_once_each() {
+fn each_registry_record_is_one_row_under_its_own_name() {
     let mut b = Board {
         host: "dgx".into(),
+        device: Some("src_1".into()),
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
-    b.apply(Update::Fleet(Ok(vec![target(
-        "tgt_evo",
-        "evo",
-        "online",
-        "2026-12-13T07:00:00Z",
-    )])));
+    let mut evo = target("tgt_evo", "evo", "online", "2026-12-13T07:00:00Z");
+    evo.device_id = Some("src_2".into());
+    b.apply(Update::Fleet(Ok(vec![evo])));
     b.apply(Update::Linked(Ok(vec![
-        // This machine and a target: already on the page, not repeated.
+        // This machine, by the id its link answered.
         linked(
             "src_1",
             "dgx",
@@ -120,6 +142,7 @@ fn linked_machines_join_the_page_once_each() {
             "arm64",
             "2026-12-13T07:00:00Z",
         ),
+        // The target's record, by the id its heartbeat carries.
         linked(
             "src_2",
             "EVO",
@@ -128,7 +151,7 @@ fn linked_machines_join_the_page_once_each() {
             "amd64",
             "2026-12-13T04:00:00Z",
         ),
-        // Two installs of one laptop: the newest link is its row.
+        // Two installs of one laptop are two records, so two rows.
         linked(
             "src_3",
             "isis",
@@ -158,16 +181,20 @@ fn linked_machines_join_the_page_once_each() {
     let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
     assert_eq!(
         names,
-        ["dgx", "evo", "ra", "isis"],
-        "local, then online (GPU first), then offline; linked names fold onto targets"
+        ["dgx", "EVO", "ra", "isis", "isis"],
+        "local, then online (GPU first), then offline, newest first; as the registry spells them"
     );
-    let isis = units.iter().find(|u| u.label == "isis").unwrap();
-    assert_eq!(isis.key, "src_4", "the newest link stands for the machine");
+    assert!(
+        units[1].online && units[1].beat,
+        "EVO carries its heartbeat"
+    );
+    let isis = &units[3];
+    assert_eq!(isis.key, "src_4");
     assert_eq!(
         (isis.spec.os.as_str(), isis.spec.arch.as_str()),
         ("darwin", "arm64")
     );
-    assert!(!isis.online && isis.at.is_some());
+    assert!(!isis.online && isis.at.is_some() && isis.host.is_empty());
     assert_eq!(
         isis.metrics,
         Metrics::default(),
@@ -261,6 +288,7 @@ fn values_read_like_sparkdash() {
 fn renders_the_home_page() {
     let mut b = Board {
         host: "dgx".into(),
+        device: Some("dev_dgx".into()),
         ..Default::default()
     };
     for _ in 0..3 {
@@ -272,14 +300,18 @@ fn renders_the_home_page() {
         "offline",
         "2026-09-08T04:51:59Z",
     )])));
-    b.apply(Update::Linked(Ok(vec![linked(
-        "src_isis",
-        "isis",
-        "offline",
-        "darwin",
-        "arm64",
-        "2026-12-03T02:33:56Z",
-    )])));
+    b.apply(Update::Linked(Ok(vec![
+        linked("dev_dgx", "dgx", "online", "", "", ""),
+        linked("dev_evo", "evo", "offline", "", "", ""),
+        linked(
+            "src_isis",
+            "isis",
+            "offline",
+            "darwin",
+            "arm64",
+            "2026-12-03T02:33:56Z",
+        ),
+    ])));
     b.apply(Update::Models(vec![
         ModelRow {
             id: "zen-7".into(),
@@ -388,114 +420,107 @@ fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
 }
 
 #[test]
-fn a_seat_folds_into_its_host() {
+fn a_mesh_row_named_dbc_with_a_record_named_isis_renders_isis() {
     let mut b = Board {
-        host: "dgx".into(),
+        host: "evo".into(),
+        device: Some("dev_evo".into()),
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
-    b.apply(Update::Fleet(Ok(vec![target(
-        "tgt_evo",
-        "evo",
-        "offline",
-        "2026-12-13T07:00:00Z",
-    )])));
+    b.apply(Update::ClusterNodes(vec![Linked {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        gpu_model: Some("Apple M4 Max".into()),
+        ..mesh("dbc", Some("dev_isis"))
+    }]));
+    // A heartbeat from the same host, with no record of its own to name.
+    let mut beat = target("tgt_dbc", "dbc", "online", "2026-12-15T00:00:00Z");
+    beat.device_id = None;
+    b.apply(Update::Fleet(Ok(vec![beat])));
     b.apply(Update::Linked(Ok(vec![
-        // hanzod seats: services on a host, folded into the host's row.
+        linked("dev_evo", "evo", "online", "linux", "amd64", ""),
         linked(
-            "dgx-hanzod",
-            "dgx-hanzod",
-            "online",
-            "linux",
-            "",
-            "2026-12-14T07:00:00Z",
-        ),
-        linked(
-            "evo-hanzod",
-            "evo-hanzod",
-            "online",
-            "linux",
-            "",
-            "2026-12-14T07:00:00Z",
-        ),
-        linked(
-            "src_isis",
+            "dev_isis",
             "isis",
-            "offline",
-            "darwin",
-            "arm64",
-            "2026-12-10T02:33:56Z",
-        ),
-        linked(
-            "isis-hanzod",
-            "isis-hanzod",
-            "online",
-            "darwin",
-            "",
-            "2026-12-14T07:00:00Z",
-        ),
-        linked(
-            "src_ra",
-            "ra",
             "online",
             "darwin",
             "arm64",
-            "2026-12-14T07:00:00Z",
-        ),
-        linked(
-            "ra-queue",
-            "ra-queue",
-            "offline",
-            "darwin",
-            "",
-            "2026-12-01T00:00:00Z",
-        ),
-        // No `van` or `evo-win` row of their own: the seat stands in for the host.
-        linked(
-            "van-hanzod",
-            "van-hanzod",
-            "online",
-            "linux",
-            "",
-            "2026-12-14T07:00:00Z",
-        ),
-        linked(
-            "evo-win-hanzod",
-            "evo-win-hanzod",
-            "offline",
-            "windows",
-            "",
-            "2026-12-01T00:00:00Z",
-        ),
-        // A dash in a name is not a seat.
-        linked(
-            "src_ku",
-            "denis-ku128",
-            "offline",
-            "linux",
-            "",
-            "2026-12-01T00:00:00Z",
+            "2026-12-15T00:00:00Z",
         ),
     ])));
     let units = b.units();
     let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
     assert_eq!(
         names,
-        ["dgx", "evo", "isis", "ra", "van", "denis-ku128", "evo-win"]
+        ["evo", "isis"],
+        "one row for the host, named by its record"
     );
-    let van = units.iter().find(|u| u.label == "van").unwrap();
-    assert!(van.online);
-    assert_eq!(van.key, "van-hanzod");
-    let evo = units.iter().find(|u| u.label == "evo").unwrap();
-    assert!(evo.online, "a live seat keeps its host online");
-    let isis = units.iter().find(|u| u.label == "isis").unwrap();
-    assert!(isis.online);
-    assert_eq!(isis.key, "src_isis", "the machine row stands, not the seat");
-    assert_eq!(isis.spec.arch, "arm64");
+    let isis = &units[1];
+    assert_eq!(
+        isis.host, "dbc",
+        "its pods and capacity are filed under its host"
+    );
+    assert_eq!(isis.key, "tgt_dbc", "the host's heartbeat is its reading");
+    assert!(isis.runs("dbc") && !isis.runs("isis") && !isis.runs("evo"));
+    let text = page_text(&b, 140, 40);
+    assert!(text.contains("isis"), "{text}");
+    assert!(
+        !text.contains("dbc"),
+        "the host name is never a label: {text}"
+    );
 }
 
 #[test]
-fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
+fn a_mesh_row_without_a_record_is_unregistered_never_matched_by_name() {
+    let mut b = Board::default();
+    b.apply(Update::ClusterNodes(vec![mesh("van", None)]));
+    b.apply(registry(&["van"]));
+    let names: Vec<String> = b.units().into_iter().map(|u| u.label).collect();
+    assert_eq!(
+        names,
+        ["unregistered van", "van"],
+        "a record whose name is the card's host name is still not the card's record"
+    );
+}
+
+#[test]
+fn signed_out_or_unread_the_page_names_no_machine_but_this_one() {
+    let mut b = Board {
+        host: "dbc".into(),
+        device: Some("dev_isis".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::ClusterNodes(vec![
+        mesh("dbc", Some("dev_isis")),
+        mesh("dgx", None),
+    ]));
+    let names = |b: &Board| -> Vec<String> { b.units().into_iter().map(|u| u.label).collect() };
+    assert_eq!(names(&b), [THIS_MACHINE], "the registry has not answered");
+
+    b.apply(registry(&["isis", "dgx"]));
+    assert_eq!(
+        names(&b),
+        ["isis", "unregistered dgx", "dgx"],
+        "this machine by its own id; the card that names no record is not matched by name"
+    );
+
+    b.apply(Update::Accounts {
+        active: None,
+        all: vec![],
+        api: "https://api.hanzo.ai".into(),
+    });
+    assert_eq!(b.cloud(), Cloud::SignedOut);
+    assert_eq!(names(&b), [THIS_MACHINE]);
+    let text = page_text(&b, 140, 40);
+    assert!(text.contains("signed out — sign in"), "{text}");
+    for host in ["dbc", "dgx", "isis"] {
+        assert!(!text.contains(host), "{host} on a signed-out page: {text}");
+    }
+}
+
+#[test]
+fn enso_tiers_collapse_and_an_ended_session_names_no_k3s_node() {
     let enso = serde_json::json!({
         "data": [
             {"id": "enso-flash"},
@@ -554,11 +579,9 @@ fn enso_tiers_collapse_and_k3s_nodes_fill_machines_when_cloud_auth_expires() {
     b.apply(Update::Linked(Err("400 Bad Request".into())));
 
     let names: Vec<String> = b.units().into_iter().map(|u| u.label).collect();
-    assert!(names.contains(&"evo".to_string()));
-    assert!(names.contains(&"dgx".to_string()));
-    assert!(names.contains(&"van".to_string()));
+    assert_eq!(names, [THIS_MACHINE], "no registry read, no k3s node named");
 
-    // The failed read left the rows it had; the message says why in one short line.
+    // The message says why in one short line.
     assert_eq!(b.cloud(), Cloud::Expired);
     assert_eq!(b.cloud().message(), Some("signed out — sign in"));
     assert!(!b.cloud().message().unwrap().contains("400"));
@@ -606,13 +629,15 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     let mesh = serde_json::json!({
         "ok": true,
         "peers": [
-            {"hostname": "dgx", "os": "linux", "arch": "aarch64", "gpus": 1, "gpu_model": "NVIDIA GB10", "state": "healthy", "mesh_addr": "10.0.0.19:3691", "memory_bytes": 130_000_000_000u64, "last_seen_ms": 1797331000000u64},
-            {"hostname": "isis", "os": "macos", "arch": "aarch64", "gpus": 1, "gpu_model": "Apple M4 Max", "state": "healthy", "mesh_addr": "10.0.0.31:3691", "memory_bytes": 137_000_000_000u64, "last_seen_ms": 1797331000000u64},
+            {"hostname": "dgx", "device_id": "src_dgx", "os": "linux", "arch": "aarch64", "gpus": 1, "gpu_model": "NVIDIA GB10", "state": "healthy", "mesh_addr": "10.0.0.19:3691", "memory_bytes": 130_000_000_000u64, "last_seen_ms": 1797331000000u64},
+            {"hostname": "dbc", "device_id": "src_isis", "os": "macos", "arch": "aarch64", "gpus": 1, "gpu_model": "Apple M4 Max", "state": "healthy", "mesh_addr": "10.0.0.31:3691", "memory_bytes": 137_000_000_000u64, "last_seen_ms": 1797331000000u64},
             {"hostname": "ra", "os": "macos", "arch": "aarch64", "gpus": 1, "gpu_model": "Apple M4 Max", "state": "healthy", "mesh_addr": "10.0.0.42:3691", "memory_bytes": 137_000_000_000u64, "last_seen_ms": 1797331000000u64}
         ]
     });
     let peers = parse_mesh_peers(&mesh);
     assert_eq!(peers.len(), 3);
+    assert_eq!(peers[0].device_id.as_deref(), Some("src_isis"));
+    assert_eq!(peers[2].device_id, None, "a card that names no record");
 
     let mut b = Board {
         host: "evo".into(),
@@ -641,7 +666,10 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     let units = b.units();
     let dgx = units.iter().find(|u| u.label == "dgx").expect("dgx");
     let isis = units.iter().find(|u| u.label == "isis").expect("isis");
-    let ra = units.iter().find(|u| u.label == "ra").expect("ra");
+    let ra = units
+        .iter()
+        .find(|u| u.label == "unregistered ra")
+        .expect("ra");
 
     assert_eq!(
         (dgx.spec.os.as_str(), dgx.spec.arch.as_str()),
@@ -1021,42 +1049,6 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
     assert_eq!(b.visible(&units).len(), units.len());
 }
 
-#[test]
-fn a_renamed_machine_shows_the_name_it_is_registered_under() {
-    let mut b = Board {
-        host: "dbc".into(),
-        ..Default::default()
-    };
-    b.apply(Update::Local(Box::new(spark_machine())));
-    let mut t = target("tgt_isis", "dbc", "online", "2026-12-15T00:00:00Z");
-    t.label = "isis".into();
-    b.apply(Update::Fleet(Ok(vec![t])));
-    // The old host name arrives again from the cloud list, the LAN mesh, k3s and a daemon seat.
-    let stale = |id: &str, name: &str| {
-        linked(
-            id,
-            name,
-            "online",
-            "darwin",
-            "arm64",
-            "2026-12-15T00:00:00Z",
-        )
-    };
-    b.apply(Update::Linked(Ok(vec![
-        stale("src_dbc", "dbc"),
-        stale("src_seat", "dbc-hanzod"),
-    ])));
-    b.apply(Update::ClusterNodes(vec![stale("k3s:dbc", "dbc")]));
-    let units = b.units();
-    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
-    assert_eq!(names, ["isis"], "one machine, under its registered name");
-    assert_eq!(
-        units[0].host, "dbc",
-        "its OS name still finds its pods and capacity"
-    );
-    assert!(units[0].runs("dbc") && units[0].runs("ISIS") && !units[0].runs("evo"));
-}
-
 /// A colour that reads as white or bright on a dark terminal, by its luminance.
 pub(crate) fn light(c: Color) -> bool {
     match c {
@@ -1193,6 +1185,11 @@ async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
             "2026-12-15T00:00:00Z",
         ),
     ])));
+    // Each answer is filed under a host; a mesh card joins that host to its record.
+    b.apply(Update::ClusterNodes(vec![
+        mesh("van", Some("src_van")),
+        mesh("gone", Some("src_gone")),
+    ]));
     b.apply(Update::Peers(got));
     let units = b.units();
     let van = units.iter().find(|u| u.label == "van").unwrap();
@@ -1232,6 +1229,14 @@ fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
     b.apply(Update::Fleet(Err("connection refused".into())));
     assert_eq!(b.units().len(), rows, "the old table is kept, not replaced");
     assert_eq!(b.cloud(), Cloud::Unreachable);
+    // The machines list greys the last known rows and says so; it never prints the raw error.
+    let text = page_text(&b, 136, 32);
+    assert!(text.contains("last known values"), "{text}");
+    assert!(
+        !text.contains("fleet unavailable") && !text.contains("connection refused"),
+        "{text}"
+    );
+    assert!(text.contains("unregistered evo"), "{text}");
     b.apply(Update::Fleet(Err(
         "the hanzo/z session has ended (token refresh refused (400 Bad Request): invalid_grant)"
             .into(),
@@ -1257,15 +1262,12 @@ fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
         Cloud::SignedOut.signs_in() && Cloud::Expired.signs_in() && !Cloud::Unreachable.signs_in()
     );
 
-    // The machines list greys the last known rows and says so; it never prints the raw error.
+    // Signed out there are no last known rows to grey: this machine alone, and why.
     b.apply(Update::Fleet(Err("connection refused".into())));
-    let mut term = Terminal::new(TestBackend::new(136, 32)).unwrap();
-    term.draw(|f| render(f, f.area(), &b)).unwrap();
-    let buf = term.backend().buffer();
-    let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-    assert!(text.contains("last known values"), "{text}");
+    let text = page_text(&b, 136, 32);
+    assert!(text.contains("signed out — sign in"), "{text}");
     assert!(
-        !text.contains("fleet unavailable") && !text.contains("connection refused"),
+        !text.contains("last known values") && !text.contains("evo"),
         "{text}"
     );
     assert!(!text.contains("auth:"), "{text}");
@@ -1309,8 +1311,10 @@ fn machine_with(gpus: Vec<Gpu>, ram: i64, vram_total: Option<i64>) -> Machine {
 fn van() -> Board {
     let mut b = Board {
         host: "van".into(),
+        device: Some("dev_van".into()),
         ..Default::default()
     };
+    b.apply(registry(&["van"]));
     b.apply(Update::Local(Box::new(machine_with(
         vec![
             gpu("NVIDIA GeForce RTX 5090", 32 * GIGA),
@@ -1487,6 +1491,7 @@ fn the_heading_for_van_names_two_gpus_and_lists_each_when_opened() {
 #[test]
 fn a_sibling_with_several_gpus_and_scalar_readings_shows_each_gpu_unknown() {
     let mut b = Board::default();
+    b.apply(registry(&["van"]));
     b.apply(Update::Fleet(Ok(vec![{
         let mut t = target("t", "van", "online", "2026-12-15T00:00:00Z");
         t.spec.gpus = vec![gpu("RTX 5090", 32 * GIGA), gpu("RTX 5090", 32 * GIGA)];
@@ -1568,6 +1573,7 @@ fn machines_filter_by_gpu_and_by_how_they_hold_memory() {
     dgx.spec.gpus = vec![gpu("GB10", 0)];
     dgx.metrics.gpu_mem_total = None;
     b.apply(Update::Fleet(Ok(vec![dgx])));
+    b.apply(registry(&["van", "dgx"]));
     let units = b.units();
     assert_eq!(units.len(), 2);
     let who = |b: &Board, q: &str| {
@@ -1674,7 +1680,11 @@ fn a_refused_credential_is_signed_out_and_leaves_the_accounts() {
     assert_eq!(b.cloud(), Cloud::SignedOut);
     assert_eq!(b.cloud().message(), Some("signed out — sign in"));
     assert!(b.account.is_none(), "the refused identity is not active");
-    assert_eq!(b.accounts, ["hanzo/z"], "the refused identity is not listed");
+    assert_eq!(
+        b.accounts,
+        ["hanzo/z"],
+        "the refused identity is not listed"
+    );
     let text = drawn(&b);
     for raw in ["401", "validated principal"] {
         assert!(!text.contains(raw), "{raw} leaked: {text}");

@@ -120,6 +120,10 @@ pub struct DeviceState {
     /// Selected target device ID; `None` until `hanzo devices use <device-id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// This machine's own `/v1/devices` id, as its last link answered it; the
+    /// console joins this machine to its registry record by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// The non-secret INDEX of signed-in identities. NEVER holds token material —
