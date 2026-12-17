@@ -242,6 +242,41 @@ pub(crate) fn should_route_to_hanzod(
     true
 }
 
+/// Decide whether continuous project-local learning should be auto-enabled because a local
+/// private Zen 7 AI is currently running on this machine.
+///
+/// Auto-learning is skipped when:
+/// - the user passed `--no-learn` or set `HANZO_NO_LEARN=1|true`
+/// - the session targets cloud/metered execution (`--cloud`, `--teleport`, `--metered`)
+/// - the project explicitly opted out via `[learning] enabled = false` in `.hanzo/project.toml`
+/// - no local private AI endpoint responded
+pub(crate) fn resolve_auto_learn_url(
+    args: &SessionArgs,
+    cwd: &std::path::Path,
+    local_ai_url: Option<&str>,
+) -> Option<String> {
+    if args.local.no_learn
+        || args.remote.cloud_execution
+        || args.remote.teleport.is_some()
+        || args.local.cloud
+    {
+        return None;
+    }
+    if std::env::var("HANZO_NO_LEARN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+    if hanzo_gen::learning::project_explicitly_disabled_learning(cwd) {
+        return None;
+    }
+    local_ai_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// THE coding-session launcher. Every spelling the CLI offers — a bare
 /// `hanzo [flags] [task]`, `hanzo dev …` and `hanzo dev --<tool> …` — arrives
 /// here, and they differ in NOTHING but how the backend was named (resolved
@@ -250,7 +285,7 @@ pub(crate) fn should_route_to_hanzod(
 ///
 /// Do not add a second launcher for a new spelling: add the spelling to
 /// `select` and let it land here like the rest.
-pub async fn session(config: &mut Config, args: SessionArgs, target: Target) -> Result<()> {
+pub async fn session(config: &mut Config, mut args: SessionArgs, target: Target) -> Result<()> {
     if args.remote.debug {
         std::env::set_var("HANZO_DEBUG", "1");
         if std::env::var_os("RUST_LOG").is_none() {
@@ -280,6 +315,32 @@ pub async fn session(config: &mut Config, args: SessionArgs, target: Target) -> 
         .effort
         .as_deref()
         .and_then(hanzo_gen::ReasoningEffort::parse);
+
+    // Automatically enable continuous project-local learning whenever a local private Zen 7 AI
+    // is running on this machine (unless opted out via `--no-learn`, `HANZO_NO_LEARN=1`, or
+    // `[learning] enabled = false`).
+    if !args.local.learn
+        && !args.local.no_learn
+        && !args.remote.cloud_execution
+        && args.remote.teleport.is_none()
+        && !args.local.cloud
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            let detected = hanzo_gen::learning::detect_local_private_ai(None).await;
+            if let Some(url) = resolve_auto_learn_url(&args, &cwd, detected.as_deref()) {
+                args.local.learn = true;
+                if std::env::var(hanzo_gen::learning::ENGINE_URL_ENV)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_none()
+                {
+                    std::env::set_var(hanzo_gen::learning::ENGINE_URL_ENV, &url);
+                }
+                eprintln!("project learning: auto-enabled for local private AI ({url})");
+            }
+        }
+    }
+
     let prompt = session_prompt(&args);
     let hanzod_available = if args.remote.daemon {
         true
@@ -500,5 +561,62 @@ mod network_tests {
             Target::Repo,
             true
         ));
+    }
+
+    #[test]
+    fn auto_learn_enables_for_local_private_ai_and_respects_opt_outs() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: SessionArgs,
+        }
+
+        let parse = |argv: &[&str]| TestCli::try_parse_from(argv).unwrap().args;
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            resolve_auto_learn_url(
+                &parse(&["hanzo", "dev"]),
+                dir.path(),
+                Some("http://127.0.0.1:36900")
+            ),
+            Some("http://127.0.0.1:36900".to_string())
+        );
+        assert_eq!(
+            resolve_auto_learn_url(&parse(&["hanzo", "dev"]), dir.path(), None),
+            None
+        );
+        assert_eq!(
+            resolve_auto_learn_url(
+                &parse(&["hanzo", "dev", "--no-learn"]),
+                dir.path(),
+                Some("http://127.0.0.1:36900")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_auto_learn_url(
+                &parse(&["hanzo", "dev", "--metered"]),
+                dir.path(),
+                Some("http://127.0.0.1:36900")
+            ),
+            None
+        );
+        std::fs::create_dir_all(dir.path().join(".hanzo")).unwrap();
+        std::fs::write(
+            dir.path().join(".hanzo/project.toml"),
+            "[learning]\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_auto_learn_url(
+                &parse(&["hanzo", "dev"]),
+                dir.path(),
+                Some("http://127.0.0.1:36900")
+            ),
+            None
+        );
     }
 }
