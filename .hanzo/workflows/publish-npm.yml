@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'npm/**'
-      - '.github/workflows/publish-npm.yml'
+      - '.hanzo/workflows/publish-npm.yml'
   workflow_dispatch:
 
 concurrency:
