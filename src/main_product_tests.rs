@@ -294,7 +294,20 @@ fn hanzo_inbox_and_devices_parse_cleanly_without_conflicts() {
         ["hanzo", "devices", "accounts", "--json"].as_slice(),
         ["hanzo", "devices", "usage", "--json"].as_slice(),
         ["hanzo", "devices", "use", "dev_dgx01", "--json"].as_slice(),
-        ["hanzo", "machines", "list"].as_slice(),
+        ["hanzo", "devices", "link", "--once"].as_slice(),
+        ["hanzo", "devices", "revoke", "dev_dgx01"].as_slice(),
+        [
+            "hanzo",
+            "devices",
+            "accounts",
+            "add",
+            "--provider",
+            "openai",
+            "--label",
+            "work",
+        ]
+        .as_slice(),
+        ["hanzo", "devices", "accounts", "rm", "acct_1"].as_slice(),
         ["hanzo", "link", "status"].as_slice(),
     ] {
         let m = merged

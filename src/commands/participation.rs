@@ -1,7 +1,7 @@
 //! Decentralized cloud participation, mining, and cryptographic receipts.
 //!
 //! Unifies the Genesis CLI participation lifecycle around the machine's single
-//! persistent Ed25519 device key (`commands::machines::machine_key_path`):
+//! persistent Ed25519 device key (`commands::devices::host::machine_key_path`):
 //! - `hanzo network discover` — local hardware/accelerator/runtime capability probe
 //! - `hanzo network join` / `hanzo network leave` — signed admission & revocation
 //!   against `/v1/network/mesh/nodes/{nodeId}` (or local `hanzod` ZAP socket)
@@ -9,7 +9,8 @@
 //! - `hanzo proof <generate|verify|receipts>` — Ed25519-signed metered compute
 //!   receipts with canonical SHA-256 preimage, freshness window, and replay ledger.
 
-use crate::commands::{machines, network};
+use crate::commands::devices::host;
+use crate::commands::network;
 use crate::config::Config;
 use crate::iam::{paths, store};
 use anyhow::{anyhow, bail, Context, Result};
@@ -206,7 +207,7 @@ pub fn discover_capabilities_with_key(
     extra_classes: &[String],
 ) -> NodeCapabilities {
     let pub_bytes = kp.public_key().as_ref();
-    let node_id = machines::node_id_for_public_key(pub_bytes);
+    let node_id = host::node_id_for_public_key(pub_bytes);
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -230,8 +231,8 @@ pub fn discover_capabilities_with_key(
 }
 
 pub fn discover(json_out: bool) -> Result<()> {
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let caps = discover_capabilities_with_key(&kp, &[]);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&caps)?);
@@ -267,7 +268,7 @@ pub fn sign_admission(
     nonce: String,
 ) -> AdmissionEnvelope {
     let pub_bytes = kp.public_key().as_ref();
-    let node_id = machines::node_id_for_public_key(pub_bytes);
+    let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let preimage = format!(
         "hanzo-admission-v1\n{action}\n{node_id}\n{network_name}\n{network_id}\n{chain_id}\n{}\n{}\n{issued_at_unix}\n{nonce}",
@@ -299,7 +300,7 @@ pub fn verify_admission(env: &AdmissionEnvelope) -> Result<()> {
     let pub_bytes = B64
         .decode(&env.public_key_b64)
         .context("invalid base64 public_key_b64")?;
-    let expected_node_id = machines::node_id_for_public_key(&pub_bytes);
+    let expected_node_id = host::node_id_for_public_key(&pub_bytes);
     if expected_node_id != env.node_id {
         bail!(
             "node_id mismatch: envelope claims {}, public key hashes to {}",
@@ -346,8 +347,8 @@ pub async fn join(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let caps = discover_capabilities_with_key(&kp, &classes);
     let envelope = sign_admission(
         &kp,
@@ -459,9 +460,9 @@ pub async fn leave(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
-    let node_id = machines::node_id(&kp);
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
+    let node_id = host::node_id(&kp);
 
     let mut drained = false;
     if drain {
@@ -546,8 +547,8 @@ pub async fn mine_start(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let caps = discover_capabilities_with_key(&kp, &["inference".to_string()]);
     let mut payload = json!({
         "node_id": caps.node_id,
@@ -654,7 +655,7 @@ pub fn create_signed_receipt(
     nonce: String,
 ) -> ComputeReceipt {
     let pub_bytes = kp.public_key().as_ref();
-    let node_id = machines::node_id_for_public_key(pub_bytes);
+    let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let preimage = receipt_preimage(
         RECEIPT_VERSION,
@@ -724,7 +725,7 @@ pub fn verify_receipt_at(
     let pub_bytes = B64
         .decode(&receipt.public_key_b64)
         .context("invalid base64 public_key_b64")?;
-    let expected_node_id = machines::node_id_for_public_key(&pub_bytes);
+    let expected_node_id = host::node_id_for_public_key(&pub_bytes);
     if expected_node_id != receipt.node_id {
         reject!(
             "fraud check failed: node_id {} does not match public key fingerprint {}",
@@ -821,8 +822,8 @@ pub fn proof_generate(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let receipt = create_signed_receipt(
         &kp,
         &net.name,
@@ -964,8 +965,8 @@ pub fn proof_receipts(limit: usize, json_out: bool) -> Result<()> {
 }
 
 pub fn proof_status(json_out: bool) -> Result<()> {
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let caps = discover_capabilities_with_key(&kp, &[]);
     let items = load_receipts().unwrap_or_default();
     let total_input: u64 = items.iter().map(|r| r.input_tokens).sum();
@@ -1032,7 +1033,7 @@ mod tests {
     use super::*;
 
     fn temp_keypair(dir: &Path) -> Ed25519KeyPair {
-        machines::load_or_create_keypair(&dir.join("source-key.ed25519")).unwrap()
+        host::load_or_create_keypair(&dir.join("source-key.ed25519")).unwrap()
     }
 
     #[test]

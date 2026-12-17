@@ -1,9 +1,12 @@
-//! `hanzo devices` — Hanzo fleet devices, provider accounts, usage, and
-//! target device selection.
+//! `hanzo devices` — every linked device (a person's desktops, phones, browsers
+//! and CLIs, and the org's fleet nodes), linking this host, provider accounts,
+//! usage, and target device selection.
 //!
-//! Talks to Hanzo Cloud (`/v1/devices`, `/v1/machines/accounts`,
-//! `/v1/sources/usage`) through [`Seam`] using the active Hanzo IAM Bearer
+//! Talks to Hanzo Cloud (`/v1/devices`, `/v1/devices/accounts`,
+//! `/v1/devices/usage`) through [`Seam`] using the active Hanzo IAM Bearer
 //! session (`HANZO_API_KEY`, `HANZO_API_TOKEN`, or keyring) and `--as <org>`.
+
+pub mod host;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -37,7 +40,7 @@ pub struct DevicesArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DevicesCommand {
-    /// List linked fleet devices (`GET /v1/devices`)
+    /// List linked devices (`GET /v1/devices`)
     #[command(visible_alias = "ls")]
     List {
         /// Filter by execution class (e.g. cuda, rocm, metal, cpu, vulkan, inference, train)
@@ -50,13 +53,40 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List unified provider accounts (`GET /v1/machines/accounts`)
-    Accounts {
+    /// Link this host under your Hanzo account and send signed Ed25519 heartbeats
+    Link {
+        /// Display name for this host (defaults to hostname)
+        #[arg(long)]
+        name: Option<String>,
+        /// Reachable ZAP endpoint (`https://...` or `wss://...`)
+        #[arg(long)]
+        zap: Option<String>,
+        /// Mark discovered local provider logins as shared with your other surfaces
+        #[arg(long)]
+        share_providers: bool,
+        /// Link and send one signed heartbeat, then exit (for cron/tests)
+        #[arg(long)]
+        once: bool,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
     },
-    /// Show device and model usage summary (`GET /v1/sources/usage`)
+    /// Revoke a linked device (`DELETE /v1/devices/:id`); its key cannot link again
+    #[command(visible_alias = "rm")]
+    Revoke {
+        /// Device id (`dev_...`)
+        id: String,
+    },
+    /// Unified provider accounts (`/v1/devices/accounts`): list, seal a key, remove one
+    #[command(args_conflicts_with_subcommands = true)]
+    Accounts {
+        #[command(subcommand)]
+        command: Option<AccountsCommand>,
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show device and model usage summary (`GET /v1/devices/usage`)
     Usage {
         /// Optional grouping dimension (`source`, `machine`, `provider`, `model`, `user`, `day`)
         #[arg(long, value_parser = ["source", "machine", "provider", "model", "user", "day"])]
@@ -79,6 +109,28 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AccountsCommand {
+    /// Seal a provider API key into Hanzo KMS (`POST /v1/devices/accounts`)
+    Add {
+        /// Provider catalog name (e.g. `anthropic`, `openai`, `google`, `openrouter`)
+        #[arg(long)]
+        provider: String,
+        /// Human label for this key (e.g. `work-anthropic`)
+        #[arg(long)]
+        label: String,
+        /// Secret key value, or `-` to read from stdin (keeps the secret off argv)
+        #[arg(long, default_value = "-")]
+        key: String,
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a KMS-sealed provider account (`DELETE /v1/devices/accounts/:id`)
+    #[command(visible_alias = "delete")]
+    Rm { id: String },
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -138,7 +190,24 @@ pub async fn run(cfg: &mut Config, args: DevicesArgs) -> Result<()> {
         Some(DevicesCommand::List { class, state, json }) => {
             list(cfg, class.as_deref(), state.as_deref(), json).await
         }
-        Some(DevicesCommand::Accounts { json }) => accounts(cfg, json).await,
+        Some(DevicesCommand::Link {
+            name,
+            zap,
+            share_providers,
+            once,
+            json,
+        }) => host::link(cfg, name, zap, share_providers, once, json).await,
+        Some(DevicesCommand::Revoke { id }) => host::revoke(cfg, &id).await,
+        Some(DevicesCommand::Accounts { command, json }) => match command {
+            None => accounts(cfg, json).await,
+            Some(AccountsCommand::Add {
+                provider,
+                label,
+                key,
+                json,
+            }) => host::add_account(cfg, &provider, &label, &key, json).await,
+            Some(AccountsCommand::Rm { id }) => host::delete_account(cfg, &id).await,
+        },
         Some(DevicesCommand::Usage { by, from, to, json }) => {
             usage(cfg, by.as_deref(), from.as_deref(), to.as_deref(), json).await
         }
@@ -187,7 +256,7 @@ async fn fetch_devices(
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
     seam.send_json(
         Method::GET,
-        "/v1/machines/accounts",
+        "/v1/devices/accounts",
         &[],
         None,
         "list provider accounts",
@@ -204,7 +273,7 @@ async fn fetch_usage(
     let query = usage_query(by, from, to);
     seam.send_json(
         Method::GET,
-        "/v1/sources/usage",
+        "/v1/devices/usage",
         &query,
         None,
         "fetch device usage",
@@ -255,7 +324,7 @@ async fn list(
 
 pub(crate) fn render_devices_table(devices: &[Device], active_id: Option<&str>) -> String {
     if devices.is_empty() {
-        return "no devices found — run `hanzo machines link` to link a device\n".to_string();
+        return "no devices found — run `hanzo devices link` to link this host\n".to_string();
     }
     let mut out = String::new();
     for d in devices {
@@ -329,7 +398,7 @@ pub(crate) fn render_accounts_table(val: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        return "no unified provider accounts found — run `hanzo machines link --share-providers` or `hanzo machines accounts add`\n".to_string();
+        return "no unified provider accounts found — run `hanzo devices link --share-providers` or `hanzo devices accounts add`\n".to_string();
     }
     let mut out = String::new();
     for a in accounts {
@@ -591,7 +660,7 @@ mod tests {
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;
         let (base, srv) =
-            spawn_mock_server("GET", "/v1/machines/accounts", "200 OK", accounts_body).await;
+            spawn_mock_server("GET", "/v1/devices/accounts", "200 OK", accounts_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let acc_val = fetch_accounts(&seam).await.unwrap();
         assert_eq!(acc_val["accounts"][0]["id"], "acc_1");
@@ -599,7 +668,7 @@ mod tests {
         srv.await.unwrap();
 
         let usage_body = r#"{"totals":{"requests":42,"tokens":10000},"sources":[]}"#;
-        let (base, srv) = spawn_mock_server("GET", "/v1/sources/usage", "200 OK", usage_body).await;
+        let (base, srv) = spawn_mock_server("GET", "/v1/devices/usage", "200 OK", usage_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let usage_val = fetch_usage(&seam, None, None, None).await.unwrap();
         assert_eq!(usage_val["totals"]["requests"], 42);

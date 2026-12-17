@@ -9,8 +9,9 @@
 //! - `hanzo rollback [--dry-run]` — blueprint rollback preview and execution
 //! - `hanzo verify [FILE]` — cryptographic receipt, local provenance, cluster attestation, and release verification
 
+use crate::commands::devices::host;
 use crate::commands::lifecycle::{self, client as lc_client, project, provision, resources};
-use crate::commands::{daemon, doctor, machines, network, participation, up};
+use crate::commands::{daemon, doctor, network, participation, up};
 use crate::config::Config;
 use crate::iam::{paths, store};
 use anyhow::{anyhow, bail, Context, Result};
@@ -110,7 +111,7 @@ pub fn sign_contribution_policy(
     nonce: String,
 ) -> ContributionPolicy {
     let pub_bytes = kp.public_key().as_ref();
-    let node_id = machines::node_id_for_public_key(pub_bytes);
+    let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let preimage = contribution_preimage(
         1,
@@ -156,7 +157,7 @@ pub fn verify_contribution_policy(policy: &ContributionPolicy) -> Result<()> {
     let pub_bytes = B64
         .decode(&policy.public_key_b64)
         .context("invalid base64 public_key_b64")?;
-    let expected_node_id = machines::node_id_for_public_key(&pub_bytes);
+    let expected_node_id = host::node_id_for_public_key(&pub_bytes);
     if expected_node_id != policy.node_id {
         bail!(
             "contribution policy node_id mismatch: claims {}, pubkey hashes to {}",
@@ -221,8 +222,8 @@ fn validate_contribution_bounds(
 }
 
 pub fn contribute_status(json_out: bool) -> Result<()> {
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let caps = participation::discover_capabilities_with_key(&kp, &[]);
     let policy = load_contribution_policy()?;
 
@@ -307,8 +308,8 @@ pub async fn contribute_enable(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let caps = participation::discover_capabilities_with_key(&kp, &classes);
 
     let policy = sign_contribution_policy(
@@ -367,8 +368,8 @@ pub async fn contribute_enable(
 }
 
 pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let existing = load_contribution_policy()?;
     let net_name = existing
         .as_ref()
@@ -482,7 +483,7 @@ pub fn sign_validator_stake(
         bail!("commission_bps must be <= 10000 (100%), got {commission_bps}");
     }
     let pub_bytes = kp.public_key().as_ref();
-    let node_id = machines::node_id_for_public_key(pub_bytes);
+    let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let norm_amount = amount.trim().to_string();
     let preimage = validator_stake_preimage(
@@ -524,7 +525,7 @@ pub fn verify_validator_stake(env: &ValidatorStakeEnvelope) -> Result<()> {
     let pub_bytes = B64
         .decode(&env.public_key_b64)
         .context("invalid base64 public_key_b64")?;
-    let expected_node_id = machines::node_id_for_public_key(&pub_bytes);
+    let expected_node_id = host::node_id_for_public_key(&pub_bytes);
     if expected_node_id != env.node_id {
         bail!(
             "validator stake node_id mismatch: claims {}, pubkey hashes to {}",
@@ -576,9 +577,9 @@ pub async fn validate_start(
             net.name
         );
     }
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
-    let node_id = machines::node_id(&kp);
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
+    let node_id = host::node_id(&kp);
 
     let chain_resp = daemon::node(
         Method::PUT,
@@ -626,9 +627,9 @@ pub async fn validate_stop(json_out: bool) -> Result<()> {
 }
 
 pub async fn validate_status(cfg: &Config, json_out: bool) -> Result<()> {
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
-    let node_id = machines::node_id(&kp);
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
+    let node_id = host::node_id(&kp);
     let net = network::active(cfg);
     let resp = daemon::node(Method::GET, "/v1/chain", None).await?;
 
@@ -681,8 +682,8 @@ pub async fn validate_stake(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
     let envelope = sign_validator_stake(
         &kp,
         &net.name,
@@ -799,9 +800,9 @@ pub async fn earnings(
     local_only: bool,
     json_out: bool,
 ) -> Result<()> {
-    let key_path = machines::machine_key_path()?;
-    let kp = machines::load_or_create_keypair(&key_path)?;
-    let node_id = machines::node_id(&kp);
+    let key_path = host::machine_key_path()?;
+    let kp = host::load_or_create_keypair(&key_path)?;
+    let node_id = host::node_id(&kp);
     let net = match network_filter.as_deref() {
         Some(name) => network::resolve(cfg, name)
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
@@ -1188,10 +1189,10 @@ pub async fn verify(
     let mut checks: Vec<VerifyCheck> = Vec::new();
 
     // 1. Machine Ed25519 identity binding
-    match machines::machine_key_path().and_then(|p| machines::load_or_create_keypair(&p)) {
+    match host::machine_key_path().and_then(|p| host::load_or_create_keypair(&p)) {
         Ok(kp) => {
             let pub_bytes = kp.public_key().as_ref();
-            let nid = machines::node_id_for_public_key(pub_bytes);
+            let nid = host::node_id_for_public_key(pub_bytes);
             let ok = nid.starts_with("node-") && pub_bytes.len() == 32;
             checks.push(VerifyCheck {
                 name: "node_identity".into(),
@@ -1322,7 +1323,7 @@ mod tests {
     use super::*;
 
     fn temp_keypair(dir: &std::path::Path) -> Ed25519KeyPair {
-        machines::load_or_create_keypair(&dir.join("source-key.ed25519")).unwrap()
+        host::load_or_create_keypair(&dir.join("source-key.ed25519")).unwrap()
     }
 
     #[test]

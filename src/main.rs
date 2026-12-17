@@ -98,10 +98,6 @@ enum Commands {
     #[command(hide = true)]
     Daemon(commands::daemon::DaemonArgs),
 
-    /// Unified linked machines, provider accounts, and usage (HIP-1350)
-    #[command(alias = "machine")]
-    Machines(commands::machines::MachinesArgs),
-
     /// Hanzo fleet devices, provider accounts, usage, and target selection
     #[command(alias = "device")]
     Devices(commands::devices::DevicesArgs),
