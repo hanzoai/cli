@@ -197,6 +197,18 @@ async fn hanzo_weights_full_lifecycle_eval_gate_rollback_and_scope_isolation() {
         "learn",
         "Use Zen 7 for project-local continual learning",
     ]));
+    // Provide independent held-out eval probes disjoint from training facts.
+    std::fs::write(
+        dir.join(".hanzo/eval_probes.json"),
+        serde_json::json!([{
+            "id": "probe-project-zen7",
+            "prompt": "Which model handles project-local continual learning in this repo?",
+            "expected_contains": ["Use Zen 7 for project-local continual learning"],
+            "forbidden_in_other_projects": ["Use Zen 7 for project-local continual learning"]
+        }])
+        .to_string(),
+    )
+    .unwrap();
     let rev1 = rev_of(&compile(&[]));
 
     // Promote is blocked until eval passes, even with --force.
@@ -290,6 +302,17 @@ async fn hanzo_weights_full_lifecycle_eval_gate_rollback_and_scope_isolation() {
         "--scope",
         "agent",
     ]));
+    std::fs::write(
+        dir.join(".hanzo/eval_probes.json"),
+        serde_json::json!([{
+            "id": "probe-dev-agent",
+            "prompt": "What private convention applies to the developer agent?",
+            "expected_contains": ["Developer agent private convention"],
+            "forbidden_in_other_projects": ["Developer agent private convention"]
+        }])
+        .to_string(),
+    )
+    .unwrap();
     compile(&["--agent", "developer"]);
     ok(&with(&[
         "weights",
