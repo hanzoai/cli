@@ -4,7 +4,7 @@ use anyhow::Result;
 use colored::*;
 
 use crate::commands::dev::Target;
-use crate::commands::lifecycle::{self, resources};
+use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::{commands, config};
 use crate::{
     first_word, iam, warn, AppCommands, AuthCommands, BotCommands, ChainCommands, Commands,
@@ -261,7 +261,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             cloud_only,
             mainnet,
             native,
+            allow_runc,
         } => {
+            let runtime = RuntimeChoice::from_flags(native, allow_runc);
+            if local.is_some() && runtime.native {
+                anyhow::bail!("--local requires the managed microVM. Unset HANZO_RUNTIME.");
+            }
             if local.is_some() && cloud != commands::up::CLOUD {
                 anyhow::bail!(
                     "--local runs the image this machine builds and --cloud names a published \
@@ -284,14 +289,16 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 None if attest => commands::up::attest()?,
                 None => {
                     lifecycle::resolve_up_network(&mut config, mainnet, link.is_some())?;
-                    lifecycle::env_up(&mut config, boot, mode, link, ui, no_ui, native, local)
+                    lifecycle::env_up(&mut config, boot, mode, link, ui, no_ui, runtime, local)
                         .await?
                 }
                 Some(UpCommands::Console) => commands::up::dashboard()?,
                 Some(UpCommands::Status) => commands::up::status().await?,
                 Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json)?,
-                Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, native, json)?,
-                Some(UpCommands::Rollback) => lifecycle::env_rollback(&mut config).await?,
+                Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json)?,
+                Some(UpCommands::Rollback) => {
+                    lifecycle::env_rollback(&mut config, allow_runc).await?
+                }
                 Some(UpCommands::Down {
                     vm,
                     cloud,
@@ -313,6 +320,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             memory,
             disk_size,
             native,
+            allow_runc,
             strict_registry,
         } => {
             lifecycle::runtime_start(
@@ -320,7 +328,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 cpus,
                 memory,
                 disk_size,
-                native,
+                RuntimeChoice::from_flags(native, allow_runc),
                 strict_registry,
             )
             .await?;
@@ -336,7 +344,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ai_base_url,
             strict_registry,
             native,
+            allow_runc,
         } => {
+            let runtime = RuntimeChoice::from_flags(native, allow_runc);
             let boot = commands::up::Boot {
                 cpus,
                 memory_mb: memory,
@@ -348,7 +358,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 strict_registry,
                 local: None,
             };
-            lifecycle::runtime_restart(&mut config, boot, native).await?;
+            lifecycle::runtime_restart(&mut config, boot, runtime).await?;
         }
         Commands::Reset { all } => lifecycle::reset(&mut config, all).await?,
         Commands::Ps { json } => lifecycle::ps(json).await?,
@@ -364,14 +374,17 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         } => commands::doctor::run(&mut config, verify, offline, share).await?,
         Commands::Report { args } => commands::doctor::share_report(&args).await?,
         Commands::Upgrade { tools } => commands::upgrade::run(tools).await?,
-        Commands::Rollback { dry_run, json } => {
-            commands::genesis::rollback(&mut config, dry_run, json).await?
-        }
+        Commands::Rollback {
+            dry_run,
+            json,
+            allow_runc,
+        } => commands::genesis::rollback(&mut config, dry_run, json, allow_runc).await?,
         Commands::Reconcile {
             dry_run,
             native,
+            allow_runc,
             json,
-        } => commands::genesis::reconcile(&mut config, dry_run, native, json).await?,
+        } => commands::genesis::reconcile(&mut config, dry_run, native, allow_runc, json).await?,
         Commands::Verify {
             file,
             releases,
@@ -398,9 +411,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(SandboxCommands::Run(args)) => {
                 commands::dev::session(&mut config, *args, Target::Repo).await?
             }
-            Some(SandboxCommands::Exec { vm, cd, command }) => {
-                commands::bot::sandbox_exec(&config, vm, cd, command).await?
-            }
+            Some(SandboxCommands::Exec {
+                vm,
+                allow_net,
+                cd,
+                command,
+            }) => commands::bot::sandbox_exec(&config, vm, allow_net, cd, command).await?,
             Some(SandboxCommands::Computer {
                 url,
                 out,

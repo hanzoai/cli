@@ -7,7 +7,7 @@ use hanzo_client::Method;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use super::client::{call_lifecycle, SandboxRequest};
+use super::client::{call_lifecycle, HanzodOutcome, SandboxRequest};
 use super::project::{
     detect_project, load_state, resolve_registered_app, save_state, slugify, upsert_detected_app,
     RegisteredSandbox,
@@ -191,6 +191,21 @@ pub async fn model_run(cfg: &mut Config, model: &str, prompt_words: Vec<String>)
 
 // ── `hanzo sandbox start / stop` ─────────────────────────────────────────────
 
+fn confirm_sandbox(reply: HanzodOutcome, name: &str, expected: &str) -> Result<()> {
+    let HanzodOutcome::Handled(body) = reply else {
+        bail!("hanzod did not confirm sandbox `{name}`. For a disposable guest use `hanzo sandbox exec --vm -- COMMAND`");
+    };
+    let sandbox = &body["sandbox"];
+    if body["ok"] != true
+        || sandbox["name"] != name
+        || sandbox["actual"] != expected
+        || (expected == "running" && sandbox["runtime"] != "vm")
+    {
+        bail!("hanzod did not confirm the requested sandbox `{name}` in state {expected}");
+    }
+    Ok(())
+}
+
 pub async fn sandbox_start(
     cfg: &mut Config,
     name: Option<String>,
@@ -205,12 +220,22 @@ pub async fn sandbox_start(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "hanzo".to_string());
 
+    if node != "local" {
+        bail!("local sandbox start cannot select a remote node. Use `hanzo sandbox create --cluster ...` for Cloud");
+    }
+    if !crate::commands::up::managed_vm_active() {
+        bail!("start a managed microVM with `hanzo start` first, or use `hanzo sandbox exec --vm -- COMMAND`");
+    }
+    vm::check_installed_isolation()?;
+    let kube =
+        super::resources::local_kube_client().context("managed VM has no usable k3s connection")?;
     let req = SandboxRequest {
         action: "start".to_string(),
+        runtime: Some("vm".into()),
         name: Some(sbx_name.clone()),
         image: Some(sbx_image.clone()),
     };
-    let _ = call_lifecycle(
+    let reply = call_lifecycle(
         Some(cfg),
         Method::POST,
         "sandbox",
@@ -218,6 +243,25 @@ pub async fn sandbox_start(
         true,
     )
     .await?;
+
+    confirm_sandbox(reply, &sbx_name, "running")?;
+    // Older daemons could report running after creating only the namespace.
+    // Confirm the pod in the managed guest before recording a successful start.
+    let path = format!("/api/v1/namespaces/hanzo-sandboxes/pods/{sbx_name}");
+    let pod = kube.get(&path).await?.context(
+        "sandbox requested but no pod was found in the managed VM. For a one-shot command use `hanzo sandbox exec --vm`",
+    )?;
+    if !pod
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True")
+        })
+    {
+        bail!("sandbox `{sbx_name}` was requested but the pod is not ready yet");
+    }
 
     let mut state = load_state().unwrap_or_default();
     state.sandboxes.insert(
@@ -250,10 +294,11 @@ pub async fn sandbox_stop(cfg: &mut Config, name: Option<String>) -> Result<()> 
 
     let req = SandboxRequest {
         action: "stop".to_string(),
+        runtime: None,
         name: Some(sbx_name.clone()),
         image: None,
     };
-    let _ = call_lifecycle(
+    let reply = call_lifecycle(
         Some(cfg),
         Method::POST,
         "sandbox",
@@ -262,6 +307,7 @@ pub async fn sandbox_stop(cfg: &mut Config, name: Option<String>) -> Result<()> 
     )
     .await?;
 
+    confirm_sandbox(reply, &sbx_name, "stopped")?;
     let mut state = load_state().unwrap_or_default();
     if let Some(sbx) = state.sandboxes.get_mut(&sbx_name) {
         sbx.desired_running = false;
@@ -296,7 +342,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
         })?;
         let mut state = load_state().unwrap_or_default();
         let app = upsert_detected_app(&mut state, &detected);
-        deploy_or_spawn_app(&mut state, &app).await?;
+        deploy_or_spawn_app(&mut state, &app, false).await?;
         save_state(&state)?;
         return Ok(());
     }
@@ -430,4 +476,30 @@ async fn run_script_file(cfg: &Config, path: &Path, args: &[String]) -> Result<(
         format!("{} {}", path.display(), args.join(" "))
     };
     launch::exec_linked(cfg, "process", &title, &bin, &argv, Vec::new()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_success_requires_matching_identity_state_and_backend() {
+        let response = |name: &str, actual: &str, runtime: &str| {
+            HanzodOutcome::Handled(json!({"ok":true, "sandbox": {
+                "name": name, "runtime": runtime, "actual": actual
+            }}))
+        };
+        for reply in [
+            HanzodOutcome::Unsupported,
+            HanzodOutcome::Handled(json!({"ok":true})),
+            response("other", "running", "vm"),
+            response("dev", "running", "runc"),
+            response("dev", "running", "visor"),
+            response("dev", "stopped", "vm"),
+        ] {
+            assert!(confirm_sandbox(reply, "dev", "running").is_err());
+        }
+        confirm_sandbox(response("dev", "running", "vm"), "dev", "running").unwrap();
+        confirm_sandbox(response("dev", "stopped", "vm"), "dev", "stopped").unwrap();
+    }
 }

@@ -107,10 +107,17 @@ pub fn refuse_if_blocked(bp: &Blueprint, platform: &Platform) -> Result<()> {
     if let (true, Some(why)) = (needs_runtime, platform.blocker()) {
         bail!("this machine cannot run the local runtime yet: {why}");
     }
+    if needs_runtime && !bp.native && matches!(platform.runtime, Runtime::LinuxVm { .. }) {
+        vm::check_installed_isolation()?;
+    }
+    if bp.native && up::managed_vm_active() {
+        bail!("{}", super::runtime::VM_BUSY);
+    }
     Ok(())
 }
 
 pub struct LocalOs<'a> {
+    pub native: bool,
     pub cfg: &'a mut Config,
     pub state: &'a mut DesiredState,
     pub boot: up::Boot,
@@ -131,14 +138,7 @@ impl Executor for LocalOs<'_> {
 
     async fn observe(&mut self, step: &str) -> bool {
         match step {
-            // `up::start` reuses a running hanzo-vm supervisor as readily as it
-            // adopts a host k3s; either is the runtime.
-            "runtime" => {
-                up::host_native_k3s_active()
-                    || up::up_dir()
-                        .ok()
-                        .is_some_and(|d| up::running(&d, up::SUPERVISOR).is_some())
-            }
+            "runtime" => self.native && up::host_native_k3s_active(),
             "cloud" => cloud_ready().await,
             "engine" => local_engine_healthy().await,
             app => match app
@@ -166,15 +166,25 @@ impl Executor for LocalOs<'_> {
 
     async fn act(&mut self, step: &str) -> Result<()> {
         match step {
-            "runtime" => up::start(self.cfg, self.boot.clone(), true).await,
-            "cloud" => up::up(self.cfg, self.boot.clone(), self.link.take(), false, true).await,
+            "runtime" => up::start(self.cfg, self.boot.clone(), self.native).await,
+            "cloud" => {
+                up::up(
+                    self.cfg,
+                    self.boot.clone(),
+                    self.link.take(),
+                    false,
+                    true,
+                    self.native,
+                )
+                .await
+            }
             "engine" => engine::up().await,
             other => {
                 let slug = other.strip_prefix("app:").unwrap_or(other);
                 let Some(app) = self.state.apps.get(slug).cloned() else {
                     bail!("the blueprint names app `{slug}`, which is not registered here");
                 };
-                deploy_or_spawn_app(self.state, &app).await?;
+                deploy_or_spawn_app(self.state, &app, self.native).await?;
                 save_state(self.state)?;
                 if app.image.is_some() {
                     if let Some(k) = local_kube_client() {
@@ -244,7 +254,12 @@ pub fn print_progress(p: &Progress) {
 
 /// `hanzo up plan` — what `hanzo up` with these flags would do here, changing
 /// nothing.
-pub fn print_plan(bp: &Blueprint, platform: &Platform, json: bool) -> Result<()> {
+pub fn print_plan(
+    bp: &Blueprint,
+    platform: &Platform,
+    choice: super::RuntimeChoice,
+    json: bool,
+) -> Result<()> {
     let path = provision::journal_path()?;
     let journal = provision::Journal::load(&path)?;
     let key = bp.digest();
@@ -261,7 +276,12 @@ pub fn print_plan(bp: &Blueprint, platform: &Platform, json: bool) -> Result<()>
     };
     let steps = bp.steps();
     let downloads = downloads(bp, platform);
-    let blocker = platform.blocker();
+    let warning = bp.native.then_some(super::runtime::RUNC_WARNING);
+    let blocker = choice.blocker().map(str::to_string).or_else(|| {
+        refuse_if_blocked(bp, platform)
+            .err()
+            .map(|err| err.to_string())
+    });
     if json {
         let v = serde_json::json!({
             "platform": platform,
@@ -273,6 +293,7 @@ pub fn print_plan(bp: &Blueprint, platform: &Platform, json: bool) -> Result<()>
             "downloads": downloads,
             "privileges": privileges(bp),
             "blocked": blocker,
+            "warning": warning,
             "tested_in_ci": platform.tested_in_ci(),
             "rollback_to": journal.as_ref().and_then(|j| j.last_good.as_ref()).map(Blueprint::digest),
         });
@@ -289,6 +310,9 @@ pub fn print_plan(bp: &Blueprint, platform: &Platform, json: bool) -> Result<()>
         if platform.wsl { " · WSL" } else { "" }
     );
     println!("  runtime   {}", runtime_words(&platform.runtime));
+    if let Some(warning) = warning {
+        println!("{warning}");
+    }
     if !platform.tested_in_ci() {
         println!(
             "  {} this platform is built but not tested in CI — report what you see",
@@ -351,7 +375,7 @@ fn runtime_words(r: &Runtime) -> String {
     match r {
         Runtime::MacosVm => "hanzo-vm on Virtualization.framework".into(),
         Runtime::LinuxVm { kvm } => format!("hanzo-vm on KVM (/dev/kvm {kvm:?})").to_lowercase(),
-        Runtime::NativeK3s => "host k3s on 127.0.0.1:6443 (adopted)".into(),
+        Runtime::NativeK3s => "host k3s on 127.0.0.1:6443 (requested)".into(),
         Runtime::WindowsHost => "local cloud host process (no microVM)".into(),
         Runtime::Unsupported => "none for this OS/arch".into(),
     }

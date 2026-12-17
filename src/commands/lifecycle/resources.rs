@@ -24,7 +24,17 @@ use crate::config::Config;
 // ── `hanzo vm` lifecycle subcommands + verbatim passthrough ──────────────────
 
 #[derive(Parser, Debug)]
-#[command(name = "hanzo vm", bin_name = "hanzo vm")]
+#[command(
+    name = "hanzo vm",
+    bin_name = "hanzo vm",
+    about = "Manage the local runtime or run a disposable microVM",
+    after_help = "Companion commands: run, measure, checkpoint, init, upgrade, prune.
+  hanzo vm run -- uname -m
+  hanzo vm run --help
+  hanzo vm checkpoint --help
+
+Use `hanzo up plan` to check the local Cloud runtime before launching."
+)]
 pub struct VmLifecycleCli {
     #[command(subcommand)]
     pub command: VmLifecycleCommand,
@@ -42,6 +52,8 @@ pub enum VmLifecycleCommand {
         disk_mb: Option<u64>,
         #[arg(long)]
         native: bool,
+        #[arg(long, help = super::runtime::RUNC_WARNING)]
+        allow_runc: bool,
         #[arg(long, env = "HANZO_STRICT_REGISTRY")]
         strict_registry: bool,
     },
@@ -76,6 +88,13 @@ pub fn parse_vm_lifecycle(args: &[String]) -> std::result::Result<VmLifecycleCli
 }
 
 pub async fn dispatch_vm(cfg: &mut Config, args: Vec<String>) -> Result<()> {
+    if args.is_empty()
+        || matches!(args.as_slice(), [arg] if matches!(arg.as_str(), "-h" | "--help" | "help"))
+    {
+        use clap::CommandFactory;
+        VmLifecycleCli::command().print_long_help()?;
+        return Ok(());
+    }
     if !is_vm_lifecycle_verb(&args) {
         return vm::run(args).await;
     }
@@ -89,6 +108,7 @@ pub async fn dispatch_vm(cfg: &mut Config, args: Vec<String>) -> Result<()> {
             memory,
             disk_mb,
             native,
+            allow_runc,
             strict_registry,
         } => {
             let state = load_state().unwrap_or_default();
@@ -97,7 +117,7 @@ pub async fn dispatch_vm(cfg: &mut Config, args: Vec<String>) -> Result<()> {
                 cpus.unwrap_or(state.runtime.cpus.max(1)),
                 memory.unwrap_or(state.runtime.memory_mb.max(256)),
                 disk_mb.unwrap_or(state.runtime.disk_mb.max(1024)),
-                native,
+                super::RuntimeChoice::from_flags(native, allow_runc),
                 strict_registry,
             )
             .await
@@ -168,18 +188,31 @@ pub async fn service_action(
     name: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
+    if matches!(action, "start" | "restart")
+        && !name.is_some_and(|s| s.eq_ignore_ascii_case("engine"))
+    {
+        super::runtime::check_owner(false, up::host_native_k3s_active(), false)?;
+        if name.is_some_and(|s| s.trim().eq_ignore_ascii_case("cloud")) {
+            vm::check_installed_isolation()?;
+        }
+    }
     let req = ServiceRequest {
         action: action.to_string(),
         name: name.map(str::to_string),
     };
-    let hanzod_reply = call_lifecycle(
-        Some(cfg),
-        Method::POST,
-        "service",
-        Some(serde_json::to_value(&req)?),
-        true,
-    )
-    .await?;
+    // A cold service/start on an old Linux daemon can start host k3s.
+    let hanzod_reply = if matches!(action, "start" | "restart") && !up::managed_vm_active() {
+        HanzodOutcome::Unsupported
+    } else {
+        call_lifecycle(
+            Some(cfg),
+            Method::POST,
+            "service",
+            Some(serde_json::to_value(&req)?),
+            true,
+        )
+        .await?
+    };
 
     let mut state = load_state().unwrap_or_default();
 
@@ -213,7 +246,7 @@ pub async fn service_action(
             state.platform.cloud_enabled = true;
             save_state(&state)?;
             let boot = boot_from_state(&state);
-            up::up(cfg, boot, None, false, true).await?;
+            up::up(cfg, boot, None, false, true, false).await?;
         }
         ("cloud", "stop") => {
             state.platform.cloud_enabled = false;
@@ -225,7 +258,7 @@ pub async fn service_action(
             save_state(&state)?;
             let _ = up::down(false).await;
             let boot = boot_from_state(&state);
-            up::up(cfg, boot, None, false, true).await?;
+            up::up(cfg, boot, None, false, true, false).await?;
         }
         ("engine", "start") => {
             state.platform.engine_enabled = true;
@@ -251,9 +284,13 @@ pub async fn service_action(
             save_state(&state)?;
             if let Some(kube) = local_kube_client() {
                 if action == "restart" {
-                    let _ = kube.scale_deployment("hanzo", other, 0).await;
+                    kube.scale_deployment("hanzo", other, 0).await?;
                 }
-                let _ = kube.scale_deployment("hanzo", other, 1).await;
+                kube.scale_deployment("hanzo", other, 1).await?;
+            } else if !matches!(hanzod_reply, HanzodOutcome::Handled(_)) {
+                bail!(
+                    "no managed k3s runtime available for service `{other}`. Check `hanzo up plan`"
+                );
             }
             let verb = if action == "restart" {
                 "restarted"
@@ -347,6 +384,7 @@ async fn render_local_service_list(
 // ── `hanzo app` ──────────────────────────────────────────────────────────────
 
 pub async fn app_start(cfg: &mut Config, name: Option<&str>) -> Result<()> {
+    super::runtime::check_owner(false, up::host_native_k3s_active(), false)?;
     let cwd = std::env::current_dir().ok();
     let mut state = load_state().unwrap_or_default();
 
@@ -373,23 +411,22 @@ pub async fn app_start(cfg: &mut Config, name: Option<&str>) -> Result<()> {
         );
     };
 
-    save_state(&state)?;
-
     let req = AppRequest {
         action: "start".to_string(),
         name: Some(app.slug.clone()),
         project_dir: Some(app.project_dir.clone()),
     };
-    let _ = call_lifecycle(
-        Some(cfg),
-        Method::POST,
-        "app",
-        Some(serde_json::to_value(&req)?),
-        true,
-    )
-    .await?;
-
-    deploy_or_spawn_app(&mut state, &app).await?;
+    deploy_or_spawn_app(&mut state, &app, false).await?;
+    if up::managed_vm_active() {
+        let _ = call_lifecycle(
+            Some(cfg),
+            Method::POST,
+            "app",
+            Some(serde_json::to_value(&req)?),
+            true,
+        )
+        .await?;
+    }
     save_state(&state)?;
     Ok(())
 }
@@ -397,30 +434,33 @@ pub async fn app_start(cfg: &mut Config, name: Option<&str>) -> Result<()> {
 pub(crate) async fn deploy_or_spawn_app(
     state: &mut super::project::DesiredState,
     app: &RegisteredApp,
+    native: bool,
 ) -> Result<()> {
-    // 1. If the app declares a container image and local k3s is warm, deploy isolated Namespace+Deployment+Service!
+    // An image must remain a container workload. Never retry an admission
+    // failure or a missing cluster as the project's shell command on the host.
     if let Some(ref image) = app.image {
-        if let Some(kube) = local_kube_client() {
-            let manifest = render_app_k8s_manifest(app, image);
-            if kube
-                .apply_manifest_bundle(&app.namespace, &manifest)
-                .await
-                .is_ok()
-            {
-                let _ = kube.scale_deployment(&app.namespace, &app.slug, 1).await;
-                println!(
-                    "{} deployed {} ({}) → namespace `{}` · Service `{}:{}` (NodePort {})",
-                    "✓".green(),
-                    app.name.bold(),
-                    image.cyan(),
-                    app.namespace,
-                    app.slug,
-                    app.container_port,
-                    app.node_port
-                );
-                return Ok(());
-            }
-        }
+        super::runtime::check_owner(
+            native,
+            up::host_native_k3s_active(),
+            up::managed_vm_active(),
+        )?;
+        let kube = local_kube_client()
+            .context("no local k3s available for this image. Check `hanzo up plan`")?;
+        let manifest = render_app_k8s_manifest(app, image);
+        kube.apply_manifest_bundle(&app.namespace, &manifest)
+            .await?;
+        kube.scale_deployment(&app.namespace, &app.slug, 1).await?;
+        println!(
+            "{} deployed {} ({}) → namespace `{}` · Service `{}:{}` (NodePort {})",
+            "✓".green(),
+            app.name.bold(),
+            image.cyan(),
+            app.namespace,
+            app.slug,
+            app.container_port,
+            app.node_port
+        );
+        return Ok(());
     }
 
     // 2. If a local process from an earlier `app start` is already alive, keep it idempotently.

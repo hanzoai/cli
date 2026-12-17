@@ -139,6 +139,8 @@ pub struct Platform {
     pub runtime: Runtime,
     #[serde(skip)]
     cloud_hypervisor: bool,
+    #[serde(skip)]
+    host_active: bool,
 }
 
 impl Platform {
@@ -149,7 +151,7 @@ impl Platform {
                     .as_deref()
                     .is_some_and(|r| r.to_ascii_lowercase().contains("microsoft")));
         let runtime = match (p.os.as_str(), p.arch.as_str()) {
-            ("linux", "x86_64" | "aarch64") if p.native_k3s || prefer_native => Runtime::NativeK3s,
+            ("linux", "x86_64" | "aarch64") if prefer_native => Runtime::NativeK3s,
             ("linux", "x86_64" | "aarch64") => Runtime::LinuxVm { kvm: p.kvm },
             ("macos", "aarch64") => Runtime::MacosVm,
             ("windows", _) => Runtime::WindowsHost,
@@ -163,6 +165,7 @@ impl Platform {
             root: p.root,
             runtime,
             cloud_hypervisor: p.cloud_hypervisor,
+            host_active: p.native_k3s,
         }
     }
 
@@ -176,6 +179,7 @@ impl Platform {
     /// fix is printed for them to run, never run for them.
     pub fn blocker(&self) -> Option<String> {
         match &self.runtime {
+            Runtime::LinuxVm { .. } if self.host_active => Some(super::runtime::HOST_BUSY.into()),
             // The same check `hanzo-vm` is preflighted with, read off the probe.
             Runtime::LinuxVm { kvm } if self.arch == "x86_64" => {
                 let ch = self.cloud_hypervisor.then(|| Path::new("cloud-hypervisor"));

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use vm_measure::{attest, Log};
 
 /// The hanzoai/vm release this CLI installs and spawns.
-pub(crate) const VM_VERSION: &str = "2.0.2";
+pub(crate) const VM_VERSION: &str = "2.2.0";
 
 /// The Virtualization.framework entitlement (hanzoai/vm's `vm.entitlements`),
 /// vendored so signing needs no second download.
@@ -88,7 +88,7 @@ pub(crate) async fn resolve_or_install() -> Result<PathBuf> {
 pub async fn run(args: Vec<String>) -> Result<()> {
     let bin = resolve_or_install().await?;
     if args_need_virtualization(&args) {
-        preflight_host()?;
+        preflight_boot(&bin)?;
     }
     launch::exec(&bin, &args)
 }
@@ -97,10 +97,58 @@ pub async fn run(args: Vec<String>) -> Result<()> {
 /// host virtualization prerequisites checked before exec.
 fn args_need_virtualization(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        None | Some("-h" | "--help" | "help" | "-V" | "--version" | "version") => false,
+        None
+        | Some(
+            "-h" | "--help" | "help" | "-V" | "--version" | "version" | "measure" | "init"
+            | "upgrade" | "prune" | "capabilities",
+        ) => false,
+        Some("run") if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) => false,
         Some("checkpoint") => matches!(args.get(1).map(String::as_str), Some("create")),
         Some(_) => true,
     }
+}
+
+/// ARM64 KVM builds through 2.0.2 could connect a second launch to an
+/// existing guest. Require evidence from the selected companion, even for
+/// a locally rebuilt binary reporting the same version. Never try a guest
+/// connection to probe this.
+fn exclusive_guest_cid(data: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(data)
+        .ok()
+        .and_then(|v| v.get("exclusive_guest_cid")?.as_bool())
+        == Some(true)
+}
+
+fn check_isolation(bin: &Path) -> Result<()> {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        let supported = Command::new(bin)
+            .arg("capabilities")
+            .output()
+            .is_ok_and(|out| out.status.success() && exclusive_guest_cid(&out.stdout));
+        if !supported {
+            bail!("refusing ARM64 KVM boot: {} does not confirm exclusive guest CID ownership. Install a fixed hanzo-vm with the exclusive_guest_cid capability.", bin.display());
+        }
+    }
+    Ok(())
+}
+
+/// Check before mutating desired state or draining a running VM. Until the
+/// installer pin moves, a fresh 2.0.2 download cannot satisfy this check.
+pub(crate) fn check_installed_isolation() -> Result<()> {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        if let Some(bin) = resolve() {
+            return check_isolation(&bin);
+        }
+        if VM_VERSION == "2.0.2" {
+            bail!("the pinned hanzo-vm 2.0.2 lacks exclusive guest CID ownership on ARM64 Linux. Install a fixed companion before booting.");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_boot(bin: &Path) -> Result<()> {
+    check_isolation(bin)?;
+    preflight_host()
 }
 
 /// State of `/dev/kvm` on a Linux virtualization host.
@@ -410,7 +458,7 @@ pub(crate) fn run_args(
 /// inherited stdio, so its one-time download is visible rather than a silent
 /// minute.
 pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result<()> {
-    preflight_host()?;
+    preflight_boot(bin)?;
     let out = Command::new(bin)
         .args(["checkpoint", "list"])
         .output()
@@ -661,8 +709,9 @@ pub(crate) struct Rpc {
 impl Rpc {
     /// Spawn the vm with its stderr appended to `log`; stdout is the protocol.
     pub(crate) fn start(bin: &Path, args: &[String], log: &Path) -> Result<Rpc> {
-        if bin.file_name().and_then(|n| n.to_str()) == Some("hanzo-vm") {
-            preflight_host()?;
+        // Only the unit-test wire peer uses a shell instead of a VMM.
+        if !cfg!(test) || bin != Path::new("sh") {
+            preflight_boot(bin)?;
         }
         let stderr = std::fs::OpenOptions::new()
             .create(true)

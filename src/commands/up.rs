@@ -1,9 +1,8 @@
 //! `hanzo up` — a local Kubernetes running the cloud, in a Hanzo microVM (or
-//! native Linux k3s runtime when requested / active).
+//! native Linux k3s only after explicit opt-in).
 //!
-//! Bare `hanzo up` boots k3s inside a `hanzo-vm` microVM (or reuses/starts
-//! native Linux k3s when `--native` / `HANZO_RUNTIME=native` or host k3s is
-//! active), deploys and serves the Hanzo Cloud on `http://127.0.0.1:36930`
+//! Bare `hanzo up` boots k3s inside a `hanzo-vm` microVM, deploys and
+//! serves the Hanzo Cloud on `http://127.0.0.1:36930`
 //! (and `http://127.0.0.1:3690` via `hanzod`), headless by default, and hands
 //! back `~/.kube/hanzo.yaml`.
 
@@ -211,16 +210,21 @@ pub(crate) fn read_state(dir: &Path) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+pub(crate) fn managed_vm_active() -> bool {
+    home_root().is_some_and(|home| {
+        let dir = home.join(".hanzo/up");
+        running(&dir, SUPERVISOR).is_some() || running(&dir, VM).is_some()
+    })
+}
+
 /// Detect whether host-native Linux `k3s` is active and listening on `127.0.0.1:6443`
 /// without our `hanzo-vm` supervisor owning the port.
 pub(crate) fn host_native_k3s_active() -> bool {
     if !cfg!(target_os = "linux") || crate::commands::lifecycle::client::hermetic_test_mode() {
         return false;
     }
-    if let Ok(dir) = up_dir() {
-        if running(&dir, SUPERVISOR).is_some() || running(&dir, VM).is_some() {
-            return false;
-        }
+    if managed_vm_active() {
+        return false;
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], K3S_PORT));
     if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err() {
@@ -270,7 +274,13 @@ pub async fn up(
     link: Option<String>,
     ui: bool,
     no_ui: bool,
+    native: bool,
 ) -> Result<()> {
+    let host_active = host_native_k3s_active();
+    lifecycle::runtime::check_owner(native, host_active, managed_vm_active())?;
+    if native && (!host_active || boot.local.is_some()) {
+        bail!("the requested host k3s is unavailable or incompatible with a local image");
+    }
     let dir = up_dir()?;
     let _ = pki::ensure_ca()?;
     #[cfg(windows)]
@@ -315,7 +325,7 @@ pub async fn up(
 
     let kms_env = manifest::fetch_dev_oauth_from_kms(cfg).await;
     let mut resumed_from_state = false;
-    let native_warm = running(&dir, SUPERVISOR).is_none() && host_native_k3s_active();
+    let native_warm = native;
     if running(&dir, SUPERVISOR).is_none() && !native_warm && persist::has_state_checkpoint() {
         vm::preflight_host()?;
         collect_orphan_vm(&dir, "hanzo down")?;
@@ -726,7 +736,8 @@ pub async fn status() -> Result<()> {
 /// `hanzo start` — boot the local Hanzo runtime (microVM or native Linux k3s)
 /// without deploying Cloud or user workloads.
 #[cfg_attr(windows, allow(unreachable_code, unused_variables))]
-pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<()> {
+pub async fn start(cfg: &mut Config, boot: Boot, native: bool) -> Result<()> {
+    lifecycle::runtime::check_owner(native, host_native_k3s_active(), managed_vm_active())?;
     #[cfg(windows)]
     {
         bail!(
@@ -745,13 +756,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
         );
         return Ok(());
     }
-    let env_native = std::env::var("HANZO_RUNTIME").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "native" | "native-linux"
-        )
-    });
-    if (prefer_native || env_native || host_native_k3s_active()) && cfg!(target_os = "linux") {
+    if native {
         if host_native_k3s_active() {
             let kc = adopt_native_linux_kubeconfig()?;
             write_state(&dir, "runtime-ready");
@@ -761,7 +766,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, prefer_native: bool) -> Result<
             );
             println!("  {}", lifecycle::platform::kubeconfig_line(&kc));
             return Ok(());
-        } else if prefer_native || env_native {
+        } else {
             // Attempt to start system k3s unit if installed without password prompt
             let _ = Command::new("systemctl")
                 .args(["start", "--no-ask-password", "k3s.service"])

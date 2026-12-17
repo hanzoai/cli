@@ -167,6 +167,40 @@ hanzo host serve [service]      # the Hanzo Cloud API from this machine (was `ha
 `engine serve` needs the Hanzo engine binary on PATH (or `HANZO_ENGINE_BIN`); it is not
 part of this install and the command says so when it is missing.
 
+### Local microVMs
+
+`hanzo up plan` checks the local runtime without booting it. On Linux and Apple
+Silicon the default is a managed guest for k3s and Cloud. Pods inside that guest
+share its kernel. Customer workloads that need separate guest kernels still need
+a qualified per-pod runtime in the cluster.
+
+| Command | Scope |
+| --- | --- |
+| `hanzo vm --help` | Show the local lifecycle and companion commands without installing anything. |
+| `hanzo vm status --json` | Inspect the local runtime. |
+| `hanzo sandbox exec --vm -- uname -m` | Run one command in a disposable Linux guest. Project `vm.json` is ignored and guest networking is off. |
+| `hanzo sandbox exec --vm --allow-net -- COMMAND` | Enable networking for this guest. |
+| `hanzo vm run --help` | Show advanced guest options, including explicit mounts. |
+
+Linux ARM64 launches require a companion whose `hanzo-vm capabilities`
+reports `exclusive_guest_cid` as true. This includes local builds and checkpoint
+creation. The original 2.0.2 release lacks this capability. Install the corrected
+companion first. A running older guest must be replaced before it can benefit
+from the change.
+
+A host k3s listener on port 6443 blocks the default launch. The CLI leaves that
+cluster alone. Selecting host k3s with `--native` or `HANZO_RUNTIME=native` also
+requires `--allow-runc` on each invocation, including a rollback to a native
+blueprint. Inspect the intended backend with `hanzo up --native plan --json`.
+This acknowledgement grants no Kubernetes permissions. Cluster admission and
+namespace approval still apply.
+
+> Enabling runc runs this workload on the host kernel. A container escape gives the workload control of the node and every tenant on it. Enable it only for system components that cannot run in a microVM, in a namespace approved by a SuperAdmin.
+
+The default Cloud tag is resolved to a platform digest at deployment time.
+For a repeatable image across separate launches, pass a digest with `--cloud`.
+`--strict-registry` restricts the registry and artifact sources.
+
 ### Creative media & Hyperframe graphics
 
 `hanzo frame` drives the Hyperframe graphic compositor (`POST /v1/frame/generations` and `POST /v1/frame/edits`): it strips copy/diff instructions from the diffusion prompt so `iro` (`qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) renders a strictly text-free background, detects the terminal/panel surface, and composites crisp `@hanzo/font` (`Zen` + `Zen Mono`) typography and interactive UI layers on top.
