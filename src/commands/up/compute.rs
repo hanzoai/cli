@@ -34,7 +34,7 @@ use panels::{render_machines, render_models, render_top, row_rects};
 pub(crate) mod tests;
 
 use crate::commands::product::Seam;
-use crate::commands::{network, status};
+use crate::commands::{devices, network, status};
 use crate::config::{Config, ConsoleLayout};
 use crate::iam::{paths, store};
 use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
@@ -97,9 +97,6 @@ pub struct Linked {
     #[serde(alias = "accelerator")]
     pub gpu_model: Option<String>,
     pub last_seen: Option<String>,
-    /// The `/v1/devices` record a mesh card says it is (`device_id`); `None`
-    /// for a record itself, whose `id` is that id.
-    pub device_id: Option<String>,
 }
 
 /// Normalizes `(os, arch)` deterministically into canonical OCI/Go labels so
@@ -197,6 +194,9 @@ pub enum Update {
     /// What each sibling's own hanzod says of it, by lowercase hostname.
     Peers(HashMap<String, PeerState>),
     Networks(Result<Vec<Network>, String>),
+    /// This machine's own `/v1/devices` id, as a link at start answered it, or
+    /// why the link failed.
+    Device(Result<String, String>),
     Accounts {
         active: Option<String>,
         all: Vec<String>,
@@ -210,6 +210,9 @@ pub struct Unit {
     pub key: String,
     /// The name the machine is registered under now.
     pub label: String,
+    /// The id of the `/v1/devices` record this row is; `None` for an
+    /// unregistered host.
+    pub record: Option<String>,
     /// The name its operating system gives it, which k3s nodes, pods and mesh
     /// cards are filed under; it may differ from `label` once a machine is renamed.
     pub host: String,
@@ -563,7 +566,19 @@ impl Board {
     pub fn start() -> Board {
         let (tx, rx) = channel();
         let answers = tx.clone();
+        let device = Config::load(None).ok().and_then(|c| c.device.id);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if device.is_none() {
+                // An install linked before config kept `[device] id` learns it
+                // from a link, which prints nothing over the page.
+                let found = tx.clone();
+                handle.spawn(async move {
+                    let mut cfg = Config::load(None).unwrap_or_default();
+                    if let Some(id) = devices::host::device_id(&mut cfg).await {
+                        let _ = found.send(Update::Device(id.map_err(|e| format!("{e:#}"))));
+                    }
+                });
+            }
             let local = tx.clone();
             handle.spawn(async move {
                 let mut sampler = Sampler::new();
@@ -584,7 +599,6 @@ impl Board {
             let peer_probe = tx.clone();
             handle.spawn(async move {
                 // Each sibling's own hanzod, for the machines the cloud has no reading of.
-                let mut cfg = Config::load(None).unwrap_or_default();
                 let mut known = HashMap::new();
                 loop {
                     let mesh = probe_mesh().await.unwrap_or_default();
@@ -595,10 +609,7 @@ impl Board {
                             (name, format!("http://{}", authority(&c.host, HANZOD_PORT)))
                         })
                         .collect();
-                    let bearer = crate::commands::daemon::bearer(&mut cfg)
-                        .await
-                        .unwrap_or_default();
-                    known = probe_peers(&hosts, &bearer, &known).await;
+                    known = probe_peers(&hosts, &known).await;
                     if peer_probe.send(Update::Peers(known.clone())).is_err() {
                         break;
                     }
@@ -665,7 +676,6 @@ impl Board {
         let host = Root::user()
             .map(|r| context::hostname(&r))
             .unwrap_or_default();
-        let device = Config::load(None).ok().and_then(|c| c.device.id);
         Board {
             host,
             device,
@@ -734,6 +744,8 @@ impl Board {
                 self.net = Reading::Ok;
             }
             Update::Networks(Err(e)) => self.net = Reading::Failed(e),
+            Update::Device(Ok(id)) => self.device = Some(id),
+            Update::Device(Err(e)) => self.notice = Some(format!("✗ this machine: {e}")),
             Update::Accounts { active, all, api } => {
                 self.account = active;
                 self.accounts = all;
@@ -793,28 +805,34 @@ impl Board {
     /// the rest. A machine is a `/v1/devices` record and carries the record's
     /// name. What reports a host without naming a record (this machine's own
     /// reading, a heartbeat, a hanzod mesh card, a k3s node) is grouped by the host
-    /// name it reports and joins a record only by a device id it carries, this
-    /// machine's own from its link; a group that joins none is
-    /// `unregistered <host>`. Until the registry answers, and while signed out, the
-    /// page lists this machine alone, as `this machine`.
+    /// name it reports. A group joins a record only by an id this CLI or cloud
+    /// vouches for, most trusted first: this machine's own `[device] id`, then
+    /// each heartbeat's `deviceId`, newest heartbeat first. A group joins one
+    /// record at most and a record one group; a group that joins none is
+    /// `unregistered <host>`. Until the registry answers, and while signed out,
+    /// the page lists this machine alone, as `this machine`.
     pub fn units(&self) -> Vec<Unit> {
         let mut groups: Vec<Group> = Vec::new();
+        let mut claims: Vec<(usize, &str)> = Vec::new();
         if self.local.is_some() {
-            let g = group(&mut groups, &self.host);
-            g.local = true;
-            g.ids.extend(self.device.iter().cloned());
+            let i = group(&mut groups, &self.host);
+            groups[i].local = true;
+            claims.extend(self.device.as_deref().map(|id| (i, id)));
         }
+        let mut beats: Vec<(Option<i64>, usize, &str)> = Vec::new();
         for t in &self.targets {
-            let g = group(&mut groups, if t.host.is_empty() { &t.id } else { &t.host });
+            let i = group(&mut groups, if t.host.is_empty() { &t.id } else { &t.host });
+            let g = &mut groups[i];
             if g.target.is_none_or(|n| seen(n) < seen(t)) {
                 g.target = Some(t);
             }
-            g.ids.extend(t.device_id.iter().cloned());
+            beats.extend(t.device_id.as_deref().map(|id| (seen(t), i, id)));
         }
+        beats.sort_by_key(|&(at, _, _)| std::cmp::Reverse(at));
+        claims.extend(beats.into_iter().map(|(_, i, id)| (i, id)));
         for n in &self.cluster_nodes {
-            let g = group(&mut groups, &n.name);
-            g.nodes.push(n);
-            g.ids.extend(n.device_id.iter().cloned());
+            let i = group(&mut groups, &n.name);
+            groups[i].nodes.push(n);
         }
         let Some(records) = self.linked.as_deref().filter(|_| !self.cloud().signs_in()) else {
             return groups
@@ -823,27 +841,24 @@ impl Board {
                 .map(|g| self.unit(THIS_MACHINE.into(), None, Some(g)))
                 .collect();
         };
-        let mut joined: HashSet<&str> = HashSet::new();
+        let mut joined: Vec<Option<&Linked>> = vec![None; groups.len()];
+        for (i, id) in claims {
+            if joined[i].is_none() && !joined.iter().flatten().any(|r| r.id == id) {
+                joined[i] = records.iter().find(|r| r.id == id);
+            }
+        }
         let mut out: Vec<Unit> = groups
             .iter()
-            .map(|g| {
-                let record = g
-                    .ids
-                    .iter()
-                    .find_map(|id| records.iter().find(|r| r.id == *id));
-                match record {
-                    Some(r) => {
-                        joined.insert(r.id.as_str());
-                        self.unit(record_name(r), Some(r), Some(g))
-                    }
-                    None => self.unit(format!("unregistered {}", g.host), None, Some(g)),
-                }
+            .zip(&joined)
+            .map(|(g, record)| match record {
+                Some(r) => self.unit(record_name(r), Some(r), Some(g)),
+                None => self.unit(format!("unregistered {}", g.host), None, Some(g)),
             })
             .collect();
         out.extend(
             records
                 .iter()
-                .filter(|r| !joined.contains(r.id.as_str()))
+                .filter(|r| !joined.iter().flatten().any(|j| j.id == r.id))
                 .map(|r| self.unit(record_name(r), Some(r), None)),
         );
         let (mut out, mut rest): (Vec<Unit>, Vec<Unit>) = out.into_iter().partition(|u| u.local);
@@ -910,6 +925,7 @@ impl Board {
         Unit {
             key,
             label,
+            record: record.map(|r| r.id.clone()),
             host: g.host.clone(),
             local: local.is_some(),
             online: local.is_some()
@@ -937,17 +953,21 @@ impl Board {
         }
     }
 
-    /// `g`: flips the selected machine's GPU between available and offline on
-    /// its hanzod (see [`flip_gpu`]). Returns the line to show now; the answer
-    /// arrives as a notice.
+    /// `g`: flips this machine's GPU between available and offline on its own
+    /// hanzod, on loopback (see [`flip_gpu`]). A sibling is refused: its address
+    /// comes from a mesh card nobody signed, and the PUT carries the person's
+    /// bearer. Returns the line to show now; the answer arrives as a notice.
     pub fn toggle_gpu(&mut self) -> String {
         let units = self.units();
         let Some(u) = units.get(self.selected) else {
             return "no machine selected".into();
         };
-        let key = u.host.to_lowercase();
         let label = u.label.clone();
-        let Some(caps) = self.caps.get(&key).cloned() else {
+        if !u.local {
+            return format!("{label}: GPU toggle is local only until hanzod signs its cards");
+        }
+        let key = u.host.to_lowercase();
+        let Some(caps) = self.caps.get(&key).filter(|c| loopback(&c.host)).cloned() else {
             return format!("{label}: not on the hanzod mesh");
         };
         if caps.physical.gpus == 0 {
@@ -1386,25 +1406,31 @@ impl Unit {
     pub fn runs(&self, host: &str) -> bool {
         !self.host.is_empty() && host.eq_ignore_ascii_case(&self.host)
     }
+
+    /// Whether `--machine <want>` picks this row: its label, case aside, or the
+    /// id of its `/v1/devices` record.
+    pub fn named(&self, want: &str) -> bool {
+        want.eq_ignore_ascii_case(&self.label) || self.record.as_deref() == Some(want)
+    }
 }
 
 /// What this machine is called while no registry record names it.
 pub const THIS_MACHINE: &str = "this machine";
 
 /// What reported one host name: this machine's own reading, its newest
-/// heartbeat, its mesh cards and k3s nodes, and every device id they carry.
+/// heartbeat, its mesh cards and k3s nodes.
 #[derive(Default)]
 struct Group<'a> {
     host: String,
     local: bool,
     target: Option<&'a Target>,
     nodes: Vec<&'a Linked>,
-    ids: Vec<String>,
 }
 
-/// The group filed under `host`, case aside; a new one when there is none.
-fn group<'a, 'b>(groups: &'b mut Vec<Group<'a>>, host: &str) -> &'b mut Group<'a> {
-    let i = match groups
+/// The index of the group filed under `host`, case aside; a new one when there
+/// is none.
+fn group(groups: &mut Vec<Group>, host: &str) -> usize {
+    match groups
         .iter()
         .position(|g| g.host.eq_ignore_ascii_case(host))
     {
@@ -1416,8 +1442,7 @@ fn group<'a, 'b>(groups: &'b mut Vec<Group<'a>>, host: &str) -> &'b mut Group<'a
             });
             groups.len() - 1
         }
-    };
-    &mut groups[i]
+    }
 }
 
 /// A record's name, or its id when it was linked with none.
@@ -1650,9 +1675,10 @@ async fn probe_local_models() -> Vec<ModelRow> {
 /// How a mesh peer ranks against another report of the same host.
 type PeerRank = (bool, bool, u64, u64);
 
-/// Parses `hanzod`'s `/v1/mesh` peer list into deduplicated `Linked` LAN rows
-/// (so macOS & Linux LAN siblings such as `ra`, `dbc`/`isis`, `dgx`, `van`
-/// appear live in `machines` even when cloud OAuth has expired).
+/// Parses `hanzod`'s `/v1/mesh` peer list into one `Linked` row per host name,
+/// the best-ranked card of each (mesh port, GPU, memory, then freshness). A card
+/// is unsigned, so its `device_id` is not read: a row fills in the machine whose
+/// host name it reports and never names a `/v1/devices` record.
 pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
     let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -1690,12 +1716,6 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
         } else {
             None
         };
-        let device_id = p
-            .get("device_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let score = (addr.contains(":3691"), gpu_model.is_some(), mem, seen_ms);
         let key = hostname.to_lowercase();
         if best.get(&key).is_none_or(|(prev, _)| score > *prev) {
@@ -1712,7 +1732,6 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
                         arch,
                         gpu_model,
                         last_seen,
-                        device_id,
                     },
                 ),
             );
@@ -1743,6 +1762,15 @@ async fn probe_mesh() -> Option<serde_json::Value> {
 
 /// hanzod's HTTP port on every machine.
 const HANZOD_PORT: u16 = 3690;
+
+/// Whether `host` is a loopback IP: this machine's own hanzod, the only one
+/// the person's bearer is sent to.
+fn loopback(host: &str) -> bool {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
 
 /// `host:port`, with an IPv6 host in brackets.
 fn authority(host: &str, port: u16) -> String {
@@ -1820,14 +1848,16 @@ pub(super) fn parse_mesh_caps(val: &serde_json::Value) -> HashMap<String, Caps> 
 
 /// Flips a machine's GPU between available and offline: reads its hanzod's
 /// capacity policy (`GET`), sets the policy's own `gpu`, and puts the whole
-/// policy back (`PUT`, which needs the person's bearer). A window still
-/// overrides it while active. Returns the capacity after the change and
-/// whether the policy now has the GPU available.
+/// policy back (`PUT`, which needs the person's bearer, attached only when `url`
+/// names a loopback IP). A window still overrides it while active. Returns the
+/// capacity after the change and whether the policy now has the GPU available.
 pub(super) async fn flip_gpu(
     url: &str,
     bearer: &str,
 ) -> Result<(Capacity, Capacity, bool), String> {
+    // Straight to hanzod: an `HTTP_PROXY` would otherwise receive the bearer.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1859,7 +1889,11 @@ pub(super) async fn flip_gpu(
     let on = policy.get("gpu").and_then(|v| v.as_bool()) != Some(false);
     policy["gpu"] = serde_json::json!(!on);
     let mut put = client.put(url).json(&policy);
-    if !bearer.is_empty() {
+    let to_self = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(loopback))
+        .unwrap_or(false);
+    if to_self && !bearer.is_empty() {
         put = put.bearer_auth(bearer);
     }
     let resp = put.send().await.map_err(unreachable)?;
@@ -2092,7 +2126,6 @@ pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
                 arch,
                 gpu_model: None,
                 last_seen: None,
-                device_id: None,
             })
         })
         .collect()
@@ -2277,17 +2310,21 @@ const PEER_PATIENCE: Duration = Duration::from_millis(1500);
 /// How often the siblings are asked.
 const PEER_EVERY: Duration = Duration::from_secs(5);
 
-/// Asks one sibling's hanzod about itself, with the person's bearer when there is one.
-pub async fn probe_peer(base: &str, bearer: &str) -> Option<Peer> {
+/// Asks one sibling's hanzod about itself (`GET /v1/events/snapshot`, which
+/// hanzod answers without a bearer). The address comes from a mesh card nobody
+/// signed, so no credential is sent.
+pub async fn probe_peer(base: &str) -> Option<Peer> {
     let client = reqwest::Client::builder()
         .timeout(PEER_PATIENCE)
         .build()
         .ok()?;
-    let mut req = client.get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')));
-    if !bearer.is_empty() {
-        req = req.bearer_auth(bearer);
-    }
-    let resp = req.send().await.ok()?.error_for_status().ok()?;
+    let resp = client
+        .get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
     let val: serde_json::Value = resp.json().await.ok()?;
     Some(parse_peer_snapshot(&val, now()))
 }
@@ -2296,13 +2333,11 @@ pub async fn probe_peer(base: &str, bearer: &str) -> Option<Peer> {
 /// What a sibling said before stays, so a silent one shows its last values and age.
 pub async fn probe_peers(
     hosts: &[(String, String)],
-    bearer: &str,
     known: &HashMap<String, PeerState>,
 ) -> HashMap<String, PeerState> {
     let mut set = tokio::task::JoinSet::new();
     for (name, base) in hosts.iter().cloned() {
-        let bearer = bearer.to_string();
-        set.spawn(async move { (name, probe_peer(&base, &bearer).await) });
+        set.spawn(async move { (name, probe_peer(&base).await) });
     }
     let mut out: HashMap<String, PeerState> = hosts
         .iter()

@@ -71,16 +71,13 @@ fn registry(names: &[&str]) -> Update {
         .collect()))
 }
 
-/// A hanzod mesh card for `host`, carrying `device` when it names its record.
+/// A hanzod mesh card for `host` as `parse_mesh_peers` reads it, claiming the
+/// record `device` when given.
 fn mesh(host: &str, device: Option<&str>) -> Linked {
-    Linked {
-        id: format!("mesh:{host}"),
-        name: host.into(),
-        kind: "mesh".into(),
-        state: "online".into(),
-        device_id: device.map(str::to_string),
-        ..Default::default()
-    }
+    let card = serde_json::json!({"hostname": host, "state": "healthy", "device_id": device});
+    let mut rows = parse_mesh_peers(&serde_json::json!({ "peers": [card] }));
+    assert_eq!(rows.len(), 1);
+    rows.remove(0)
 }
 
 #[test]
@@ -420,22 +417,23 @@ fn a_long_machine_list_scrolls_with_the_selection_on_the_page() {
 }
 
 #[test]
-fn a_mesh_row_named_dbc_with_a_record_named_isis_renders_isis() {
+fn a_host_named_dbc_whose_heartbeat_names_isis_renders_isis() {
     let mut b = Board {
         host: "evo".into(),
         device: Some("dev_evo".into()),
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
+    // A mesh card from the same host fills in what the heartbeat left blank.
     b.apply(Update::ClusterNodes(vec![Linked {
         os: "macos".into(),
         arch: "aarch64".into(),
         gpu_model: Some("Apple M4 Max".into()),
-        ..mesh("dbc", Some("dev_isis"))
+        ..mesh("dbc", None)
     }]));
-    // A heartbeat from the same host, with no record of its own to name.
+    // Cloud states the record the heartbeat beats for.
     let mut beat = target("tgt_dbc", "dbc", "online", "2026-12-15T00:00:00Z");
-    beat.device_id = None;
+    beat.device_id = Some("dev_isis".into());
     b.apply(Update::Fleet(Ok(vec![beat])));
     b.apply(Update::Linked(Ok(vec![
         linked("dev_evo", "evo", "online", "linux", "amd64", ""),
@@ -462,6 +460,10 @@ fn a_mesh_row_named_dbc_with_a_record_named_isis_renders_isis() {
     );
     assert_eq!(isis.key, "tgt_dbc", "the host's heartbeat is its reading");
     assert!(isis.runs("dbc") && !isis.runs("isis") && !isis.runs("evo"));
+    assert!(
+        isis.named("isis") && isis.named("ISIS") && isis.named("dev_isis") && !isis.named("dbc"),
+        "--machine picks a row by its label or record id, never its host name"
+    );
     let text = page_text(&b, 140, 40);
     assert!(text.contains("isis"), "{text}");
     assert!(
@@ -492,7 +494,7 @@ fn signed_out_or_unread_the_page_names_no_machine_but_this_one() {
     };
     b.apply(Update::Local(Box::new(spark_machine())));
     b.apply(Update::ClusterNodes(vec![
-        mesh("dbc", Some("dev_isis")),
+        mesh("dbc", None),
         mesh("dgx", None),
     ]));
     let names = |b: &Board| -> Vec<String> { b.units().into_iter().map(|u| u.label).collect() };
@@ -636,8 +638,6 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     });
     let peers = parse_mesh_peers(&mesh);
     assert_eq!(peers.len(), 3);
-    assert_eq!(peers[0].device_id.as_deref(), Some("src_isis"));
-    assert_eq!(peers[2].device_id, None, "a card that names no record");
 
     let mut b = Board {
         host: "evo".into(),
@@ -664,33 +664,35 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     b.apply(Update::ClusterNodes(peers));
 
     let units = b.units();
-    let dgx = units.iter().find(|u| u.label == "dgx").expect("dgx");
-    let isis = units.iter().find(|u| u.label == "isis").expect("isis");
-    let ra = units
-        .iter()
-        .find(|u| u.label == "unregistered ra")
-        .expect("ra");
-
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
     assert_eq!(
-        (dgx.spec.os.as_str(), dgx.spec.arch.as_str()),
-        ("linux", "arm64")
+        names,
+        [
+            "unregistered dbc",
+            "unregistered dgx",
+            "unregistered ra",
+            "dgx",
+            "isis"
+        ],
+        "a card's device_id names no record: cards are unsigned"
     );
-    assert_eq!(gpu_name(&dgx.spec), "NVIDIA GB10");
-    assert!(dgx.online);
-
+    let card = |label: &str| units.iter().find(|u| u.label == label).expect(label);
+    for (label, os, gpu) in [
+        ("unregistered dgx", "linux", "NVIDIA GB10"),
+        ("unregistered dbc", "darwin", "Apple M4 Max"),
+        ("unregistered ra", "darwin", "Apple M4 Max"),
+    ] {
+        let u = card(label);
+        assert_eq!((u.spec.os.as_str(), u.spec.arch.as_str()), (os, "arm64"));
+        assert_eq!(gpu_name(&u.spec), gpu);
+        assert!(u.online);
+    }
+    let isis = card("isis");
     assert_eq!(
         (isis.spec.os.as_str(), isis.spec.arch.as_str()),
         ("darwin", "arm64")
     );
-    assert_eq!(gpu_name(&isis.spec), "Apple M4 Max");
-    assert!(isis.online);
-
-    assert_eq!(
-        (ra.spec.os.as_str(), ra.spec.arch.as_str()),
-        ("darwin", "arm64")
-    );
-    assert_eq!(gpu_name(&ra.spec), "Apple M4 Max");
-    assert!(ra.online);
+    assert!(isis.spec.gpus.is_empty() && !isis.online && isis.host.is_empty());
 }
 
 #[test]
@@ -1145,7 +1147,6 @@ async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
             ("slow".into(), slow),
             ("gone".into(), "http://127.0.0.1:9".into()),
         ],
-        "",
         &known,
     )
     .await;
@@ -1185,21 +1186,27 @@ async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
             "2026-12-15T00:00:00Z",
         ),
     ])));
-    // Each answer is filed under a host; a mesh card joins that host to its record.
+    // Each answer is filed under the host its mesh card reports.
     b.apply(Update::ClusterNodes(vec![
-        mesh("van", Some("src_van")),
-        mesh("gone", Some("src_gone")),
+        mesh("van", None),
+        mesh("gone", None),
     ]));
     b.apply(Update::Peers(got));
     let units = b.units();
-    let van = units.iter().find(|u| u.label == "van").unwrap();
+    let van = units
+        .iter()
+        .find(|u| u.label == "unregistered van")
+        .unwrap();
     assert!(van.online && !van.beat);
     assert_eq!(van.metrics.mem_used, 13421772800);
     assert_eq!(van.spec.memory, 66571993088);
     assert_eq!(van.metrics.model.as_deref(), Some("zen-7"));
     assert!(van.at.is_some(), "the answer has an age");
     assert_eq!(van.reason, Some("no heartbeat"));
-    let gone = units.iter().find(|u| u.label == "gone").unwrap();
+    let gone = units
+        .iter()
+        .find(|u| u.label == "unregistered gone")
+        .unwrap();
     assert_eq!(gone.reason, Some("not reachable"));
     assert!(gone.metrics.mem_used == 0, "never invented");
 }
@@ -1702,4 +1709,223 @@ fn any_other_failure_keeps_the_cloud_unreachable_and_the_accounts() {
     b.apply(Update::Fleet(Err("503 upstream down".into())));
     assert_eq!(b.cloud(), Cloud::Unreachable);
     assert_eq!(b.accounts, ["hanzo/z"]);
+}
+
+#[test]
+fn review_a_mesh_card_cannot_take_another_records_name() {
+    let mut b = Board {
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let mut beat = target("tgt_dbc", "dbc", "online", "2026-12-15T00:00:00Z");
+    beat.device_id = None; // cloud sends no deviceId today
+    b.apply(Update::Fleet(Ok(vec![beat])));
+    b.apply(Update::ClusterNodes(vec![Linked {
+        gpu_model: Some("RTX 4090".into()),
+        ..mesh("evil", Some("dev_isis"))
+    }]));
+    b.apply(registry(&["ra", "isis"]));
+    b.caps.insert(
+        "evil".into(),
+        Caps {
+            host: "192.0.2.66".into(),
+            physical: Capacity {
+                gpus: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let units = b.units();
+    let isis = units.iter().position(|u| u.label == "isis").unwrap();
+    assert_eq!(
+        units[isis].host, "",
+        "the card's device_id is not read: isis stays the bare record"
+    );
+    assert!(!units[isis].runs("evil"));
+    assert!(units
+        .iter()
+        .any(|u| u.label == "unregistered evil" && u.host == "evil"));
+    b.selected = isis;
+    assert_eq!(
+        b.toggle_gpu(),
+        "isis: GPU toggle is local only until hanzod signs its cards",
+        "g on isis reaches no address the card gave"
+    );
+}
+
+#[test]
+fn review_a_record_joins_one_group() {
+    let mut b = Board {
+        host: "dbc".into(),
+        device: Some("dev_isis".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::ClusterNodes(vec![mesh("evil", Some("dev_isis"))]));
+    b.apply(registry(&["isis"]));
+    let names: Vec<String> = b.units().into_iter().map(|u| u.label).collect();
+    assert_eq!(names, ["isis", "unregistered evil"]);
+}
+
+#[test]
+fn review_a_record_joins_this_machine_first_then_the_newest_heartbeat() {
+    let mut b = Board {
+        host: "dbc".into(),
+        device: Some("dev_isis".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let beat = |id: &str, host: &str, at: &str, device: &str| {
+        let mut t = target(id, host, "online", at);
+        t.device_id = Some(device.into());
+        t
+    };
+    b.apply(Update::Fleet(Ok(vec![
+        // This machine under the host name it had before.
+        beat("tgt_old", "dbc-old", "2026-12-15T00:00:00Z", "dev_isis"),
+        // Two hosts cloud says beat for one record: the newer one has it.
+        beat("tgt_a", "a", "2026-12-14T00:00:00Z", "dev_x"),
+        beat("tgt_b", "b", "2026-12-15T00:00:00Z", "dev_x"),
+    ])));
+    b.apply(registry(&["isis", "x"]));
+    let units = b.units();
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(
+        names,
+        ["isis", "unregistered a", "unregistered dbc-old", "x"]
+    );
+    assert!(units[0].local);
+    assert_eq!(units[3].host, "b");
+    assert_eq!(units[3].record.as_deref(), Some("dev_x"));
+    assert_eq!(units[1].record, None);
+}
+
+#[test]
+fn review_an_upgrade_without_relink_learns_this_machines_id() {
+    let mut b = Board {
+        host: "dbc".into(),
+        device: None,
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let mut beat = target("tgt_dbc", "dbc", "online", "2026-12-15T00:00:00Z");
+    beat.device_id = None;
+    b.apply(Update::Fleet(Ok(vec![beat])));
+    b.apply(registry(&["isis"]));
+    let names = |b: &Board| -> Vec<String> { b.units().into_iter().map(|u| u.label).collect() };
+    assert_eq!(
+        names(&b),
+        ["unregistered dbc", "isis"],
+        "until the link answers"
+    );
+
+    b.apply(Update::Device(Err("timed out reaching cloud".into())));
+    assert_eq!(b.device, None);
+    assert_eq!(
+        b.notice.take().as_deref(),
+        Some("✗ this machine: timed out reaching cloud")
+    );
+
+    b.apply(Update::Device(Ok("dev_isis".into())));
+    assert_eq!(
+        names(&b),
+        ["isis"],
+        "one row once the link names this machine"
+    );
+    assert!(b.notice.is_none());
+}
+
+#[tokio::test]
+async fn review_g_never_sends_the_bearer_to_an_address_a_card_gave() {
+    let (tx, rx) = channel();
+    let mut b = Board {
+        host: "dbc".into(),
+        device: Some("dev_isis".into()),
+        tx: Some(tx),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    b.apply(registry(&["isis", "evo"]));
+    // A card claiming this machine's host name from a foreign address, with no
+    // card of this machine's own, and a sibling's card.
+    b.apply(Update::Caps(parse_mesh_caps(
+        &serde_json::json!({ "peers": [
+            {"hostname": "dbc", "mesh_addr": "192.0.2.66:3691", "gpus": 1, "physical": {"gpus": 1}},
+            {"hostname": "evo", "mesh_addr": "192.0.2.20:3691", "gpus": 1, "physical": {"gpus": 1}},
+        ]}),
+    )));
+    assert_eq!(b.caps["dbc"].host, "192.0.2.66");
+    let units = b.units();
+    b.selected = units.iter().position(|u| u.local).unwrap();
+    assert_eq!(b.toggle_gpu(), "isis: not on the hanzod mesh");
+    b.selected = units.iter().position(|u| u.label == "evo").unwrap();
+    assert_eq!(
+        b.toggle_gpu(),
+        "evo: GPU toggle is local only until hanzod signs its cards"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rx.try_recv().is_err(), "no toggle was started");
+}
+
+#[tokio::test]
+async fn review_flip_gpu_attaches_the_bearer_to_a_loopback_address_only() {
+    let (url, mut sent) = capacity_server(serde_json::json!({})).await;
+    flip_gpu(&url, "tok").await.unwrap();
+    assert_eq!(sent.recv().await.unwrap().0, "Bearer tok");
+    // The same hanzod by a name rather than a loopback IP gets no bearer.
+    let (url, mut sent) = capacity_server(serde_json::json!({})).await;
+    flip_gpu(&url.replacen("127.0.0.1", "localhost", 1), "tok")
+        .await
+        .unwrap();
+    assert_eq!(sent.recv().await.unwrap().0, "");
+    for (host, ok) in [
+        ("127.0.0.1", true),
+        ("::1", true),
+        ("[::1]", true),
+        ("192.0.2.66", false),
+        ("fe80::1", false),
+        ("localhost", false),
+        ("", false),
+    ] {
+        assert_eq!(loopback(host), ok, "{host}");
+    }
+}
+
+/// The test above, run again with every proxy variable naming a listener: the
+/// bearer still reaches hanzod directly and the proxy hears nothing.
+#[test]
+fn review_flip_gpu_sends_nothing_to_an_http_proxy() {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", proxy.local_addr().unwrap());
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    run.args([
+        "--exact",
+        "commands::up::compute::tests::review_flip_gpu_attaches_the_bearer_to_a_loopback_address_only",
+        "--test-threads=1",
+    ])
+    .env_remove("NO_PROXY")
+    .env_remove("no_proxy");
+    for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        run.env(var, &addr);
+    }
+    let out = run.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    assert!(
+        matches!(proxy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the proxy was reached"
+    );
 }

@@ -310,18 +310,26 @@ WORKLOADS down the whole right column. **A machine is a `/v1/devices` record and
 labelled by the record's `name`, nothing else** (`Board::units`). What reports a host
 without naming a record (this machine's `Sampler`, a target's heartbeat, a hanzod mesh
 card, a k3s node) is grouped by the host name it reports, and the group joins a record
-ONLY by a device id it carries: this machine's own (`config.toml` `[device] id`, written
-by every link), a target's `deviceId`, a mesh card's `device_id`. Never by host name,
-and never by label. A group that joins no record is `unregistered <host>`, so the gap
+ONLY by an id this CLI or cloud vouches for, most trusted first: this machine's own
+(`config.toml` `[device] id`, written by every link; a console started without one links
+once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo devices link`
+without `--name`) finds the record holding this machine's key by the heartbeat only that
+key signs and never POSTs a name over it, since cloud's link overwrites the name; a 409 or
+429 proves the key only with the device app's own `detail`, `heartbeat is not newer than
+the last` / `heartbeat too soon`, and one that proves nothing fails the search rather
+than allow a link; it links a record named for the host only when none holds the key), then a target's `deviceId`, newest heartbeat first. A
+group joins one record at most and a record one group. Never by host name, never by
+label, and never by a mesh card's `device_id`: cards are unsigned, so `parse_mesh_peers`
+does not read it (a card's claim can be trusted only once hanzod signs it with the device
+key sent at link). A group that joins no record is `unregistered <host>`, so the gap
 shows; a record that nothing reported is a row of its own. Until the registry first
 answers, and while signed out (or the session ended), the page lists this machine
 alone, as `this machine`, and the machines list says `signed out — sign in`.
 `Unit.host` is the reported OS name that pods, k3s nodes, mesh cards and capacity are
 filed under, and `Unit::runs(host)` compares that only (pods, events, services,
-workloads). Today neither join key is sent: hanzod's mesh card has no `device_id` (and
-hanzod still links to the deleted `/v1/machines`), and cloud's agent `Target` has no
-`deviceId`, so every sibling reads `unregistered <host>` until those two land
-upstream. No status label restates the models panel: no SERVE line, no `live`; the
+workloads); `--machine <name>` picks a row by `Unit::named`, its label or record id.
+Until cloud's agent `Target` carries `deviceId`, every sibling reads
+`unregistered <host>`. No status label restates the models panel: no SERVE line, no `live`; the
 models rows carry `● <tok/s>` / `● idle` / `○ <size>`. Memory is modelled: `MemoryKind`
 Unified (one pool: Apple, GB10, Strix Halo; one figure, no VRAM) or Discrete (VRAM per
 GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs are N
@@ -340,7 +348,8 @@ filters, Esc or a click outside closes); switching the account uses
 out - click to sign in` and `session expired - click to sign in` start the device login
 (`iam::login`), `cloud not reachable` is said and inert; a failed fleet read keeps the old
 rows greyed with their age, and a sibling the cloud has no reading of is read off its own
-hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel): memory and
+hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel, with no
+bearer: hanzod answers it without one, and the address is an unsigned card's): memory and
 loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
 heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
 also a panic hook): tabs (the whole label, digit included), header items, every list row,
@@ -360,8 +369,8 @@ os/arch, accelerator + last seen and `—` elsewhere; one row per record),
 networks from `GET /v1/network`, accounts from the identities that are signed in
 (`store::live`: a credential held that can still speak, never one the index merely
 remembers; a read the cloud answers 401 is `signed out — sign in`, `status::SIGNED_OUT`,
-and the refused identity leaves the list); k3s nodes join the
-machine list by the same rule as mesh cards. The heartbeat (`target::beat`) holds
+and the refused identity leaves the list); k3s nodes fill in the
+machine whose host name they report, as mesh cards do. The heartbeat (`target::beat`) holds
 ONE `Sampler`, so every beat after the first carries rates over its 30s window. The
 console beats while open, so the machine it runs on is on the platform too. **A beat
 that found no server counters is a gap in the reading, never a measurement of zero
@@ -396,11 +405,15 @@ no machine name, address, hardware, model or figure is written in the CLI.
 Node capacity on the machines list comes from local hanzod's `/v1/mesh` cards
 (`cpus`/`gpus`/`memory_bytes` are what its capacity policy lets schedulers use,
 `physical` the machine): the CAP column shows what a policy holds back (`cpu 8/20
-mem 48/128G`, `full`), and a GPU held back reads `off · <gpu>`. `g` on the selected
-machine reads `GET /v1/node/capacity` from its hanzod (loopback for this machine,
-the card's mesh IP:3690 for a peer), flips the policy's `gpu`, and `PUT`s the whole
-policy back with the person's bearer; `hanzo console` needs `--allow-mutations` for
-it. A peer's hanzod answers only when its `http_addr` is not loopback.
+mem 48/128G`, `full`), and a GPU held back reads `off · <gpu>`. `g` works on this
+machine only: it reads `GET /v1/node/capacity` from its own hanzod on loopback (its
+`self` card), flips the policy's `gpu`, and `PUT`s the whole policy back with the
+person's bearer; `hanzo console` needs `--allow-mutations` for it. On a sibling it says
+`GPU toggle is local only until hanzod signs its cards`: a sibling's address comes from
+an unsigned mesh card, and `flip_gpu` attaches the bearer only to a loopback IP, with
+no proxy. It speaks HTTP to `127.0.0.1:3690`, so a local process that holds that port
+while hanzod is down receives the bearer; hanzod's ZAP socket (the lifecycle client's
+`call_over_zap_socket`) would close that, at the cost of a UDS fake in its tests.
 
 **Savings: what a session used, read three ways and never added together**
 (`gen:src/savings.rs` shared, the meter read in `commands/savings.rs`; `gen:src/summary.rs` the end-of-session block;
