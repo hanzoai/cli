@@ -1,17 +1,14 @@
-//! `hanzo machines` — HIP-1350 unified linked machines, provider accounts, and
-//! usage (`/v1/machines`, `/v1/machines/accounts`, `/v1/machines/usage`).
-//!
-//! Links this machine under the signed-in person with a persistent Ed25519
-//! device keypair, signs heartbeats using the exact `hanzo-source-heartbeat/1`
-//! canonical wire format verified by `hanzo-inc/cloud` (`apps/source`), and
-//! exposes unified provider accounts (KMS-sealed keys + linked machine logins)
-//! and unified usage right from the CLI.
+//! This host as a device in `/v1/devices`: its persistent Ed25519 key, its link
+//! under the signed-in person, and its signed heartbeat. A heartbeat is a JSON
+//! document sent as a string and signed over `hanzo-source-heartbeat/2`, the id and
+//! the document's SHA-256 (cloud `apps/device/device.go beatMessage`), so every
+//! field it reports is covered. A 410 is final: the key was revoked and cannot
+//! link again. The provider accounts this host seals into KMS are here too.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
-use clap::{Args, Subcommand};
 use colored::*;
 use hanzo_client::{Method, Reply};
 use ring::rand::SystemRandom;
@@ -26,92 +23,6 @@ use crate::commands::product::{envelope_error, Seam};
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, provider};
 
-#[derive(Args, Clone)]
-pub struct MachinesArgs {
-    #[command(subcommand)]
-    pub command: Option<MachinesCommand>,
-}
-
-#[derive(Subcommand, Clone)]
-pub enum MachinesCommand {
-    /// List your linked machines (`GET /v1/machines`)
-    List {
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Link this machine under your Hanzo account and send signed Ed25519 heartbeats
-    Link {
-        /// Display name for this machine (defaults to hostname)
-        #[arg(long)]
-        name: Option<String>,
-        /// Reachable ZAP endpoint (`https://...` or `wss://...`)
-        #[arg(long)]
-        zap: Option<String>,
-        /// Mark discovered local provider logins as shared with your other surfaces
-        #[arg(long)]
-        share_providers: bool,
-        /// Register + send one signed online heartbeat, then exit (for cron/tests)
-        #[arg(long)]
-        once: bool,
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Revoke a linked machine (`DELETE /v1/machines/:id`)
-    #[command(alias = "rm")]
-    Revoke {
-        /// Machine id (`src_...`)
-        id: String,
-    },
-    /// Manage unified provider accounts (KMS-sealed keys + logins reported by machines)
-    Accounts {
-        #[command(subcommand)]
-        command: Option<AccountsCommand>,
-    },
-    /// Show unified usage across machines and providers (`GET /v1/machines/usage`)
-    Usage {
-        /// Grouping dimension: machine | provider | model | user | day
-        #[arg(long, default_value = "provider", value_parser = ["machine", "provider", "model", "user", "day", "source"])]
-        by: String,
-        /// Start timestamp (RFC 3339)
-        #[arg(long)]
-        from: Option<String>,
-        /// End timestamp (RFC 3339)
-        #[arg(long)]
-        to: Option<String>,
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Clone)]
-pub enum AccountsCommand {
-    /// List unified provider accounts (`GET /v1/machines/accounts`)
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Seal a provider API key into Hanzo KMS (`POST /v1/machines/accounts`)
-    Add {
-        /// Provider catalog name (e.g. `anthropic`, `openai`, `google`, `openrouter`)
-        #[arg(long)]
-        provider: String,
-        /// Human label for this key (e.g. `work-anthropic`)
-        #[arg(long)]
-        label: String,
-        /// Secret key value, or `-` to read from stdin (recommended to keep secrets off argv)
-        #[arg(long, default_value = "-")]
-        key: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete a KMS-sealed provider account (`DELETE /v1/machines/accounts/:id`)
-    #[command(alias = "delete")]
-    Rm { id: String },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineProvider {
     pub provider: String,
@@ -121,89 +32,6 @@ pub struct MachineProvider {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan: String,
     pub shared: bool,
-}
-
-pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
-    match args
-        .command
-        .unwrap_or(MachinesCommand::List { json: false })
-    {
-        MachinesCommand::List { json } => list(cfg, json).await,
-        MachinesCommand::Link {
-            name,
-            zap,
-            share_providers,
-            once,
-            json,
-        } => link(cfg, name, zap, share_providers, once, json).await,
-        MachinesCommand::Revoke { id } => revoke(cfg, &id).await,
-        MachinesCommand::Accounts { command } => {
-            match command.unwrap_or(AccountsCommand::List { json: false }) {
-                AccountsCommand::List { json } => list_accounts(cfg, json).await,
-                AccountsCommand::Add {
-                    provider,
-                    label,
-                    key,
-                    json,
-                } => add_account(cfg, &provider, &label, &key, json).await,
-                AccountsCommand::Rm { id } => delete_account(cfg, &id).await,
-            }
-        }
-        MachinesCommand::Usage { by, from, to, json } => usage(cfg, &by, from, to, json).await,
-    }
-}
-
-async fn list(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
-    let val = expect_ok(
-        seam.send(Method::GET, "/v1/machines", &[], None).await?,
-        "list machines",
-    )?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-        return Ok(());
-    }
-    let machines = val
-        .get("machines")
-        .or_else(|| val.get("sources"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if machines.is_empty() {
-        println!("no linked machines — run `hanzo machines link` to link this machine");
-        return Ok(());
-    }
-    for m in machines {
-        let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-        let name = m.get("name").and_then(Value::as_str).unwrap_or("");
-        let state = m.get("state").and_then(Value::as_str).unwrap_or("offline");
-        let os = m.get("os").and_then(Value::as_str).unwrap_or("");
-        let arch = m.get("arch").and_then(Value::as_str).unwrap_or("");
-        let version = m.get("version").and_then(Value::as_str).unwrap_or("");
-        let dot = match state {
-            "online" => "●".green(),
-            "revoked" => "✗".red(),
-            _ => "○".dimmed(),
-        };
-        let provs: Vec<String> = m
-            .get("providers")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let pn = p.get("provider").and_then(Value::as_str)?;
-                        let st = p.get("state").and_then(Value::as_str).unwrap_or("");
-                        Some(format!("{pn}({st})"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        println!(
-            "{dot} {id}  {name:<20}  {state:<8}  {os}/{arch}  v{version}  {}",
-            provs.join(", ").dimmed()
-        );
-    }
-    Ok(())
 }
 
 const HANZOD_ENGINE_CATALOG_URL: &str = "http://127.0.0.1:3690/v1/engine/catalog";
@@ -234,7 +62,7 @@ fn is_signed_in(cfg: &Config) -> bool {
 }
 
 /// Best-effort auto-link: if signed in, register/heartbeat this machine on
-/// `/v1/machines` using its persistent Ed25519 device keypair. Never fails the
+/// `/v1/devices` using its persistent Ed25519 device keypair. Never fails the
 /// caller; emits a non-fatal warning when offline or unreachable.
 pub async fn ensure_linked(cfg: &mut Config) {
     if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
@@ -294,15 +122,17 @@ async fn register_and_heartbeat(
         link_body["zap"] = json!(z);
     }
 
-    let linked = expect_ok(
-        seam.send(Method::POST, "/v1/machines", &[], Some(link_body))
-            .await?,
-        "link machine",
-    )?;
+    let reply = seam
+        .send(Method::POST, "/v1/devices", &[], Some(link_body))
+        .await?;
+    if reply.status == 410 {
+        return Err(Revoked.into());
+    }
+    let linked = expect_ok(reply, "link device")?;
     let id = linked
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("cloud did not return a machine id"))?
+        .ok_or_else(|| anyhow!("cloud did not return a device id"))?
         .to_string();
     let interval_secs = linked
         .get("interval")
@@ -329,7 +159,7 @@ async fn register_and_heartbeat(
     })
 }
 
-async fn link(
+pub async fn link(
     cfg: &mut Config,
     name: Option<String>,
     zap: Option<String>,
@@ -407,13 +237,16 @@ async fn link(
                 let provs = discover_local_providers(share_providers).await;
                 match send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
                     Ok(_) => {}
+                    Err(e) if e.is::<Revoked>() => return Err(e),
                     Err(e) if is_auth_failure(&e) => {
                         match Seam::open(cfg, DEFAULT_BRAND).await {
                             Ok(fresh) => {
                                 seam = fresh;
                                 last_auth_refresh = tokio::time::Instant::now();
-                                if let Err(retry_err) = send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
-                                    eprintln!("  {} heartbeat failed after token refresh: {retry_err:#}", "!".yellow());
+                                match send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
+                                    Ok(_) => {}
+                                    Err(retry_err) if retry_err.is::<Revoked>() => return Err(retry_err),
+                                    Err(retry_err) => eprintln!("  {} heartbeat failed after token refresh: {retry_err:#}", "!".yellow()),
                                 }
                             }
                             Err(refresh_err) => {
@@ -433,7 +266,7 @@ fn is_auth_failure(err: &anyhow::Error) -> bool {
     msg.contains("(401)")
         || msg.contains("401 Unauthorized")
         || msg.contains("validated principal is required")
-        || msg.contains(super::status::SIGNED_OUT)
+        || msg.contains(crate::commands::status::SIGNED_OUT)
 }
 
 async fn send_heartbeat(
@@ -445,42 +278,82 @@ async fn send_heartbeat(
     providers: &[MachineProvider],
     busy: i32,
 ) -> Result<Value> {
-    let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let msg = heartbeat_signing_message(id, &at, version, zap, busy, providers);
-    let sig = URL_SAFE_NO_PAD.encode(kp.sign(msg.as_bytes()).as_ref());
-    let body = json!({
+    let doc = beat_document(
+        &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        version,
+        zap,
+        providers,
+        busy,
+    )?;
+    let sig = URL_SAFE_NO_PAD.encode(
+        kp.sign(heartbeat_signing_message(id, &doc).as_bytes())
+            .as_ref(),
+    );
+    let reply = seam
+        .send(
+            Method::POST,
+            &format!("/v1/devices/{id}/heartbeat"),
+            &[],
+            Some(json!({ "beat": doc, "sig": sig })),
+        )
+        .await?;
+    if reply.status == 410 {
+        return Err(Revoked.into());
+    }
+    expect_ok(reply, "device heartbeat")
+}
+
+/// The heartbeat document, written once: its exact bytes are what the signature
+/// covers and what the cloud decodes.
+fn beat_document(
+    at: &str,
+    version: &str,
+    zap: &str,
+    providers: &[MachineProvider],
+    busy: i32,
+) -> Result<String> {
+    serde_json::to_string(&json!({
         "at": at,
         "version": version,
         "zap": zap,
         "providers": providers,
         "busy": busy,
-        "sig": sig,
-    });
-    expect_ok(
-        seam.send(
-            Method::POST,
-            &format!("/v1/machines/{id}/heartbeat"),
-            &[],
-            Some(body),
-        )
-        .await?,
-        "machine heartbeat",
-    )
+    }))
+    .context("encoding heartbeat document")
 }
+
+/// The cloud answered 410: this machine's device key was revoked. Final: the key
+/// cannot link again, so linking and heartbeats stop.
+#[derive(Debug)]
+pub struct Revoked;
+
+impl std::fmt::Display for Revoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = machine_key_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "the machine key".to_string());
+        write!(
+            f,
+            "this machine's device key was revoked and cannot link again; remove {key} to link with a new key"
+        )
+    }
+}
+
+impl std::error::Error for Revoked {}
 
 fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
-    let hint = if !id.starts_with("src_") {
-        "`hanzo machines revoke` takes a source id (src_…), not a hostname — run `hanzo machines list` to see linked machine ids"
+    let hint = if !(id.starts_with("dev_") || id.starts_with("src_")) {
+        "`hanzo devices revoke` takes a device id (dev_…), not a hostname — run `hanzo devices` to see linked device ids"
     } else {
-        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo machines list` to check"
+        "that device is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo devices` to check"
     };
-    anyhow!("revoke machine failed (404): {detail}\n  hint: {hint}")
+    anyhow!("revoke device failed (404): {detail}\n  hint: {hint}")
 }
 
-async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
+pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let reply = seam
-        .send(Method::DELETE, &format!("/v1/machines/{id}"), &[], None)
+        .send(Method::DELETE, &format!("/v1/devices/{id}"), &[], None)
         .await?;
     if reply.status == 404 {
         let detail = envelope_error(&reply.body)
@@ -494,51 +367,12 @@ async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
             .unwrap_or_else(|| "source not found".to_string());
         return Err(format_revoke_not_found(id, &detail));
     }
-    expect_ok(reply, "revoke machine")?;
-    println!("{} revoked machine {id}", "✓".green());
+    expect_ok(reply, "revoke device")?;
+    println!("{} revoked device {id}", "✓".green());
     Ok(())
 }
 
-async fn list_accounts(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
-    let val = expect_ok(
-        seam.send(Method::GET, "/v1/machines/accounts", &[], None)
-            .await?,
-        "list provider accounts",
-    )?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-        return Ok(());
-    }
-    let accounts = val
-        .get("accounts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if accounts.is_empty() {
-        println!("no unified provider accounts yet — run `hanzo machines link --share-providers` or `hanzo machines accounts add`");
-        return Ok(());
-    }
-    for a in accounts {
-        let id = a.get("id").and_then(Value::as_str).unwrap_or("");
-        let prov = a.get("provider").and_then(Value::as_str).unwrap_or("");
-        let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
-        let label = a.get("label").and_then(Value::as_str).unwrap_or("");
-        let state = a.get("state").and_then(Value::as_str).unwrap_or("sealed");
-        let classes: Vec<&str> = a
-            .get("classes")
-            .and_then(Value::as_array)
-            .map(|c| c.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        println!(
-            "{id}  {prov:<12}  {kind:<6}  {label:<18}  {state:<8}  [{}]",
-            classes.join(",")
-        );
-    }
-    Ok(())
-}
-
-async fn add_account(
+pub async fn add_account(
     cfg: &mut Config,
     provider_name: &str,
     label: &str,
@@ -565,7 +399,7 @@ async fn add_account(
         "value": value,
     });
     let val = expect_ok(
-        seam.send(Method::POST, "/v1/machines/accounts", &[], Some(body))
+        seam.send(Method::POST, "/v1/devices/accounts", &[], Some(body))
             .await?,
         "add provider account",
     )?;
@@ -582,12 +416,12 @@ async fn add_account(
     Ok(())
 }
 
-async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
+pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     expect_ok(
         seam.send(
             Method::DELETE,
-            &format!("/v1/machines/accounts/{id}"),
+            &format!("/v1/devices/accounts/{id}"),
             &[],
             None,
         )
@@ -595,35 +429,6 @@ async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
         "delete provider account",
     )?;
     println!("{} removed provider account {id}", "✓".green());
-    Ok(())
-}
-
-async fn usage(
-    cfg: &mut Config,
-    by: &str,
-    from: Option<String>,
-    to: Option<String>,
-    as_json: bool,
-) -> Result<()> {
-    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
-    let canonical_by = if by == "source" { "machine" } else { by };
-    let mut query = vec![format!("by={canonical_by}")];
-    if let Some(f) = from {
-        query.push(format!("from={f}"));
-    }
-    if let Some(t) = to {
-        query.push(format!("to={t}"));
-    }
-    let val = expect_ok(
-        seam.send(Method::GET, "/v1/machines/usage", &query, None)
-            .await?,
-        "machines usage",
-    )?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-        return Ok(());
-    }
-    println!("{}", serde_json::to_string_pretty(&val)?);
     Ok(())
 }
 
@@ -652,35 +457,15 @@ fn expect_ok(reply: Reply, action: &str) -> Result<Value> {
     bail!("{action} failed ({}): {detail}", reply.status)
 }
 
-/// Canonical `hanzo-source-heartbeat/1` signing payload, matching `hanzo-inc/cloud`
-/// (`apps/source/source.go::beatMessage`) byte-for-byte.
-pub fn heartbeat_signing_message(
-    id: &str,
-    at: &str,
-    version: &str,
-    zap: &str,
-    busy: i32,
-    providers: &[MachineProvider],
-) -> String {
-    let mut out = String::new();
-    out.push_str("hanzo-source-heartbeat/1\n");
-    out.push_str(id);
-    out.push('\n');
-    out.push_str(at);
-    out.push('\n');
-    out.push_str(version);
-    out.push('\n');
-    out.push_str(zap);
-    out.push('\n');
-    out.push_str(&busy.to_string());
-    out.push('\n');
-    for p in providers {
-        out.push_str(&format!(
-            "{},{},{},{},{},{}\n",
-            p.provider, p.instance, p.kind, p.state, p.plan, p.shared
-        ));
-    }
-    out
+/// The bytes the cloud verifies a heartbeat against (`beatMessage`): the id and
+/// the lowercase hex SHA-256 of the exact document sent.
+pub fn heartbeat_signing_message(id: &str, doc: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let sum: String = Sha256::digest(doc.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("hanzo-source-heartbeat/2\n{id}\n{sum}\n")
 }
 
 pub fn machine_key_path() -> Result<PathBuf> {
@@ -707,7 +492,7 @@ pub fn node_id(kp: &Ed25519KeyPair) -> String {
 }
 
 pub fn load_or_create_keypair(path: &Path) -> Result<Ed25519KeyPair> {
-    // Two first-time `hanzo machines link` processes must share one device key.
+    // Two first-time `hanzo devices link` processes must share one device key.
     // The lock lives beside the key, so it also guards a not-yet-created file.
     let _guard = crate::config::Lock::acquire(path)?;
     if path.is_file() {
@@ -959,45 +744,49 @@ mod tests {
 
     #[test]
     fn heartbeat_signing_message_matches_cloud_wire_format() {
-        let provs = vec![
-            MachineProvider {
-                provider: "anthropic".into(),
-                instance: "claude-1".into(),
-                kind: "login".into(),
-                state: "ready".into(),
-                plan: "max".into(),
-                shared: true,
-            },
-            MachineProvider {
-                provider: "openai".into(),
-                instance: "codex-cli".into(),
-                kind: "login".into(),
-                state: "ready".into(),
-                plan: String::new(),
-                shared: false,
-            },
-        ];
-        let msg = heartbeat_signing_message(
-            "src_0123",
-            "2026-11-22T05:00:00Z",
-            "8.5.1336",
-            "https://zap.hanzo.ai/v1/dev/zap/src_0123",
-            2,
-            &provs,
-        );
+        // cloud apps/device/dispatch_test.go TestHeartbeatMessageIsByteExact: the
+        // same id and document give the same bytes.
         assert_eq!(
-            msg,
+            heartbeat_signing_message(
+                "dev_0123456789abcdef0123456789abcdef",
+                r#"{"at":"2026-11-20T10:00:00Z","version":"1.8.4","zap":"","providers":[],"busy":0}"#,
+            ),
             concat!(
-                "hanzo-source-heartbeat/1\n",
-                "src_0123\n",
-                "2026-11-22T05:00:00Z\n",
-                "8.5.1336\n",
-                "https://zap.hanzo.ai/v1/dev/zap/src_0123\n",
-                "2\n",
-                "anthropic,claude-1,login,ready,max,true\n",
-                "openai,codex-cli,login,ready,,false\n",
+                "hanzo-source-heartbeat/2\n",
+                "dev_0123456789abcdef0123456789abcdef\n",
+                "4981f45477ae97110fc33cc7ef4e46190ce3030f2c3c136beafd9c8b4b508ab2\n",
             )
         );
+    }
+
+    #[test]
+    fn beat_document_names_only_what_the_cloud_decodes() {
+        let provs = vec![MachineProvider {
+            provider: "anthropic".into(),
+            instance: "claude-1".into(),
+            kind: "login".into(),
+            state: "ready".into(),
+            plan: String::new(),
+            shared: true,
+        }];
+        let doc = beat_document("2026-11-22T05:00:00Z", "8.5.1336", "", &provs, 2).unwrap();
+        let v: Value = serde_json::from_str(&doc).unwrap();
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["at", "busy", "providers", "version", "zap"]);
+        // An empty plan is omitted, as the cloud's `plan,omitempty` reads it.
+        assert!(v["providers"][0].get("plan").is_none(), "{doc}");
+        assert_eq!(v["providers"][0]["shared"], true);
+    }
+
+    #[test]
+    fn revoked_is_final_and_says_how_to_relink() {
+        let e: anyhow::Error = Revoked.into();
+        assert!(e.is::<Revoked>());
+        assert!(!is_auth_failure(&e));
+        let msg = e.to_string();
+        assert!(msg.contains("cannot link again"), "{msg}");
+        assert!(msg.contains("source-key.ed25519"), "{msg}");
     }
 
     #[test]
@@ -1044,8 +833,8 @@ mod tests {
         assert_eq!(kp1.public_key().as_ref(), kp2.public_key().as_ref());
         assert_eq!(kp1.public_key().as_ref().len(), 32);
 
-        let msg =
-            heartbeat_signing_message("src_test", "2026-11-22T05:00:00Z", "8.5.1336", "", 0, &[]);
+        let doc = beat_document("2026-11-22T05:00:00Z", "8.5.1336", "", &[], 0).unwrap();
+        let msg = heartbeat_signing_message("dev_test", &doc);
         let sig = kp1.sign(msg.as_bytes());
         let pubkey = UnparsedPublicKey::new(&ED25519, kp2.public_key().as_ref());
         pubkey.verify(msg.as_bytes(), sig.as_ref()).unwrap();
@@ -1139,15 +928,15 @@ mod tests {
 
     #[test]
     fn revoke_not_found_gives_actionable_hint() {
-        let by_name = format_revoke_not_found("my-laptop", "source not found").to_string();
-        assert!(by_name.contains("revoke machine failed (404): source not found"));
-        assert!(by_name.contains("src_"), "{by_name}");
-        assert!(by_name.contains("hanzo machines list"), "{by_name}");
+        let by_name = format_revoke_not_found("my-laptop", "device not found").to_string();
+        assert!(by_name.contains("revoke device failed (404): device not found"));
+        assert!(by_name.contains("dev_"), "{by_name}");
+        assert!(by_name.contains("`hanzo devices`"), "{by_name}");
 
-        let by_id = format_revoke_not_found("src_0123456789abcdef", "source not found").to_string();
-        assert!(by_id.contains("revoke machine failed (404): source not found"));
+        let by_id = format_revoke_not_found("dev_0123456789abcdef", "device not found").to_string();
+        assert!(by_id.contains("revoke device failed (404): device not found"));
         assert!(by_id.contains("already be revoked"), "{by_id}");
-        assert!(by_id.contains("hanzo machines list"), "{by_id}");
+        assert!(by_id.contains("`hanzo devices`"), "{by_id}");
     }
 
     #[tokio::test]

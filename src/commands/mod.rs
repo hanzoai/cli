@@ -43,7 +43,6 @@ pub mod dev_server;
 pub mod devices;
 pub mod freehand;
 pub mod inbox;
-pub mod machines;
 pub mod prompt;
 
 // Kept resources reachable in the additive model (money, network, provider

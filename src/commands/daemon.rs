@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::product::envelope_error;
-use crate::commands::{genesis, host, machines, network, participation};
+use crate::commands::{devices, genesis, host, network, participation};
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, store};
 
@@ -399,7 +399,7 @@ fn read_existing_node_id() -> Option<String> {
     }
     let pkcs8 = std::fs::read(&key_path).ok()?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
-    Some(machines::node_id(&kp))
+    Some(devices::host::node_id(&kp))
 }
 
 fn read_local_participation() -> Option<participation::ParticipationRecord> {
