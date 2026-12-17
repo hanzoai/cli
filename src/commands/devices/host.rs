@@ -74,16 +74,9 @@ fn is_signed_in(cfg: &Config) -> bool {
 /// `/v1/devices` using its persistent Ed25519 device keypair. Never fails the
 /// caller; emits a non-fatal warning when offline or unreachable.
 pub async fn ensure_linked(cfg: &mut Config) {
-    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
-        return;
-    }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        register_and_heartbeat(cfg, None, None, false),
-    )
-    .await
-    {
-        Ok(Ok(out)) => {
+    match relink(cfg).await {
+        None => {}
+        Some(Ok(out)) => {
             println!(
                 "  {} {} ({}) — {} provider(s)",
                 "machine:".dimmed(),
@@ -92,13 +85,46 @@ pub async fn ensure_linked(cfg: &mut Config) {
                 out.providers.len()
             );
         }
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             crate::warn(&format!("could not auto-link machine: {e:#}"));
         }
-        Err(_) => {
-            crate::warn("could not auto-link machine: timed out reaching cloud");
-        }
     }
+}
+
+/// This machine's `/v1/devices` id from a link, as `ensure_linked` makes it but
+/// printing nothing; the link records the id in config `[device] id`. `None`
+/// while signed out and in a hermetic test.
+pub async fn device_id(cfg: &mut Config) -> Option<Result<String>> {
+    relink(cfg).await.map(|out| out.map(|o| o.id))
+}
+
+/// Link this machine under the signed-in identity, five seconds at most. `None`
+/// while signed out and in a hermetic test.
+async fn relink(cfg: &mut Config) -> Option<Result<LinkOutcome>> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
+        return None;
+    }
+    Some(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            register_and_heartbeat(cfg, None, None, false),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("timed out reaching cloud"))),
+    )
+}
+
+/// Record `id` as this machine's own in config `[device] id`, writing only when
+/// it changed.
+fn record_id(cfg: &mut Config, id: &str) -> Result<()> {
+    if cfg.device.id.as_deref() == Some(id) {
+        return Ok(());
+    }
+    cfg.update(|fresh| {
+        fresh.device.id = Some(id.to_string());
+        Ok(())
+    })
+    .context("record this machine's device id")
 }
 
 async fn register_and_heartbeat(
@@ -143,13 +169,7 @@ async fn register_and_heartbeat(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("cloud did not return a device id"))?
         .to_string();
-    if cfg.device.id.as_deref() != Some(id.as_str()) {
-        cfg.update(|fresh| {
-            fresh.device.id = Some(id.clone());
-            Ok(())
-        })
-        .context("record this machine's device id")?;
-    }
+    record_id(cfg, &id)?;
     let interval_secs = linked
         .get("interval")
         .and_then(Value::as_u64)
@@ -623,12 +643,12 @@ async fn probe_hanzod_engine(url: &str, shared: bool) -> Option<MachineProvider>
             models.push(id.to_string());
         }
     }
+    models.truncate(MAX_MODELS);
     let plan = if models.is_empty() {
         String::new()
     } else {
         format!("{} models", models.len())
     };
-    models.truncate(MAX_MODELS);
     Some(MachineProvider {
         provider: "hanzod".into(),
         instance: "hanzod-engine".into(),
@@ -767,6 +787,42 @@ fn canonical_arch() -> &'static str {
 mod tests {
     use super::*;
     use ring::signature::{UnparsedPublicKey, ED25519};
+
+    #[test]
+    fn a_link_records_this_machines_id_under_device_and_keeps_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(path.clone());
+        cfg.update(|c| {
+            c.device.active = Some("dev_target".into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !std::fs::read_to_string(&path).unwrap().contains("id ="),
+            "no id is written before a link answers one"
+        );
+
+        record_id(&mut cfg, "dev_isis").unwrap();
+        assert_eq!(cfg.device.id.as_deref(), Some("dev_isis"));
+        let back = Config::load(Some(path.clone())).unwrap();
+        assert_eq!(back.device.id.as_deref(), Some("dev_isis"));
+        assert_eq!(
+            back.device.active.as_deref(),
+            Some("dev_target"),
+            "the selected target is kept"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        record_id(&mut cfg, "dev_isis").unwrap();
+        assert!(!path.exists(), "an unchanged id writes nothing");
+        record_id(&mut cfg, "dev_new").unwrap();
+        assert_eq!(
+            Config::load(Some(path)).unwrap().device.id.as_deref(),
+            Some("dev_new")
+        );
+    }
 
     #[test]
     fn heartbeat_signing_message_matches_cloud_wire_format() {
@@ -911,21 +967,16 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn probe_hanzod_engine_reports_a_local_ai_provider_with_its_models() {
+    /// A loopback server that answers one request with `body` as JSON; its
+    /// `/v1/ai/models` URL and the thread to join.
+    fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
         use std::io::Write;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = std::io::Read::read(&mut stream, &mut buf);
-                let long = "m".repeat(MAX_MODEL_ID + 1);
-                let body = format!(
-                    r#"{{"object":"list","data":[{{"id":"zen-nano","loaded":true}},{{"id":"zen-pro","loaded":false}},{{"id":"zen-pro-draft","is_drafter":true}},{{"id":"zen-nano"}},{{"id":" "}},{{"id":"{long}"}}]}}"#
-                );
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -933,8 +984,17 @@ mod tests {
                 );
             }
         });
+        (format!("http://{addr}/v1/ai/models"), handle)
+    }
 
-        let url = format!("http://{addr}/v1/ai/models");
+    #[tokio::test]
+    async fn probe_hanzod_engine_reports_a_local_ai_provider_with_its_models() {
+        use std::net::TcpListener;
+
+        let long = "m".repeat(MAX_MODEL_ID + 1);
+        let (url, handle) = serve_once(format!(
+            r#"{{"object":"list","data":[{{"id":"zen-nano","loaded":true}},{{"id":"zen-pro","loaded":false}},{{"id":"zen-pro-draft","is_drafter":true}},{{"id":"zen-nano"}},{{"id":" "}},{{"id":"{long}"}}]}}"#
+        ));
         let prov = probe_hanzod_engine(&url, true).await.unwrap();
         handle.join().unwrap();
 
@@ -961,6 +1021,25 @@ mod tests {
             probe_hanzod_engine(&format!("http://{dead_addr}/v1/ai/models"), false)
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_hanzod_engine_plans_the_models_it_sends() {
+        let data: Vec<String> = (0..MAX_MODELS + 2)
+            .map(|i| format!(r#"{{"id":"m{i}"}}"#))
+            .collect();
+        let (url, handle) = serve_once(format!(
+            r#"{{"object":"list","data":[{}]}}"#,
+            data.join(",")
+        ));
+        let prov = probe_hanzod_engine(&url, false).await.unwrap();
+        handle.join().unwrap();
+        assert_eq!(prov.models.len(), MAX_MODELS);
+        assert_eq!(
+            prov.plan,
+            format!("{MAX_MODELS} models"),
+            "the plan counts what the heartbeat carries"
         );
     }
 

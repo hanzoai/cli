@@ -877,7 +877,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
         }
 
         if let Some(want) = &pending_machine {
-            if let Some(i) = board.units().iter().position(|u| u.runs(want)) {
+            if let Some(i) = board.units().iter().position(|u| u.named(want)) {
                 board.select(i);
                 pending_machine = None;
             }

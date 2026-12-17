@@ -310,18 +310,22 @@ WORKLOADS down the whole right column. **A machine is a `/v1/devices` record and
 labelled by the record's `name`, nothing else** (`Board::units`). What reports a host
 without naming a record (this machine's `Sampler`, a target's heartbeat, a hanzod mesh
 card, a k3s node) is grouped by the host name it reports, and the group joins a record
-ONLY by a device id it carries: this machine's own (`config.toml` `[device] id`, written
-by every link), a target's `deviceId`, a mesh card's `device_id`. Never by host name,
-and never by label. A group that joins no record is `unregistered <host>`, so the gap
+ONLY by an id this CLI or cloud vouches for, most trusted first: this machine's own
+(`config.toml` `[device] id`, written by every link; a console started without one links
+once, silently, to learn it, and like `ensure_linked` that link sends the host name as
+the record's `name`), then a target's `deviceId`, newest heartbeat first. A
+group joins one record at most and a record one group. Never by host name, never by
+label, and never by a mesh card's `device_id`: cards are unsigned, so `parse_mesh_peers`
+does not read it (a card's claim can be trusted only once hanzod signs it with the device
+key sent at link). A group that joins no record is `unregistered <host>`, so the gap
 shows; a record that nothing reported is a row of its own. Until the registry first
 answers, and while signed out (or the session ended), the page lists this machine
 alone, as `this machine`, and the machines list says `signed out — sign in`.
 `Unit.host` is the reported OS name that pods, k3s nodes, mesh cards and capacity are
 filed under, and `Unit::runs(host)` compares that only (pods, events, services,
-workloads). Today neither join key is sent: hanzod's mesh card has no `device_id` (and
-hanzod still links to the deleted `/v1/machines`), and cloud's agent `Target` has no
-`deviceId`, so every sibling reads `unregistered <host>` until those two land
-upstream. No status label restates the models panel: no SERVE line, no `live`; the
+workloads); `--machine <name>` picks a row by `Unit::named`, its label or record id.
+Until cloud's agent `Target` carries `deviceId`, every sibling reads
+`unregistered <host>`. No status label restates the models panel: no SERVE line, no `live`; the
 models rows carry `● <tok/s>` / `● idle` / `○ <size>`. Memory is modelled: `MemoryKind`
 Unified (one pool: Apple, GB10, Strix Halo; one figure, no VRAM) or Discrete (VRAM per
 GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs are N
@@ -360,8 +364,8 @@ os/arch, accelerator + last seen and `—` elsewhere; one row per record),
 networks from `GET /v1/network`, accounts from the identities that are signed in
 (`store::live`: a credential held that can still speak, never one the index merely
 remembers; a read the cloud answers 401 is `signed out — sign in`, `status::SIGNED_OUT`,
-and the refused identity leaves the list); k3s nodes join the
-machine list by the same rule as mesh cards. The heartbeat (`target::beat`) holds
+and the refused identity leaves the list); k3s nodes fill in the
+machine whose host name they report, as mesh cards do. The heartbeat (`target::beat`) holds
 ONE `Sampler`, so every beat after the first carries rates over its 30s window. The
 console beats while open, so the machine it runs on is on the platform too. **A beat
 that found no server counters is a gap in the reading, never a measurement of zero
