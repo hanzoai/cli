@@ -1899,3 +1899,33 @@ async fn review_flip_gpu_attaches_the_bearer_to_a_loopback_address_only() {
         assert_eq!(loopback(host), ok, "{host}");
     }
 }
+
+/// The test above, run again with every proxy variable naming a listener: the
+/// bearer still reaches hanzod directly and the proxy hears nothing.
+#[test]
+fn review_flip_gpu_sends_nothing_to_an_http_proxy() {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", proxy.local_addr().unwrap());
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    run.args([
+        "--exact",
+        "commands::up::compute::tests::review_flip_gpu_attaches_the_bearer_to_a_loopback_address_only",
+        "--test-threads=1",
+    ])
+    .env_remove("NO_PROXY")
+    .env_remove("no_proxy");
+    for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        run.env(var, &addr);
+    }
+    let out = run.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    assert!(
+        matches!(proxy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the proxy was reached"
+    );
+}

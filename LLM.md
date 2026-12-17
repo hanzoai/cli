@@ -314,8 +314,10 @@ ONLY by an id this CLI or cloud vouches for, most trusted first: this machine's 
 (`config.toml` `[device] id`, written by every link; a console started without one links
 once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo devices link`
 without `--name`) finds the record holding this machine's key by the heartbeat only that
-key signs and never POSTs a name over it, since cloud's link overwrites the name; it links
-a record named for the host only when none holds the key), then a target's `deviceId`, newest heartbeat first. A
+key signs and never POSTs a name over it, since cloud's link overwrites the name; a 409 or
+429 proves the key only with the device app's own `detail`, `heartbeat is not newer than
+the last` / `heartbeat too soon`, and one that proves nothing fails the search rather
+than allow a link; it links a record named for the host only when none holds the key), then a target's `deviceId`, newest heartbeat first. A
 group joins one record at most and a record one group. Never by host name, never by
 label, and never by a mesh card's `device_id`: cards are unsigned, so `parse_mesh_peers`
 does not read it (a card's claim can be trusted only once hanzod signs it with the device
@@ -408,7 +410,10 @@ machine only: it reads `GET /v1/node/capacity` from its own hanzod on loopback (
 `self` card), flips the policy's `gpu`, and `PUT`s the whole policy back with the
 person's bearer; `hanzo console` needs `--allow-mutations` for it. On a sibling it says
 `GPU toggle is local only until hanzod signs its cards`: a sibling's address comes from
-an unsigned mesh card, and `flip_gpu` attaches the bearer only to a loopback IP.
+an unsigned mesh card, and `flip_gpu` attaches the bearer only to a loopback IP, with
+no proxy. It speaks HTTP to `127.0.0.1:3690`, so a local process that holds that port
+while hanzod is down receives the bearer; hanzod's ZAP socket (the lifecycle client's
+`call_over_zap_socket`) would close that, at the cost of a UDS fake in its tests.
 
 **Savings: what a session used, read three ways and never added together**
 (`gen:src/savings.rs` shared, the meter read in `commands/savings.rs`; `gen:src/summary.rs` the end-of-session block;

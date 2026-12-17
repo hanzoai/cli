@@ -246,14 +246,22 @@ async fn register(
     })
 }
 
+/// What cloud's device app answers a heartbeat whose signature verified but
+/// which came too soon after the last (429) or is not newer than it (409)
+/// (cloud `apps/device/device.go` `heartbeat`).
+const TOO_SOON: &str = "heartbeat too soon";
+const NOT_NEWER: &str = "heartbeat is not newer than the last";
+
 /// The caller's record that holds this machine's key, with the reply to the
 /// heartbeat that proved it: only the key's holder signs a beat the record
 /// verifies. `own` (config's `[device] id`) is tried first, then the caller's
 /// other unrevoked records. A record that refuses the signature (401), is not
-/// the caller's (404) or is revoked (410) is not this machine's. Cloud answers
-/// 409 (not newer than the last beat) and 429 (too soon after it) only once the
-/// signature verified, so either names the holder, with no reply. Any other
-/// refusal ends the search with its error, so no record is linked over it.
+/// the caller's (404) or is revoked (410) is not this machine's. A 429 saying
+/// [`TOO_SOON`] or a 409 saying [`NOT_NEWER`] comes only after the signature
+/// verified, so it names the holder, with no reply; a 409 or 429 saying
+/// anything else (a gateway's) proves nothing, and if no record proves itself
+/// the search fails with it rather than let a link rename the record it hid.
+/// Any other refusal ends the search with its error.
 async fn holder(
     seam: &Seam,
     kp: &Ed25519KeyPair,
@@ -264,6 +272,7 @@ async fn holder(
     let (_, mut records) = super::fetch_devices(seam, None, None).await?;
     records.retain(|d| d.owned && d.state != "revoked");
     records.sort_by_key(|d| Some(d.id.as_str()) != own);
+    let mut unproven = None;
     for record in records {
         let reply = beat(
             seam,
@@ -275,14 +284,21 @@ async fn holder(
             0,
         )
         .await?;
-        let body = match reply.status {
-            401 | 404 | 410 => continue,
-            409 | 429 => Value::Null,
+        let body = match (reply.status, refusal(&reply.body).as_deref()) {
+            (401 | 404 | 410, _) => continue,
+            (429, Some(TOO_SOON)) | (409, Some(NOT_NEWER)) => Value::Null,
+            (409 | 429, _) => {
+                unproven = expect_ok(reply, "device heartbeat").err();
+                continue;
+            }
             _ => expect_ok(reply, "device heartbeat")?,
         };
         return Ok(Some((record, body)));
     }
-    Ok(None)
+    match unproven {
+        Some(e) => Err(e.context("no record proved it holds this machine's key")),
+        None => Ok(None),
+    }
 }
 
 /// The ZAP endpoint a device advertises: the one asked for, else its own on
@@ -588,19 +604,21 @@ pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A refusal's message: an envelope's, else an RFC 9457 problem's `detail`, the
+/// shape cloud's zip routes answer in.
+fn refusal(body: &Value) -> Option<String> {
+    envelope_error(body).or_else(|| {
+        body.get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+}
+
 fn expect_ok(reply: Reply, action: &str) -> Result<Value> {
     if (200..300).contains(&reply.status) {
         return Ok(reply.body);
     }
-    let detail = envelope_error(&reply.body)
-        .or_else(|| {
-            reply
-                .body
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| reply.body.to_string());
+    let detail = refusal(&reply.body).unwrap_or_else(|| reply.body.to_string());
     if reply.status == 401 {
         bail!("{action}: {}", crate::commands::product::SIGNED_OUT_HINT);
     }
@@ -908,14 +926,21 @@ mod tests {
     use super::*;
     use ring::signature::{UnparsedPublicKey, ED25519};
 
-    /// One record of the fake registry: its id, name and device key, and the
-    /// status it answers a heartbeat its key verifies with.
+    /// One record of the fake registry: its id, name and device key, the status
+    /// it answers a heartbeat its key verifies with, and whether a gateway in
+    /// front answers its heartbeats 429 before the device app sees them.
     #[derive(Clone, Debug)]
     struct Held {
         id: String,
         name: String,
         key: String,
         beat: u16,
+        gated: bool,
+    }
+
+    /// A refusal as cloud's zip routes write it (RFC 9457).
+    fn problem(status: u16, detail: &str) -> Value {
+        json!({ "type": "about:blank", "status": status, "detail": detail })
     }
 
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
@@ -984,6 +1009,7 @@ mod tests {
                                         name,
                                         key,
                                         beat: 200,
+                                        gated: false,
                                     });
                                     "dev_new".into()
                                 }
@@ -996,7 +1022,8 @@ mod tests {
                                 .and_then(|p| p.strip_suffix("/heartbeat"))
                                 .unwrap();
                             match held.iter().find(|h| h.id == id) {
-                                None => (404, json!({ "error": "source not found" })),
+                                None => (404, problem(404, "source not found")),
+                                Some(h) if h.gated => (429, json!({ "error": "rate limited" })),
                                 Some(h) => {
                                     let doc = body["beat"].as_str().unwrap();
                                     let sig = URL_SAFE_NO_PAD
@@ -1009,11 +1036,10 @@ mod tests {
                                         Ok(()) if h.beat == 200 => {
                                             (200, json!({ "interval": 60, "level": "normal" }))
                                         }
-                                        Ok(()) => {
-                                            (h.beat, json!({ "error": "heartbeat too soon" }))
-                                        }
+                                        Ok(()) if h.beat == 429 => (429, problem(429, TOO_SOON)),
+                                        Ok(()) => (h.beat, problem(h.beat, NOT_NEWER)),
                                         Err(_) => {
-                                            (401, json!({ "error": "heartbeat signature invalid" }))
+                                            (401, problem(401, "heartbeat signature invalid"))
                                         }
                                     }
                                 }
@@ -1023,10 +1049,17 @@ mod tests {
                     }
                 };
                 let text = reply.to_string();
+                // A 429 names a wait past the client's hold, so it is answered
+                // at once rather than tried again.
+                let wait = if status == 429 {
+                    "retry-after: 3600\r\n"
+                } else {
+                    ""
+                };
                 let _ = sock
                     .write_all(
                         format!(
-                            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{wait}content-length: {}\r\nconnection: close\r\n\r\n{text}",
                             text.len()
                         )
                         .as_bytes(),
@@ -1052,6 +1085,7 @@ mod tests {
             name: name.into(),
             key: key_of(kp),
             beat: 200,
+            gated: false,
         }
     }
 
@@ -1142,6 +1176,44 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// A gateway's 429 says nothing about the key: the search goes on past it,
+    /// and when it hid the only record that could hold the key, nothing is
+    /// linked (a link would rename that record).
+    #[tokio::test]
+    async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
+        let me = keypair();
+        let gated = |h: Held| Held { gated: true, ..h };
+        let (base, records, _) = fake_registry(vec![
+            gated(held("dev_dgx", "dgx", &keypair())),
+            held("dev_isis", "isis", &me),
+        ])
+        .await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("config.toml"));
+        let got = register(&seam, &me, &mut cfg, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(got.id, "dev_isis", "the search went on past the gateway");
+        assert_eq!(records.lock().unwrap().len(), 2);
+
+        let (base, records, log) = fake_registry(vec![gated(held("dev_isis", "isis", &me))]).await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("other.toml"));
+        let Err(err) = register(&seam, &me, &mut cfg, None, None, &[]).await else {
+            panic!("a record was taken without proof");
+        };
+        assert!(
+            format!("{err:#}").contains("no record proved it holds this machine's key"),
+            "{err:#}"
+        );
+        assert_eq!(records.lock().unwrap()[0].name, "isis");
+        assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+        assert_eq!(cfg.device.id, None);
     }
 
     #[tokio::test]

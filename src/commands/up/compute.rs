@@ -1855,7 +1855,9 @@ pub(super) async fn flip_gpu(
     url: &str,
     bearer: &str,
 ) -> Result<(Capacity, Capacity, bool), String> {
+    // Straight to hanzod: an `HTTP_PROXY` would otherwise receive the bearer.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
