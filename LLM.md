@@ -312,8 +312,10 @@ without naming a record (this machine's `Sampler`, a target's heartbeat, a hanzo
 card, a k3s node) is grouped by the host name it reports, and the group joins a record
 ONLY by an id this CLI or cloud vouches for, most trusted first: this machine's own
 (`config.toml` `[device] id`, written by every link; a console started without one links
-once, silently, to learn it, and like `ensure_linked` that link sends the host name as
-the record's `name`), then a target's `deviceId`, newest heartbeat first. A
+once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo devices link`
+without `--name`) finds the record holding this machine's key by the heartbeat only that
+key signs and never POSTs a name over it, since cloud's link overwrites the name; it links
+a record named for the host only when none holds the key), then a target's `deviceId`, newest heartbeat first. A
 group joins one record at most and a record one group. Never by host name, never by
 label, and never by a mesh card's `device_id`: cards are unsigned, so `parse_mesh_peers`
 does not read it (a card's claim can be trusted only once hanzod signs it with the device
