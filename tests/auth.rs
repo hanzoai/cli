@@ -47,6 +47,10 @@ fn hanzo(home: &Home) -> assert_cmd::Command {
     cmd.env_remove("XDG_DATA_HOME");
     cmd.env("NO_COLOR", "1");
     cmd.env("HANZO_NO_ANIMATION", "1");
+    cmd.env("HANZO_HERMETIC_TEST", "1");
+    cmd.env("HANZO_TELEMETRY", "0");
+    cmd.env("HTTPS_PROXY", "http://127.0.0.1:1");
+    cmd.env("https_proxy", "http://127.0.0.1:1");
     cmd.timeout(Duration::from_secs(20));
     cmd
 }
@@ -565,5 +569,80 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
     assert!(
         !headers.iter().any(|h| h.starts_with("x-org-id:")),
         "expected no x-org-id after --clear-org, got: {headers:?}"
+    );
+}
+
+/// Regression for #207: under `HANZO_HERMETIC_TEST=1`, `auth login --token -`,
+/// `auth show`, and `auth logout` must never dial the network (no auto-link, no
+/// userinfo fetch, no token revocation, no OIDC discovery fetch).
+#[test]
+fn hermetic_auth_lifecycle_opens_zero_network_connections() {
+    let canary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let canary_addr = canary.local_addr().unwrap();
+    canary.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{canary_addr}");
+
+    let home = Home::new();
+    let tok = jwt("hanzo", "james", Some("james@hanzo.ai"));
+
+    let login = hanzo(&home)
+        .env("HTTP_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("https_proxy", &proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .args(["auth", "login", "--provider", "hanzo", "--token", "-"])
+        .write_stdin(format!("{tok}\n"))
+        .output()
+        .unwrap();
+    assert!(
+        login.status.success(),
+        "login failed: {}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+    let login_err = String::from_utf8_lossy(&login.stderr);
+    assert!(
+        !login_err.contains("could not auto-link machine"),
+        "auto-link must not run in hermetic test mode: {login_err}"
+    );
+
+    let show = hanzo(&home)
+        .env("HTTP_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("https_proxy", &proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .args(["auth", "show"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "auth show failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+
+    let logout = hanzo(&home)
+        .env("HTTP_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("https_proxy", &proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["auth", "logout"])
+        .output()
+        .unwrap();
+    assert!(
+        logout.status.success(),
+        "auth logout failed: {}",
+        String::from_utf8_lossy(&logout.stderr)
+    );
+
+    assert!(
+        matches!(canary.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "auth lifecycle dialed the network through proxy {proxy}"
     );
 }
