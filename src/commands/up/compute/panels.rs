@@ -67,7 +67,15 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     // Columns go as the panel narrows: the model first, then the capacity, then
     // the temperature and token rate, the OS, the GPU, and the GPU name shrinks.
     // A GPU the capacity policy holds back reads `off` in the GPU column.
-    let inner = area.width.saturating_sub(2) as usize;
+    // The name column fits the longest name, `unregistered <host>` included, up
+    // to 24; what it takes past 14 comes out of the room the other columns have.
+    let nw = units
+        .iter()
+        .map(|u| u.label.chars().count() + 1)
+        .max()
+        .unwrap_or(0)
+        .clamp(14, 24);
+    let inner = (area.width.saturating_sub(2) as usize).saturating_sub(nw - 14);
     let (os_on, gpu_on, temp_on) = (inner >= 68, inner >= 50, inner >= 84);
     let capped = inner >= 110;
     let wide = inner >= 134;
@@ -83,7 +91,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                cap: &str,
                model: &str,
                when: &str| {
-        let mut s = format!("{name:<14}");
+        let mut s = format!("{name:<nw$}");
         if os_on {
             s.push_str(&format!("{os:<14}"));
         }
@@ -187,7 +195,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         } else {
             u.at.map(|a| age(now() - a)).unwrap_or_else(|| "—".into())
         };
-        let name: String = u.label.chars().take(13).collect();
+        let name: String = u.label.chars().take(nw - 1).collect();
         let caps = board.caps.get(&u.host.to_lowercase());
         let off = caps.is_some_and(|c| c.gpu_off());
         let gpu: String = match (off, u.spec.gpus.is_empty()) {
@@ -230,23 +238,26 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     if rest > 0 {
         lines.push(Line::from(dim(format!("  ↓ {rest} more"))));
     }
+    let cloud = board.cloud();
+    let warn = |text: String| Line::from(Span::styled(text, Style::default().fg(Color::Yellow)));
     match (&board.fleet, &board.links) {
+        // Signed out, the page lists this machine alone and names no other.
+        _ if cloud.signs_in() => {
+            lines.push(warn(format!("  {}", cloud.message().unwrap_or_default())))
+        }
         (Reading::Pending, _) | (_, Reading::Pending) => {
             lines.push(Line::from(dim("  reading the org's machines…")))
         }
         (Reading::Failed(_), _) | (_, Reading::Failed(_)) => {
             // The rows above are the last the cloud gave, greyed; say why they are not fresh.
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {} - these are the last known values",
-                    board.cloud().message().unwrap_or("cloud not reachable")
-                ),
-                Style::default().fg(Color::Yellow),
+            lines.push(warn(format!(
+                "  {} - these are the last known values",
+                cloud.message().unwrap_or("cloud not reachable")
             )));
         }
         (Reading::Ok, Reading::Ok)
             if board.targets.is_empty()
-                && board.linked.is_empty()
+                && board.linked.as_ref().is_none_or(Vec::is_empty)
                 && board.cluster_nodes.is_empty() =>
         {
             lines.push(Line::from(dim(

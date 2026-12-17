@@ -39,7 +39,11 @@ pub struct MachineProvider {
     pub models: Vec<String>,
 }
 
-const HANZOD_ENGINE_CATALOG_URL: &str = "http://127.0.0.1:3690/v1/engine/catalog";
+/// hanzod's engine model list, answered on loopback without a bearer.
+const HANZOD_MODELS_URL: &str = "http://127.0.0.1:3690/v1/ai/models";
+/// What cloud accepts of one provider's `models` (`SourceProvider`).
+const MAX_MODELS: usize = 128;
+const MAX_MODEL_ID: usize = 128;
 
 struct LinkOutcome {
     seam: Seam,
@@ -139,6 +143,13 @@ async fn register_and_heartbeat(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("cloud did not return a device id"))?
         .to_string();
+    if cfg.device.id.as_deref() != Some(id.as_str()) {
+        cfg.update(|fresh| {
+            fresh.device.id = Some(id.clone());
+            Ok(())
+        })
+        .context("record this machine's device id")?;
+    }
     let interval_secs = linked
         .get("interval")
         .and_then(Value::as_u64)
@@ -583,7 +594,9 @@ fn binary_installed(bin: &str) -> bool {
     which::which(bin).is_ok() || binary_in_dirs(bin, &standard_bin_dirs())
 }
 
-/// Probe a local `hanzod` engine catalog endpoint without spawning `hanzod`.
+/// The local `hanzod` engine as a `local_ai` provider, with the ids of the
+/// models it lists (`GET /v1/ai/models`, OpenAI list shape) less its drafters,
+/// which serve no requests of their own. `None` when hanzod does not answer.
 async fn probe_hanzod_engine(url: &str, shared: bool) -> Option<MachineProvider> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -595,25 +608,35 @@ async fn probe_hanzod_engine(url: &str, shared: bool) -> Option<MachineProvider>
         return None;
     }
     let body: Value = resp.json().await.ok()?;
-    let count = body
-        .get("models")
-        .or_else(|| body.get("data"))
+    let mut models: Vec<String> = Vec::new();
+    for m in body
+        .get("data")
         .and_then(Value::as_array)
-        .map(|arr| arr.len())
-        .unwrap_or(0);
-    let plan = if count > 0 {
-        format!("{count} models")
+        .into_iter()
+        .flatten()
+    {
+        if m.get("is_drafter").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = m.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if !id.is_empty() && id.chars().count() <= MAX_MODEL_ID && !models.iter().any(|k| k == id) {
+            models.push(id.to_string());
+        }
+    }
+    let plan = if models.is_empty() {
+        String::new()
     } else {
-        "local".into()
+        format!("{} models", models.len())
     };
+    models.truncate(MAX_MODELS);
     Some(MachineProvider {
         provider: "hanzod".into(),
         instance: "hanzod-engine".into(),
-        kind: "login".into(),
+        kind: "local_ai".into(),
         state: "ready".into(),
         plan,
         shared,
-        models: Vec::new(),
+        models,
     })
 }
 
@@ -672,9 +695,9 @@ async fn discover_local_providers(shared: bool) -> Vec<MachineProvider> {
         }
     }
 
-    // Local `hanzod` inference engine catalog, if running.
+    // The local `hanzod` engine and its models, if running.
     if !crate::commands::lifecycle::client::hermetic_test_mode() {
-        if let Some(engine) = probe_hanzod_engine(HANZOD_ENGINE_CATALOG_URL, shared).await {
+        if let Some(engine) = probe_hanzod_engine(HANZOD_MODELS_URL, shared).await {
             out.push(engine);
         }
     }
@@ -889,7 +912,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_hanzod_engine_reports_ready_provider_from_catalog() {
+    async fn probe_hanzod_engine_reports_a_local_ai_provider_with_its_models() {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -899,7 +922,10 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = std::io::Read::read(&mut stream, &mut buf);
-                let body = r#"{"models":[{"id":"zen-nano"},{"id":"zen-pro"}]}"#;
+                let long = "m".repeat(MAX_MODEL_ID + 1);
+                let body = format!(
+                    r#"{{"object":"list","data":[{{"id":"zen-nano","loaded":true}},{{"id":"zen-pro","loaded":false}},{{"id":"zen-pro-draft","is_drafter":true}},{{"id":"zen-nano"}},{{"id":" "}},{{"id":"{long}"}}]}}"#
+                );
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -908,14 +934,22 @@ mod tests {
             }
         });
 
-        let url = format!("http://{addr}/v1/engine/catalog");
+        let url = format!("http://{addr}/v1/ai/models");
         let prov = probe_hanzod_engine(&url, true).await.unwrap();
         handle.join().unwrap();
 
         assert_eq!(prov.provider, "hanzod");
         assert_eq!(prov.instance, "hanzod-engine");
-        assert_eq!(prov.kind, "login");
+        assert_eq!(
+            prov.kind, "local_ai",
+            "the engine column reads local_ai providers"
+        );
         assert_eq!(prov.state, "ready");
+        assert_eq!(
+            prov.models,
+            ["zen-nano", "zen-pro"],
+            "deduped; no drafter, blank or over-long id"
+        );
         assert_eq!(prov.plan, "2 models");
         assert!(prov.shared);
 
@@ -924,7 +958,7 @@ mod tests {
         let dead_addr = closed.local_addr().unwrap();
         drop(closed);
         assert!(
-            probe_hanzod_engine(&format!("http://{dead_addr}/v1/engine/catalog"), false)
+            probe_hanzod_engine(&format!("http://{dead_addr}/v1/ai/models"), false)
                 .await
                 .is_none()
         );

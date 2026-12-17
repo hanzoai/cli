@@ -67,6 +67,9 @@ pub struct Target {
     pub spec: Spec,
     pub metrics: Metrics,
     pub metrics_at: Option<String>,
+    /// The `/v1/devices` record this target beats for, when the cloud states it
+    /// (`deviceId`); the only way a heartbeat joins a registry record.
+    pub device_id: Option<String>,
 }
 
 /// One zero-trust network as `GET /v1/network` answers it.
@@ -79,8 +82,9 @@ pub struct Network {
     pub nodes: i64,
 }
 
-/// One linked machine as `GET /v1/devices` answers it: a device the person
-/// linked, whether or not it beats as a run-target.
+/// One linked machine as `GET /v1/devices` answers it (a device the person
+/// linked, whether or not it beats as a run-target), or a hanzod mesh card or
+/// k3s node in the same shape.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Linked {
@@ -90,38 +94,12 @@ pub struct Linked {
     pub state: String,
     pub os: String,
     pub arch: String,
-    #[serde(default)]
+    #[serde(alias = "accelerator")]
     pub gpu_model: Option<String>,
     pub last_seen: Option<String>,
-}
-
-impl Linked {
-    /// Merges another discovery record for the same host without losing
-    /// non-empty OS/arch/GPU telemetry or live online state.
-    fn online_or_merge(&mut self, other: &Linked, other_is_newer: bool) {
-        if other.state == "online" {
-            self.state = "online".into();
-        }
-        if other_is_newer {
-            if !other.id.is_empty() {
-                self.id = other.id.clone();
-            }
-            if other.last_seen.is_some() {
-                self.last_seen = other.last_seen.clone();
-            }
-        }
-        if self.os.is_empty() && !other.os.is_empty() {
-            self.os = other.os.clone();
-        }
-        if self.arch.is_empty() && !other.arch.is_empty() {
-            self.arch = other.arch.clone();
-        }
-        if self.gpu_model.as_deref().is_none_or(str::is_empty)
-            && other.gpu_model.as_deref().is_some_and(|s| !s.is_empty())
-        {
-            self.gpu_model = other.gpu_model.clone();
-        }
-    }
+    /// The `/v1/devices` record a mesh card says it is (`device_id`); `None`
+    /// for a record itself, whose `id` is that id.
+    pub device_id: Option<String>,
 }
 
 /// Normalizes `(os, arch)` deterministically into canonical OCI/Go labels so
@@ -368,8 +346,11 @@ pub struct Board {
     pub local: Option<Machine>,
     pub targets: Vec<Target>,
     pub fleet: Reading,
-    pub linked: Vec<Linked>,
+    /// The `/v1/devices` records, `None` until the registry first answers.
+    pub linked: Option<Vec<Linked>>,
     pub links: Reading,
+    /// This machine's own `/v1/devices` id, as its last link answered it.
+    pub device: Option<String>,
     pub cluster_nodes: Vec<Linked>,
     pub caps: HashMap<String, Caps>,
     /// A line for the status bar, taken by the page once shown.
@@ -684,8 +665,10 @@ impl Board {
         let host = Root::user()
             .map(|r| context::hostname(&r))
             .unwrap_or_default();
+        let device = Config::load(None).ok().and_then(|c| c.device.id);
         Board {
             host,
+            device,
             rx: Some(rx),
             tx: Some(answers),
             ..Default::default()
@@ -726,7 +709,7 @@ impl Board {
             }
             Update::Fleet(Err(e)) => self.fleet = Reading::Failed(e),
             Update::Linked(Ok(l)) => {
-                self.linked = l;
+                self.linked = Some(l);
                 self.links = Reading::Ok;
             }
             Update::Linked(Err(e)) => self.links = Reading::Failed(e),
@@ -806,248 +789,64 @@ impl Board {
         }
     }
 
-    /// Every machine, this one first: its own reading stands in for its target
-    /// row, then the online siblings, GPU machines before the rest. A linked
-    /// machine that is not a target is on the page too, with no reading. A
-    /// machine carries the name it is registered under now (its target's label);
-    /// the host name it had before a rename folds into the same row.
+    /// Every machine, this one first, then the online ones, GPU machines before
+    /// the rest. A machine is a `/v1/devices` record and carries the record's
+    /// name. What reports a host without naming a record (this machine's own
+    /// reading, a heartbeat, a hanzod mesh card, a k3s node) is grouped by the host
+    /// name it reports and joins a record only by a device id it carries, this
+    /// machine's own from its link; a group that joins none is
+    /// `unregistered <host>`. Until the registry answers, and while signed out, the
+    /// page lists this machine alone, as `this machine`.
     pub fn units(&self) -> Vec<Unit> {
-        let mut out = Vec::new();
-        // One row per machine: a host re-registered under a second target keeps
-        // only its newest reading.
-        let mut newest: HashMap<&str, &Target> = HashMap::new();
+        let mut groups: Vec<Group> = Vec::new();
+        if self.local.is_some() {
+            let g = group(&mut groups, &self.host);
+            g.local = true;
+            g.ids.extend(self.device.iter().cloned());
+        }
         for t in &self.targets {
-            let key = if t.host.is_empty() {
-                t.id.as_str()
-            } else {
-                t.host.as_str()
-            };
-            if newest.get(key).is_none_or(|n| seen(n) < seen(t)) {
-                newest.insert(key, t);
+            let g = group(&mut groups, if t.host.is_empty() { &t.id } else { &t.host });
+            if g.target.is_none_or(|n| seen(n) < seen(t)) {
+                g.target = Some(t);
             }
+            g.ids.extend(t.device_id.iter().cloned());
         }
-        let registered = |t: &Target| {
-            if t.label.is_empty() {
-                t.host.clone()
-            } else {
-                t.label.clone()
-            }
+        for n in &self.cluster_nodes {
+            let g = group(&mut groups, &n.name);
+            g.nodes.push(n);
+            g.ids.extend(n.device_id.iter().cloned());
+        }
+        let Some(records) = self.linked.as_deref().filter(|_| !self.cloud().signs_in()) else {
+            return groups
+                .iter()
+                .filter(|g| g.local)
+                .map(|g| self.unit(THIS_MACHINE.into(), None, Some(g)))
+                .collect();
         };
-        // Host name (lowercase) → the name its machine is registered under.
-        let renamed: HashMap<String, String> = newest
-            .values()
-            .filter(|t| !t.host.is_empty())
-            .map(|t| (t.host.to_lowercase(), registered(t)))
-            .collect();
-        let named = |host: &str| {
-            renamed
-                .get(&host.to_lowercase())
-                .cloned()
-                .unwrap_or_else(|| host.to_string())
-        };
-        let local_label = named(&self.host);
-        if let Some(m) = &self.local {
-            out.push(Unit {
-                key: "local".into(),
-                label: local_label.clone(),
-                host: self.host.clone(),
-                local: true,
-                online: true,
-                at: None,
-                spec: m.spec.clone(),
-                metrics: m.metrics.clone(),
-                gpus: self.local_gpus.clone(),
-                reason: None,
-                beat: true,
-            });
-        }
-        let mut rest: Vec<Unit> = newest
-            .into_values()
-            .filter(|t| self.local.is_none() || t.host != self.host)
-            .map(|t| Unit {
-                key: t.id.clone(),
-                label: registered(t),
-                host: if t.host.is_empty() {
-                    registered(t)
-                } else {
-                    t.host.clone()
-                },
-                local: false,
-                online: t.status == "online",
-                at: seen(t),
-                spec: t.spec.clone(),
-                metrics: t.metrics.clone(),
-                gpus: Gpus::default(),
-                reason: None,
-                beat: t.metrics_at.is_some(),
-            })
-            .collect();
-        // One row per linked name; merge fields from cloud linked + local LAN
-        // mesh + k3s nodes so freshest status, canonical os/arch, and detected
-        // GPU model are preserved regardless of arrival order.
-        let mut links: HashMap<String, Linked> = HashMap::new();
-        for l in self.linked.iter().chain(self.cluster_nodes.iter()) {
-            let (norm_os, norm_arch) = canonical_os_arch(&l.os, &l.arch);
-            let mut incoming = l.clone();
-            incoming.name = match seat(&l.name) {
-                Some(host) => format!("{}{}", named(host), &l.name[host.len()..]),
-                None => named(&l.name),
-            };
-            let key = incoming.name.to_lowercase();
-            incoming.os = norm_os;
-            incoming.arch = norm_arch;
-            match links.get_mut(&key) {
-                None => {
-                    links.insert(key, incoming);
-                }
-                Some(prev) => {
-                    let newer = linked_at(prev) < linked_at(&incoming);
-                    prev.online_or_merge(&incoming, newer);
-                }
-            }
-        }
-        // A link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on
-        // that host, not a machine: it folds into the host's row and keeps it
-        // online, or stands in for a host that has no row of its own.
-        let mut seats: HashMap<String, (bool, Option<i64>, Linked)> = HashMap::new();
-        let mut machines: Vec<Linked> = Vec::new();
-        for (key, l) in links {
-            match seat(&key) {
-                Some(host) => {
-                    let host_key = host.to_string();
-                    let entry = seats
-                        .entry(host_key)
-                        .or_insert_with(|| (false, None, l.clone()));
-                    entry.0 |= l.state == "online";
-                    entry.1 = entry.1.max(linked_at(&l));
-                    if entry.2.gpu_model.is_none() && l.gpu_model.is_some() {
-                        entry.2.gpu_model = l.gpu_model.clone();
-                    }
-                    if entry.2.os.is_empty() && !l.os.is_empty() {
-                        entry.2.os = l.os.clone();
-                    }
-                    if entry.2.arch.is_empty() && !l.arch.is_empty() {
-                        entry.2.arch = l.arch.clone();
-                    }
-                }
-                None => machines.push(l),
-            }
-        }
-        // Index non-seat machines by lowercase name so fleet targets can
-        // backfill missing GPU/OS/arch from LAN mesh/linked records.
-        let by_name: HashMap<String, &Linked> = machines
+        let mut joined: HashSet<&str> = HashSet::new();
+        let mut out: Vec<Unit> = groups
             .iter()
-            .map(|l| (l.name.to_lowercase(), l))
-            .collect();
-        for u in rest.iter_mut() {
-            let key = u.label.to_lowercase();
-            let (norm_os, norm_arch) = canonical_os_arch(&u.spec.os, &u.spec.arch);
-            u.spec.os = norm_os;
-            u.spec.arch = norm_arch;
-            if let Some((online, at, seat_link)) = seats.get(&key) {
-                u.online |= *online;
-                u.at = u.at.max(*at);
-                if u.spec.gpus.is_empty() {
-                    if let Some(model) = seat_link.gpu_model.as_deref().filter(|s| !s.is_empty()) {
-                        u.spec.gpus.push(Gpu {
-                            vendor: String::new(),
-                            model: model.to_string(),
-                            memory: 0,
-                        });
+            .map(|g| {
+                let record = g
+                    .ids
+                    .iter()
+                    .find_map(|id| records.iter().find(|r| r.id == *id));
+                match record {
+                    Some(r) => {
+                        joined.insert(r.id.as_str());
+                        self.unit(record_name(r), Some(r), Some(g))
                     }
-                }
-            }
-            if let Some(l) = by_name.get(&key) {
-                u.online |= l.state == "online";
-                u.at = u.at.max(linked_at(l));
-                if u.spec.os.is_empty() && !l.os.is_empty() {
-                    u.spec.os = l.os.clone();
-                }
-                if u.spec.arch.is_empty() && !l.arch.is_empty() {
-                    u.spec.arch = l.arch.clone();
-                }
-                if u.spec.gpus.is_empty() {
-                    if let Some(model) = l.gpu_model.as_deref().filter(|s| !s.is_empty()) {
-                        u.spec.gpus.push(Gpu {
-                            vendor: String::new(),
-                            model: model.to_string(),
-                            memory: 0,
-                        });
-                    }
-                }
-            }
-        }
-        let hosts: HashSet<String> = [self.host.to_lowercase(), local_label.to_lowercase()]
-            .into_iter()
-            .chain(rest.iter().map(|u| u.label.to_lowercase()))
-            .chain(machines.iter().map(|l| l.name.to_lowercase()))
-            .collect();
-        for (host, (_, _, l)) in &seats {
-            if !hosts.contains(host) {
-                machines.push(l.clone());
-            }
-        }
-        let on_page = |name: &str| {
-            let name = name.to_lowercase();
-            self.host.to_lowercase() == name
-                || local_label.to_lowercase() == name
-                || rest.iter().any(|u| u.label.to_lowercase() == name)
-        };
-        let mut more: Vec<Unit> = machines
-            .into_iter()
-            .filter(|l| !on_page(&l.name))
-            .map(|l| {
-                let label = seat(&l.name).unwrap_or(&l.name).to_string();
-                let seat_entry = seats.get(&label.to_lowercase());
-                let (os, arch) = canonical_os_arch(
-                    if l.os.is_empty() {
-                        seat_entry.map(|s| s.2.os.as_str()).unwrap_or("")
-                    } else {
-                        &l.os
-                    },
-                    if l.arch.is_empty() {
-                        seat_entry.map(|s| s.2.arch.as_str()).unwrap_or("")
-                    } else {
-                        &l.arch
-                    },
-                );
-                let gpu_model = l
-                    .gpu_model
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        seat_entry.and_then(|s| s.2.gpu_model.as_deref().filter(|g| !g.is_empty()))
-                    });
-                let gpus = gpu_model
-                    .map(|model| {
-                        vec![Gpu {
-                            vendor: String::new(),
-                            model: model.to_string(),
-                            memory: 0,
-                        }]
-                    })
-                    .unwrap_or_default();
-                Unit {
-                    key: l.id.clone(),
-                    host: label.clone(),
-                    label,
-                    local: false,
-                    online: l.state == "online" || seat_entry.is_some_and(|s| s.0),
-                    at: linked_at(&l).max(seat_entry.and_then(|s| s.1)),
-                    spec: Spec {
-                        os,
-                        arch,
-                        gpus,
-                        ..Default::default()
-                    },
-                    metrics: Metrics::default(),
-                    gpus: Gpus::default(),
-                    reason: None,
-                    beat: false,
+                    None => self.unit(format!("unregistered {}", g.host), None, Some(g)),
                 }
             })
             .collect();
-        rest.append(&mut more);
+        out.extend(
+            records
+                .iter()
+                .filter(|r| !joined.contains(r.id.as_str()))
+                .map(|r| self.unit(record_name(r), Some(r), None)),
+        );
+        let (mut out, mut rest): (Vec<Unit>, Vec<Unit>) = out.into_iter().partition(|u| u.local);
         self.fill_from_peers(&mut rest);
         rest.sort_by(|a, b| {
             (
@@ -1065,6 +864,77 @@ impl Board {
         });
         out.extend(rest);
         out
+    }
+
+    /// One row: a registry record, what reported its host, or both. This
+    /// machine's own reading outranks its heartbeat; a sibling's newest heartbeat
+    /// is its reading; the record, then the mesh and k3s, fill what that left
+    /// blank.
+    fn unit(&self, label: String, record: Option<&Linked>, seen_as: Option<&Group>) -> Unit {
+        let none = Group::default();
+        let g = seen_as.unwrap_or(&none);
+        let local = self.local.as_ref().filter(|_| g.local);
+        let (mut spec, metrics) = match (local, g.target) {
+            (Some(m), _) => (m.spec.clone(), m.metrics.clone()),
+            (None, Some(t)) => (t.spec.clone(), t.metrics.clone()),
+            (None, None) => Default::default(),
+        };
+        let others: Vec<&Linked> = record.into_iter().chain(g.nodes.iter().copied()).collect();
+        for l in &others {
+            if spec.os.is_empty() {
+                spec.os = l.os.clone();
+            }
+            if spec.arch.is_empty() {
+                spec.arch = l.arch.clone();
+            }
+            if spec.gpus.is_empty() {
+                if let Some(model) = l.gpu_model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    spec.gpus.push(Gpu {
+                        vendor: String::new(),
+                        model: model.to_string(),
+                        memory: 0,
+                    });
+                }
+            }
+        }
+        (spec.os, spec.arch) = canonical_os_arch(&spec.os, &spec.arch);
+        let key = if local.is_some() {
+            "local".to_string()
+        } else {
+            g.target
+                .map(|t| t.id.clone())
+                .or_else(|| record.map(|r| r.id.clone()))
+                .or_else(|| g.nodes.first().map(|n| n.id.clone()))
+                .unwrap_or_default()
+        };
+        Unit {
+            key,
+            label,
+            host: g.host.clone(),
+            local: local.is_some(),
+            online: local.is_some()
+                || g.target.is_some_and(|t| t.status == "online")
+                || others.iter().any(|l| l.state == "online"),
+            at: if local.is_some() {
+                None
+            } else {
+                others
+                    .iter()
+                    .map(|l| linked_at(l))
+                    .chain(g.target.map(seen))
+                    .max()
+                    .flatten()
+            },
+            spec,
+            metrics,
+            gpus: if local.is_some() {
+                self.local_gpus.clone()
+            } else {
+                Gpus::default()
+            },
+            reason: None,
+            beat: local.is_some() || g.target.is_some_and(|t| t.metrics_at.is_some()),
+        }
     }
 
     /// `g`: flips the selected machine's GPU between available and offline on
@@ -1512,9 +1382,50 @@ impl Unit {
     }
 
     /// Whether something filed under `host` (a k3s node, a pod's node, a mesh
-    /// card) runs on this machine, under the name it had or has now.
+    /// card) runs on this machine: the host name it reported, never its label.
     pub fn runs(&self, host: &str) -> bool {
-        host.eq_ignore_ascii_case(&self.host) || host.eq_ignore_ascii_case(&self.label)
+        !self.host.is_empty() && host.eq_ignore_ascii_case(&self.host)
+    }
+}
+
+/// What this machine is called while no registry record names it.
+pub const THIS_MACHINE: &str = "this machine";
+
+/// What reported one host name: this machine's own reading, its newest
+/// heartbeat, its mesh cards and k3s nodes, and every device id they carry.
+#[derive(Default)]
+struct Group<'a> {
+    host: String,
+    local: bool,
+    target: Option<&'a Target>,
+    nodes: Vec<&'a Linked>,
+    ids: Vec<String>,
+}
+
+/// The group filed under `host`, case aside; a new one when there is none.
+fn group<'a, 'b>(groups: &'b mut Vec<Group<'a>>, host: &str) -> &'b mut Group<'a> {
+    let i = match groups
+        .iter()
+        .position(|g| g.host.eq_ignore_ascii_case(host))
+    {
+        Some(i) => i,
+        None => {
+            groups.push(Group {
+                host: host.to_string(),
+                ..Default::default()
+            });
+            groups.len() - 1
+        }
+    };
+    &mut groups[i]
+}
+
+/// A record's name, or its id when it was linked with none.
+fn record_name(r: &Linked) -> String {
+    if r.name.trim().is_empty() {
+        r.id.clone()
+    } else {
+        r.name.clone()
     }
 }
 
@@ -1527,12 +1438,6 @@ fn seen(t: &Target) -> Option<i64> {
 }
 
 /// When a linked machine was last seen, from the server-stamped `last_seen`.
-/// The host a daemon's seat belongs to: `evo-hanzod` → `evo`, `ra-queue` → `ra`.
-fn seat(name: &str) -> Option<&str> {
-    let (host, role) = name.rsplit_once('-')?;
-    matches!(role, "hanzod" | "queue").then_some(host)
-}
-
 fn linked_at(l: &Linked) -> Option<i64> {
     l.last_seen
         .as_deref()
@@ -1785,6 +1690,12 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
         } else {
             None
         };
+        let device_id = p
+            .get("device_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let score = (addr.contains(":3691"), gpu_model.is_some(), mem, seen_ms);
         let key = hostname.to_lowercase();
         if best.get(&key).is_none_or(|(prev, _)| score > *prev) {
@@ -1801,6 +1712,7 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
                         arch,
                         gpu_model,
                         last_seen,
+                        device_id,
                     },
                 ),
             );
@@ -2180,13 +2092,14 @@ pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
                 arch,
                 gpu_model: None,
                 last_seen: None,
+                device_id: None,
             })
         })
         .collect()
 }
 
-/// Reads local k3s cluster nodes (zero cloud auth required) so LAN siblings
-/// (`dgx`, `evo`, `van`) always appear in `machines`.
+/// Reads local k3s cluster nodes (zero cloud auth required) so the cluster's
+/// nodes appear in `machines`.
 async fn probe_cluster_nodes() -> Vec<Linked> {
     let call = tokio::process::Command::new("kubectl")
         .args(["get", "nodes", "-o", "json"])

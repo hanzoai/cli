@@ -306,12 +306,22 @@ supervise`. Three things are worth knowing:
 `commands/up/compute.rs`): the machine is the FIRST selector and everything follows it.
 The page is the focused machine's readings as a compact heading (sized to its content,
 never blank rows), then MACHINES over MODELS in the left column (50/50 by default) and the
-WORKLOADS down the whole right column. A machine is named by the name it is REGISTERED
-under (its run-target's label), never the OS host name: `Unit.label` is the registered
-name, `Unit.host` the OS name that k3s nodes, pods, mesh cards and capacity are filed
-under, and a cloud/mesh/k3s record carrying the old host name folds into one row.
-`Unit::runs(name)` is the one test of "is this on that machine" (pods, events, services,
-workloads). No status label restates the models panel: no SERVE line, no `live`; the
+WORKLOADS down the whole right column. **A machine is a `/v1/devices` record and is
+labelled by the record's `name`, nothing else** (`Board::units`). What reports a host
+without naming a record (this machine's `Sampler`, a target's heartbeat, a hanzod mesh
+card, a k3s node) is grouped by the host name it reports, and the group joins a record
+ONLY by a device id it carries: this machine's own (`config.toml` `[device] id`, written
+by every link), a target's `deviceId`, a mesh card's `device_id`. Never by host name,
+and never by label. A group that joins no record is `unregistered <host>`, so the gap
+shows; a record that nothing reported is a row of its own. Until the registry first
+answers, and while signed out (or the session ended), the page lists this machine
+alone, as `this machine`, and the machines list says `signed out — sign in`.
+`Unit.host` is the reported OS name that pods, k3s nodes, mesh cards and capacity are
+filed under, and `Unit::runs(host)` compares that only (pods, events, services,
+workloads). Today neither join key is sent: hanzod's mesh card has no `device_id` (and
+hanzod still links to the deleted `/v1/machines`), and cloud's agent `Target` has no
+`deviceId`, so every sibling reads `unregistered <host>` until those two land
+upstream. No status label restates the models panel: no SERVE line, no `live`; the
 models rows carry `● <tok/s>` / `● idle` / `○ <size>`. Memory is modelled: `MemoryKind`
 Unified (one pool: Apple, GB10, Strix Halo; one figure, no VRAM) or Discrete (VRAM per
 GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs are N
@@ -344,18 +354,14 @@ or reversed. `screen.rs` holds the rectangles for drawing AND hit-testing. The o
 ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
-same heartbeat platform.hanzo.ai `/platform/computers` draws), the rest of the links
-from `GET /v1/devices` (a link carries no reading, so its
-row is os/arch + last seen and `—` elsewhere; one row per name, newest link wins; a
-link named `<host>-hanzod` or `<host>-queue` is a daemon's seat on a host: it folds
-into the host's row and keeps it online, or stands in for a host with no row of its
-own, labelled by the host — a stopgap until hanzod heartbeats under the host's own
-machine id),
+same heartbeat platform.hanzo.ai `/platform/computers` draws), the names from
+`GET /v1/devices` (a record carries no reading, so a record nothing reported is
+os/arch, accelerator + last seen and `—` elsewhere; one row per record),
 networks from `GET /v1/network`, accounts from the identities that are signed in
 (`store::live`: a credential held that can still speak, never one the index merely
 remembers; a read the cloud answers 401 is `signed out — sign in`, `status::SIGNED_OUT`,
 and the refused identity leaves the list); k3s nodes join the
-machine list. The heartbeat (`target::beat`) holds
+machine list by the same rule as mesh cards. The heartbeat (`target::beat`) holds
 ONE `Sampler`, so every beat after the first carries rates over its 30s window. The
 console beats while open, so the machine it runs on is on the platform too. **A beat
 that found no server counters is a gap in the reading, never a measurement of zero
@@ -379,7 +385,11 @@ through `devices::open` + `devices::fetch_devices`, the same path as `hanzo devi
 list`: signed out, it fails with that command's sentence and exits non-zero (the
 board shows the sentence instead). One `NodeStats` per record (`node_stats`): name,
 state, os/arch, version, hardware = `accelerator` + `memory_gb`, engines = providers
-of kind `local_ai` and their `models`. The record names no engine metrics endpoint,
+of kind `local_ai` and their `models`. A link's heartbeat reports the local hanzod
+that way (`devices/host.rs` `probe_hanzod_engine`): `GET 127.0.0.1:3690/v1/ai/models`,
+open on loopback (the `/v1/engine/catalog` it read before answers 401 without a
+bearer, and lists the whole catalog, installed or not), drafters left out, ids within
+cloud's limits (128 of them, 1..128 chars). The record names no engine metrics endpoint,
 so throughput, latency, tokens and billing read `—` with `monitor::NO_ENGINE_METRICS`;
 no machine name, address, hardware, model or figure is written in the CLI.
 

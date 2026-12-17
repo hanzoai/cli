@@ -1617,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_the_machine_by_either_of_its_names() {
+    fn rows_follow_the_machine_by_its_host_name_never_its_label() {
         let isis = Unit {
             label: "isis".into(),
             host: "dbc".into(),
@@ -1639,11 +1639,14 @@ mod tests {
             &row(ResourceKind::Events, "hanzo", "gw-1", "-"),
             &pods
         ));
-        assert!(on_machine(
-            &isis,
-            &row(ResourceKind::Events, "hanzo", "n", "isis"),
-            &pods
-        ));
+        assert!(
+            !on_machine(
+                &isis,
+                &row(ResourceKind::Events, "hanzo", "n", "isis"),
+                &pods
+            ),
+            "a node name is a host name, never matched against the registry's"
+        );
         assert!(!on_machine(
             &isis,
             &row(ResourceKind::Events, "hanzo", "other", "-"),

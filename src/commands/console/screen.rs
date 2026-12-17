@@ -938,29 +938,43 @@ mod tests {
         }
     }
 
+    /// A heartbeat from `host` for the record `dev_<label>`.
     fn target(id: &str, label: &str, host: &str) -> Registered {
         serde_json::from_value(serde_json::json!({
             "id": id, "label": label, "kind": "gpu", "status": "online", "host": host,
+            "deviceId": format!("dev_{label}"),
             "spec": {"os": "linux", "arch": "amd64", "cpus": 32, "memory": 68719476736i64},
             "metricsAt": "2026-12-15T00:00:00Z"
         }))
         .unwrap()
     }
 
-    /// This machine's OS calls it `dbc`; the org registered it as `isis`.
+    /// This machine's OS calls it `dbc`; its registry record is named `isis`.
     fn board() -> Board {
         let mut b = Board::default();
         b.host = "dbc".into();
+        b.device = Some("dev_isis".into());
         b.apply(Update::Local(Box::new(machine())));
         b.apply(Update::Fleet(Ok(vec![
             target("tgt_isis", "isis", "dbc"),
             target("tgt_dgx", "dgx", "dgx"),
             target("tgt_evo", "evo", "evo"),
         ])));
-        b.apply(Update::Linked(Ok(vec![serde_json::from_value::<Linked>(
-            serde_json::json!({"id": "mesh:dbc", "name": "dbc", "state": "online"}),
+        b.apply(Update::ClusterNodes(vec![serde_json::from_value::<Linked>(
+            serde_json::json!({"id": "mesh:dbc", "name": "dbc", "state": "online", "device_id": "dev_isis"}),
         )
-        .unwrap()])));
+        .unwrap()]));
+        let record = |name: &str| {
+            serde_json::from_value::<Linked>(
+                serde_json::json!({"id": format!("dev_{name}"), "name": name, "state": "online"}),
+            )
+            .unwrap()
+        };
+        b.apply(Update::Linked(Ok(vec![
+            record("isis"),
+            record("dgx"),
+            record("evo"),
+        ])));
         let model = |id: &str, loaded: bool, port: Option<u16>, size: Option<f64>| ModelRow {
             id: id.into(),
             loaded,
@@ -1261,7 +1275,7 @@ mod tests {
         assert_eq!(
             labels,
             ["isis", "dgx", "evo"],
-            "the stale `dbc` folds into isis"
+            "`dbc` joins its record `isis` by device id"
         );
         let buf = render(&mut ui(ViewTab::Machines), &b, &offline(), &[]);
         let t = text(&buf);
