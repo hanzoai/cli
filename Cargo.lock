@@ -486,7 +486,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-cli"
-version = "8.5.1524"
+version = "8.5.1523"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1294,7 +1294,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.2.8"
-source = "git+https://github.com/hanzoai/gen?rev=d3621977f086d8b7fd0e5b591bca6ea7fa25dfae#d3621977f086d8b7fd0e5b591bca6ea7fa25dfae"
+source = "git+https://github.com/hanzoai/gen?rev=8f8148da9cd7173de4968356169b1637953caf99#8f8148da9cd7173de4968356169b1637953caf99"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4201,7 +4201,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

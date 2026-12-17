@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-cli"
-version = "8.5.1524"
+version = "8.5.1523"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Unified CLI for Hanzo AI development tools"
@@ -57,7 +57,7 @@ members = ["crates/event", "crates/client", "crates/identity", "crates/lens"]
 # Pinned by commit; a Gen release moves it.
 [workspace.dependencies]
 # Temporary local path for Track 11 testing; pin to merged `hanzoai/gen` `main` commit before merging `cli`.
-hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "d3621977f086d8b7fd0e5b591bca6ea7fa25dfae" }
+hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "8f8148da9cd7173de4968356169b1637953caf99" }
 
 [dependencies]
 hanzo-event = { path = "crates/event", version = "0.1.0" }
