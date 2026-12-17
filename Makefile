@@ -89,7 +89,10 @@ test: ## Everything, including the derivation gates in tests/ — `verify` among
 	# $HOME/.cache, so a test run wrote the runner's HOME and the gate refused
 	# it (forge run #85 on the PR #72 merge: hanzo.ai, hanzo.ai, lux.id). The
 	# cache belongs in the build tree, never in a person's HOME.
-	@XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast
+	# A test run is nobody's install: telemetry stays off, so the binaries the
+	# tests exec never mint ~/.local/share/hanzo/telemetry-id into the gate's HOME
+	# (forge run #301: every test passed and the HOME check refused the run).
+	@HANZO_TELEMETRY=0 XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast
 
 build: ## The shipped binary.
 	@cargo build --release --bin hanzo --locked

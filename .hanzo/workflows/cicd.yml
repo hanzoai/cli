@@ -60,6 +60,7 @@ jobs:
       packages: write
       id-token: write
     with:
+      class: heavy
       spec-ref: ${{ github.event.inputs.spec-ref || '' }}
       spec-version: ${{ github.event.inputs.spec-version || '' }}
       spec-sha256: ${{ github.event.inputs.spec-sha256 || '' }}

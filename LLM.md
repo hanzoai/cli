@@ -283,8 +283,10 @@ supervise`. Three things are worth knowing:
   manifest endpoint, the anonymous token dance, platform selection) and the
   digest is handed to the supervisor as `--cloud`, so what the manifest names,
   what containerd verifies and what the measurement covers are one decision.
-  The default is `ghcr.io/hanzoai/cloud:main` (published publicly from
-  `github.com/hanzoai/cloud`) with an OCI index for both `linux/amd64` and `linux/arm64`.
+  The default is `ghcr.io/hanzoai/cloud:latest`: the newest `v*` release of
+  `github.com/hanzoai/cloud`, published by its native CI (hanzo.yml `images:` through the
+  build door) as an OCI index for both `linux/amd64` and `linux/arm64`. `:main` stopped
+  moving when that repository's GitHub-hosted image workflow was removed (hanzoai/cloud#295).
 - **Every boot is measured.** The vm reports its launch register before it says
   `ready` (a vm that reports none is refused); the supervisor extends a second
   register with the image digest and the manifest text, asks the guest what its

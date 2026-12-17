@@ -84,9 +84,9 @@ pub(crate) const LOCAL_HTTPS_PORT: u16 = 36943;
 pub(crate) const LOCAL_DNS_PORT: u16 = 36953;
 
 /// Default OSS Cloud image (`github.com/hanzoai/cloud`).
-pub const CLOUD: &str = "ghcr.io/hanzoai/cloud:main";
+pub const CLOUD: &str = "ghcr.io/hanzoai/cloud:latest";
 /// Canonical Hanzo-owned OCI registry image (`cli#57`).
-pub const CLOUD_OCI: &str = "oci.hanzo.ai/hanzoai/cloud:main";
+pub const CLOUD_OCI: &str = "oci.hanzo.ai/hanzoai/cloud:latest";
 
 pub(crate) const DATA: &str = "/var/lib/hanzo";
 pub(crate) const KUBECONFIG: &str = "/etc/hanzo/kubeconfig";

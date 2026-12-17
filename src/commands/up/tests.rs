@@ -123,7 +123,7 @@ fn static_ts_and_json_app_manifest_parse_without_executing_ts() {
     let parsed = parse_static_ts_manifest(
         r#"
         export default {
-          cloud: "oci.hanzo.ai/hanzoai/cloud:main",
+          cloud: "oci.hanzo.ai/hanzoai/cloud:latest",
           staged: "fanclub",
           iamIssuer: "https://hanzo.ai",
           aiBaseUrl: "https://api.hanzo.ai",
@@ -372,7 +372,7 @@ fn no_manifest_ever_contains_the_key() {
         CA_KEY_FILE_FALLBACK.starts_with("/run/"),
         "{CA_KEY_FILE_FALLBACK}"
     );
-    assert_eq!(CLOUD, "ghcr.io/hanzoai/cloud:main");
+    assert_eq!(CLOUD, "ghcr.io/hanzoai/cloud:latest");
 }
 
 #[test]
