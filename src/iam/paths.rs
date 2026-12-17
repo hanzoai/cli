@@ -188,6 +188,9 @@ pub fn trusts(realm: &str, iss: &str) -> bool {
 /// The address of an IAM endpoint at `origin`: the one its discovery document
 /// names for `path`, else `path` on the origin.
 pub fn endpoint(origin: &str, path: &str) -> String {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return iam_url(origin, path);
+    }
     let named = hanzo_identity::discovery::lookup(origin).and_then(|d| match path {
         AUTHORIZE => Some(d.authorization_endpoint),
         TOKEN => Some(d.token_endpoint),

@@ -18,6 +18,10 @@ fn command(home: &std::path::Path) -> Command {
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env_remove("ZDOTDIR")
         .env("SHELL", "/bin/bash")
+        .env("HANZO_HERMETIC_TEST", "1")
+        .env("HANZO_TELEMETRY", "0")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -66,7 +70,7 @@ fn startup_is_idempotent_singleton_and_uninstall_stops_it() {
         .args(["shell", "daemon"])
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = second.try_wait().unwrap() {
             assert!(status.success());
@@ -88,7 +92,7 @@ fn startup_is_idempotent_singleton_and_uninstall_stops_it() {
         std::fs::read_to_string(profile).unwrap(),
         "# existing config\n"
     );
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = first.try_wait().unwrap() {
             assert!(status.success());

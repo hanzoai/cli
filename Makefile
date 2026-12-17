@@ -92,7 +92,7 @@ test: ## Everything, including the derivation gates in tests/ — `verify` among
 	# A test run is nobody's install: telemetry stays off, so the binaries the
 	# tests exec never mint ~/.local/share/hanzo/telemetry-id into the gate's HOME
 	# (forge run #301: every test passed and the HOME check refused the run).
-	@HANZO_TELEMETRY=0 XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast
+	@HANZO_HERMETIC_TEST=1 HANZO_TELEMETRY=0 XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast
 
 build: ## The shipped binary.
 	@cargo build --release --bin hanzo --locked

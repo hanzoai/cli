@@ -165,10 +165,23 @@ fn is_executable(p: &Path) -> bool {
 /// Ask a binary its version. `--version` prints `hanzo <semver>`; take the last
 /// whitespace-separated token so a differently-worded build still parses.
 fn version_of(bin: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin)
-        .arg("--version")
-        .output()
-        .ok()?;
+    // Another thread in the same process can fork between a test creating a
+    // stub script and exec'ing it, inheriting the write fd briefly and causing
+    // Linux to return ETXTBSY (ExecutableFileBusy). Retry briefly on ETXTBSY.
+    let mut out = None;
+    for attempt in 0..10 {
+        match std::process::Command::new(bin).arg("--version").output() {
+            Ok(o) => {
+                out = Some(o);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    let out = out?;
     if !out.status.success() {
         return None;
     }
