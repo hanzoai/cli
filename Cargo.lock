@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-cli"
-version = "8.5.1529"
+version = "8.5.1530"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1293,8 +1293,8 @@ dependencies = [
 
 [[package]]
 name = "hanzo-gen"
-version = "0.2.11"
-source = "git+https://github.com/hanzoai/gen?rev=0743be52a3a81926bec6cb47a00c42d4c77a45ac#0743be52a3a81926bec6cb47a00c42d4c77a45ac"
+version = "0.2.12"
+source = "git+https://github.com/hanzoai/gen?rev=649d9fed7d23b4a763bdc92e43c26f3ac83fd8ad#649d9fed7d23b4a763bdc92e43c26f3ac83fd8ad"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
