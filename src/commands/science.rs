@@ -90,6 +90,31 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Correlate and rank agent models & harnesses head-to-head (`GET /v1/science/correlate`, fallback `/v1/research/correlate`)
+    Correlate {
+        #[arg(long = "experiment-group")]
+        experiment_group: Option<String>,
+        #[arg(long)]
+        benchmark: Option<String>,
+        #[arg(long)]
+        study: Option<String>,
+        #[arg(long)]
+        metric: Option<String>,
+        #[arg(long = "agent-model")]
+        agent_model: Option<String>,
+        #[arg(long = "agent-harness")]
+        agent_harness: Option<String>,
+        #[arg(long = "mcp-client")]
+        mcp_client: Option<String>,
+        #[arg(long = "baseline-model")]
+        baseline_model: Option<String>,
+        #[arg(long = "baseline-harness")]
+        baseline_harness: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Record an independent replication against a ResearchClaim (`POST /v1/research/claims/{id}/replicate`)
     Replicate {
         /// Claim ID (`sha256:...`) to replicate
@@ -247,6 +272,14 @@ pub enum RunAction {
         benchmark: Option<String>,
         #[arg(long)]
         candidate: Option<String>,
+        #[arg(long = "agent-model")]
+        agent_model: Option<String>,
+        #[arg(long = "agent-harness")]
+        agent_harness: Option<String>,
+        #[arg(long = "mcp-client")]
+        mcp_client: Option<String>,
+        #[arg(long = "experiment-group")]
+        experiment_group: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -268,6 +301,17 @@ pub enum RunAction {
         expected_questions: i64,
         #[arg(long, default_value_t = 0)]
         answered: i64,
+        #[arg(long = "agent-model")]
+        agent_model: Option<String>,
+        #[arg(long = "agent-harness")]
+        agent_harness: Option<String>,
+        #[arg(long = "mcp-client")]
+        mcp_client: Option<String>,
+        #[arg(long = "experiment-group")]
+        experiment_group: Option<String>,
+        /// Retry a previously dispatched run with a fresh idempotency key
+        #[arg(long)]
+        retry: bool,
         /// Queue execution on Factory (/v1/task) after pre-registering in /v1/research/runs
         #[arg(long)]
         dispatch: bool,
@@ -755,6 +799,10 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     study,
                     benchmark,
                     candidate,
+                    agent_model,
+                    agent_harness,
+                    mcp_client,
+                    experiment_group,
                     json: j,
                 }) => {
                     let mut q = Vec::new();
@@ -766,6 +814,18 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     }
                     if let Some(c) = candidate {
                         q.push(("candidate".to_string(), c));
+                    }
+                    if let Some(v) = agent_model {
+                        q.push(("agent_model".to_string(), v));
+                    }
+                    if let Some(v) = agent_harness {
+                        q.push(("agent_harness".to_string(), v));
+                    }
+                    if let Some(v) = mcp_client {
+                        q.push(("mcp_client".to_string(), v));
+                    }
+                    if let Some(v) = experiment_group {
+                        q.push(("experiment_group".to_string(), v));
                     }
                     let val = send_with_fallback(
                         &seam,
@@ -790,6 +850,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     split,
                     expected_questions,
                     answered,
+                    agent_model,
+                    agent_harness,
+                    mcp_client,
+                    experiment_group,
+                    retry,
                     dispatch,
                     pool,
                     command,
@@ -797,13 +862,36 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     json: j,
                 }) => {
                     validate_run_identity(&study, &benchmark, &mode)?;
+                    let env_or = |opt: Option<String>, keys: &[&str]| -> Option<String> {
+                        opt.filter(|s| !s.trim().is_empty()).or_else(|| {
+                            keys.iter().find_map(|k| {
+                                std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+                            })
+                        })
+                    };
+                    let agent_model = env_or(agent_model, &["HANZO_AGENT_MODEL", "AGENT_MODEL"]);
+                    let agent_harness = env_or(agent_harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
+                    let mcp_client = env_or(mcp_client, &["HANZO_MCP_CLIENT"])
+                        .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
+                    let experiment_group = env_or(experiment_group, &["HANZO_EXPERIMENT_GROUP"]);
+
                     let run_id = id.unwrap_or_else(|| {
-                        format!(
-                            "{}-{}-{}",
-                            study,
-                            benchmark.replace('.', "-"),
-                            chrono::Utc::now().timestamp()
-                        )
+                        let ts_ms = chrono::Utc::now().timestamp_millis();
+                        let pid = std::process::id();
+                        let model_slug = agent_model
+                            .as_deref()
+                            .map(|m| {
+                                m.chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                                    .collect::<String>()
+                                    .trim_matches('-')
+                                    .to_string()
+                            })
+                            .filter(|s| !s.is_empty());
+                        match model_slug {
+                            Some(ms) => format!("{}-{}-{}-{}-{}", study, benchmark.replace('.', "-"), ms, ts_ms, pid),
+                            None => format!("{}-{}-{}-{}", study, benchmark.replace('.', "-"), ts_ms, pid),
+                        }
                     });
                     let science_body = json!({
                         "run_id": run_id,
@@ -814,6 +902,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         "split": split,
                         "expected_questions": expected_questions,
                         "answered": answered,
+                        "agent_model": agent_model,
+                        "agent_harness": agent_harness,
+                        "mcp_client": mcp_client,
+                        "experiment_group": experiment_group,
+                        "retry": retry,
                         "dispatch": dispatch,
                         "execution_pool": pool,
                         "command": command,
@@ -834,10 +927,20 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         "questions": expected_questions,
                         "answered": if dispatch { 0 } else { answered },
                         "completion": completion,
+                        "mcp_client": mcp_client,
                         "notes": format!("mode={mode} | {}", notes.unwrap_or_default()),
                     });
                     if let Some(c) = candidate {
                         fb_run["candidate"] = json!(c);
+                    }
+                    if let Some(m) = agent_model {
+                        fb_run["agent_model"] = json!(m);
+                    }
+                    if let Some(h) = agent_harness {
+                        fb_run["agent_harness"] = json!(h);
+                    }
+                    if let Some(g) = experiment_group {
+                        fb_run["experiment_group"] = json!(g);
                     }
                     let fallback_body = json!({ "runs": [fb_run] });
                     let val = send_with_fallback(
@@ -906,6 +1009,50 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 &fb_q,
                 None,
                 "compare science runs",
+            )
+            .await?;
+            emit(&val, json || default_json)
+        }
+        Some(ScienceCommand::Correlate {
+            experiment_group,
+            benchmark,
+            study,
+            metric,
+            agent_model,
+            agent_harness,
+            mcp_client,
+            baseline_model,
+            baseline_harness,
+            source,
+            json,
+        }) => {
+            let mut q = Vec::new();
+            for (k, v) in [
+                ("experiment_group", experiment_group),
+                ("benchmark", benchmark),
+                ("study", study),
+                ("metric", metric),
+                ("agent_model", agent_model),
+                ("agent_harness", agent_harness),
+                ("mcp_client", mcp_client),
+                ("baseline_model", baseline_model),
+                ("baseline_harness", baseline_harness),
+                ("source", source),
+            ] {
+                if let Some(val) = v {
+                    q.push((k.to_string(), val));
+                }
+            }
+            let val = send_with_fallback(
+                &seam,
+                Method::GET,
+                "/v1/science/correlate",
+                &q,
+                None,
+                "/v1/research/correlate",
+                &q,
+                None,
+                "correlate cross-agent science runs",
             )
             .await?;
             emit(&val, json || default_json)
@@ -1042,8 +1189,9 @@ mod tests {
             &["hanzo", "study", "create", "--id", "s1", "--title", "T", "--question", "Q", "--mode", "confirmatory"],
             &["hanzo", "hypothesis", "list"],
             &["hanzo", "protocol", "validate", "--study", "s1", "--benchmark", "zen.aime_2025", "--mode", "qualification"],
-            &["hanzo", "run", "create", "--study", "s1", "--benchmark", "zen.aime_2025", "--mode", "qualification", "--dispatch"],
+            &["hanzo", "run", "create", "--study", "s1", "--benchmark", "zen.aime_2025", "--mode", "qualification", "--agent-model", "gpt6.3-astra", "--agent-harness", "codex", "--experiment-group", "arena-q4", "--retry", "--dispatch"],
             &["hanzo", "compare", "--study", "s1", "--benchmark", "aime_2025", "--model-a", "v2f", "--model-b", "v2g"],
+            &["hanzo", "correlate", "--experiment-group", "arena-q4", "--benchmark", "swe_bench_verified", "--baseline-model", "zen7"],
             &["hanzo", "replicate", "--claim", "sha256:abc", "--run", "r1", "--value", "90.0"],
             &["hanzo", "review", "--study", "s1", "--candidate", "sha256:cand", "--benchmarks", "zen.aime_2025,enso.gpqa_diamond"],
             &["hanzo", "publish", "--run", "r1", "--visibility", "public"],
