@@ -15,12 +15,6 @@ mod host;
 
 const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("hanzo", "hanzo", "hanzoai/cli", ""),
-    (
-        "hanzo-gen",
-        "gen",
-        "hanzoai/gen",
-        ".github/workflows/release.yml",
-    ),
     ("hanzo-mcp", "hanzo-mcp", "hanzoai/mcp", ""),
     ("hanzo-zet", "zt", "hanzozt/zt", ""),
 ];
@@ -79,15 +73,12 @@ pub async fn run(
     share: bool,
 ) -> Result<()> {
     println!("Hanzo installation diagnostics");
+    println!("OK   hanzo-gen: built into hanzo (framework)");
     let mut failures = 0;
     for &(name, legacy, repo, signer) in TOOLS {
         let path = which::which(name).or_else(|_| which::which(legacy));
         let Ok(path) = path else {
-            if name == "hanzo-gen" {
-                println!("OK   {name}: built into hanzo (standalone `{legacy}` not on PATH)");
-            } else {
-                println!("WARN {name}: not installed; run the Hanzo installer");
-            }
+            println!("WARN {name}: not installed; run the Hanzo installer");
             continue;
         };
         match output(Command::new(&path).arg("--version"), 5).await {
@@ -518,13 +509,13 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_checks_hanzo_and_gen_without_legacy_dev_binary() {
+    fn tools_list_checks_hanzo_without_standalone_gen_or_legacy_dev_binaries() {
         assert!(TOOLS
             .iter()
             .any(|(name, _, repo, _)| *name == "hanzo" && *repo == "hanzoai/cli"));
-        assert!(TOOLS.iter().any(|(name, bin, repo, _)| *name == "hanzo-gen"
-            && *bin == "gen"
-            && *repo == "hanzoai/gen"));
+        assert!(!TOOLS
+            .iter()
+            .any(|(name, bin, repo, _)| *name == "hanzo-gen" || *bin == "gen" || *repo == "hanzoai/gen"));
         assert!(!TOOLS
             .iter()
             .any(|(name, bin, repo, _)| *name == "dev" || *bin == "dev" || *repo == "hanzoai/dev"));

@@ -1306,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.3.0"
-source = "git+https://github.com/hanzoai/gen?rev=1346ae4ff3f6bcc2f5e8b87c279eced00245b829#1346ae4ff3f6bcc2f5e8b87c279eced00245b829"
+source = "git+https://github.com/hanzoai/gen?rev=23bb315df129fe48611a5a5a31f0b5b49438cbe3#23bb315df129fe48611a5a5a31f0b5b49438cbe3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
