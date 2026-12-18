@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fetch the binary for THIS platform from the GitHub release for THIS version,
-// and lazily fetch companion stack binaries (`dev`, `hanzo-mcp`, `gen`, `zt`,
+// and lazily fetch companion stack binaries (`hanzo-mcp`, `gen`, `zt`,
 // `hanzo-engine`, `hanzo-vm`, `hanzod`) on demand when invoked with tool names.
 //
 // Why a downloader rather than five optionalDependencies (which is what
@@ -11,10 +11,10 @@
 // how a `latest` ends up serving last week's binary for one platform only.
 //
 // By default (`postinstall` with no args), ONLY `hanzo` (+ `hanzo-cli` alias)
-// is downloaded so `npm install -g hanzo` stays fast and lightweight. Companion
-// binaries (`dev`, `mcp`, `engine`, `node`, `zt`, `vm`, `gen`) are fetched
-// lazily on first use by `bin/hanzo.js` (or eagerly with `HANZO_NPM_EAGER=1` /
-// `node install.js --all`).
+// is downloaded so `npm install -g hanzo` stays fast and lightweight. Native
+// Hanzo Gen is built into `hanzo`; companion binaries (`mcp`, `engine`, `node`,
+// `zt`, `vm`, `gen`) are fetched lazily on first use by `bin/hanzo.js` (or
+// eagerly with `HANZO_NPM_EAGER=1` / `node install.js --all`).
 const {
   createWriteStream,
   mkdirSync,
@@ -43,7 +43,6 @@ const REPO = "hanzoai/cli";
 const TOOLS = {
   hanzo:  { repo: "hanzoai/cli",    bin: "hanzo",        alias: "hanzo-cli", versioned: true },
   mcp:    { repo: "hanzoai/mcp",    bin: "hanzo-mcp",    alias: "mcp" },
-  dev:    { repo: "hanzoai/dev",    bin: "dev",          alias: "",          fallbackTag: "rust-v0.7.26" },
   gen:    { repo: "hanzoai/gen",    bin: "gen",          alias: "hanzo-gen" },
   zt:     { repo: "hanzozt/zt",     bin: "zt",           alias: "hanzo-zet" },
   engine: { repo: "hanzoai/engine", bin: "hanzo-engine", alias: "hanzoai",   kind: "engine" },
@@ -362,12 +361,12 @@ async function main() {
   }
 
   // Default `postinstall`: lightweight install of `hanzo` (+ `hanzo-cli` alias) only.
-  // All companion binaries (`dev`, `hanzo-mcp`, `hanzo-engine`, `hanzo-vm`, `zt`, `gen`)
+  // All companion binaries (`hanzo-mcp`, `hanzo-engine`, `hanzo-vm`, `zt`, `gen`)
   // are lazily downloaded on first use by `bin/hanzo.js`.
   await installOne("hanzo", { key, target, dest, ext, optional: false });
 
   if (process.env.HANZO_NPM_EAGER === "1" || args.includes("--all")) {
-    for (const name of ["mcp", "dev", "gen", "zt"]) {
+    for (const name of ["mcp", "gen", "zt"]) {
       await installOne(name, { key, target, dest, ext, optional: true });
     }
   }

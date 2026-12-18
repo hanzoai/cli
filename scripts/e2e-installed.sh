@@ -4,8 +4,8 @@ set -eu
 e2e_dir=$(mktemp -d)
 trap 'rm -rf "$e2e_dir"' EXIT HUP INT TERM
 curl -fsSL https://hanzo.sh -o "$e2e_dir/install.sh"
-sh "$e2e_dir/install.sh" --dir "$e2e_dir/bin" hanzo dev gen mcp
-for tool in hanzo hanzo-cli dev gen hanzo-mcp; do
+sh "$e2e_dir/install.sh" --dir "$e2e_dir/bin" hanzo gen mcp
+for tool in hanzo hanzo-cli gen hanzo-gen hanzo-mcp; do
     "$e2e_dir/bin/$tool" --version
 done
 [ "$("$e2e_dir/bin/hanzo" --version)" = "$("$e2e_dir/bin/hanzo-cli" --version)" ]
