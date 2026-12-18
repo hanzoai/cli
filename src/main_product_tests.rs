@@ -350,3 +350,130 @@ fn hanzo_inbox_and_devices_parse_cleanly_without_conflicts() {
     ])
     .is_err());
 }
+
+#[test]
+fn native_kms_and_release_parse_while_absorbing_cloud_kms_secrets() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
+
+    for argv in [
+        [
+            "hanzo",
+            "kms",
+            "sign",
+            "artifact.AppImage",
+            "--key",
+            "desktop-updater",
+            "--algorithm",
+            "ed25519-minisign",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "kms",
+            "sign",
+            "artifact.AppImage",
+            "--ephemeral-dry-run",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "kms",
+            "verify",
+            "artifact.AppImage",
+            "--sig",
+            "artifact.AppImage.sig",
+            "--key",
+            "desktop-updater",
+            "--online",
+        ]
+        .as_slice(),
+        ["hanzo", "kms", "keys", "public", "desktop-updater"].as_slice(),
+        [
+            "hanzo",
+            "kms",
+            "keys",
+            "import",
+            "--key",
+            "desktop-updater",
+            "--algorithm",
+            "ed25519-minisign",
+            "--from-stdin",
+            "--allowed-caller",
+            "repo:hanzoai/desktop:ref:refs/heads/main",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "release",
+            "pin-check",
+            "--sha",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "release",
+            "checksums",
+            "dist",
+            "--out",
+            "SHA256SUMS",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "release",
+            "sign-updater",
+            "a.AppImage",
+            "--key",
+            "desktop-updater",
+            "--manifest",
+            "latest.json",
+        ]
+        .as_slice(),
+        ["hanzo", "release", "dry-run-sign", "a.AppImage"].as_slice(),
+        [
+            "hanzo",
+            "release",
+            "extract-pubkey",
+            "src-tauri",
+            "--out",
+            "updater.pubkey",
+        ]
+        .as_slice(),
+    ] {
+        let m = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        assert!(
+            commands::product::resolve(&hand, &m).is_none(),
+            "{argv:?} must resolve locally"
+        );
+    }
+
+    // Absorbed generated `/v1/kms/*` cloud operations remain reachable under `hanzo kms`.
+    for (argv, expected_path) in [
+        (["hanzo", "kms", "health"].as_slice(), "/v1/kms/health"),
+        (["hanzo", "kms", "config"].as_slice(), "/v1/kms/config"),
+        (
+            ["hanzo", "kms", "secrets", "list"].as_slice(),
+            "/v1/kms/secrets",
+        ),
+        (
+            ["hanzo", "kms", "secrets", "get", "DB_URL"].as_slice(),
+            "/v1/kms/secrets/{wildcard1}",
+        ),
+    ] {
+        let m = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        let Some(commands::product::Resolved::Leaf { op, .. }) =
+            commands::product::resolve(&hand, &m)
+        else {
+            panic!("{argv:?} must resolve to cloud KMS op");
+        };
+        assert_eq!(op.path, expected_path, "{argv:?}");
+    }
+}
