@@ -801,6 +801,15 @@ async fn run() -> Result<()> {
         if argv.first().map(String::as_str) == Some("__mcp") {
             return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &argv[1..]).await;
         }
+        // This exact invocation is a stdio protocol server, not the `gen`
+        // alias for an interactive or one-shot Dev coding session.
+        if let [command, server, tail @ ..] = argv.as_slice() {
+            if command == "gen" && server == "app-server" {
+                let root = hanzo_gen::Root::need()?;
+                let host = commands::dev::Store::host(config::Config::load(None)?);
+                return hanzo_gen::app_server::run_argv(tail, root, host).await;
+            }
+        }
     }
     {
         let argv: Vec<String> = std::env::args().skip(1).collect();
