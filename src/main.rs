@@ -728,6 +728,18 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+
+    /// Non-exportable KMS remote signing, verification, key custody, and sealed org secrets
+    Kms {
+        #[command(subcommand)]
+        command: commands::kms::KmsCommands,
+    },
+
+    /// Native release verification: immutable SHA pinning, SHA-256 checksums, and updater signing
+    Release {
+        #[command(subcommand)]
+        command: commands::release::ReleaseCommands,
+    },
 }
 
 pub(crate) fn is_broken_pipe(payload: &(dyn std::any::Any + Send)) -> bool {
