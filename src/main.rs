@@ -105,6 +105,9 @@ enum Commands {
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
+    /// Hanzo Science composition CLI (`program`, `study`, `hypothesis`, `protocol`, `run`, `compare`, `replicate`, `review`, `publish`)
+    Science(commands::science::ScienceArgs),
+
     /// Run or configure the local Hanzo MCP server (`hanzo mcp`, `doctor`, `install`, `pair`)
     #[command(args_conflicts_with_subcommands = true)]
     Mcp {

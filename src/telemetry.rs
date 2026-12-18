@@ -123,6 +123,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Desktop(..) => "desktop",
         Commands::Devices(..) => "devices",
         Commands::Inbox(..) => "inbox",
+        Commands::Science(..) => "science",
         Commands::Mcp { .. } => "mcp",
         Commands::Prompt(..) => "prompt",
         Commands::Config { .. } => "config",
