@@ -34,6 +34,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         }
         Commands::Freehand { args } => commands::freehand::run_freehand(args)?,
         Commands::Harness { args } => commands::freehand::run_harness(args)?,
+        Commands::Kms { command } => commands::kms::run(&config, command).await?,
+        Commands::Release { command } => commands::release::run(&config, command).await?,
         Commands::Run { target, args } => resources::run_target(&mut config, target, args).await?,
         Commands::Login {
             brand,

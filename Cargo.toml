@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-cli"
-version = "8.5.1531"
+version = "8.5.1532"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Unified CLI for Hanzo AI development tools"
@@ -91,10 +91,13 @@ chrono = { version = "0.4", features = ["serde"] }
 ratatui = "0.29"
 crossterm = "0.28"
 
-# Cloud auth (HIP-0111 OIDC PKCE S256).
-sha2 = "0.10"                                              # PKCE S256 challenge
-base64 = "0.22"                                            # base64url (no pad)
-ring = "0.17"                                              # Ed25519 device keys & signed source heartbeats (HIP-1350)
+# Cloud auth (HIP-0111 OIDC PKCE S256) & native KMS/release signing.
+sha2 = "0.10"                                              # PKCE S256 challenge & release checksums
+blake2 = "0.10"                                            # BLAKE2b-512 for minisign / Tauri updater prehash
+base64 = "0.22"                                            # base64url (no pad) & minisign framing
+percent-encoding = "2.3"                                   # URL path/query encoding for KMS key refs & OIDC
+zeroize = "1.8"                                            # Zeroize transient private key buffers on import
+ring = "0.17"                                              # Ed25519/ECDSA verification & ephemeral keygen
 rand = "0.8"                                               # OsRng for PKCE verifier + state + local wallet entropy
 # A scannable link, so signing a headless box in is a phone camera rather than
 # 40 characters typed by hand. Terminal half-blocks, no image, no C.
