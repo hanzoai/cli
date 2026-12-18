@@ -349,13 +349,13 @@ class NpmBinLauncherTests(unittest.TestCase):
             copied_launcher.write_text(launcher.read_text())
 
             # Sibling companion tool in bin_dir (not in caller's PATH)
-            dev = bin_dir / "dev"
-            dev.write_text("#!/bin/sh\necho dev-from-sibling-bin:$*\n")
-            dev.chmod(0o755)
+            mcp = bin_dir / "hanzo-mcp"
+            mcp.write_text("#!/bin/sh\necho mcp-from-sibling-bin:$*\n")
+            mcp.chmod(0o755)
 
-            # Native hanzo binary that dispatches to `dev` via PATH lookup
+            # Native hanzo binary that dispatches to `hanzo-mcp` via PATH lookup
             hanzo = bin_dir / "hanzo"
-            hanzo.write_text("#!/bin/sh\nexec dev \"$@\"\n")
+            hanzo.write_text("#!/bin/sh\nexec hanzo-mcp \"$@\"\n")
             hanzo.chmod(0o755)
 
             node_bin = shutil.which("node") or "node"
@@ -369,7 +369,7 @@ class NpmBinLauncherTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), "dev-from-sibling-bin:status")
+            self.assertEqual(result.stdout.strip(), "mcp-from-sibling-bin:status")
 
     def test_launcher_preserves_case_insensitive_windows_path_key(self):
         launcher = Path(__file__).resolve().parents[1] / "npm" / "bin" / "hanzo.js"
@@ -430,7 +430,7 @@ class NpmBinLauncherTests(unittest.TestCase):
                 "const fs = require('node:fs');\n"
                 "const path = require('node:path');\n"
                 "const binDir = path.join(__dirname, 'bin');\n"
-                "const map = { dev: 'dev', mcp: 'hanzo-mcp', engine: 'hanzo-engine', hanzo: 'hanzo' };\n"
+                "const map = { mcp: 'hanzo-mcp', gen: 'gen', engine: 'hanzo-engine', hanzo: 'hanzo' };\n"
                 "for (const arg of process.argv.slice(2)) {\n"
                 "  const name = map[arg] || arg;\n"
                 "  const p = path.join(binDir, name);\n"
@@ -440,7 +440,7 @@ class NpmBinLauncherTests(unittest.TestCase):
 
             # Pre-install only `hanzo` (lightweight postinstall state)
             hanzo = bin_dir / "hanzo"
-            hanzo.write_text("#!/bin/sh\nexec dev \"$@\"\n")
+            hanzo.write_text("#!/bin/sh\nexec hanzo-mcp \"$@\"\n")
             hanzo.chmod(0o755)
 
             node_bin = shutil.which("node") or "node"
@@ -453,9 +453,9 @@ class NpmBinLauncherTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue((bin_dir / "dev").exists(), "dev should be lazily installed")
+            self.assertFalse((bin_dir / "dev").exists(), "legacy dev binary must not be lazily installed")
             self.assertTrue((bin_dir / "hanzo-mcp").exists(), "hanzo-mcp should be lazily installed")
-            self.assertEqual(result.stdout.strip(), "lazy-dev:dev status")
+            self.assertEqual(result.stdout.strip(), "lazy-hanzo-mcp:dev status")
 
 
 class HanzodSystemIsolationTests(unittest.TestCase):

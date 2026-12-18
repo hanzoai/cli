@@ -2,7 +2,7 @@
 // Hand the real binary the argv it was given and get out of the way.
 //
 // Prepends this `bin/` directory to PATH (handling Windows `Path`
-// case-insensitively) so sibling binaries (`dev`, `hanzo-mcp`, `hanzo-engine`,
+// case-insensitively) so sibling binaries (`hanzo-mcp`, `gen`, `hanzo-engine`,
 // `hanzo-vm`, `zt`, `hanzod`) are always discoverable, and lazily fetches any
 // missing companion binary on first invocation via `../install.js`.
 const { spawnSync } = require("node:child_process");
@@ -20,7 +20,6 @@ env[pathKey] = __dirname + delimiter + (env[pathKey] || "");
 
 const TOOL_BINS = {
   hanzo: "hanzo",
-  dev: "dev",
   mcp: "hanzo-mcp",
   gen: "gen",
   zt: "zt",
@@ -94,7 +93,7 @@ if (rawName === "hanzo-mcp" || rawName === "mcp") {
     required.push("engine");
   } else if (!isHelpOrVersion(argv)) {
     if (!sub || sub.startsWith("-") || sub === "dev" || sub === "code" || sub === "desktop") {
-      required.push("dev", "mcp");
+      required.push("mcp");
     } else if (sub === "__mcp") {
       required.push("mcp");
     } else if (sub === "engine" && argv[1] === "serve") {

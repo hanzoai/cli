@@ -32,10 +32,6 @@ use hanzo_gen::Root;
 /// Hanzo's native tools, as hanzo.sh names them.
 pub const NATIVE: &[&str] = &["hanzo", "mcp", "gen", "zt", "node", "cloud"];
 
-/// The agent engine `hanzo` runs. hanzo.sh installs it with `hanzo`, so it is
-/// upgraded with it and is not a tool anyone names.
-const ENGINE: &str = "dev";
-
 /// The installer script served directly from hanzo.sh, avoiding reliance on
 /// root-path Accept-header negotiation.
 const INSTALLER_SCRIPT: &str = "https://hanzo.sh/install.sh";
@@ -190,7 +186,7 @@ pub struct Plan {
 pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan> {
     if names.is_empty() {
         return Ok(Plan {
-            native: with_engine(NATIVE.iter().map(|s| s.to_string()).collect()),
+            native: NATIVE.iter().map(|s| s.to_string()).collect(),
             tools: tools().filter(|t| installed(t)).collect(),
         });
     }
@@ -223,15 +219,7 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
             bail!("no tool named `{n}` (upgradable: {})", known.join(", "));
         }
     }
-    p.native = with_engine(p.native);
     Ok(p)
-}
-
-fn with_engine(mut native: Vec<String>) -> Vec<String> {
-    if native.iter().any(|t| t == "hanzo") && !native.iter().any(|t| t == ENGINE) {
-        native.push(ENGINE.into());
-    }
-    native
 }
 
 /// Whether `t` is installed the way it upgrades: an npm agent under `~/.hanzo/bin`,
@@ -434,18 +422,8 @@ async fn fetch(
             .await
             .with_context(|| format!("reading {u}"))
     };
-    let (url, sum) = match get(format!("{latest_url}.sha256")).await {
-        Ok(sum) => (latest_url, sum),
-        Err(err) if tool.repo == "hanzoai/dev" && tool.binary == "dev" => {
-            let pinned_url = format!(
-                "{base_trimmed}/{}/releases/download/rust-v0.7.26/{asset}",
-                tool.repo
-            );
-            let sum = get(format!("{pinned_url}.sha256")).await.map_err(|_| err)?;
-            (pinned_url, sum)
-        }
-        Err(err) => return Err(err),
-    };
+    let sum = get(format!("{latest_url}.sha256")).await?;
+    let url = latest_url;
     let want = String::from_utf8_lossy(&sum)
         .split_whitespace()
         .next()
@@ -707,7 +685,8 @@ mod tests {
     #[test]
     fn nothing_named_is_everything_hanzo_ships_and_the_agents_installed() {
         let p = plan(&[], |t| t.name == "gemini" || t.name == "claude").unwrap();
-        assert_eq!(p.native, names(&[NATIVE, &[ENGINE]].concat()));
+        assert_eq!(p.native, names(NATIVE));
+        assert!(!p.native.iter().any(|n| n == "dev"));
         assert_eq!(
             p.tools.iter().map(|t| t.name).collect::<Vec<_>>(),
             ["claude", "gemini"]
@@ -762,10 +741,10 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_is_upgraded_with_hanzo_and_is_not_a_name() {
+    fn hanzo_upgrades_without_legacy_dev_and_refuses_dev_name() {
         assert_eq!(
             plan(&names(&["hanzo"]), |_| false).unwrap().native,
-            names(&["hanzo", "dev"])
+            names(&["hanzo"])
         );
         let e = plan(&names(&["hanzo", "dev"]), |_| false)
             .unwrap_err()
@@ -789,7 +768,7 @@ mod tests {
 
     #[test]
     fn the_tool_table_is_read_out_of_hanzo_sh() {
-        let script = "#!/bin/sh\nTOOLS='hanzo:Hanzo CLI:hanzoai/cli:hanzo:hanzo-cli\nmcp:hanzoai/mcp:hanzo-mcp:mcp\ndev:hanzoai/dev:dev:\nzt:hanzozt/zt:zt:'\nrest\n";
+        let script = "#!/bin/sh\nTOOLS='hanzo:Hanzo CLI:hanzoai/cli:hanzo:hanzo-cli\nmcp:hanzoai/mcp:hanzo-mcp:mcp\ngen:hanzo-gen:hanzoai/gen:gen:hanzo-gen\nzt:hanzozt/zt:zt:'\nrest\n";
         let t = table(script);
         assert_eq!(
             t.iter()
@@ -803,7 +782,7 @@ mod tests {
             [
                 ("hanzo", "hanzoai/cli", "hanzo", "hanzo-cli"),
                 ("mcp", "hanzoai/mcp", "hanzo-mcp", "mcp"),
-                ("dev", "hanzoai/dev", "dev", ""),
+                ("gen", "hanzoai/gen", "gen", "hanzo-gen"),
                 ("zt", "hanzozt/zt", "zt", ""),
             ]
         );
@@ -811,7 +790,7 @@ mod tests {
     }
 
     /// The rows of hanzo.sh's `TOOLS` table, as the live installer serves them.
-    const LIVE_TABLE: &str = "#!/bin/sh\nTOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli\nnode:hanzod:hanzoai/node:hanzod:hanzo-node\nzt:hanzozt:hanzozt/zt:zt:hanzozt\ngen:hanzo-gen:hanzoai/gen:gen:hanzo-gen\ndev::hanzoai/dev:dev:\nmcp:hanzo-mcp:hanzoai/mcp:hanzo-mcp:mcp\ncloud:hanzo-cloud:hanzoai/cloud:hanzo-cloud:cloud'\nrest\n";
+    const LIVE_TABLE: &str = "#!/bin/sh\nTOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli\nnode:hanzod:hanzoai/node:hanzod:hanzo-node\nzt:hanzozt:hanzozt/zt:zt:hanzozt\ngen:hanzo-gen:hanzoai/gen:gen:hanzo-gen\nmcp:hanzo-mcp:hanzoai/mcp:hanzo-mcp:mcp\ncloud:hanzo-cloud:hanzoai/cloud:hanzo-cloud:cloud'\nrest\n";
 
     #[test]
     fn everything_a_bare_upgrade_asks_for_is_in_the_installers_table() {
@@ -827,8 +806,8 @@ mod tests {
     #[test]
     fn names_are_split_by_what_the_installer_ships_in_order() {
         let (shipped, missing) =
-            shipped(&names(&["hanzo", "dev", "ghost"]), &table(LIVE_TABLE)).unwrap();
-        assert_eq!(shipped, names(&["hanzo", "dev"]));
+            shipped(&names(&["hanzo", "gen", "ghost"]), &table(LIVE_TABLE)).unwrap();
+        assert_eq!(shipped, names(&["hanzo", "gen"]));
         assert_eq!(missing, names(&["ghost"]));
     }
 
@@ -890,38 +869,38 @@ mod tests {
     async fn a_release_asset_is_checked_unpacked_and_swapped_in_beside_the_old_one() {
         use sha2::{Digest, Sha256};
         let tool = Native {
-            name: "dev".into(),
-            repo: "hanzoai/dev".into(),
-            binary: "dev".into(),
+            name: "gen".into(),
+            repo: "hanzoai/gen".into(),
+            binary: "gen".into(),
             alias: String::new(),
         };
-        let tgz = tarball("dev.exe", b"new build");
+        let tgz = tarball("gen.exe", b"new build");
         let sum: String = Sha256::digest(&tgz)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let path = "/hanzoai/dev/releases/latest/download/dev-windows-amd64.tar.gz";
+        let path = "/hanzoai/gen/releases/latest/download/gen-windows-amd64.tar.gz";
         let base = serve(vec![
             (path.into(), tgz.clone()),
             (
                 format!("{path}.sha256"),
-                format!("{sum}  dev-windows-amd64.tar.gz\n").into_bytes(),
+                format!("{sum}  gen-windows-amd64.tar.gz\n").into_bytes(),
             ),
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("dev.exe"), b"old build").unwrap();
+        std::fs::write(dir.path().join("gen.exe"), b"old build").unwrap();
         let client = reqwest::Client::new();
         let bin = fetch(&client, &base, &tool, "windows-amd64", dir.path())
             .await
             .unwrap();
-        assert_eq!(bin, dir.path().join("dev.exe"));
+        assert_eq!(bin, dir.path().join("gen.exe"));
         assert_eq!(std::fs::read(&bin).unwrap(), b"new build");
-        assert!(!dir.path().join(".dev.exe.new").exists());
+        assert!(!dir.path().join(".gen.exe.new").exists());
 
         // An asset that does not match its checksum is refused, and nothing is replaced.
         let bad = serve(vec![
-            (path.into(), tarball("dev.exe", b"tampered")),
+            (path.into(), tarball("gen.exe", b"tampered")),
             (format!("{path}.sha256"), format!("{sum}  x\n").into_bytes()),
         ])
         .await;
@@ -957,7 +936,6 @@ TOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli
 node:hanzod:hanzoai/node:hanzod:hanzo-node
 zt:hanzozt:hanzozt/zt:zt:hanzozt
 gen:hanzo-gen:hanzoai/gen:gen:hanzo-gen
-dev::hanzoai/dev:dev:
 mcp:hanzo-mcp:hanzoai/mcp:hanzo-mcp:mcp
 cloud:hanzo-cloud:hanzoai/cloud:hanzo-cloud:cloud'
 
@@ -980,10 +958,11 @@ ROWS
             )
         );
 
-        // Current plan() models the engine as the installable `dev` tool, so a
-        // bare upgrade asks only for names the installer ships: nothing is skipped.
+        // Native coding agent is `gen` (`hanzoai/gen`) and built into `hanzo`;
+        // a bare upgrade asks only for names the installer ships, never legacy `dev`.
         let p = plan(&[], |_| false).unwrap();
-        assert!(p.native.iter().any(|n| n == ENGINE), "{:?}", p.native);
+        assert!(p.native.iter().any(|n| n == "gen"), "{:?}", p.native);
+        assert!(!p.native.iter().any(|n| n == "dev"), "{:?}", p.native);
         let (installable, skipped) = partition_native(&p.native, &avail, &unavail);
         assert_eq!(installable, p.native);
         assert!(skipped.is_empty(), "{skipped:?}");

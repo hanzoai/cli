@@ -287,9 +287,10 @@ fn status_signed_out_shows_local_layers_and_never_shows_an_empty_fleet() {
         );
 }
 
-/// A bare `hanzo` is the coding session, like `hanzo dev`: it reaches for the
-/// `dev` agent (here missing, so it says how to install it) instead of printing
-/// the help page, which `hanzo --help` still prints.
+/// A bare `hanzo` is the coding session, like `hanzo dev`: with `hanzo-gen`
+/// v0.3.0 embedded in-process, it starts the native coding agent even with an
+/// empty PATH (zero external `dev` binary required) instead of printing the
+/// help page, which `hanzo --help` still prints.
 #[test]
 fn a_bare_hanzo_starts_the_coding_agent() {
     let home = tmp();
@@ -300,16 +301,16 @@ fn a_bare_hanzo_starts_the_coding_agent() {
         .env("PATH", empty_path.path())
         .write_stdin("")
         .assert()
-        .failure();
+        .success();
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
     let stdout = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     assert!(
-        stderr.contains("the `dev` coding agent is not installed"),
-        "{stderr}"
+        stdout.contains("hanzo gen") && stdout.contains("native engine ready"),
+        "expected native coding agent startup:\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
-        stderr.contains("hanzo.sh"),
-        "the error names the installer: {stderr}"
+        !stderr.contains("the `dev` coding agent is not installed"),
+        "bare hanzo must not require legacy dev binary: {stderr}"
     );
     assert!(
         !stdout.contains("SYNOPSIS"),

@@ -87,11 +87,10 @@ to STDERR and a caller piping the version gets exactly one clean line.
 command a person types is `hanzo`; bare `hanzo` and `hanzo dev` are the same coding
 session. `Hanzo Dev`, `hanzo-dev` and `hz` are not names of anything: `hz` was never
 shipped by this estate (the npm package of that name is someone else's), and `hanzo-dev`
-was an npm `bin` link, an installer second name and a brew formula, all gone. What
-stays is `dev`, the agent binary hanzoai/dev publishes (`rust-v*` tags) and gen execs by that name; it
-is the engine behind `hanzo`: hanzo.sh's row for it has no display name, so it is
-installed with `hanzo` (and upgraded with it, `upgrade::with_engine`) and never listed,
-named in help or offered as a tool. `hanzo-mcp`, `hanzo-engine` and `hanzo-node` are other programs. The
+was an npm `bin` link, an installer second name and a brew formula, all gone. The legacy
+forked `dev` binary (`hanzoai/dev`) has been retired: native Hanzo Gen (`hanzoai/gen`,
+`gen`/`hanzo-gen`) is embedded directly in `hanzo` and distributed as the single canonical
+coding agent. `hanzo-mcp`, `hanzo-engine` and `hanzo-node` are other programs. The
 `one_command_ships_under_one_name` and `no_screen_names_a_second_product` tests in
 `tests/cli.rs` hold the line: the `[[bin]]` set, both npm `bin` maps and the help and
 `sandbox explore` screens.
@@ -183,8 +182,8 @@ text elsewhere is under the same rule and was wrong the same way: `--config`'s
 GLOBAL line cited `hanzo cluster list` on every subcommand screen, and the
 product is `clusters`.
 
-**The coding session, and its ONE resolver** — `hanzo dev` starts it on our own `dev`
-agent (hanzoai/dev, the default), `claude`, `codex`, `interpreter` (Open Interpreter, a
+**The coding session, and its ONE resolver** — `hanzo dev` starts it on our own native
+Hanzo Gen agent (`hanzoai/gen`, the default, built into `hanzo`), `claude`, `codex`, `interpreter` (Open Interpreter, a
 Codex fork driven by `dev.rs`), or any agent in `gen:src/agents/`. None is an
 alias of another — naming one runs THAT agent, or fails saying it is not installed. The
 tool is a flag (`--claude`, `--qwen`, `--backend NAME`); bare `hanzo` (no command) and
