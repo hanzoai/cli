@@ -338,3 +338,87 @@ async fn hanzo_weights_full_lifecycle_eval_gate_rollback_and_scope_isolation() {
 
     engine.stop().await;
 }
+
+#[test]
+fn weights_corrections_are_scoped_metadata_and_revoke_only_an_exact_id() {
+    use hanzo_gen::learning::{ProjectLearning, WeightScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let learning = ProjectLearning::init(dir, true).unwrap();
+    let mut local = learning.observer(WeightScope::Project);
+    local.observe_user_text(
+        "No, use our existing shared search component instead of creating another implementation.",
+    );
+    local.observe_user_text("I prefer tables for latency reports.");
+    let mut alice = learning
+        .observer(WeightScope::Project)
+        .with_user_id("alice");
+    alice.observe_user_text("I prefer diagrams for client reports.");
+
+    let invoke = |args: &[&str]| {
+        let mut cmd = hanzo(dir, args);
+        cmd.env("HOME", dir);
+        run(&mut cmd)
+    };
+    let list = || ok(&invoke(&["weights", "corrections", "--json"]));
+    let before = list();
+    assert!(!before.contains("shared search"));
+    assert!(!before.contains("reports"));
+    let rows: serde_json::Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let id = rows[0]["id"].as_str().unwrap();
+    assert_eq!(rows[0]["scope"], "project");
+
+    let personal = ok(&invoke(&[
+        "weights",
+        "corrections",
+        "--scope",
+        "personal",
+        "--show-text",
+    ]));
+    assert!(personal.contains("latency reports"));
+    assert!(!personal.contains("diagrams"));
+
+    let shadow = ok(&invoke(&["weights", "corrections", "--shadow"]));
+    assert!(!shadow.contains(id));
+    assert!(!shadow.contains("reports"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&shadow).unwrap()["workflows"],
+        0
+    );
+    assert!(
+        !invoke(&["weights", "corrections", "--shadow", "--show-text"])
+            .status
+            .success()
+    );
+
+    let snapshot_before = snapshot(&dir.join(".hanzo/memory"));
+    for argv in [
+        vec!["weights", "revoke", "search"],
+        vec!["weights", "revoke", "corr_ffffffffffff"],
+        vec!["weights", "revoke", id, "--scope", "personal"],
+        vec!["weights", "revoke", id, "--scope", "org"],
+    ] {
+        assert!(!invoke(&argv).status.success());
+        assert_eq!(snapshot_before, snapshot(&dir.join(".hanzo/memory")));
+    }
+
+    let receipt = ok(&invoke(&["weights", "revoke", id, "--json"]));
+    let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt["id"], id);
+    assert_eq!(receipt["revoked"], true);
+    assert_eq!(receipt["baseline_restored"], false);
+    assert_eq!(list().trim(), "[]");
+    assert!(!invoke(&["weights", "revoke", id]).status.success());
+    assert_eq!(
+        personal,
+        ok(&invoke(&[
+            "weights",
+            "corrections",
+            "--scope",
+            "personal",
+            "--show-text"
+        ]))
+    );
+}

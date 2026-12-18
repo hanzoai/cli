@@ -112,6 +112,32 @@ Enso and Zen models (`enso-auto`, the default, then `enso-flash`, `enso-pro`, `e
 `enso-ultra`, and `zen6`, …) are Hanzo's own family; the gateway is the sole authority on
 the model catalog.
 
+### Inspect and withdraw corrections
+
+Run these commands at the root of the project where you used `hanzo dev --learn`.
+
+```bash
+hanzo weights corrections
+hanzo weights corrections --scope personal --json
+hanzo weights corrections --show-text
+hanzo weights corrections --shadow
+hanzo weights revoke <correction-id> [--scope personal] [--engine-url <url>]
+```
+
+The default list shows metadata for project corrections recorded locally.
+Use `--show-text` to include redacted instructions. Named user and organization
+records stay outside this local interface. The shadow report returns aggregate
+counts from opted-in workflows, without prompts or decisions.
+
+Revocation requires the full ID in the same scope. It appends a withdrawal
+record, excludes the linked evidence from future compilation and blocks reuse
+of affected revisions. If the active revision depends on it, the command also
+rolls back that scope to its baseline. If the Engine is unreachable, the
+withdrawal still persists. Reconnect and run
+`hanzo weights rollback base --scope project --engine-url <url>` (or use
+`--scope personal`) before resuming inference. The log and historical artifacts
+remain on disk.
+
 ## Commands
 
 The CLI is a resource-noun tree — `hanzo <resource> <command>`. Cloud capabilities
