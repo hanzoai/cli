@@ -9,7 +9,7 @@
 //! |----------------|------------------------------------|------------|-------------------|
 //! | clusters       | `GET /v1/compute/k8s/clusters`     | `clusters` | `hanzo compute k8s clusters list` |
 //! | applications   | `GET /v1/deploy/applications`      | `items` (argocd) | `hanzo deploy applications list` |
-//! | compute nodes  | `GET /v1/compute/fleet/workers`    | `workers`  | `hanzo compute fleet workers` |
+//! | compute nodes  | `GET /v1/fleet/workers`    | `workers`  | `hanzo fleet workers` |
 //!
 //! There is no fourth wire and no CLI-only side channel: everything here is a
 //! route the API, the SDKs and the console already read. The last column is why
@@ -62,7 +62,7 @@ type Problem = (&'static str, String, String);
 
 pub(crate) const CLUSTERS_ROUTE: &str = "/v1/compute/k8s/clusters";
 pub(crate) const APPS_ROUTE: &str = "/v1/deploy/applications";
-pub(crate) const WORKERS_ROUTE: &str = "/v1/compute/fleet/workers";
+pub(crate) const WORKERS_ROUTE: &str = "/v1/fleet/workers";
 pub(crate) const SANDBOXES_ROUTE: &str = "/v1/sandbox";
 
 pub async fn run(cfg: &mut Config, infer_only: bool, local_only: bool) -> Result<()> {
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn canonical_status_and_sandbox_list_routes_and_org_table() {
         assert_eq!(CLUSTERS_ROUTE, "/v1/compute/k8s/clusters");
-        assert_eq!(WORKERS_ROUTE, "/v1/compute/fleet/workers");
+        assert_eq!(WORKERS_ROUTE, "/v1/fleet/workers");
         assert_eq!(SANDBOXES_ROUTE, "/v1/sandbox");
 
         assert_eq!(

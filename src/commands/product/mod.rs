@@ -177,10 +177,252 @@ fn absorb_node(mut local: Command, node: &Node) -> Command {
     }
 }
 
+// Keep the pinned OpenAPI table reproducible while older specs still nest fleet.
+// Reuse the generated operation metadata and leave the old command spelling usable.
+fn operations() -> impl Iterator<Item = &'static Op> {
+    static FLEET: std::sync::LazyLock<Vec<Op>> = std::sync::LazyLock::new(|| {
+        let mut ops = Vec::new();
+        if OPS.iter().any(|op| op.product == "fleet") {
+            return ops;
+        }
+        for op in OPS
+            .iter()
+            .filter(|op| op.product == "compute" && op.nodes.first() == Some(&"fleet"))
+        {
+            let Some(path) = op.path.strip_prefix("/v1/compute") else {
+                continue;
+            };
+            let path = match path {
+                "/fleet" => "/v1/fleet",
+                "/fleet/workers" => "/v1/fleet/workers",
+                "/fleet/jobs/{id}/cancel" => "/v1/fleet/jobs/{id}/cancel",
+                "/fleet/jobs" => "/v1/fleet/jobs",
+                "/fleet/jobs/{id}" => "/v1/fleet/jobs/{id}",
+                "/fleet/samples" => "/v1/fleet/samples",
+                _ => continue,
+            };
+            let fields: &'static [Field] = if path == "/v1/fleet/jobs" && op.method == "POST" {
+                &[
+                    Field {
+                        key: "id",
+                        id: "field.id",
+                        flag: "id",
+                        ty: Ty::Str,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "gpu",
+                        id: "field.gpu",
+                        flag: "gpu",
+                        ty: Ty::Str,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "type",
+                        id: "field.type",
+                        flag: "type",
+                        ty: Ty::Str,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "input",
+                        id: "field.input",
+                        flag: "input",
+                        ty: Ty::Json,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "reservation_id",
+                        id: "field.reservation_id",
+                        flag: "reservation-id",
+                        ty: Ty::Str,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "when_idle_only",
+                        id: "field.when_idle_only",
+                        flag: "when-idle-only",
+                        ty: Ty::Bool,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "attempts",
+                        id: "field.attempts",
+                        flag: "attempts",
+                        ty: Ty::Int,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "timeoutSeconds",
+                        id: "field.timeoutSeconds",
+                        flag: "timeout-seconds",
+                        ty: Ty::Int,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                ]
+            } else {
+                op.fields
+            };
+            ops.push(Op {
+                product: "fleet",
+                nodes: &op.nodes[1..],
+                path,
+                fields,
+                ..*op
+            });
+        }
+        ops.extend([
+            Op {
+                product: "fleet",
+                nodes: &["reservations"],
+                verb: "create",
+                method: "POST",
+                path: "/v1/fleet/reservations",
+                params: &[],
+                rest: &[],
+                fields: &[
+                    Field {
+                        key: "targets",
+                        id: "field.targets",
+                        flag: "targets",
+                        ty: Ty::Str,
+                        required: true,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: true,
+                    },
+                    Field {
+                        key: "duration_seconds",
+                        id: "field.duration_seconds",
+                        flag: "duration-seconds",
+                        ty: Ty::Int,
+                        required: true,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "reason",
+                        id: "field.reason",
+                        flag: "reason",
+                        ty: Ty::Str,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                    Field {
+                        key: "idempotency_key",
+                        id: "field.idempotency_key",
+                        flag: "idempotency-key",
+                        ty: Ty::Str,
+                        required: false,
+                        choices: &[],
+                        query: false,
+                        secret: false,
+                        repeat: false,
+                    },
+                ],
+                sum: "Reserve all requested machines exclusively. Repeat --targets for each node.",
+            },
+            Op {
+                product: "fleet",
+                nodes: &["reservations"],
+                verb: "list",
+                method: "GET",
+                path: "/v1/fleet/reservations",
+                params: &[],
+                rest: &[],
+                fields: &[Field {
+                    key: "target",
+                    id: "field.target",
+                    flag: "target",
+                    ty: Ty::Str,
+                    required: false,
+                    choices: &[],
+                    query: true,
+                    secret: false,
+                    repeat: false,
+                }],
+                sum: "List active fleet reservations.",
+            },
+            Op {
+                product: "fleet",
+                nodes: &["reservations"],
+                verb: "rm",
+                method: "DELETE",
+                path: "/v1/fleet/reservations/{id}",
+                params: &["id"],
+                rest: &[],
+                fields: &[],
+                sum: "Release a fleet reservation.",
+            },
+        ]);
+        ops
+    });
+    OPS.iter().chain(FLEET.iter())
+}
+
+#[test]
+fn fleet_routes_are_flat() {
+    for (nodes, method, path) in [
+        (vec!["fleet", "workers"], "GET", "/v1/fleet/workers"),
+        (vec!["fleet", "jobs", "create"], "POST", "/v1/fleet/jobs"),
+        (
+            vec!["fleet", "reservations", "create"],
+            "POST",
+            "/v1/fleet/reservations",
+        ),
+        (
+            vec!["fleet", "reservations", "rm"],
+            "DELETE",
+            "/v1/fleet/reservations/{id}",
+        ),
+    ] {
+        let op = find_op(&nodes).unwrap();
+        assert_eq!((op.method, op.path), (method, path));
+    }
+}
+
 /// Distinct product names in `OPS`, stable order.
 fn product_names() -> Vec<&'static str> {
     let mut seen = std::collections::HashSet::new();
-    OPS.iter()
+    operations()
         .map(|o| o.product)
         .filter(|p| seen.insert(*p))
         .collect()
@@ -221,7 +463,7 @@ fn product_about(name: &str) -> Option<&'static str> {
 /// product command and an absorbed one are built from.
 fn trie(product: &'static str) -> Node {
     let mut root = Node::default();
-    for op in OPS.iter().filter(|o| o.product == product) {
+    for op in operations().filter(|o| o.product == product) {
         let mut n = &mut root;
         for &g in op.nodes {
             n = n.children.entry(g).or_default();
@@ -809,7 +1051,7 @@ fn scalar(v: &Value) -> String {
 }
 
 fn is_product(name: &str) -> bool {
-    OPS.iter().any(|o| o.product == name)
+    operations().any(|o| o.product == name)
 }
 
 fn find_op(chain: &[&str]) -> Option<&'static Op> {
@@ -819,7 +1061,7 @@ fn find_op(chain: &[&str]) -> Option<&'static Op> {
         return None;
     }
     let nodes = &chain[1..chain.len() - 1];
-    OPS.iter()
+    operations()
         .find(|o| o.product == product && o.verb == verb && o.nodes == nodes)
 }
 
