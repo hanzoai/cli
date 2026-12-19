@@ -195,7 +195,7 @@ enum Commands {
         command: EngineCommands,
     },
 
-    /// Verify a model locally offline (`hanzo eval zen7`) or manage cloud `/v1/eval`
+    /// Run Hanzo Gen evals (`hanzo eval run|results|suites`), verify a model locally (`hanzo eval zen7`), or manage cloud `/v1/eval`
     #[command(args_conflicts_with_subcommands = true)]
     Eval(commands::eval::EvalArgs),
 
@@ -492,7 +492,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Upgrade every Hanzo tool (hanzo, mcp, gen, zt) to its current release
+    /// Upgrade every Hanzo tool (hanzo, mcp, zt) to its current release
     Upgrade { tools: Vec<String> },
 
     /// Roll back the local runtime to the last blueprint that completed on this machine
@@ -716,20 +716,6 @@ enum Commands {
     SshKey {
         #[command(subcommand)]
         command: SshKeyCommands,
-    },
-
-    /// Run Freehand minimal-harness evaluations and share/view distributed Hanzo Cloud results
-    #[command(disable_help_flag = true, visible_alias = "fh")]
-    Freehand {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-
-    /// Inspect harness profile, run Freehand evals, or benchmark minimal vs structured mode
-    #[command(disable_help_flag = true)]
-    Harness {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
     },
 
     /// Non-exportable KMS remote signing, verification, key custody, and sealed org secrets

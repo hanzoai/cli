@@ -1,7 +1,8 @@
 //! `hanzo upgrade [tool…]`: every Hanzo tool to its current release, and the
 //! coding agents `hanzo` runs.
 //!
-//! Hanzo's own tools (`hanzo`, `mcp`, `gen`, `zt`) are native binaries, and
+//! Hanzo's own tools (`hanzo`, `mcp`, `zt`) are native binaries (`hanzo-gen`
+//! is compiled directly into `hanzo`), and
 //! hanzo.sh is the one implementation of fetching one: platform, asset name,
 //! checksum, second name. Upgrading is running it again, into the directory this
 //! `hanzo` lives in, so the build that answers `hanzo` is the build that was
@@ -29,8 +30,8 @@ use hanzo_gen::agents::{self, Agent, Upgrade};
 use hanzo_gen::backend::BackendKind;
 use hanzo_gen::Root;
 
-/// Hanzo's native tools, as hanzo.sh names them.
-pub const NATIVE: &[&str] = &["hanzo", "mcp", "gen", "zt", "node", "cloud"];
+/// Hanzo's native tools, as hanzo.sh names them (`hanzo-gen` is embedded in `hanzo`).
+pub const NATIVE: &[&str] = &["hanzo", "mcp", "zt", "node", "cloud"];
 
 /// The installer script served directly from hanzo.sh, avoiding reliance on
 /// root-path Accept-header negotiation.
@@ -198,7 +199,6 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
         let n = n.trim().to_ascii_lowercase();
         let native = match n.as_str() {
             "hanzo-mcp" => Some("mcp"),
-            "hanzo-gen" => Some("gen"),
             "hanzo-zet" => Some("zt"),
             "hanzod" | "hanzo-node" => Some("node"),
             "hanzo-cloud" => Some("cloud"),
@@ -209,6 +209,10 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
             p.native.push(t.to_string());
         } else if let Some(t) = named(&n) {
             p.tools.push(t);
+        } else if matches!(n.as_str(), "gen" | "hanzo-gen") {
+            bail!(
+                "`{n}` is built into hanzo — run `hanzo upgrade hanzo` (or `hanzo upgrade` for all tools)"
+            );
         } else if matches!(n.as_str(), "engine" | "hanzo-engine") {
             bail!(
                 "`{n}` is built into hanzod — run `hanzo upgrade node` (or `hanzo upgrade` for all tools)"
@@ -728,12 +732,15 @@ mod tests {
         let e = plan(&names(&["nope"]), |_| false).unwrap_err().to_string();
         assert!(
             e.contains(
-                "upgradable: hanzo, mcp, gen, zt, node, cloud, claude, codex, interpreter, cursor"
+                "upgradable: hanzo, mcp, zt, node, cloud, claude, codex, interpreter, cursor"
             ),
             "{e}"
         );
-        // hanzo.sh no longer ships the engine; naming it must not reach the installer,
-        // and must point users to `hanzo upgrade node`.
+        // `hanzo-gen` is embedded into `hanzo`, and `hanzo-engine` into `hanzod`.
+        for n in ["gen", "hanzo-gen"] {
+            let err = plan(&names(&[n]), |_| false).unwrap_err().to_string();
+            assert!(err.contains("hanzo upgrade hanzo"), "{n}: {err}");
+        }
         for n in ["engine", "hanzo-engine"] {
             let err = plan(&names(&[n]), |_| false).unwrap_err().to_string();
             assert!(err.contains("hanzo upgrade node"), "{n}: {err}");
@@ -749,13 +756,13 @@ mod tests {
         let e = plan(&names(&["hanzo", "dev"]), |_| false)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("upgradable: hanzo, mcp, gen"), "{e}");
+        assert!(e.contains("upgradable: hanzo, mcp, zt"), "{e}");
     }
 
     #[test]
     fn prefixed_product_names_upgrade_their_native_binaries() {
-        let p = plan(&names(&["hanzo-gen", "hanzo-mcp", "hanzo-zet"]), |_| false).unwrap();
-        assert_eq!(p.native, names(&["gen", "mcp", "zt"]));
+        let p = plan(&names(&["hanzo-mcp", "hanzo-zet"]), |_| false).unwrap();
+        assert_eq!(p.native, names(&["mcp", "zt"]));
         assert!(p.tools.is_empty());
     }
 

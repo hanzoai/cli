@@ -182,8 +182,6 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Shell { .. } => "shell",
         Commands::Init { .. } => "init",
         Commands::SshKey { .. } => "ssh-key",
-        Commands::Freehand { .. } => "freehand",
-        Commands::Harness { .. } => "harness",
         Commands::Kms { .. } => "kms",
         Commands::Release { .. } => "release",
         Commands::Weights { .. } => "weights",
