@@ -1,7 +1,181 @@
 use anyhow::Result;
 use colored::*;
+use hanzo_gen::learning::{CompileOptions, IngestOptions, ProjectLearning};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, clap::Args)]
+pub struct MemoryArgs {
+    /// Enable Gen project memory and extract source facts in an existing folder (default cwd).
+    #[arg(long)]
+    pub learn: bool,
+    /// Include a trusted dependency directory under the project, e.g. vendor/lib. Repeatable.
+    #[arg(long, requires = "learn", value_name = "DIR")]
+    dependency: Vec<PathBuf>,
+    /// Scan all supported files instead of 500 files and 512 facts per root.
+    #[arg(long, requires = "learn")]
+    all_sources: bool,
+    /// Request one resident Engine compilation after indexing. Never activates a revision.
+    #[arg(long, requires = "learn")]
+    compile: bool,
+}
+
+pub async fn index(folder: &str, args: MemoryArgs) -> Result<()> {
+    let root = Path::new(folder).canonicalize()?;
+    anyhow::ensure!(root.is_dir(), "expected an existing project directory");
+    let mut roots = vec![root.clone()];
+    for dep in args.dependency {
+        let path = root.join(dep).canonicalize()?;
+        anyhow::ensure!(
+            path.is_dir()
+                && path.starts_with(&root)
+                && !path.starts_with(root.join(".hanzo"))
+                && !path.starts_with(root.join(".git")),
+            "dependency must be a project-local source directory"
+        );
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    let pl = ProjectLearning::init(root, true)?;
+    let mut total = 0;
+    let mut added = 0;
+    for dir in roots {
+        let mut opts = IngestOptions {
+            compile: false,
+            dir: Some(dir),
+            ..Default::default()
+        };
+        if args.all_sources {
+            opts.max_files = usize::MAX;
+            opts.max_facts = usize::MAX;
+        }
+        let report = pl.ingest_repo(opts.clone()).await?;
+        println!(
+            "{} — {} files, {} new facts, {} duplicates, {} secrets skipped",
+            report.root_dir,
+            report.files_scanned,
+            report.facts_recorded,
+            report.facts_deduplicated,
+            report.facts_skipped_secrets
+        );
+        if report.files_scanned >= opts.max_files || report.facts_extracted >= opts.max_facts {
+            println!("Scan limit reached. Use --all-sources to expand coverage.");
+        }
+        added += report.facts_recorded;
+        total += report.facts_recorded + report.facts_deduplicated;
+    }
+    println!("Gen project memory in .hanzo/memory/ — {added} new facts");
+    if args.compile && total > 0 {
+        let record = pl
+            .compile(CompileOptions {
+                resident_only: true,
+                ..Default::default()
+            })
+            .await?;
+        println!(
+            "Zen 7 revision {} [{}] via {}",
+            record.rev, record.status, record.compiler
+        );
+    } else if args.compile {
+        println!("No eligible source facts found. Compilation skipped.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hanzo_gen::learning::WeightScope;
+
+    #[test]
+    fn learn_requires_explicit_opt_in_and_preserves_scaffolding() {
+        use clap::Parser;
+        assert!(crate::Cli::try_parse_from(["hanzo", "init", "new-project", "-t", "rust"]).is_ok());
+        assert!(crate::Cli::try_parse_from([
+            "hanzo",
+            "init",
+            "--learn",
+            ".",
+            "--dependency",
+            "vendor/lib",
+            "--all-sources",
+            "--compile"
+        ])
+        .is_ok());
+        assert!(crate::Cli::try_parse_from(["hanzo", "init", "--compile"]).is_err());
+        assert!(
+            crate::Cli::try_parse_from(["hanzo", "init", "--learn", "--template", "rust"]).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn index_is_local_repeatable_and_opt_in_for_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let folder = root.to_str().unwrap();
+        fs::create_dir_all(root.join("vendor/widget")).unwrap();
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn invoice_limit(n: usize) -> usize { n }",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/widget/lib.rs"),
+            "pub fn widget_size(n: usize) -> usize { n }",
+        )
+        .unwrap();
+        let read = || {
+            ProjectLearning::init(root, false)
+                .unwrap()
+                .memory()
+                .load_facts(Some(&WeightScope::Project))
+                .unwrap()
+        };
+        index(folder, MemoryArgs::default()).await.unwrap();
+        let base = read();
+        assert!(base.iter().any(|f| f.text.contains("invoice_limit")));
+        assert!(!base.iter().any(|f| f.text.contains("widget_size")));
+        for _ in 0..2 {
+            index(
+                folder,
+                MemoryArgs {
+                    dependency: vec!["vendor/widget".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            read()
+                .iter()
+                .filter(|f| f.text.contains("widget_size"))
+                .count(),
+            1
+        );
+        let session = hanzo_gen::learning::SessionLearning::activate(
+            root,
+            false,
+            Some("Locate widget_size in the widget dependency"),
+        )
+        .expect("new Gen session picks up project policy");
+        let recalled = session.context.unwrap();
+        assert!(recalled.contains("widget_size") && recalled.contains("vendor/widget/lib.rs"));
+        assert!(!root.join("README.md").exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_external_dependency_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let args = MemoryArgs {
+            dependency: vec!["..".into()],
+            ..Default::default()
+        };
+        assert!(index(temp.path().to_str().unwrap(), args).await.is_err());
+        assert!(!temp.path().join(".hanzo").exists());
+    }
+}
 
 pub async fn run(template: String, name: Option<String>) -> Result<()> {
     let project_name = name.unwrap_or_else(|| "hanzo-project".to_string());

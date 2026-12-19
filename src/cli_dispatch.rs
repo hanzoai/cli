@@ -726,7 +726,13 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             name,
         } => commands::share::run(&mut config, target, backend_mode, name).await?,
         Commands::Graph { command } => commands::graph::run(command, &mut config).await?,
-        Commands::Init { template, name } => commands::init::run(template, name).await?,
+        Commands::Init { template, name, memory } => {
+            if memory.learn {
+                commands::init::index(name.as_deref().unwrap_or("."), memory).await?;
+            } else {
+                commands::init::run(template, name).await?;
+            }
+        }
         Commands::SshKey { command } => {
             let brand = match &command {
                 SshKeyCommands::List { brand, .. }
