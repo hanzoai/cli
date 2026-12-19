@@ -1036,7 +1036,7 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
     let units = b.units();
     assert!(units.len() >= 3);
     assert_eq!(b.visible(&units).len(), units.len());
-    b.filters[0] = "evo".into();
+    b.lens[0].query = "evo".into();
     let vis = b.visible(&units);
     assert_eq!(vis.len(), 1);
     assert_eq!(units[vis[0]].label, "evo");
@@ -1047,7 +1047,7 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
         units[b.selected].label, "evo",
         "one match: the selection stays on it"
     );
-    b.filters[0].clear();
+    b.lens[0].query.clear();
     assert_eq!(b.visible(&units).len(), units.len());
 }
 
@@ -1590,7 +1590,7 @@ fn machines_filter_by_gpu_and_by_how_they_hold_memory() {
             local: b.local.clone(),
             ..Default::default()
         };
-        b2.filters[0] = q.into();
+        b2.lens[0].query = q.into();
         b2.visible(&units)
             .iter()
             .map(|&i| units[i].label.clone())

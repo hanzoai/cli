@@ -14,6 +14,7 @@ pub(crate) struct KubeAuth {
     pub(crate) insecure_skip_tls: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct KubeClient {
     pub(crate) server: String,
     http: reqwest::Client,

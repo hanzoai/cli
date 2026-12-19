@@ -10,6 +10,26 @@ use super::{
     age, canonical_os_arch, dim, gpu_name, mem_pct, now, panel, tokens, Board, Pane, Reading, Unit,
     BORDER, BORDER_FOCUS, DIM, SOFT,
 };
+use crate::commands::console::fuzzy::Query;
+use crate::commands::console::lens::{self, lit};
+
+/// The search words of a list that are fuzzy: what `gpu:5090` and `mem:unified`
+/// say is not text to light up.
+fn plain(query: &str) -> Query {
+    Query::new(
+        &query
+            .split_whitespace()
+            .filter(|w| !w.starts_with("gpu:") && !w.starts_with("mem:"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// The first `n` characters of `text`, and the rest.
+fn split_at_char(text: &str, n: usize) -> (&str, &str) {
+    let at = text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    text.split_at(at)
+}
 
 /// A list's panel: its border is a lighter grey while it has the keys.
 fn pane(title: String, board: &Board, which: Pane) -> ratatui::widgets::Block<'static> {
@@ -57,11 +77,11 @@ pub(super) fn row_rects(panel: Rect, head: u16, ids: &[usize], at: usize) -> Vec
 }
 
 pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &[Unit]) {
-    let title = match (&board.account, board.filters[0].trim()) {
-        (Some(a), "") => format!(" machines · {a} "),
-        (Some(a), q) => format!(" machines · {a} · /{q} "),
-        (None, "") => " machines ".into(),
-        (None, q) => format!(" machines · /{q} "),
+    let slice = board.slice_units(units);
+    let tag = lens::tag(&board.lens[Pane::Machines as usize], &slice);
+    let title = match &board.account {
+        Some(a) => format!(" machines · {a}{tag} "),
+        None => format!(" machines{tag} "),
     };
     let block = pane(title, board, Pane::Machines);
     // Columns go as the panel narrows: the model first, then the capacity, then
@@ -127,9 +147,10 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
     let mut lines = vec![head];
     // Rows past the panel scroll: the window slides so the selection stays on it.
     let room = area.height.saturating_sub(3) as usize;
-    let vis = board.visible(units);
+    let vis = slice.ids.clone();
     let pos = vis.iter().position(|&i| i == board.selected).unwrap_or(0);
     let (first, fit) = window(vis.len(), pos, room);
+    let search = plain(&board.lens[Pane::Machines as usize].query);
     if first > 0 {
         lines.push(Line::from(dim(format!("  ↑ {first} more"))));
     }
@@ -228,7 +249,11 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD);
         }
-        let mut line = Line::from(vec![dot, Span::styled(text, style)]);
+        let (head, tail) = split_at_char(&text, nw);
+        let mut spans = vec![dot];
+        spans.extend(lit(head, &search.marks(&name), style));
+        spans.push(Span::styled(tail.to_string(), style));
+        let mut line = Line::from(spans);
         if i == board.selected {
             line = line.style(Style::default().bg(SOFT));
         }
@@ -273,15 +298,23 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
 /// with its decode rate while it generates, else `idle`; `○` on disk with its
 /// size. The cursor row is the one a click or Enter opens.
 pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
-    let q = board.filters[Pane::Models as usize].trim();
-    let shown = unit.map(|u| board.shown_models(u)).unwrap_or_default();
+    let l = &board.lens[Pane::Models as usize];
+    let q = l.query.trim();
+    let (shown, slice) = unit
+        .map(|u| board.slice_models(u))
+        .unwrap_or_default();
     let loaded = shown.iter().filter(|m| m.loaded).count();
     let who = unit.map(|u| u.label.as_str()).unwrap_or("");
-    let title = match (q.is_empty(), loaded) {
-        (false, _) => format!(" models · {who} · /{q} "),
-        (true, 0) => format!(" models · {who} "),
-        (true, n) => format!(" models · {who} · {n} loaded "),
-    };
+    let title = format!(
+        " models · {who}{}{} ",
+        if loaded > 0 && q.is_empty() {
+            format!(" · {loaded} loaded")
+        } else {
+            String::new()
+        },
+        lens::tag(l, &slice)
+    );
+    let search = Query::new(q);
     let block = pane(title, board, Pane::Models);
     let room = area.height.saturating_sub(2) as usize;
     let mut lines = Vec::new();
@@ -333,18 +366,17 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
                 } else {
                     DIM
                 };
-                let mut line = Line::from(vec![
-                    dot,
-                    Span::styled(
-                        format!("{id:<idw$}"),
-                        Style::default().fg(color).add_modifier(if at {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                    ),
-                    dim(format!("{state:>13}")),
-                ]);
+                let id_style = Style::default().fg(color).add_modifier(if at {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+                let pad = idw.saturating_sub(id.chars().count());
+                let mut spans = vec![dot];
+                spans.extend(lit(&id, &search.marks(&id), id_style));
+                spans.push(Span::styled(" ".repeat(pad), id_style));
+                spans.push(dim(format!("{state:>13}")));
+                let mut line = Line::from(spans);
                 if at {
                     line = line.style(Style::default().bg(SOFT));
                 }
@@ -364,14 +396,17 @@ pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Opti
 /// What runs on the machine in focus, ranked by CPU, narrowed by the
 /// workloads filter.
 pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
-    let rows = board.workloads(unit);
-    let q = board.filters[Pane::Workloads as usize].trim();
+    let (rows, slice) = board.slice_work(unit);
+    let l = &board.lens[Pane::Workloads as usize];
+    let q = l.query.trim();
     let who = unit.map(|u| u.label.as_str()).unwrap_or("");
-    let title = if q.is_empty() {
-        format!(" workloads · {who} · {} by cpu ", rows.len())
+    let by = if l.sort == lens::Sort::Natural && q.is_empty() {
+        format!(" · {} by cpu", rows.len())
     } else {
-        format!(" workloads · {who} · {} match /{q} ", rows.len())
+        String::new()
     };
+    let title = format!(" workloads · {who}{by}{} ", lens::tag(l, &slice));
+    let search = Query::new(q);
     let inner = area.width.saturating_sub(2) as usize;
     let name_w = inner.saturating_sub(2 + 10 + 14 + 6 + 6).clamp(12, 40);
     let line = |name: &str, kind: &str, status: &str, cpu: &str, mem: &str| {
@@ -388,7 +423,7 @@ pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<
     if rows.is_empty() {
         lines.push(Line::from(dim(if !q.is_empty() {
             "  no match — Esc clears the filter"
-        } else if board.top.is_empty() {
+        } else if board.top.entries.is_empty() {
             "  reading what runs here…"
         } else {
             "  nothing known runs here"
@@ -399,42 +434,61 @@ pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<
     }
     for (i, w) in rows.iter().enumerate().skip(first).take(fit) {
         let at = i == board.work && board.pane == Pane::Workloads;
+        let done = slice.done.get(i).copied().unwrap_or(false);
         let color = if at {
             Color::White
+        } else if done {
+            DIM
         } else if w.bad {
             Color::Yellow
         } else {
             Color::Gray
         };
+        let style = Style::default().fg(color).add_modifier(if at {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
         let name: String = w.name.chars().take(name_w - 1).collect();
         let cpu = format!("{:.1}", w.cpu);
         let mem = format!("{:.1}", w.mem);
-        let mut line = Line::from(vec![
-            Span::styled(
-                if at {
-                    "▶ "
-                } else if w.bad {
-                    "▲ "
-                } else {
-                    "  "
-                },
-                Style::default().fg(if at { Color::White } else { Color::Yellow }),
-            ),
-            Span::styled(
-                line(
-                    &name,
-                    &w.kind.chars().take(9).collect::<String>(),
-                    &w.status.chars().take(13).collect::<String>(),
-                    &cpu,
-                    &mem,
-                ),
-                Style::default().fg(color).add_modifier(if at {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-            ),
-        ]);
+        let rest = line(
+            "",
+            &w.kind.chars().take(9).collect::<String>(),
+            &if done {
+                "done".to_string()
+            } else {
+                w.status.chars().take(13).collect::<String>()
+            },
+            &cpu,
+            &mem,
+        );
+        let pad = name_w.saturating_sub(name.chars().count());
+        let mark = if at {
+            "▶ "
+        } else if done {
+            "✓ "
+        } else if w.bad {
+            "▲ "
+        } else {
+            "  "
+        };
+        let mut spans = vec![Span::styled(
+            mark,
+            Style::default().fg(if at {
+                Color::White
+            } else if done {
+                DIM
+            } else {
+                Color::Yellow
+            }),
+        )];
+        spans.extend(lit(&name, &search.marks(&name), style));
+        spans.push(Span::styled(
+            format!("{}{}", " ".repeat(pad), &rest[name_w..]),
+            style,
+        ));
+        let mut line = Line::from(spans);
         if at {
             line = line.style(Style::default().bg(SOFT));
         }
