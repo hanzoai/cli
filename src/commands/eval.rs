@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use clap::Args;
+use clap::{Args, Subcommand};
 use colored::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -50,11 +50,55 @@ const STUDENT_T_95: [f64; 31] = [
     2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423,
 ];
 
+/// Built-in Hanzo Gen eval subcommands executed directly in-process via `hanzo_gen`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum EvalSubcommand {
+    /// Run a Hanzo Gen eval suite (`core`, `quick`, or custom JSON/JSONL)
+    #[command(disable_help_flag = true)]
+    Run {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// List built-in Hanzo Gen eval suites
+    #[command(disable_help_flag = true)]
+    Suites {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Fetch and aggregate Hanzo Gen results from Hanzo Cloud
+    #[command(disable_help_flag = true)]
+    Results {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Inspect effective Hanzo Gen execution profile and sandbox boundaries
+    #[command(disable_help_flag = true)]
+    Inspect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run local Hanzo Gen minimal vs structured mock benchmark
+    #[command(disable_help_flag = true)]
+    Bench {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Generate a Lux BFV keypair for blind FHE cohort submissions
+    #[command(name = "fhe-keygen", disable_help_flag = true)]
+    FheKeygen {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct EvalArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<EvalSubcommand>,
+
     /// Model ID or alias to verify locally (e.g. `zen7`, `zen7-mini`, `zen7-coder`, `zen7-cyber`)
     #[arg(value_name = "MODEL")]
-    pub model: String,
+    pub model: Option<String>,
 
     /// Study ID to pull and reproduce (e.g. `zen7-sovereign-qualification`)
     #[arg(long, value_name = "STUDY_ID")]
@@ -1007,9 +1051,9 @@ pub async fn execute_eval(
     submit_token: Option<&str>,
     use_engine_binary: bool,
 ) -> Result<EvalReport> {
-    let model = args.model.trim();
+    let model = args.model.as_deref().unwrap_or("").trim();
     if model.is_empty() {
-        bail!("model name cannot be empty");
+        bail!("model name cannot be empty (pass a model ID like `hanzo eval zen7`, or use `hanzo eval run|suites|results`)");
     }
     if args.submit && submit_token.map(str::trim).unwrap_or("").is_empty() {
         bail!("`--submit` requires authentication (`HANZO_API_KEY` or `hanzo auth login`)");
@@ -1798,8 +1842,24 @@ pub fn format_report(report: &EvalReport) -> String {
     out
 }
 
-/// Entrypoint for `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
+/// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>` and
+/// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
 pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
+    if let Some(sub) = args.subcommand {
+        let (verb, rest) = match sub {
+            EvalSubcommand::Run { args } => ("run", args),
+            EvalSubcommand::Suites { args } => ("suites", args),
+            EvalSubcommand::Results { args } => ("results", args),
+            EvalSubcommand::Inspect { args } => ("inspect", args),
+            EvalSubcommand::Bench { args } => ("bench", args),
+            EvalSubcommand::FheKeygen { args } => ("fhe-keygen", args),
+        };
+        let mut forwarded = Vec::with_capacity(rest.len() + 1);
+        forwarded.push(verb.to_string());
+        forwarded.extend(rest);
+        return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
+    }
+
     let env_api_key = std::env::var("HANZO_API_KEY").ok();
     let token = if args.submit {
         Some(resolve_submit_token(cfg, env_api_key.as_deref()).await?)
@@ -1934,7 +1994,8 @@ mod tests {
 
     fn base_args() -> EvalArgs {
         EvalArgs {
-            model: "zen7".to_string(),
+            subcommand: None,
+            model: Some("zen7".to_string()),
             study: None,
             manifest: None,
             submit: false,

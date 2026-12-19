@@ -179,7 +179,8 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
     let Some(Commands::Eval(args)) = Cli::from_arg_matches(&m).unwrap().command else {
         panic!("expected local Eval")
     };
-    assert_eq!(args.model, "zen7");
+    assert_eq!(args.model.as_deref(), Some("zen7"));
+    assert!(args.subcommand.is_none());
     assert!(!args.submit);
     assert!(!args.public);
     assert!(!args.share_raw);
@@ -214,6 +215,57 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
     assert!(merged
         .clone()
         .try_get_matches_from(["hanzo", "eval", "zen7", "--share-raw"])
+        .is_err());
+
+    // In-process Hanzo Gen eval subcommands (`run`, `results`, `suites`, `inspect`, `bench`, `fhe-keygen`)
+    // parse cleanly under `hanzo eval` without colliding with cloud `/v1/eval/*` ops or model IDs.
+    let gen_run = merged
+        .clone()
+        .try_get_matches_from([
+            "hanzo",
+            "eval",
+            "run",
+            "--suite",
+            "core",
+            "--profile",
+            "both",
+            "--model",
+            "zen7",
+            "--share",
+            "--json",
+        ])
+        .expect("`hanzo eval run` parses");
+    assert!(commands::product::resolve(&hand, &gen_run).is_none());
+    let Some(Commands::Eval(run_args)) = Cli::from_arg_matches(&gen_run).unwrap().command else {
+        panic!("expected local Eval")
+    };
+    assert!(matches!(
+        run_args.subcommand,
+        Some(commands::eval::EvalSubcommand::Run { .. })
+    ));
+
+    let gen_results = merged
+        .clone()
+        .try_get_matches_from(["hanzo", "eval", "results", "--json"])
+        .expect("`hanzo eval results` parses");
+    assert!(commands::product::resolve(&hand, &gen_results).is_none());
+    let Some(Commands::Eval(res_args)) = Cli::from_arg_matches(&gen_results).unwrap().command
+    else {
+        panic!("expected local Eval")
+    };
+    assert!(matches!(
+        res_args.subcommand,
+        Some(commands::eval::EvalSubcommand::Results { .. })
+    ));
+
+    // Legacy `freehand` and `harness` subcommands are removed.
+    assert!(merged
+        .clone()
+        .try_get_matches_from(["hanzo", "freehand", "run"])
+        .is_err());
+    assert!(merged
+        .clone()
+        .try_get_matches_from(["hanzo", "harness", "inspect"])
         .is_err());
 
     // Absorbed cloud `/v1/eval/*` subcommands remain reachable
