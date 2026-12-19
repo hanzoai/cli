@@ -961,3 +961,27 @@ fn a_repeated_as_is_overridden_not_refused() {
         .assert()
         .stderr(predicate::str::contains("cannot be used multiple times").not());
 }
+
+#[test]
+fn gen_app_server_initializes_with_embedded_gen_and_no_path() {
+    let home = tempfile::tempdir().expect("clean home");
+    let output = hanzo()
+        .args(["gen", "app-server"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("PATH", home.path())
+        .current_dir(home.path())
+        .write_stdin(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"cli-smoke","version":"0.1"}}}"#,
+            "\n",
+        ))
+        .assert()
+        .success();
+    let response: serde_json::Value = serde_json::from_slice(&output.get_output().stdout)
+        .expect("stdout contains one JSON-RPC response and no banners");
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["id"], 1);
+    assert!(response["result"]["userAgent"]
+        .as_str()
+        .is_some_and(|agent| agent.starts_with("hanzo-gen/")));
+}
