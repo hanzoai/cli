@@ -114,9 +114,14 @@ fn over_access(ssh: &Path, machine: &str, user: Option<&str>, args: &[String]) -
     launch::exec(ssh, &access_ssh_args(&cloudflared, &host, user, args))
 }
 
-/// A machine name: one DNS label, lowercased.
+/// Accept the same local spelling used by discovery. Only a single label
+/// reaches the IAM dialer. This never looks up the name on the LAN.
 fn machine_name(s: &str) -> Result<String> {
-    let l = s.trim().to_ascii_lowercase();
+    let name = s.trim().to_ascii_lowercase();
+    let l = name
+        .strip_suffix(".local")
+        .or_else(|| name.strip_suffix(".local."))
+        .unwrap_or(&name);
     let inner = |i: usize| i > 0 && i + 1 < l.len();
     if l.is_empty()
         || l.len() > 63
@@ -125,9 +130,9 @@ fn machine_name(s: &str) -> Result<String> {
             .enumerate()
             .all(|(i, b)| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && inner(i)))
     {
-        bail!("{s:?} is not a machine name: 1-63 lowercase letters, digits and inner hyphens");
+        bail!("Invalid machine {s:?}. Use one DNS label with an optional .local suffix.");
     }
-    Ok(l)
+    Ok(l.to_owned())
 }
 
 /// The fabric service that carries a machine's sshd.
@@ -276,7 +281,19 @@ mod tests {
         assert_eq!(machine_name(" DGX ").unwrap(), "dgx");
         for bad in [
             "",
-            "dgx.local",
+            ".local",
+            "dgx..local",
+            "dgx.local..",
+            "dgx.local.local",
+            "dgx.lan",
+            "dgx.local.example",
+            "room.dgx.local",
+            "user@dgx.local",
+            "dgx.local:22",
+            "dgx-.local",
+            "-dgx.local",
+            "dgx .local",
+            &format!("{}.local", "a".repeat(64)),
             "-dgx",
             "dgx-",
             "d g x",
@@ -285,6 +302,26 @@ mod tests {
         ] {
             assert!(machine_name(bad).is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn local_names_use_the_same_service_and_known_host() {
+        for label in ["evo", "ra", "dgx", "isis", "gpu-1"] {
+            for name in [format!("{label}.local"), format!(" {label}.LOCAL. ")] {
+                let machine = machine_name(&name).unwrap();
+                assert_eq!(machine, label);
+                assert_eq!(service_name(&machine), service_name(label));
+                assert_eq!(access_host(&machine), access_host(label));
+                assert_eq!(host_key_alias(&machine), host_key_alias(label));
+            }
+        }
+        assert_ne!(machine_name("eov.local").unwrap(), "evo");
+        assert_eq!(
+            machine_name(&format!("{}.local", "a".repeat(63)))
+                .unwrap()
+                .len(),
+            63
+        );
     }
 
     #[test]

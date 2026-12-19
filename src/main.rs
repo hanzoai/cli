@@ -685,7 +685,7 @@ enum Commands {
 
     /// A shell on a Hanzo machine, signed in as you (never a public sshd)
     Ssh {
-        /// The machine: dgx, evo, van, …
+        /// Hanzo machine name, for example evo or evo.local. Both use the same IAM route.
         machine: String,
         /// Log in as this user on the machine (ssh's default otherwise)
         #[arg(short = 'l', long)]
