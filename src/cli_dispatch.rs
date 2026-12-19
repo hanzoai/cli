@@ -97,6 +97,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             EngineCommands::Status => commands::engine::status(&mut config).await?,
         },
         Commands::Eval(args) => commands::eval::run(&mut config, args).await?,
+        Commands::Rsi(args) => commands::forward::rsi(args).await?,
+        Commands::Wsp(args) => commands::forward::wsp(args).await?,
+        Commands::Autopilot(args) => commands::forward::autopilot(args).await?,
         Commands::Model { command } => match command {
             ModelCommands::Pull { model, node } => resources::model_pull(&model, &node).await?,
             ModelCommands::Run { model, prompt } => {

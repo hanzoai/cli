@@ -199,6 +199,18 @@ enum Commands {
     #[command(args_conflicts_with_subcommands = true)]
     Eval(commands::eval::EvalArgs),
 
+    /// RecursiveSI v1 runner (`rsi matrix`, `rsi run`, `rsi verify-seal`). `rsi run` measures a live engine: it needs `--engine-url` (the engine's own URL, never a gateway alias) and `--checkpoint-sha256` (the base model it must serve), plus `--tasks`; limits are `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
+    #[command(disable_help_flag = true)]
+    Rsi(commands::forward::Forward),
+
+    /// Weight-space programming (`wsp inspect`, `wsp diagnose`, `wsp edit`, `wsp rollback`, `wsp schema`); `hanzo wsp --help` lists the flags
+    #[command(disable_help_flag = true)]
+    Wsp(commands::forward::Forward),
+
+    /// Surgical autopilot (`autopilot decontam`, `autopilot cache-key`, `autopilot verify-budget`, `autopilot schema`); `hanzo autopilot --help` lists the flags
+    #[command(disable_help_flag = true)]
+    Autopilot(commands::forward::Forward),
+
     /// Manage local AI models (`model pull`, `model run`, `model list`)
     Model {
         #[command(subcommand)]
