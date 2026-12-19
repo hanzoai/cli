@@ -25,6 +25,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Daemon(args) => commands::daemon::run(&mut config, args).await?,
         Commands::Devices(args) => commands::devices::run(&mut config, args).await?,
         Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
+        Commands::Research(args) => commands::research::run(&mut config, args).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
         Commands::Mcp { command, args } => commands::mcp::run(command, args)?,
         Commands::Prompt(args) => commands::prompt::run(args).await?,
