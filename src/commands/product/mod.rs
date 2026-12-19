@@ -353,6 +353,32 @@ fn leaf_named(name: &'static str, op: &'static Op) -> Command {
                     .help("with --wait, stop following after SECONDS (default 300)"),
             );
     }
+    if is_agent_coding_create(op) {
+        if !op.fields.iter().any(|f| f.flag == "budget-micro-usd") {
+            c = c.arg(
+                Arg::new("field.budget_micro_usd")
+                    .long("budget-micro-usd")
+                    .value_name("MICRO_USD")
+                    .value_parser(clap::value_parser!(u64).range(1..))
+                    .help("cap cloud coding session spend in micro-USD (must be > 0)"),
+            );
+        }
+        if !op.fields.iter().any(|f| f.flag == "idempotency-key") {
+            c = c.arg(
+                Arg::new("field.idempotency_key")
+                    .long("idempotency-key")
+                    .value_name("KEY")
+                    .value_parser(|raw: &str| -> Result<String, String> {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err("idempotency_key must not be empty".to_string());
+                        }
+                        Ok(trimmed.to_owned())
+                    })
+                    .help("client-supplied idempotency key to deduplicate session creation"),
+            );
+        }
+    }
     c.arg(output_arg())
 }
 
@@ -362,6 +388,10 @@ fn leaf_named(name: &'static str, op: &'static Op) -> Command {
 /// than as flags silently going missing.
 fn is_agent_run(op: &Op) -> bool {
     op.product == "agent" && op.nodes.is_empty() && op.verb == "run" && op.method == "POST"
+}
+
+fn is_agent_coding_create(op: &Op) -> bool {
+    op.product == "agent" && op.nodes == ["coding"] && op.verb == "create" && op.method == "POST"
 }
 
 /// How an answer is printed (`-o`): a table, JSON or YAML. One formatter serves every generated command.
@@ -674,6 +704,18 @@ fn typed_body(op: &Op, m: &ArgMatches) -> Value {
     for f in op.fields.iter().filter(|f| !f.query && !f.secret) {
         if let Some(v) = field_value(f, m) {
             insert_path(&mut map, f.key, v);
+        }
+    }
+    if is_agent_coding_create(op) {
+        if !op.fields.iter().any(|f| f.flag == "budget-micro-usd") {
+            if let Some(v) = m.get_one::<u64>("field.budget_micro_usd") {
+                insert_path(&mut map, "budget_micro_usd", json!(v));
+            }
+        }
+        if !op.fields.iter().any(|f| f.flag == "idempotency-key") {
+            if let Some(v) = m.get_one::<String>("field.idempotency_key") {
+                insert_path(&mut map, "idempotency_key", json!(v));
+            }
         }
     }
     Value::Object(map)

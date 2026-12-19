@@ -652,3 +652,101 @@ fn repeatable_json_flag_accepts_both_array_and_repeated_objects() {
     ]);
     assert_eq!(from_repeated["files"], from_array["files"]);
 }
+
+#[test]
+fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
+    let m = matches_of(&[
+        "hanzo",
+        "agent",
+        "coding",
+        "create",
+        "--prompt",
+        "fix tests",
+        "--budget-micro-usd",
+        "500000",
+        "--idempotency-key",
+        "idem-coding-1",
+        "--timeout-seconds",
+        "900",
+    ]);
+    let Some(Resolved::Leaf {
+        op,
+        body: LeafBody::Typed(raw),
+        ..
+    }) = resolve(&hand(), &m)
+    else {
+        panic!("expected typed leaf for agent coding create");
+    };
+    let wire = named(op, raw);
+    assert_eq!(wire["prompt"], json!("fix tests"));
+    assert_eq!(wire["budget_micro_usd"], json!(500_000));
+    assert_eq!(wire["idempotency_key"], json!("idem-coding-1"));
+    assert_eq!(wire["requestId"], json!("idem-coding-1"));
+    assert_eq!(wire["timeoutSeconds"], json!(900));
+
+    // Omitted when unset
+    let m_unset = matches_of(&["hanzo", "agent", "coding", "create", "--prompt", "hi"]);
+    let Some(Resolved::Leaf {
+        body: LeafBody::Typed(unset),
+        ..
+    }) = resolve(&hand(), &m_unset)
+    else {
+        panic!("expected typed leaf");
+    };
+    assert!(unset.get("budget_micro_usd").is_none());
+    assert!(unset.get("idempotency_key").is_none());
+
+    // Zero/negative budget and empty idempotency_key are rejected clearly
+    for bad in [
+        vec![
+            "hanzo",
+            "agent",
+            "coding",
+            "create",
+            "--budget-micro-usd",
+            "0",
+        ],
+        vec![
+            "hanzo",
+            "agent",
+            "coding",
+            "create",
+            "--budget-micro-usd",
+            "-10",
+        ],
+        vec![
+            "hanzo",
+            "agent",
+            "coding",
+            "create",
+            "--idempotency-key",
+            "",
+        ],
+        vec![
+            "hanzo",
+            "agent",
+            "coding",
+            "create",
+            "--idempotency-key",
+            "   ",
+        ],
+    ] {
+        assert!(
+            augment(hand()).try_get_matches_from(&bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // async_body also validates budget_micro_usd & mirrors idempotency_key into requestId
+    let ok_async = async_body(
+        "agt_1",
+        Some(json!({"budget_micro_usd": 250000, "idempotency_key": "idem-a1"})),
+    )
+    .unwrap();
+    assert_eq!(ok_async["budget_micro_usd"], json!(250_000));
+    assert_eq!(ok_async["idempotency_key"], json!("idem-a1"));
+    assert_eq!(ok_async["requestId"], json!("idem-a1"));
+    assert!(async_body("agt_1", Some(json!({"budget_micro_usd": 0}))).is_err());
+    assert!(async_body("agt_1", Some(json!({"budget_micro_usd": -1}))).is_err());
+    assert!(async_body("agt_1", Some(json!({"idempotency_key": ""}))).is_err());
+}

@@ -68,6 +68,12 @@ pub struct CloudArgs {
     /// Bound cloud execution time in seconds (maximum 30 minutes).
     #[arg(long, requires = "cloud_execution", value_parser = clap::value_parser!(u32).range(1..=1800))]
     timeout_seconds: Option<u32>,
+    /// Cap cloud coding session spend in micro-USD (must be > 0).
+    #[arg(long = "budget-micro-usd", requires = "cloud_execution", value_parser = clap::value_parser!(u64).range(1..))]
+    budget_micro_usd: Option<u64>,
+    /// Client-supplied idempotency key to deduplicate coding session creation.
+    #[arg(long = "idempotency-key", requires = "cloud_execution", value_parser = parse_non_empty_idempotency_key)]
+    idempotency_key: Option<String>,
     /// Follow cloud progress until the run finishes (Ctrl-C only detaches).
     #[arg(long, requires = "cloud_execution")]
     watch: bool,
@@ -119,6 +125,8 @@ impl Default for CloudArgs {
             mode: None,
             target: None,
             timeout_seconds: None,
+            budget_micro_usd: None,
+            idempotency_key: None,
             watch: false,
             await_followup: false,
             teleport: None,
@@ -147,7 +155,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
     }
     let named = args.named_backend();
     let explicit_harness = named.is_some();
-    let (backend, task, previous) = if let Some(prompt) = remote.cloud_prompt {
+    let (backend, task, previous) = if let Some(prompt) = remote.cloud_prompt.clone() {
         if args.tail.is_some() || (args.resume.is_some() && args.positional.is_some()) {
             bail!("name the previous session once: hanzo -p 'task' --cloud SESSION_ID");
         }
@@ -200,7 +208,10 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
         "prompt": task,
         "tool": backend.as_str(),
         "desktop": desktop,
-        "requestId": super::product::request_id(),
+        "requestId": remote
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(super::product::request_id),
     });
     if let Some(id) = previous {
         let prior = detail(&seam, &id).await?;
@@ -211,6 +222,8 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
                 || remote.mode.is_some()
                 || remote.target.is_some()
                 || remote.timeout_seconds.is_some()
+                || remote.budget_micro_usd.is_some()
+                || remote.idempotency_key.is_some()
                 || args.effort.is_some()
                 || args.model.is_some()
             {
@@ -241,7 +254,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
                 "this run has no pushed branch to continue; start a new --cloud task with --repo"
             );
         }
-        let repo = match remote.repo {
+        let repo = match remote.repo.clone() {
             Some(repo) => repo,
             None => {
                 let origin = repository(
@@ -256,7 +269,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
         };
         body["repo"] = json!(repo);
         body["after"] = json!(id);
-    } else if let Some(repo) = remote.repo {
+    } else if let Some(repo) = remote.repo.as_deref() {
         body["repo"] = json!(repo);
     } else {
         body["repo"] = json!(repository(
@@ -293,20 +306,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
                 .and_then(hanzo_gen::ReasoningEffort::parse)
         })
         .map(|e| e.cloud_wire().to_string());
-    for (key, value) in [
-        ("base", remote.base),
-        ("mode", remote.mode),
-        ("model", normalized_model),
-        ("targetId", remote.target),
-        ("effort", effective_effort),
-    ] {
-        if let Some(value) = value {
-            body[key] = json!(value);
-        }
-    }
-    if let Some(seconds) = remote.timeout_seconds {
-        body["timeoutSeconds"] = json!(seconds);
-    }
+    apply_cloud_create_controls(&mut body, &remote, normalized_model, effective_effort)?;
     let accepted = call(&seam, Method::POST, "/v1/agent/coding", Some(body)).await?;
     let id = field(&accepted, "sessionId");
     session_id(id)?;
@@ -327,11 +327,62 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
     Ok(())
 }
 
+fn parse_non_empty_idempotency_key(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("idempotency_key must not be empty".to_string());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn apply_cloud_create_controls(
+    body: &mut Value,
+    remote: &CloudArgs,
+    normalized_model: Option<String>,
+    effective_effort: Option<String>,
+) -> Result<()> {
+    for (key, value) in [
+        ("base", remote.base.clone()),
+        ("mode", remote.mode.clone()),
+        ("model", normalized_model),
+        ("targetId", remote.target.clone()),
+        ("effort", effective_effort),
+    ] {
+        if let Some(value) = value {
+            body[key] = json!(value);
+        }
+    }
+    if let Some(seconds) = remote.timeout_seconds {
+        if seconds == 0 {
+            bail!("timeout_seconds must be > 0");
+        }
+        body["timeoutSeconds"] = json!(seconds);
+    }
+    if let Some(budget) = remote.budget_micro_usd {
+        if budget == 0 {
+            bail!("budget_micro_usd must be > 0");
+        }
+        body["budget_micro_usd"] = json!(budget);
+    }
+    if let Some(key) = &remote.idempotency_key {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            bail!("idempotency_key must not be empty");
+        }
+        body["idempotency_key"] = json!(trimmed);
+        body["requestId"] = json!(trimmed);
+    }
+    Ok(())
+}
+
 fn decode(Reply { status, body }: Reply) -> Result<Value> {
     if !(200..300).contains(&status) {
         let shown = body.to_string();
         if status == 401 {
-            bail!("cloud coding: {}", crate::commands::product::SIGNED_OUT_HINT);
+            bail!(
+                "cloud coding: {}",
+                crate::commands::product::SIGNED_OUT_HINT
+            );
         }
         if let Some(hint) = crate::commands::product::auth_hint(status, &shown) {
             bail!("cloud coding: HTTP {status}: {shown}\n  hint: {hint}");
@@ -688,6 +739,79 @@ mod tests {
         );
         for id in ["", "../x", "s?other=x", "s/x"] {
             assert!(session_id(id).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_and_serializes_budget_micro_usd_and_idempotency_key_on_coding_session() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            session: SessionArgs,
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "hanzo",
+            "--cloud",
+            "--repo",
+            "hanzoai/cli",
+            "--timeout-seconds",
+            "900",
+            "--budget-micro-usd",
+            "500000",
+            "--idempotency-key",
+            "idem-session-42",
+            "fix the tests",
+        ])
+        .unwrap();
+        assert_eq!(parsed.session.remote.timeout_seconds, Some(900));
+        assert_eq!(parsed.session.remote.budget_micro_usd, Some(500_000));
+        assert_eq!(
+            parsed.session.remote.idempotency_key.as_deref(),
+            Some("idem-session-42")
+        );
+
+        let mut body = json!({
+            "prompt": "fix the tests",
+            "tool": "gen",
+            "desktop": false,
+            "requestId": "auto-placeholder",
+        });
+        apply_cloud_create_controls(&mut body, &parsed.session.remote, None, None).unwrap();
+        assert_eq!(body["budget_micro_usd"], json!(500_000));
+        assert_eq!(body["idempotency_key"], json!("idem-session-42"));
+        assert_eq!(body["requestId"], json!("idem-session-42"));
+        assert_eq!(body["timeoutSeconds"], json!(900));
+
+        // Explicit omission when unset
+        let unset = TestCli::try_parse_from(["hanzo", "--cloud", "fix the tests"]).unwrap();
+        let mut unset_body = json!({
+            "prompt": "fix the tests",
+            "tool": "gen",
+            "desktop": false,
+            "requestId": "cli-default",
+        });
+        apply_cloud_create_controls(&mut unset_body, &unset.session.remote, None, None).unwrap();
+        assert!(unset_body.get("budget_micro_usd").is_none());
+        assert!(unset_body.get("idempotency_key").is_none());
+        assert_eq!(unset_body["requestId"], json!("cli-default"));
+
+        // Invalid values are rejected clearly
+        for bad in [
+            vec!["hanzo", "--cloud", "--budget-micro-usd", "0", "task"],
+            vec!["hanzo", "--cloud", "--budget-micro-usd", "-5", "task"],
+            vec!["hanzo", "--cloud", "--budget-micro-usd", "abc", "task"],
+            vec!["hanzo", "--budget-micro-usd", "500000", "task"],
+            vec!["hanzo", "--cloud", "--idempotency-key", "", "task"],
+            vec!["hanzo", "--cloud", "--idempotency-key", "   ", "task"],
+            vec!["hanzo", "--idempotency-key", "k1", "task"],
+        ] {
+            assert!(
+                TestCli::try_parse_from(&bad).is_err(),
+                "expected parse error for {bad:?}"
+            );
         }
     }
 }
