@@ -32,6 +32,28 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
+    pub const ALL: [ResourceKind; 19] = [
+        Self::Pods,
+        Self::Nodes,
+        Self::Deployments,
+        Self::StatefulSets,
+        Self::DaemonSets,
+        Self::ReplicaSets,
+        Self::Services,
+        Self::Ingresses,
+        Self::Jobs,
+        Self::CronJobs,
+        Self::Namespaces,
+        Self::PersistentVolumes,
+        Self::PersistentVolumeClaims,
+        Self::ConfigMaps,
+        Self::Secrets,
+        Self::Events,
+        Self::Crds,
+        Self::HelmReleases,
+        Self::Rbac,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Pods => "pods",
@@ -188,6 +210,7 @@ pub enum ClusterHealth {
     Offline(String),
 }
 
+#[derive(Clone)]
 pub struct KubeProvider {
     pub kubeconfig_path: Option<PathBuf>,
     pub context_name: String,

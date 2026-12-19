@@ -33,6 +33,7 @@ use panels::{render_machines, render_models, render_top, row_rects};
 #[cfg(test)]
 pub(crate) mod tests;
 
+use crate::commands::console::lens::{narrow, Entry, Ledger, Lens, Slice};
 use crate::commands::product::Seam;
 use crate::commands::{devices, network, status};
 use crate::config::{Config, ConsoleLayout};
@@ -381,10 +382,14 @@ pub struct Board {
     /// The focused machine's GPUs are listed one to a row under its readings.
     pub gpus_open: bool,
     pub panes: Panes,
-    /// What `/` typed into each list, by `Pane`: it narrows that list only.
-    pub filters: [String; 3],
+    /// How each list is narrowed, by `Pane`: the search, facets, sort and history
+    /// of that list only.
+    pub lens: [Lens; 3],
     /// What runs on this host, pods first among equals; the page ranks it by CPU.
-    pub top: Vec<TopRow>,
+    /// What stopped running stays here, marked done, until the history lets it go.
+    pub top: Ledger<TopRow>,
+    /// The moment the page reads at; `None` is now. A test sets it.
+    pub at: Option<std::time::Instant>,
     rx: Option<Receiver<Update>>,
     tx: Option<Sender<Update>>,
 }
@@ -1003,24 +1008,44 @@ impl Board {
         line
     }
 
-    /// The text a list is narrowed by, lowercase.
-    pub fn query(&self, pane: Pane) -> String {
-        self.filters[pane as usize].trim().to_ascii_lowercase()
+    /// The moment the lists are read at.
+    pub fn now(&self) -> std::time::Instant {
+        self.at.unwrap_or_else(std::time::Instant::now)
     }
 
-    /// Indices of the machines that match the filter, in list order. The filter is
-    /// words that must all match: plain text matches the name, OS, GPU or model;
-    /// `gpu:5090` matches a GPU by name and `mem:discrete` (or `unified`, `none`)
-    /// matches how its GPUs hold memory.
+    /// Takes what runs now; what stopped stays as done.
+    pub fn set_top(&mut self, rows: Vec<TopRow>) {
+        let now = self.now();
+        self.top.observe(now, rows);
+    }
+
+    /// The machines the machines list's lens leaves, best first. The words of its
+    /// search are matched fuzzily, except `gpu:5090`, which matches a GPU by name,
+    /// and `mem:discrete` (or `unified`, `none`), which matches how its GPUs hold
+    /// memory.
+    pub fn slice_units(&self, units: &[Unit]) -> Slice {
+        let lens = &self.lens[Pane::Machines as usize];
+        let (special, plain): (Vec<&str>, Vec<&str>) = lens
+            .query
+            .split_whitespace()
+            .partition(|w| w.starts_with("gpu:") || w.starts_with("mem:"));
+        let keep: Vec<usize> = (0..units.len())
+            .filter(|&i| special.iter().all(|w| units[i].special(&w.to_ascii_lowercase())))
+            .collect();
+        let narrowed = Lens {
+            query: plain.join(" "),
+            ..lens.clone()
+        };
+        let s = narrow(keep.iter().map(|&i| (&units[i], None)), &narrowed, self.now());
+        Slice {
+            ids: s.ids.iter().map(|&k| keep[k]).collect(),
+            ..s
+        }
+    }
+
+    /// Indices of the machines the lens leaves, in the order to list them.
     pub fn visible(&self, units: &[Unit]) -> Vec<usize> {
-        let q = self.query(Pane::Machines);
-        let words: Vec<&str> = q.split_whitespace().collect();
-        units
-            .iter()
-            .enumerate()
-            .filter(|(_, u)| words.iter().all(|w| u.matches(w)))
-            .map(|(i, _)| i)
-            .collect()
+        self.slice_units(units).ids
     }
 
     /// Where the cloud stands: signed out, session ended, not answering, or well.
@@ -1088,41 +1113,47 @@ impl Board {
         rows
     }
 
-    /// `models_of`, narrowed by the models filter.
+    /// `models_of`, narrowed by the models list's lens, with what it left.
+    pub fn slice_models(&self, u: &Unit) -> (Vec<ModelRow>, Slice) {
+        let rows = self.models_of(u);
+        let s = narrow(
+            rows.iter().map(|r| (r, None)),
+            &self.lens[Pane::Models as usize],
+            self.now(),
+        );
+        (s.ids.iter().map(|&i| rows[i].clone()).collect(), s)
+    }
+
     pub fn shown_models(&self, u: &Unit) -> Vec<ModelRow> {
-        let q = self.query(Pane::Models);
-        let mut rows = self.models_of(u);
-        rows.retain(|m| q.is_empty() || m.id.to_ascii_lowercase().contains(&q));
-        rows
+        self.slice_models(u).0
     }
 
     /// What runs on `u` (everything when no machine is in focus), narrowed by the
-    /// workloads filter and ranked by CPU.
-    pub fn workloads(&self, u: Option<&Unit>) -> Vec<&TopRow> {
-        let q = self.query(Pane::Workloads);
-        let mut rows: Vec<&TopRow> = self
+    /// workloads list's lens; ranked by CPU unless it is sorted another way.
+    pub fn slice_work(&self, u: Option<&Unit>) -> (Vec<&TopRow>, Slice) {
+        let mut entries: Vec<&Entry<TopRow>> = self
             .top
+            .entries
             .iter()
-            .filter(|w| u.is_none_or(|u| u.runs(&w.host)))
-            .filter(|w| {
-                q.is_empty()
-                    || [
-                        w.name.as_str(),
-                        w.kind.as_str(),
-                        w.host.as_str(),
-                        w.status.as_str(),
-                    ]
-                    .iter()
-                    .any(|f| f.to_ascii_lowercase().contains(&q))
-            })
+            .filter(|e| u.is_none_or(|u| u.runs(&e.row.host)))
             .collect();
-        rows.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
+        entries.sort_by(|a, b| {
+            b.row
+                .cpu
+                .partial_cmp(&a.row.cpu)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.row.name.cmp(&b.row.name))
         });
-        rows
+        let s = narrow(
+            entries.iter().map(|e| (&e.row, e.done_since)),
+            &self.lens[Pane::Workloads as usize],
+            self.now(),
+        );
+        (s.ids.iter().map(|&i| &entries[i].row).collect(), s)
+    }
+
+    pub fn workloads(&self, u: Option<&Unit>) -> Vec<&TopRow> {
+        self.slice_work(u).0
     }
 
     /// How many rows the focused list has, and the row its cursor is on.
@@ -1143,13 +1174,19 @@ impl Board {
 
     /// Moves the focused list's cursor `by` rows, wrapping.
     pub fn step(&mut self, by: isize) {
+        self.walk(by, true);
+    }
+
+    /// Moves the focused list's cursor `by` rows; at an end it wraps or stops.
+    pub fn walk(&mut self, by: isize, wrap: bool) {
         let units = self.units();
         let (len, at) = self.cursor(&units);
         if len == 0 {
             return;
         }
         let to = match at {
-            Some(p) => (p as isize + by).rem_euclid(len as isize) as usize,
+            Some(p) if wrap => (p as isize + by).rem_euclid(len as isize) as usize,
+            Some(p) => (p as isize + by).clamp(0, len as isize - 1) as usize,
             None => 0,
         };
         self.go(&units, to);
@@ -1360,8 +1397,8 @@ pub enum Drag {
 }
 
 impl Unit {
-    /// Whether one filter word (lowercase) matches this machine.
-    fn matches(&self, word: &str) -> bool {
+    /// Whether one `gpu:` or `mem:` word (lowercase) of a search matches this machine.
+    fn special(&self, word: &str) -> bool {
         let has = |text: &str| {
             text.to_ascii_lowercase()
                 .contains(word.split_once(':').map_or(word, |w| w.1))
@@ -1378,15 +1415,7 @@ impl Unit {
                 };
                 is == kind
             }
-            _ => [
-                self.label.as_str(),
-                self.spec.os.as_str(),
-                self.spec.arch.as_str(),
-                gpu_name(&self.spec).as_str(),
-                self.metrics.model.as_deref().unwrap_or(""),
-            ]
-            .iter()
-            .any(|f| f.to_ascii_lowercase().contains(word)),
+            _ => true,
         }
     }
 
@@ -2166,7 +2195,7 @@ async fn read(cfg: &mut Config, path: &str, key: &str) -> Result<Vec<serde_json:
 // ---- values -----------------------------------------------------------------
 
 /// Memory in use as a percentage of the machine's RAM.
-fn mem_pct(spec: &Spec, m: &Metrics) -> Option<f64> {
+pub(crate) fn mem_pct(spec: &Spec, m: &Metrics) -> Option<f64> {
     (spec.memory > 0 && m.mem_used > 0).then(|| m.mem_used as f64 * 100.0 / spec.memory as f64)
 }
 

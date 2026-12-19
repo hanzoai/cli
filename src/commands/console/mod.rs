@@ -2,8 +2,15 @@
 //! Every interactive capability is also exposed as a scriptable subcommand with `--json`.
 
 pub mod app;
+mod drawer;
+pub mod fuzzy;
+mod input;
+mod keys;
+pub mod lens;
+mod palette;
 pub mod providers;
 mod screen;
+mod theme;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
