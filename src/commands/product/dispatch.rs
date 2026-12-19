@@ -561,7 +561,7 @@ pub(crate) fn auth_hint(status: u16, detail: &str) -> Option<&'static str> {
         let lower = detail.to_ascii_lowercase();
         if lower.contains("delegated for model calls only") {
             return Some(
-                "this token is scoped to model calls only (check HANZO_API_KEY); unset it or sign in with `hanzo auth login`",
+                "this run credential is confined (HANZO_API_KEY); ask the run creator for an authorized science run rather than replacing its identity",
             );
         }
         if lower.contains("machine token cannot") || lower.contains("sources belong to a person") {
@@ -612,7 +612,9 @@ impl Seam {
         // first: the variable is chosen for this process, the login is the machine's
         // default. Without it a box answered `not signed in`, and a box signed in as a
         // person read none of the sessions its key had opened (404).
-        if let Some(token) = machine_key(std::env::var_os("HANZO_API_KEY")) {
+        if let Some(token) = crate::iam::run_credential::current()?
+            .or_else(|| machine_key(std::env::var_os("HANZO_API_KEY")))
+        {
             return Ok(Self {
                 origin,
                 token,
@@ -702,13 +704,12 @@ impl Seam {
         if reply.status == 401 {
             bail!("{action}: {SIGNED_OUT_HINT}");
         }
-        if let Some(hint) = auth_hint(reply.status, &detail) {
-            bail!(
-                "{action} failed ({}): {detail}\n  hint: {hint}",
-                reply.status
-            );
-        }
-        bail!("{action} failed ({}): {detail}", reply.status)
+        Err(HttpStatusError {
+            path: path.to_string(),
+            status: reply.status,
+            hint: auth_hint(reply.status, &detail),
+            detail,
+        }.into())
     }
 
     /// The seam with nobody behind it: a public route answers, any other says 401.

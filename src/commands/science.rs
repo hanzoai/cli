@@ -8,12 +8,13 @@
 //! - Fail-closed qualification review and public publication gates
 
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::commands::product::{enc, Seam};
+use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
@@ -377,8 +378,8 @@ pub fn mode_satisfies_confirmatory(mode: &str) -> bool {
 }
 
 pub fn is_science_unavailable_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_ascii_lowercase();
-    msg.contains("404") || msg.contains("not found") || msg.contains("501") || msg.contains("405")
+    err.downcast_ref::<HttpStatusError>()
+        .is_some_and(|e| matches!(e.status, 404 | 405 | 501))
 }
 
 /// Fail-closed local reconciliation used when falling back from `/v1/science/review`
@@ -511,6 +512,19 @@ fn encode_query(pairs: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+// The claim is an unverified routing hint only. Cloud verifies the actual bearer
+// and enforces the canonical route. Never retry a 401/403 with another identity.
+fn confined_science_route(token: &str, path: &str) -> bool {
+    if !path.starts_with("/v1/research/") {
+        return false;
+    }
+    token.split('.').nth(1)
+        .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+        .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
+        .and_then(|p| p.get("scope").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|s| s.split_whitespace().any(|v| v == "ai:inference"))
+}
+
 async fn send_with_fallback(
     seam: &Seam,
     method: Method,
@@ -522,6 +536,11 @@ async fn send_with_fallback(
     fallback_body: Option<Value>,
     label: &str,
 ) -> Result<Value> {
+    // A confined caller must go straight to the existing bounded research
+    // surface. The composition route is not permitted by the boundary.
+    if confined_science_route(&seam.token, fallback_path) {
+        return seam.send_json(method, fallback_path, &encode_query(fallback_query), fallback_body, label).await;
+    }
     let sq = encode_query(science_query);
     match seam
         .send_json(method.clone(), science_path, &sq, science_body, label)
@@ -942,6 +961,15 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     if let Some(g) = experiment_group {
                         fb_run["experiment_group"] = json!(g);
                     }
+                    // The canonical research fallback records rows; it does NOT
+                    // dispatch work. Never present a successful row as a queued job.
+                    if dispatch {
+                        if confined_science_route(&seam.token, "/v1/research/runs") {
+                            bail!("a confined science run cannot dispatch through /v1/science/runs; pre-register without --dispatch and enqueue on the authorized GPU lane");
+                        }
+                        let val = seam.send_json(Method::POST, "/v1/science/runs", &[], Some(science_body), "dispatch science run").await?;
+                        return emit(&val, as_json || j);
+                    }
                     let fallback_body = json!({ "runs": [fb_run] });
                     let val = send_with_fallback(
                         &seam,
@@ -1236,8 +1264,27 @@ mod tests {
 
     #[test]
     fn detects_science_fallback_http_errors() {
-        assert!(is_science_unavailable_error(&anyhow::anyhow!("HTTP 404 Not Found")));
-        assert!(is_science_unavailable_error(&anyhow::anyhow!("501 Not Implemented")));
-        assert!(!is_science_unavailable_error(&anyhow::anyhow!("HTTP 401 Unauthorized")));
+        let error = |status| anyhow::Error::new(HttpStatusError {
+            path: "/v1/science/runs".into(),
+            status,
+            detail: "404 not found".into(),
+            hint: None,
+        });
+        for status in [404, 405, 501] {
+            assert!(is_science_unavailable_error(&error(status)));
+        }
+        for status in [401, 403, 422, 500] {
+            assert!(!is_science_unavailable_error(&error(status)));
+        }
+        assert!(!is_science_unavailable_error(&anyhow::anyhow!("404 not found")));
+    }
+
+    #[test]
+    fn confined_routes_use_only_canonical_research_addresses() {
+        let bearer = format!("header.{}.sig", URL_SAFE_NO_PAD.encode(
+            br#"{"scope":"ai:inference research workflow:gpu"}"#));
+        assert!(confined_science_route(&bearer, "/v1/research/runs"));
+        assert!(!confined_science_route(&bearer, "/v1/benchmark/compare"));
+        assert!(!confined_science_route("sk-key", "/v1/research/runs"));
     }
 }
