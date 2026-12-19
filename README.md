@@ -325,6 +325,22 @@ do not protect sensitive code.
 means there is no qualified update yet. Check the revision and evaluate it before
 activation. Indexing alone does not change the base model.
 
+For a fresh headless turn with indexed project facts, use a trusted local Engine.
+
+```sh
+hanzo gen exec --api http://127.0.0.1:36900 -m zen7 --no-tools "Where is the retry policy defined?"
+hanzo gen exec --skip-project-memory --api http://127.0.0.1:36900 -m zen7 --no-tools "Where is the retry policy defined?"
+```
+
+Fresh local headless sessions automatically recall up to 24 ranked facts and
+recent verified pitfalls from an enabled project. Empty projects work as usual.
+Use `--skip-project-memory` to skip recall for one invocation or `--project-memory`
+to require a nonempty index. Automatic headless recall requires loopback HTTP.
+Set `HANZO_LOCAL_ENGINE_TOKEN` for an authenticated local Engine.
+Skipping recall leaves saved data and any active Engine weights intact. For a
+blind baseline also isolate the workspace, use clean weights and avoid tools
+that can read memory files.
+
 ## Configuration
 
 - `hanzo config list | get <key> | set <key> <value>` — non-secret local settings,

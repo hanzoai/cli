@@ -600,6 +600,7 @@ fn bare_hanzo_and_hanzo_dev_keep_tui_while_explicit_daemon_routes_to_hanzod() {
     assert!(!routes(&["hanzo"], true));
     assert!(!routes(&["hanzo", "--model", "zen6"], true));
     assert!(!routes(&["hanzo", "gen"], true));
+    assert!(!routes(&["hanzo", "gen", "--skip-project-memory", "inspect"], true));
     assert!(!routes(&["hanzo", "gen", "--model", "zen6"], true));
     assert!(!routes(&["hanzo", "dev"], true));
     assert!(!routes(&["hanzo", "dev", "--model", "zen6"], true));

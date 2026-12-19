@@ -223,6 +223,7 @@ pub(crate) fn should_route_to_hanzod(
         || args.local.no_mcp
         || args.local.project_mcp
         || args.local.learn
+        || args.local.no_learn
         || args.local.theme.is_some()
         || args.local.profile.is_some()
         || !args.local.passthrough.is_empty()
