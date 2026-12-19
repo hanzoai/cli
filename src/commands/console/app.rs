@@ -4,6 +4,7 @@
 //! pointer does the same things. Nothing here waits on the network: reads and
 //! actions run beside the loop and land on it when they are done.
 
+use super::clean;
 use super::drawer::{self, Body, Detail};
 use super::input::{self, lens_mut, lens_ref, pick_for, InputMode, Intent, Names, Of, Ui};
 use super::keys::Resolved;
@@ -30,6 +31,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -156,8 +158,15 @@ impl Act {
         }
     }
 
+    /// Changes something, or runs something inside the cluster: needs
+    /// `--allow-mutations`, and a yes.
     pub(super) fn mutates(self) -> bool {
-        matches!(self, Act::Restart | Act::Delete | Act::Gpu)
+        matches!(self, Act::Restart | Act::Delete | Act::Gpu | Act::Shell)
+    }
+
+    /// Asks before it does: everything that mutates, and opening an address.
+    pub(super) fn asks(self) -> bool {
+        self.mutates() || self == Act::Browse
     }
 }
 
@@ -255,6 +264,36 @@ impl Subject {
         }
     }
 
+    /// What a dialog says before `act` is done to it: the act, the kind, the
+    /// name, where it lives and which cluster it is in, one fact to a line.
+    pub(super) fn question(&self, act: Act, context: &str) -> Vec<String> {
+        let mut said = vec![format!("{}?", act.label())];
+        match self {
+            Subject::Row(r) => {
+                said.push(format!("kind:       {}", r.kind.title()));
+                said.push(format!("name:       {}", r.name));
+                said.push(format!(
+                    "namespace:  {}",
+                    if r.namespace.is_empty() {
+                        "(cluster-wide)"
+                    } else {
+                        &r.namespace
+                    }
+                ));
+                said.push(format!("context:    {context}"));
+            }
+            other => {
+                said.push(format!("kind:       {}", other.kind_name()));
+                said.push(format!("name:       {}", other.name()));
+                said.push(format!("where:      {}", other.place()));
+            }
+        }
+        if act == Act::Browse {
+            said.push(format!("address:    {}", self.url().unwrap_or_default()));
+        }
+        said
+    }
+
     /// What the actions menu offers for it.
     pub(super) fn acts(&self) -> Vec<Act> {
         let mut acts = match self {
@@ -276,7 +315,9 @@ impl Subject {
                 ) {
                     acts.push(Act::Restart);
                 }
-                acts.push(Act::Delete);
+                if r.kind.deletable() {
+                    acts.push(Act::Delete);
+                }
                 acts
             }
             Subject::Machine(u) => {
@@ -419,6 +460,37 @@ pub(super) fn project<'a>(
     shown
 }
 
+/// Who the row at `i` of the table in front is, across refreshes.
+fn row_key(tab: ViewTab, shown: &Shown, i: usize) -> Option<String> {
+    use lens::Item;
+    match tab {
+        ViewTab::Services => shown.svc.get(i).map(|w| w.key()),
+        ViewTab::Models => shown.models.get(i).map(|m| m.key()),
+        ViewTab::Machines | ViewTab::Usage => None,
+        _ => shown.rows.get(i).map(|r| r.key()),
+    }
+}
+
+/// Keeps the cursor on its row. The lists move under it when the cluster is read
+/// again or a finished row leaves, and what a key then does is done to the row
+/// the person was looking at, not to whichever took its place.
+pub(super) fn follow(ui: &mut Ui, shown: &Shown) {
+    if let (Some((tab, key)), Some(at)) = (ui.follow.take(), ui.table.selected()) {
+        if tab == ui.tab && row_key(tab, shown, at).as_deref() != Some(key.as_str()) {
+            let moved = (0..shown.len(tab))
+                .find(|&i| row_key(tab, shown, i).as_deref() == Some(key.as_str()));
+            if let Some(i) = moved {
+                ui.table.select(Some(i));
+            }
+        }
+    }
+    ui.follow = ui
+        .table
+        .selected()
+        .and_then(|i| row_key(ui.tab, shown, i))
+        .map(|k| (ui.tab, k));
+}
+
 /// The thing under the cursor of the view in front.
 pub(super) fn subject_of(
     ui: &Ui,
@@ -460,6 +532,9 @@ pub(super) fn subject_of(
 
 /// How often the drawer reads a row's long form again while it is open.
 const BODY_EVERY: Duration = Duration::from_secs(10);
+/// How long the drawer rests on a row before it reads it: a cursor held down
+/// walks past rows without asking the cluster about each.
+const BODY_AFTER: Duration = Duration::from_millis(300);
 /// How many long forms are kept.
 const BODIES: usize = 64;
 
@@ -474,6 +549,12 @@ fn body_key(r: &ResourceRow) -> String {
     format!("{:?}/{}", r.kind, row_id(r))
 }
 
+/// A kind whose rows are not read until they are asked for: a secret's long form
+/// is not fetched because the cursor passed over it.
+fn withheld(kind: ResourceKind) -> bool {
+    matches!(kind, ResourceKind::Secrets | ResourceKind::HelmReleases)
+}
+
 /// The place of the first machine that `hit` says is the one.
 fn index_of(board: &Board, hit: impl Fn(&Unit) -> bool) -> Option<usize> {
     board.units().iter().position(hit)
@@ -485,6 +566,14 @@ enum Done {
     /// Something changed in the cluster: say so and read it again.
     Changed(String),
     Modal(String, String),
+}
+
+/// What was lost when a task beside the loop panicked: what it was to bring.
+enum Lost {
+    Read(u64),
+    Names,
+    Body(String),
+    Act,
 }
 
 /// What a read or an action beside the loop came back with.
@@ -503,6 +592,62 @@ enum Landed {
         body: Result<String, String>,
     },
     Done(Done),
+    Lost(Lost),
+}
+
+impl Landed {
+    /// The same, with every text from outside made safe for the terminal.
+    fn cleaned(self) -> Landed {
+        match self {
+            Landed::Read {
+                epoch,
+                rows,
+                health,
+                pods,
+                nodes,
+                census,
+            } => Landed::Read {
+                epoch,
+                rows: rows.map(clean::rows).map_err(|e| clean::line(&e)),
+                health: clean::health(health),
+                pods: pods.map(clean::rows),
+                nodes: nodes.map(clean::rows),
+                census: census.map(|mut c| {
+                    clean::census(&mut c);
+                    c
+                }),
+            },
+            Landed::Names(found) => Landed::Names(
+                found
+                    .map(|l| l.iter().map(|n| clean::line(n)).collect())
+                    .map_err(|e| clean::line(&e)),
+            ),
+            Landed::Body { key, body } => Landed::Body {
+                key,
+                body: body.map(|t| clean::text(&t)).map_err(|e| clean::line(&e)),
+            },
+            Landed::Done(done) => Landed::Done(match done {
+                Done::Status(s) => Done::Status(clean::line(&s)),
+                Done::Changed(s) => Done::Changed(clean::line(&s)),
+                Done::Modal(t, b) => Done::Modal(clean::line(&t), clean::text(&b)),
+            }),
+            Landed::Lost(l) => Landed::Lost(l),
+        }
+    }
+}
+
+/// Runs `work` beside the loop. If it panics, what it was to bring lands as lost,
+/// so the loop never waits on something that is gone.
+fn beside<F>(tx: UnboundedSender<Landed>, lost: Lost, work: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let task = tokio::spawn(work);
+    tokio::spawn(async move {
+        if task.await.is_err() {
+            let _ = tx.send(Landed::Lost(lost));
+        }
+    });
 }
 
 /// Everything the console has read, and what it is reading.
@@ -529,6 +674,8 @@ pub(super) struct App {
     reading: Option<u64>,
     jobs: usize,
     described: HashMap<String, Reading>,
+    /// The row the drawer has been on, and since when: it is read once it stays.
+    watch: Option<(String, Instant)>,
     recents: Vec<String>,
     depth: Depth,
     read_only: bool,
@@ -575,6 +722,7 @@ impl App {
             reading: None,
             jobs: 0,
             described: HashMap::new(),
+            watch: None,
             recents: Vec::new(),
             depth: Depth::detect(),
             read_only,
@@ -584,7 +732,7 @@ impl App {
         }
     }
 
-    /// Starts reading again from nothing: the namespace, kind or cluster changed.
+    /// Starts reading again from nothing: the kind, namespace or cluster changed.
     fn reset_read(&mut self) {
         self.epoch += 1;
         self.rows.clear();
@@ -592,6 +740,25 @@ impl App {
         self.problem = None;
         self.failures = 0;
         self.due = Instant::now();
+    }
+
+    /// The namespace changed: the pods it had are not the pods it has.
+    fn reset_scope(&mut self) {
+        self.reset_read();
+        self.pods.clear();
+        self.described.clear();
+    }
+
+    /// Another cluster: nothing of the last one is kept, so no row, reading or
+    /// list of names of it can be taken for this one's.
+    fn reset_cluster(&mut self, board: &mut Board) {
+        self.reset_scope();
+        self.nodes.clear();
+        self.services.clear();
+        self.census = CensusSnapshot::default();
+        self.names = Names::default();
+        self.watch = None;
+        board.set_top(Vec::new());
     }
 
     fn busy(&self) -> bool {
@@ -623,7 +790,7 @@ impl App {
         let known = self.pods.clone();
         let mut kube = self.kube.clone();
         self.reading = Some(epoch);
-        tokio::spawn(async move {
+        beside(self.tx.clone(), Lost::Read(epoch), async move {
             let scope = ns.as_deref();
             let rows = kube.list(kind, scope).await.map_err(|e| format!("{e:#}"));
             let health = kube.health.clone();
@@ -652,7 +819,7 @@ impl App {
     fn spawn_names(&mut self) {
         self.names.loading = true;
         let (mut kube, tx) = (self.kube.clone(), self.tx.clone());
-        tokio::spawn(async move {
+        beside(self.tx.clone(), Lost::Names, async move {
             let found = kube
                 .list(ResourceKind::Namespaces, None)
                 .await
@@ -665,9 +832,25 @@ impl App {
     /// Reads the long form of the row under the drawer when it has none or it is old.
     fn fetch(&mut self, subject: Option<&Subject>) {
         let Some(Subject::Row(r)) = subject else {
+            self.watch = None;
             return;
         };
+        if withheld(r.kind) {
+            return;
+        }
         let key = body_key(r);
+        match &self.watch {
+            Some((k, _)) if *k == key => {}
+            _ => self.watch = Some((key.clone(), Instant::now())),
+        }
+        let rested = self
+            .watch
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= BODY_AFTER);
+        // One read at a time, and only of the row the drawer has stayed on.
+        if !rested || self.described.values().any(|d| d.inflight) {
+            return;
+        }
         let stale = self
             .described
             .get(&key)
@@ -699,7 +882,7 @@ impl App {
             },
         );
         let (kube, tx, r) = (self.kube.clone(), self.tx.clone(), r.clone());
-        tokio::spawn(async move {
+        beside(self.tx.clone(), Lost::Body(key.clone()), async move {
             let body = kube
                 .describe(r.kind, &r.namespace, &r.name)
                 .await
@@ -711,6 +894,10 @@ impl App {
     /// What the drawer shows of a row's long form now.
     fn body_of(&self, subject: &Subject) -> Body {
         match subject {
+            Subject::Row(r) if withheld(r.kind) => Body::Text(
+                "Not read until you ask: d describes it, Y shows its YAML with the values redacted."
+                    .to_string(),
+            ),
             Subject::Row(r) => self
                 .described
                 .get(&body_key(r))
@@ -727,7 +914,7 @@ impl App {
     }
 
     fn land(&mut self, landed: Landed, ui: &mut Ui, board: &mut Board) {
-        match landed {
+        match landed.cleaned() {
             Landed::Read {
                 epoch,
                 rows,
@@ -796,8 +983,11 @@ impl App {
                     }
                     Err(_) => self.names.fresh = false,
                 }
+                if let InputMode::Palette(p) = &mut ui.mode {
+                    p.refill(self.palette_entries(board));
+                }
                 if let InputMode::Pick(p) = &mut ui.mode {
-                    if p.of == Of::Namespace {
+                    if matches!(p.of, Of::Namespace) {
                         let fresh = pick_for(
                             Of::Namespace,
                             board,
@@ -822,6 +1012,38 @@ impl App {
                     };
                 }
             }
+            Landed::Lost(lost) => match lost {
+                Lost::Read(epoch) => {
+                    if self.reading == Some(epoch) {
+                        self.reading = None;
+                    }
+                    if epoch == self.epoch {
+                        self.failures = self.failures.saturating_add(1).min(5);
+                        self.problem = Some("the read stopped unexpectedly".to_string());
+                        ui.status =
+                            "the cluster read stopped unexpectedly; trying again".to_string();
+                        self.due =
+                            Instant::now() + Duration::from_secs((3u64 << self.failures).min(30));
+                    }
+                }
+                Lost::Names => {
+                    self.names.loading = false;
+                    self.names.fresh = false;
+                }
+                Lost::Body(key) => {
+                    if let Some(d) = self.described.get_mut(&key) {
+                        d.inflight = false;
+                        d.at = Instant::now();
+                        d.body = Body::Failed("the read stopped unexpectedly".to_string());
+                    }
+                }
+                Lost::Act => {
+                    self.jobs = self.jobs.saturating_sub(1);
+                    ui.status =
+                        "the action stopped unexpectedly: look at the cluster before doing it again"
+                            .to_string();
+                }
+            },
             Landed::Done(done) => {
                 self.jobs = self.jobs.saturating_sub(1);
                 match done {
@@ -843,6 +1065,19 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Every entry the palette offers now.
+    fn palette_entries(&self, board: &Board) -> Vec<palette::Entry> {
+        let units = board.units();
+        let rows: Vec<ResourceRow> = self.rows.entries.iter().map(|e| e.row.clone()).collect();
+        let services: Vec<UnifiedWorkload> = self
+            .services
+            .entries
+            .iter()
+            .map(|e| e.row.clone())
+            .collect();
+        palette::entries(&self.known(board, &units, &rows, &services))
     }
 
     /// What the palette can offer: everything the console has read.
@@ -896,7 +1131,7 @@ impl App {
     fn spawn_act(&mut self, act: Act, r: ResourceRow) {
         let (kube, tx, read_only) = (self.kube.clone(), self.tx.clone(), self.read_only);
         self.jobs += 1;
-        tokio::spawn(async move {
+        beside(self.tx.clone(), Lost::Act, async move {
             let id = row_id(&r);
             let done = match act {
                 Act::Describe => match kube.describe(r.kind, &r.namespace, &r.name).await {
@@ -1022,15 +1257,20 @@ impl App {
     /// Does an action on a thing: at once when it is local, beside the loop when
     /// it goes to the network, after a yes when it changes something.
     fn run(&mut self, act: Act, subject: Subject, confirmed: bool, cx: &mut Cx) {
-        if act.mutates() && !confirmed {
-            if self.read_only {
-                cx.ui.status = format!("read-only: {} needs --allow-mutations", act.label());
-            } else {
-                cx.ui.mode = InputMode::Confirm {
-                    act,
-                    subject: Box::new(subject),
-                };
-            }
+        // Read-only is checked every time, a yes included.
+        if act.mutates() && self.read_only {
+            cx.ui.status = format!("read-only: {} needs --allow-mutations", act.label());
+            return;
+        }
+        if act == Act::Browse && subject.url().is_none() {
+            cx.ui.status = format!("{} has no address to open", subject.short());
+            return;
+        }
+        if act.asks() && !confirmed {
+            cx.ui.mode = InputMode::Confirm {
+                act,
+                subject: Box::new(subject),
+            };
             return;
         }
         let ui = &mut *cx.ui;
@@ -1076,7 +1316,7 @@ impl App {
             (Act::Events, Subject::Machine(_)) => self.events(None, ui),
             (Act::Models, Subject::Machine(_)) => cx.board.pane = Pane::Models,
             (Act::Workloads, Subject::Machine(_)) => cx.board.pane = Pane::Workloads,
-            (Act::Gpu, Subject::Machine(_)) => ui.status = cx.board.toggle_gpu(),
+            (Act::Gpu, Subject::Machine(u)) => ui.status = cx.board.toggle_gpu_of(u),
             (Act::Gpus, Subject::Machine(_)) => {
                 cx.board.gpus_open = !cx.board.gpus_open;
                 ui.status = format!(
@@ -1276,7 +1516,7 @@ impl App {
                 }
             }
             Intent::Open(of) => {
-                if of == Of::Namespace {
+                if matches!(of, Of::Namespace) {
                     self.spawn_names();
                 }
                 let size = cx.terminal.size().unwrap_or_default();
@@ -1292,7 +1532,7 @@ impl App {
                 )
                 .chips
                 .into_iter()
-                .find(|c| c.of == of)
+                .find(|c| c.of.is(&of))
                 .map(|c| c.rect);
                 cx.ui.mode = InputMode::Pick(pick_for(
                     of,
@@ -1305,7 +1545,7 @@ impl App {
             Intent::Menu => match cx.subject.clone() {
                 Some(s) => {
                     cx.ui.mode = InputMode::Pick(pick_for(
-                        Of::Action(s.acts()),
+                        Of::Action(s.acts(), Box::new(s)),
                         cx.board,
                         &self.names,
                         None,
@@ -1337,16 +1577,11 @@ impl App {
                 ));
             }
             Intent::Palette => {
-                let units = cx.board.units();
-                let rows: Vec<ResourceRow> =
-                    self.rows.entries.iter().map(|e| e.row.clone()).collect();
-                let services: Vec<UnifiedWorkload> = self
-                    .services
-                    .entries
-                    .iter()
-                    .map(|e| e.row.clone())
-                    .collect();
-                let entries = palette::entries(&self.known(cx.board, &units, &rows, &services));
+                // The namespaces are listed before the palette is asked for them.
+                if !self.names.fresh && !self.names.loading {
+                    self.spawn_names();
+                }
+                let entries = self.palette_entries(cx.board);
                 cx.ui.mode = InputMode::Palette(Palette::new(entries, self.recents.clone()));
             }
             Intent::Pal(entry) => {
@@ -1375,8 +1610,7 @@ impl App {
                     }
                     Pal::Context(ctx) => {
                         self.kube = KubeProvider::connect(Some(&ctx));
-                        self.names = Names::default();
-                        self.reset_read();
+                        self.reset_cluster(cx.board);
                         cx.ui.status = format!("switched context to {}", self.kube.context_name);
                     }
                     Pal::Report(name) => self.report(name, cx),
@@ -1389,11 +1623,15 @@ impl App {
             }
             Intent::AllNamespaces => {
                 self.ns = None;
-                self.reset_read();
+                self.reset_scope();
                 cx.ui.status = "Showing all authorized namespaces".to_string();
             }
             Intent::Quit => self.quit = true,
-            Intent::Chosen(Of::Action(acts), i, _) => return acts.get(i).copied().map(Intent::Run),
+            // The menu was opened on a row: it is that row, not whichever is under
+            // the cursor when the choice is made, that the act is done to.
+            Intent::Chosen(Of::Action(acts, subject), i, _) => {
+                return acts.get(i).map(|&act| Intent::Do(act, subject))
+            }
             Intent::Chosen(Of::Account, _, who) => {
                 match Config::load(None)
                     .and_then(|mut c| context_switch::select(&mut c, paths::DEFAULT_BRAND, &who))
@@ -1410,7 +1648,7 @@ impl App {
             }
             Intent::Chosen(Of::Namespace, i, name) => {
                 self.ns = (i != 0).then_some(name);
-                self.reset_read();
+                self.reset_scope();
                 cx.ui.status = format!("namespace {}", self.ns.as_deref().unwrap_or("all"));
             }
             Intent::Chosen(Of::Machine, i, _) => cx.board.select(i),
@@ -1453,6 +1691,7 @@ impl App {
                 Some(s) => self.run(act, s, false, cx),
                 None => cx.ui.status = "nothing selected".to_string(),
             },
+            Intent::Do(act, subject) => self.run(act, *subject, false, cx),
             Intent::Confirmed(act, subject) => self.run(act, *subject, true, cx),
         }
         None
@@ -1485,14 +1724,24 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     let started = Instant::now();
 
     let _raw = Raw::take()?;
+    let ended = raw::ended();
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    app.spawn_names();
 
     loop {
+        if ended.load(Ordering::SeqCst) {
+            break;
+        }
         app.drain(&mut ui, &mut board);
         board.poll();
         if let Some(notice) = board.notice.take() {
             ui.status = notice;
         }
+        if let Some(why) = raw::panicked() {
+            ui.status = why;
+        }
+        // Whatever set it, the status line holds no control character.
+        tidy_status(&mut ui);
         app.tick();
         if let Some(want) = &pending_machine {
             if let Some(i) = board.units().iter().position(|u| u.named(want)) {
@@ -1516,6 +1765,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             } else if ui.table.selected().is_none_or(|i| i >= len) {
                 ui.table.select(Some(0));
             }
+            follow(&mut ui, &shown);
             let subject = subject_of(&ui, &board, &shown, &app.pods);
             let acts = subject.as_ref().map(Subject::acts).unwrap_or_default();
             let detail: Option<Detail> = ui.drawer.is_some().then(|| {
@@ -1561,7 +1811,11 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             continue;
         }
         let head = screen::Head::of(app.ns.as_deref());
-        let mut intent = match event::read()? {
+        let event = event::read()?;
+        // The cursor is put where the person puts it: it follows its row again
+        // from the next frame.
+        ui.follow = None;
+        let mut intent = match event {
             Event::Mouse(m) => screen::press(m, area, &mut ui, &mut board, &head, len),
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1597,6 +1851,13 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     }
     keep_layout(None, board.layout());
     Ok(())
+}
+
+/// The status line, made clean of whatever put a control character in it.
+fn tidy_status(ui: &mut Ui) {
+    if clean::dirty(&ui.status) {
+        ui.status = clean::line(&ui.status);
+    }
 }
 
 /// Sends text to the terminal's clipboard (OSC 52).
@@ -1658,6 +1919,7 @@ fn run_interactive_kubectl(
 mod tests {
     use super::super::input::scope_of;
     use super::*;
+    use ratatui::{TerminalOptions, Viewport};
     use std::time::Duration;
 
     #[test]
@@ -1745,7 +2007,8 @@ mod tests {
                 .filter(|a| a.mutates())
                 .copied()
                 .collect::<Vec<_>>(),
-            [Act::Delete]
+            [Act::Shell, Act::Delete],
+            "a shell in a pod runs something in the cluster: it asks like a delete"
         );
         let deploy = Subject::Row(row(ResourceKind::Deployments, "hanzo", "gw", "-"));
         assert!(deploy.acts().contains(&Act::Restart));
@@ -1754,6 +2017,527 @@ mod tests {
         assert!(machine.acts().contains(&Act::Gpu) && Act::Gpu.mutates());
         assert!(!Act::Open.mutates() && !Act::Describe.mutates() && !Act::Logs.mutates());
         assert!(!Act::CopyId.mutates() && !Act::Browse.mutates());
+        assert!(Act::Shell.mutates() && Act::Shell.asks());
+        assert!(
+            Act::Browse.asks() && !Act::CopyId.asks(),
+            "opening an address asks, though it changes nothing"
+        );
+    }
+
+    #[test]
+    fn delete_is_offered_only_for_what_a_list_may_delete_and_the_question_names_all_of_it() {
+        for kind in [
+            ResourceKind::Namespaces,
+            ResourceKind::Nodes,
+            ResourceKind::PersistentVolumes,
+            ResourceKind::Crds,
+        ] {
+            let s = Subject::Row(row(kind, "", "x", "-"));
+            assert!(!s.acts().contains(&Act::Delete), "{}", kind.title());
+        }
+        for kind in [
+            ResourceKind::Pods,
+            ResourceKind::Jobs,
+            ResourceKind::ConfigMaps,
+        ] {
+            let s = Subject::Row(row(kind, "hanzo", "x", "-"));
+            assert!(s.acts().contains(&Act::Delete), "{}", kind.title());
+        }
+        let pod = Subject::Row(row(ResourceKind::Pods, "hanzo", "gw-1", "dbc"));
+        let said = pod.question(Act::Delete, "k3s-prod").join("\n");
+        for want in ["delete?", "pods", "gw-1", "hanzo", "k3s-prod"] {
+            assert!(said.contains(want), "{want}: {said}");
+        }
+        let mut ingress = row(ResourceKind::Ingresses, "hanzo", "web", "-");
+        ingress.detail = "https://hanzo.ai".into();
+        let said = Subject::Row(ingress)
+            .question(Act::Browse, "k3s-prod")
+            .join("\n");
+        assert!(
+            said.contains("open in browser?") && said.contains("https://hanzo.ai"),
+            "{said}"
+        );
+        let said = Subject::Machine(Unit {
+            label: "isis".into(),
+            ..Default::default()
+        })
+        .question(Act::Gpu, "k3s-prod")
+        .join("\n");
+        assert!(said.contains("machine") && said.contains("isis"), "{said}");
+    }
+
+    fn terminal() -> Terminal<CrosstermBackend<io::Stdout>> {
+        Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap()
+    }
+
+    fn run_act(a: &mut App, ui: &mut Ui, act: Act, subject: Subject, confirmed: bool) {
+        let mut board = Board::default();
+        let mut terminal = terminal();
+        let mut cx = Cx {
+            ui,
+            board: &mut board,
+            terminal: &mut terminal,
+            subject: None,
+            len: 0,
+            half: 1,
+        };
+        a.run(act, subject, confirmed, &mut cx);
+    }
+
+    #[test]
+    fn read_only_refuses_every_act_that_mutates_a_shell_and_a_yes_included() {
+        let mut a = app();
+        assert!(a.read_only);
+        let pod = Subject::Row(row(ResourceKind::Pods, "hanzo", "gw-1", "dbc"));
+        for act in [Act::Shell, Act::Delete, Act::Restart, Act::Gpu] {
+            for confirmed in [false, true] {
+                let mut ui = Ui::new(ViewTab::Workloads, String::new());
+                run_act(&mut a, &mut ui, act, pod.clone(), confirmed);
+                assert!(
+                    matches!(ui.mode, InputMode::Normal),
+                    "{act:?} {confirmed}: no dialog in read-only"
+                );
+                assert!(
+                    ui.status.contains("read-only") && ui.status.contains("--allow-mutations"),
+                    "{act:?} {confirmed}: {}",
+                    ui.status
+                );
+            }
+        }
+        assert_eq!(a.jobs, 0, "nothing was started");
+    }
+
+    #[test]
+    fn a_shell_and_an_address_ask_first_and_the_asking_is_the_same_everywhere() {
+        let mut a = app();
+        a.read_only = false;
+        let pod = Subject::Row(row(ResourceKind::Pods, "hanzo", "gw-1", "dbc"));
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        run_act(&mut a, &mut ui, Act::Shell, pod, false);
+        assert!(
+            matches!(
+                &ui.mode,
+                InputMode::Confirm {
+                    act: Act::Shell,
+                    ..
+                }
+            ),
+            "the shell waits for a yes"
+        );
+        let mut ingress = row(ResourceKind::Ingresses, "hanzo", "web", "-");
+        ingress.detail = "https://hanzo.ai".into();
+        let mut ui = Ui::new(ViewTab::Network, String::new());
+        run_act(&mut a, &mut ui, Act::Browse, Subject::Row(ingress), false);
+        assert!(
+            matches!(
+                &ui.mode,
+                InputMode::Confirm {
+                    act: Act::Browse,
+                    ..
+                }
+            ),
+            "the browser waits for a yes and the dialog shows the address"
+        );
+        // Read-only does not stop looking at an address, only asking first.
+        a.read_only = true;
+        let mut ingress = row(ResourceKind::Ingresses, "hanzo", "web", "-");
+        ingress.detail = "https://hanzo.ai".into();
+        let mut ui = Ui::new(ViewTab::Network, String::new());
+        run_act(&mut a, &mut ui, Act::Browse, Subject::Row(ingress), false);
+        assert!(matches!(ui.mode, InputMode::Confirm { .. }));
+        // Nothing to open is said, not asked.
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        let pod = Subject::Row(row(ResourceKind::Pods, "hanzo", "gw-1", "dbc"));
+        run_act(&mut a, &mut ui, Act::Browse, pod, false);
+        assert!(matches!(ui.mode, InputMode::Normal));
+        assert!(ui.status.contains("no address"), "{}", ui.status);
+    }
+
+    #[tokio::test]
+    async fn a_menu_does_its_act_to_the_row_it_was_opened_on_however_the_cursor_moved() {
+        let mut a = app();
+        a.read_only = false;
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        let mut board = Board::default();
+        let mut terminal = terminal();
+        let (first, second) = (
+            Subject::Row(row(ResourceKind::Pods, "hanzo", "first-0", "dbc")),
+            Subject::Row(row(ResourceKind::Pods, "hanzo", "second-0", "dbc")),
+        );
+        let mut cx = Cx {
+            ui: &mut ui,
+            board: &mut board,
+            terminal: &mut terminal,
+            subject: Some(first),
+            len: 2,
+            half: 1,
+        };
+        assert!(a.intent(Intent::Menu, &mut cx).await.is_none());
+        let InputMode::Pick(p) = cx.ui.mode.clone() else {
+            panic!("the menu is open")
+        };
+        let at = p
+            .items
+            .iter()
+            .position(|i| i.starts_with("delete"))
+            .unwrap();
+        // The lists moved: the row under the cursor is another one now.
+        cx.subject = Some(second);
+        let next = a
+            .intent(
+                Intent::Chosen(p.of.clone(), at, p.items[at].clone()),
+                &mut cx,
+            )
+            .await;
+        let Some(Intent::Do(Act::Delete, subject)) = next else {
+            panic!("{next:?}")
+        };
+        assert_eq!(subject.name(), "hanzo/first-0");
+        // And the dialog that follows is about that one.
+        a.intent(Intent::Do(Act::Delete, subject), &mut cx).await;
+        assert!(
+            matches!(&cx.ui.mode, InputMode::Confirm { subject, .. } if subject.name() == "hanzo/first-0")
+        );
+    }
+
+    fn rows_of<'a>(names: &[&'a ResourceRow]) -> Shown<'a> {
+        Shown {
+            rows: names.to_vec(),
+            svc: Vec::new(),
+            models: Vec::new(),
+            slice: Slice::default(),
+        }
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_row_when_the_list_moves_and_a_key_puts_it_where_it_is_pressed() {
+        let (a, b, c, x) = (
+            pod("a-0", "Running"),
+            pod("b-0", "Running"),
+            pod("c-0", "Running"),
+            pod("x-0", "Running"),
+        );
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        ui.table.select(Some(1));
+        follow(&mut ui, &rows_of(&[&a, &b, &c]));
+        // A new row sorts in above: b is third now, and the cursor goes with it.
+        follow(&mut ui, &rows_of(&[&x, &a, &b, &c]));
+        assert_eq!(ui.table.selected(), Some(2));
+        // The row leaves: the cursor stays where it was, on whatever is there.
+        follow(&mut ui, &rows_of(&[&x, &a, &c]));
+        assert_eq!(ui.table.selected(), Some(2));
+        // A key moved the cursor: the list is not to move it back.
+        ui.table.select(Some(0));
+        ui.follow = None;
+        follow(&mut ui, &rows_of(&[&a, &x, &c]));
+        assert_eq!(ui.table.selected(), Some(0));
+        // Another view starts over.
+        ui.tab = ViewTab::Events;
+        follow(&mut ui, &rows_of(&[&x, &a]));
+        assert_eq!(ui.table.selected(), Some(0));
+    }
+
+    #[test]
+    fn what_lands_is_cleaned_of_everything_a_terminal_would_obey() {
+        let mut a = app();
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        let mut board = Board::default();
+        let mut bad = pod("gw-\x1b[2J1", "Run\x07ning");
+        bad.detail = "http://x.example/\x1b]0;t\x07".into();
+        bad.owner = "o\u{9b}\n".into();
+        let census = CensusSnapshot {
+            hostname: "h\x1b[1m".into(),
+            workloads: vec![UnifiedWorkload {
+                name: "svc\x1b".into(),
+                runtime: WorkloadRuntime::Process,
+                host: "h\x1b".into(),
+                pid: None,
+                ppid: None,
+                status: "up\x07".into(),
+                cpu_pct: 0.0,
+                mem_pct: 0.0,
+                detail: "d\x1b".into(),
+                unhealthy: false,
+            }],
+            ..CensusSnapshot::default()
+        };
+        a.land(
+            Landed::Read {
+                epoch: a.epoch,
+                rows: Ok(vec![bad.clone()]),
+                health: ClusterHealth::Degraded("slow\x1b[2J".into()),
+                pods: Some(vec![bad.clone()]),
+                nodes: Some(vec![bad]),
+                census: Some(Box::new(census)),
+            },
+            &mut ui,
+            &mut board,
+        );
+        let rows: Vec<&ResourceRow> = a
+            .rows
+            .entries
+            .iter()
+            .map(|e| &e.row)
+            .chain(&a.pods)
+            .chain(&a.nodes)
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for r in rows {
+            for text in [&r.name, &r.status, &r.detail, &r.owner] {
+                assert!(!clean::dirty(text), "{text:?}");
+            }
+        }
+        assert_eq!(a.rows.entries[0].row.name, "gw-[2J1");
+        assert!(a.services.entries.iter().all(|e| !clean::dirty(&e.row.name)
+            && !clean::dirty(&e.row.status)
+            && !clean::dirty(&e.row.detail)));
+        assert!(!clean::dirty(&a.census.hostname));
+        assert!(matches!(&a.kube.health, ClusterHealth::Degraded(s) if !clean::dirty(s)));
+        // A failed read says why, in a status that holds no escape.
+        a.land(
+            Landed::Read {
+                epoch: a.epoch,
+                rows: Err("refused\x1b]52;c;ZXZpbA==\x07".into()),
+                health: ClusterHealth::Offline("no\x1b".into()),
+                pods: None,
+                nodes: None,
+                census: None,
+            },
+            &mut ui,
+            &mut board,
+        );
+        assert!(
+            ui.status.contains("refused") && !clean::dirty(&ui.status),
+            "{:?}",
+            ui.status
+        );
+        // A describe lands with its line breaks and nothing else.
+        a.described.insert(
+            "k".into(),
+            Reading {
+                at: Instant::now(),
+                body: Body::Loading,
+                inflight: true,
+            },
+        );
+        a.land(
+            Landed::Body {
+                key: "k".into(),
+                body: Ok("Name: x\x1b[2J\n\tLabel: y\u{9b}".into()),
+            },
+            &mut ui,
+            &mut board,
+        );
+        assert!(
+            matches!(&a.described["k"].body, Body::Text(t) if t == "Name: x[2J\n    Label: y"),
+            "{:?}",
+            a.described["k"].body
+        );
+        // An action's answer, as a status and as a text to read.
+        a.jobs = 2;
+        a.land(
+            Landed::Done(Done::Status("failed\x1b[31m".into())),
+            &mut ui,
+            &mut board,
+        );
+        assert_eq!(ui.status, "failed[31m");
+        a.land(
+            Landed::Done(Done::Modal("Logs\x1b".into(), "l1\x1b[2J\nl2\x07".into())),
+            &mut ui,
+            &mut board,
+        );
+        assert!(
+            matches!(&ui.mode, InputMode::Modal { title, body, .. } if title == "Logs" && body == "l1[2J\nl2")
+        );
+        // The names of the namespaces.
+        a.land(
+            Landed::Names(Ok(vec!["a\x1bb".into(), "c".into()])),
+            &mut ui,
+            &mut board,
+        );
+        assert_eq!(a.names.list, ["ab", "c"]);
+    }
+
+    #[test]
+    fn the_status_line_is_made_clean_whatever_set_it() {
+        let mut ui = Ui::new(ViewTab::Workloads, "x\x1b[2Jy\n".into());
+        tidy_status(&mut ui);
+        assert_eq!(ui.status, "x[2Jy ");
+        tidy_status(&mut ui);
+        assert_eq!(ui.status, "x[2Jy ", "a clean one is left alone");
+    }
+
+    #[test]
+    fn another_cluster_keeps_nothing_of_the_last_one() {
+        let mut a = app();
+        let mut board = Board::default();
+        a.pods = vec![pod("old-0", "Running")];
+        a.nodes = vec![row(ResourceKind::Nodes, "", "old-node", "-")];
+        a.census.hostname = "old".into();
+        a.services.observe(Instant::now(), Vec::new());
+        a.rows
+            .observe(Instant::now(), vec![pod("old-0", "Running")]);
+        a.names.list = vec!["old-ns".into()];
+        a.names.fresh = true;
+        a.described.insert(
+            "k".into(),
+            Reading {
+                at: Instant::now(),
+                body: Body::Text("old".into()),
+                inflight: false,
+            },
+        );
+        let epoch = a.epoch;
+        a.reset_cluster(&mut board);
+        assert!(a.epoch > epoch);
+        assert!(a.pods.is_empty() && a.nodes.is_empty() && a.rows.entries.is_empty());
+        assert!(a.services.entries.is_empty() && a.described.is_empty());
+        assert!(a.census.hostname.is_empty() && a.names.list.is_empty() && !a.names.fresh);
+        assert!(board.top.entries.is_empty());
+        // A namespace change drops the pods it had, and keeps the cluster's own.
+        a.pods = vec![pod("old-0", "Running")];
+        a.nodes = vec![row(ResourceKind::Nodes, "", "n", "-")];
+        a.reset_scope();
+        assert!(a.pods.is_empty());
+        assert_eq!(a.nodes.len(), 1);
+        // A change of view drops only the rows.
+        a.pods = vec![pod("old-0", "Running")];
+        a.reset_read();
+        assert_eq!(a.pods.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_beside_the_loop_that_panics_lands_as_lost_and_the_loop_stops_waiting() {
+        let mut a = app();
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        let mut board = Board::default();
+        a.jobs = 1;
+        a.reading = Some(a.epoch);
+        a.names.loading = true;
+        a.described.insert(
+            "k".into(),
+            Reading {
+                at: Instant::now(),
+                body: Body::Loading,
+                inflight: true,
+            },
+        );
+        beside(a.tx.clone(), Lost::Act, async {
+            panic!("an action fell over")
+        });
+        beside(a.tx.clone(), Lost::Read(a.epoch), async {
+            panic!("a read fell over")
+        });
+        beside(a.tx.clone(), Lost::Names, async {
+            panic!("names fell over")
+        });
+        beside(a.tx.clone(), Lost::Body("k".into()), async {
+            panic!("a body fell over")
+        });
+        for _ in 0..4 {
+            let landed = tokio::time::timeout(Duration::from_secs(5), a.rx.recv())
+                .await
+                .expect("a loss lands")
+                .unwrap();
+            assert!(matches!(landed, Landed::Lost(_)));
+            a.land(landed, &mut ui, &mut board);
+        }
+        assert_eq!(a.jobs, 0);
+        assert_eq!(
+            a.reading, None,
+            "the next read is not waiting on the dead one"
+        );
+        assert!(a.problem.is_some() && a.failures > 0 && a.due > Instant::now());
+        assert!(!a.names.loading);
+        assert!(!a.described["k"].inflight);
+        assert!(matches!(a.described["k"].body, Body::Failed(_)));
+        assert!(ui.status.contains("stopped unexpectedly"), "{}", ui.status);
+    }
+
+    #[tokio::test]
+    async fn the_drawer_reads_a_row_only_once_it_stays_one_read_at_a_time_and_never_a_secret() {
+        let mut a = app();
+        let (p1, p2) = (pod("a-0", "Running"), pod("b-0", "Running"));
+        let secret = row(ResourceKind::Secrets, "hanzo", "tls", "-");
+        a.fetch(Some(&Subject::Row(p1.clone())));
+        assert!(
+            a.described.is_empty(),
+            "a row that was only passed over is not read"
+        );
+        tokio::time::sleep(BODY_AFTER + Duration::from_millis(60)).await;
+        a.fetch(Some(&Subject::Row(p1.clone())));
+        assert_eq!(a.described.len(), 1);
+        assert!(a.described.values().all(|d| d.inflight));
+        // While that one is out, the next is not asked for.
+        a.fetch(Some(&Subject::Row(p2.clone())));
+        tokio::time::sleep(BODY_AFTER + Duration::from_millis(60)).await;
+        a.fetch(Some(&Subject::Row(p2)));
+        assert_eq!(a.described.len(), 1, "one in flight at a time");
+        // A secret is never read because the cursor rests on it.
+        a.described.clear();
+        a.fetch(Some(&Subject::Row(secret.clone())));
+        tokio::time::sleep(BODY_AFTER + Duration::from_millis(60)).await;
+        a.fetch(Some(&Subject::Row(secret.clone())));
+        assert!(a.described.is_empty());
+        let shown = a.body_of(&Subject::Row(secret));
+        assert!(
+            matches!(&shown, Body::Text(t) if t.contains("Not read until you ask")),
+            "{shown:?}"
+        );
+        // Leaving the row forgets it was rested on.
+        a.fetch(None);
+        assert!(a.watch.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_palette_lists_the_namespaces_without_the_dropdown_and_takes_any_typed_one() {
+        let mut a = app();
+        let mut ui = Ui::new(ViewTab::Workloads, String::new());
+        let mut board = Board::default();
+        let mut terminal = terminal();
+        let mut cx = Cx {
+            ui: &mut ui,
+            board: &mut board,
+            terminal: &mut terminal,
+            subject: None,
+            len: 0,
+            half: 1,
+        };
+        assert!(a.intent(Intent::Palette, &mut cx).await.is_none());
+        assert!(a.names.loading, "opening the palette reads the namespaces");
+        let InputMode::Palette(p) = &cx.ui.mode else {
+            panic!()
+        };
+        assert!(!p.list().any(|e| e.text == "namespace alpha"));
+        // They land while it is open: the open palette has them.
+        a.land(
+            Landed::Names(Ok(vec!["alpha".into(), "beta".into()])),
+            cx.ui,
+            cx.board,
+        );
+        let InputMode::Palette(p) = &mut cx.ui.mode else {
+            panic!()
+        };
+        assert!(p.list().any(|e| e.text == "namespace alpha"));
+        // Any namespace is gone to by typing it, the list or not.
+        for c in "ns gamma".chars() {
+            p.edit(&Resolved::Text(c));
+        }
+        let first = p.chosen().cloned().unwrap();
+        assert_eq!(first.text, "namespace gamma");
+        let next = a.intent(Intent::Pal(Box::new(first)), &mut cx).await;
+        let Some(Intent::Chosen(Of::Namespace, i, name)) = next else {
+            panic!("{next:?}")
+        };
+        a.intent(Intent::Chosen(Of::Namespace, i, name), &mut cx)
+            .await;
+        assert_eq!(a.ns.as_deref(), Some("gamma"));
     }
 
     #[test]

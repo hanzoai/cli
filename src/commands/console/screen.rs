@@ -5,6 +5,7 @@
 //! recorded as they are drawn, so a press on one is the key it shows.
 
 use super::app::{Act, ViewTab};
+use super::clean;
 use super::drawer::{self, Detail};
 use super::fuzzy::Query;
 use super::input::{nav, scope_of, scrolled, Go, InputMode, Intent, Of, Pick, Ui};
@@ -103,10 +104,11 @@ pub(super) fn header(
     cloud: Cloud,
 ) -> Header {
     let signed = account.unwrap_or("not signed in");
-    let width =
-        |label: &str, value: &str| (label.chars().count() + value.chars().count() + 6) as u16;
+    let width = |label: &str, value: &str| cells(label.chars().count() + value.chars().count() + 6);
     let account_w = width("account", signed).min(area.width);
-    let auth_w = cloud.message().map_or(0, |m| m.chars().count() as u16 + 4);
+    let auth_w = cloud
+        .message()
+        .map_or(0, |m| cells(m.chars().count()).saturating_add(4));
     let auth = Rect::new(
         (area.right() - account_w).saturating_sub(auth_w),
         area.y,
@@ -121,8 +123,8 @@ pub(super) fn header(
         label,
         value,
     };
-    let x_ns = area.x + TITLE.chars().count() as u16;
-    let x_machine = x_ns + width("namespace", &head.ns);
+    let x_ns = area.x.saturating_add(cells(TITLE.chars().count()));
+    let x_machine = x_ns.saturating_add(width("namespace", &head.ns));
     let mut chips = vec![chip(Of::Namespace, "namespace", head.ns.clone(), x_ns)];
     if let Some(m) = machine {
         chips.push(chip(Of::Machine, "machine", m.to_string(), x_machine));
@@ -143,6 +145,11 @@ pub(super) fn header(
     Header { chips, auth, tabs }
 }
 
+/// A count of characters as columns, never more than a terminal can have.
+fn cells(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
 /// The most items a dropdown shows at once.
 const SHOWN: usize = 12;
 
@@ -153,13 +160,16 @@ pub(super) fn pick_rect(area: Rect, p: &Pick) -> Rect {
     let items = p.items.iter().map(|i| i.chars().count() + 5);
     let note = p.note.iter().map(|n| n.chars().count() + 1);
     let widest = items.chain(note).max().unwrap_or(0);
-    let w = (widest.max(26) as u16 + 2).min(area.width);
+    let w = u16::try_from(widest.max(26))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(area.width);
     let rows = p.shown().len().clamp(1, SHOWN) + usize::from(p.note.is_some());
-    let h = (rows as u16 + 2).min(area.height);
+    let h = (rows as u16).saturating_add(2).min(area.height);
     let (x, y) = match (&p.of, p.anchor) {
         (_, None) => (
-            area.x + (area.width - w) / 2,
-            area.y + (area.height - h) / 3,
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 3,
         ),
         (Of::Account, Some(a)) => (a.right().saturating_sub(w), a.y + 1),
         (_, Some(a)) => (a.x.min(area.right().saturating_sub(w)), a.y + 1),
@@ -180,7 +190,12 @@ fn pick_lines(area: Rect, p: &Pick) -> Vec<(Rect, usize)> {
         .take(SHOWN)
         .map(|(k, _)| {
             (
-                Rect::new(r.x + 1, r.y + 1 + (k - first) as u16, r.width - 2, 1),
+                Rect::new(
+                    r.x + 1,
+                    r.y.saturating_add(1).saturating_add((k - first) as u16),
+                    r.width.saturating_sub(2),
+                    1,
+                ),
                 k,
             )
         })
@@ -549,7 +564,9 @@ pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
         drawer::draw(f, r, d, detail, spin);
     }
     draw_footer(f, foot, ui, v);
-    draw_overlay(f, ui);
+    draw_overlay(f, ui, v);
+    // Whatever was drawn, no control character of it reaches the terminal.
+    clean::scrub(f.buffer_mut());
 }
 
 fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
@@ -586,7 +603,7 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
         Rect::new(area.x, area.y, TITLE.chars().count() as u16, 1).intersection(area),
     );
     for c in &h.chips {
-        let signed_out = c.of == Of::Account && v.board.account.is_none();
+        let signed_out = matches!(c.of, Of::Account) && v.board.account.is_none();
         let value = if signed_out {
             dim()
         } else {
@@ -926,19 +943,19 @@ fn draw_footer(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
     if matches!(ui.mode, InputMode::Search) {
         let (x, y) = found(ui, v);
         let prompt = format!("/{}_  {x}/{y}", v.lens_query(ui));
-        let w = prompt.chars().count() as u16 + 3;
+        let w = cells(prompt.chars().count()).saturating_add(3);
         f.render_widget(
             Paragraph::new(Span::styled(prompt, Style::default().fg(Color::White))),
             Rect::new(from, line.y, w.min(area.width), 1).intersection(line),
         );
-        from += w;
+        from = from.saturating_add(w);
     }
     let room = (line.right().saturating_sub(from)) as usize;
     let hints = fit(keys::hints(scope_of(ui), v.acts), room);
     let mut spans: Vec<Span> = Vec::new();
     let mut x = from;
     for h in hints {
-        let w = (h.keys.chars().count() + 1 + h.label.chars().count()) as u16;
+        let w = cells(h.keys.chars().count() + 1 + h.label.chars().count());
         ui.hints
             .push((Rect::new(x, line.y, w, 1).intersection(line), h.cmd));
         spans.push(Span::styled(
@@ -949,14 +966,14 @@ fn draw_footer(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
         ));
         spans.push(Span::styled(format!(" {}", h.label), dim()));
         spans.push(Span::raw("  "));
-        x += w + 2;
+        x = x.saturating_add(w).saturating_add(2);
     }
     f.render_widget(
         Paragraph::new(Line::from(spans)),
         Rect::new(from, line.y, line.right().saturating_sub(from), 1),
     );
     let stamp = format!("{} ", v.stamp);
-    let stamp_w = (stamp.chars().count() as u16).min(note.width);
+    let stamp_w = cells(stamp.chars().count()).min(note.width);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(0), Constraint::Length(stamp_w)])
@@ -1129,11 +1146,99 @@ fn help_lines() -> Vec<Line<'static>> {
     out
 }
 
-fn draw_overlay(f: &mut Frame, ui: &Ui) {
+/// `text` in lines of at most `width` characters, a line cut where it is too long.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+        }
+        out.extend(chars.chunks(width).map(|c| c.iter().collect::<String>()));
+    }
+    out
+}
+
+/// The lines of `text` that are in view in a box `r`, and the scroll that puts
+/// the last of them at the bottom at most: a scroll past the end is the end.
+fn window(text: &str, r: Rect, scroll: u16) -> (Vec<Line<'static>>, u16) {
+    let lines = wrapped(text, r.width.saturating_sub(2) as usize);
+    let room = r.height.saturating_sub(2) as usize;
+    let at = (scroll as usize).min(lines.len().saturating_sub(room));
+    let shown = lines
+        .into_iter()
+        .skip(at)
+        .take(room)
+        .map(Line::from)
+        .collect();
+    (shown, at as u16)
+}
+
+/// What the question of a dialog is drawn on: its box, and its lines.
+struct Asked {
+    r: Rect,
+    lines: Vec<Line<'static>>,
+    fits: bool,
+}
+
+/// The question of a confirm, in as many lines as it takes and never cut: when the
+/// body is too small to show all of it, `fits` is false and the box says so.
+fn ask(inside: Rect, said: &[String]) -> Asked {
+    let w = inside.width.min(76);
+    let text_w = w.saturating_sub(4) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, line) in said.iter().enumerate() {
+        for part in wrapped(line, text_w) {
+            let style = if i == 0 {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(Span::styled(format!(" {part}"), style)));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        " [y] confirm    [n] or Esc cancel",
+        Style::default().fg(Color::Yellow),
+    )));
+    let h = (lines.len() as u16).saturating_add(2);
+    let fits = text_w >= 24 && h <= inside.height;
+    if fits {
+        let r = Rect::new(
+            inside.x + inside.width.saturating_sub(w) / 2,
+            inside.y + inside.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        return Asked { r, lines, fits };
+    }
+    let lines = vec![
+        Line::from(Span::styled(
+            " Too small to show the question.",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(Span::styled(
+            " Make the terminal larger, or n.",
+            Style::default().fg(Color::Gray),
+        )),
+    ];
+    Asked {
+        r: inside,
+        lines,
+        fits,
+    }
+}
+
+fn draw_overlay(f: &mut Frame, ui: &mut Ui, v: &View) {
     let area = f.area();
     // A dialog sits in the body: the footer under it still shows its keys.
     let inside = frame(area)[1];
-    match &ui.mode {
+    ui.asked = false;
+    match &mut ui.mode {
         InputMode::Modal {
             title,
             body,
@@ -1141,14 +1246,13 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
         } => {
             let r = centered_rect(86, 82, inside);
             f.render_widget(Clear, r);
+            let (lines, at) = window(body, r, *scroll);
+            *scroll = at;
             f.render_widget(
-                Paragraph::new(body.as_str())
-                    .block(raised(
-                        format!(" {title} [Esc/q close, j/k scroll] "),
-                        RAISED_BORDER,
-                    ))
-                    .scroll((*scroll, 0))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(lines).block(raised(
+                    format!(" {title} [Esc/q close, j/k scroll] "),
+                    RAISED_BORDER,
+                )),
                 r,
             );
         }
@@ -1158,29 +1262,25 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
             let lines = help_lines();
             let room = r.height.saturating_sub(2) as usize;
             let most = lines.len().saturating_sub(room) as u16;
+            *scroll = (*scroll).min(most);
             f.render_widget(
                 Paragraph::new(lines)
                     .block(raised(
                         " keys · from the one table · ? or Esc closes · j/k scroll ".into(),
                         RAISED_BORDER,
                     ))
-                    .scroll(((*scroll).min(most), 0)),
+                    .scroll((*scroll, 0)),
                 r,
             );
         }
         InputMode::Confirm { act, subject } => {
-            let r = centered_rect(54, 24, inside);
-            f.render_widget(Clear, r);
+            let asked = ask(inside, &subject.question(*act, &v.kube.context_name));
+            f.render_widget(Clear, asked.r);
             f.render_widget(
-                Paragraph::new(format!(
-                    "{} {}?\n\nPress [y] to confirm or [n]/[Esc] to cancel.",
-                    act.label(),
-                    subject.name()
-                ))
-                .block(raised(" Confirm ".into(), Color::Red))
-                .wrap(Wrap { trim: false }),
-                r,
+                Paragraph::new(asked.lines).block(raised(" Confirm ".into(), Color::Red)),
+                asked.r,
             );
+            ui.asked = asked.fits;
         }
         InputMode::Pick(p) => draw_pick(f, area, p),
         InputMode::Palette(p) => draw_palette(f, area, p),
@@ -1463,7 +1563,7 @@ mod tests {
             b.account.as_deref(),
             Cloud::Ok,
         );
-        let anchor = h.chips.iter().find(|c| c.of == of).map(|c| c.rect);
+        let anchor = h.chips.iter().find(|c| c.of.is(&of)).map(|c| c.rect);
         ui.mode = InputMode::Pick(pick_for(of, b, names, Some("hanzo"), anchor));
     }
 
@@ -1644,7 +1744,12 @@ mod tests {
             b.account.as_deref(),
             Cloud::Ok,
         );
-        let acct = h.chips.iter().find(|c| c.of == Of::Account).unwrap().rect;
+        let acct = h
+            .chips
+            .iter()
+            .find(|c| matches!(c.of, Of::Account))
+            .unwrap()
+            .rect;
         assert_eq!(acct.y, 0);
         assert_eq!(acct.right(), AREA.width, "flush with the right edge");
         let mut u = ui(ViewTab::Machines);
@@ -1770,16 +1875,14 @@ mod tests {
             Cloud::Ok,
         );
         let wants = [Of::Namespace, Of::Machine, Of::Account];
-        assert_eq!(
-            h.chips.iter().map(|c| c.of.clone()).collect::<Vec<_>>(),
-            wants
-        );
+        assert_eq!(h.chips.len(), wants.len());
+        assert!(h.chips.iter().zip(&wants).all(|(c, w)| c.of.is(w)));
         for c in &h.chips {
             for x in c.rect.x..c.rect.right() {
                 let (mut u, mut b) = (ui(ViewTab::Machines), board());
                 let got = press(click(x, 0), AREA, &mut u, &mut b, &head, 0);
                 assert!(
-                    matches!(&got, Some(Intent::Open(of)) if *of == c.of),
+                    matches!(&got, Some(Intent::Open(of)) if of.is(&c.of)),
                     "{:?} at {x}: {got:?}",
                     c.of
                 );
@@ -1924,7 +2027,10 @@ mod tests {
         assert!(press(click(8, body.y + 3), AREA, &mut u, &mut b, &head, 2).is_none());
         assert_eq!(u.table.selected(), Some(1));
         u.mode = InputMode::Pick(pick_for(
-            Of::Action(vec![Act::Describe, Act::Logs]),
+            Of::Action(
+                vec![Act::Describe, Act::Logs],
+                Box::new(Subject::Row(pod("b-2", "dgx"))),
+            ),
             &b,
             &Names::default(),
             None,
@@ -1936,7 +2042,7 @@ mod tests {
         let pop = pick_rect(AREA, p);
         let got = press(click(pop.x + 2, pop.y + 2), AREA, &mut u, &mut b, &head, 2);
         assert!(
-            matches!(got, Some(Intent::Chosen(Of::Action(_), 1, _))),
+            matches!(got, Some(Intent::Chosen(Of::Action(..), 1, _))),
             "{got:?}"
         );
     }
@@ -2797,7 +2903,7 @@ mod tests {
         for of in [Of::Namespace, Of::Machine, Of::Account] {
             assert!(hits
                 .iter()
-                .any(|(_, t)| matches!(t, Target::Chip(x) if *x == of)));
+                .any(|(_, t)| matches!(t, Target::Chip(x) if x.is(&of))));
         }
     }
 
@@ -2899,5 +3005,219 @@ mod tests {
             .join("\n");
         println!("{shot}");
         assert_eq!(buf.area, AREA);
+    }
+
+    fn confirm_of(act: Act, row: ResourceRow) -> InputMode {
+        InputMode::Confirm {
+            act,
+            subject: Box::new(Subject::Row(row)),
+        }
+    }
+
+    #[test]
+    fn a_confirm_names_the_act_the_kind_the_place_and_the_cluster_and_says_when_it_could_not() {
+        let b = board();
+        let kube = offline();
+        let mut u = ui(ViewTab::Workloads);
+        u.mode = confirm_of(Act::Delete, pod("gateway-1", "dbc"));
+        let t = text(&render(&mut u, &b, &kube, &[]));
+        for want in [
+            "Confirm",
+            "delete?",
+            "pods",
+            "gateway-1",
+            "hanzo",
+            kube.context_name.as_str(),
+        ] {
+            assert!(t.contains(want), "{want}:\n{t}");
+        }
+        assert!(u.asked, "the whole question was drawn");
+        // A name that does not fit on a line is carried over to the next, never cut.
+        let long = "a".repeat(150);
+        u.mode = confirm_of(Act::Delete, pod(&long, "dbc"));
+        let t = text(&render_at(
+            Rect::new(0, 0, 60, 30),
+            &mut u,
+            &b,
+            &kube,
+            &[],
+            None,
+            &[],
+            None,
+        ));
+        let seen: usize = t.matches('a').count();
+        assert!(u.asked);
+        assert!(seen >= 150, "all {seen} of the 150 letters are on screen");
+        // A terminal too small for it says so, and does not take a yes.
+        u.mode = confirm_of(Act::Delete, pod(&"a".repeat(400), "dbc"));
+        let t = text(&render_at(
+            Rect::new(0, 0, 40, 14),
+            &mut u,
+            &b,
+            &kube,
+            &[],
+            None,
+            &[],
+            None,
+        ));
+        assert!(!u.asked);
+        assert!(t.contains("Too small to show the question"), "{t}");
+        // Any other mode is not a question.
+        u.mode = InputMode::Normal;
+        render(&mut u, &b, &kube, &[]);
+        assert!(!u.asked);
+    }
+
+    #[test]
+    fn an_address_is_shown_whole_before_it_is_opened() {
+        let b = board();
+        let mut u = ui(ViewTab::Network);
+        let mut ingress = pod("web", "-");
+        ingress.kind = ResourceKind::Ingresses;
+        ingress.detail = "https://hanzo.ai/some/long/path?with=query".into();
+        u.mode = confirm_of(Act::Browse, ingress);
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        assert!(t.contains("open in browser?"), "{t}");
+        assert!(
+            t.contains("https://hanzo.ai/some/long/path?with=query"),
+            "{t}"
+        );
+        assert!(u.asked);
+    }
+
+    #[test]
+    fn a_modal_is_never_scrolled_past_its_end_and_the_end_is_one_key_from_the_page_above() {
+        let b = board();
+        let mut u = ui(ViewTab::Workloads);
+        let body = || {
+            (0..100)
+                .map(|i| format!("line-{i:03}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        u.mode = InputMode::Modal {
+            title: "Logs".into(),
+            body: body(),
+            scroll: u16::MAX,
+        };
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        assert!(t.contains("line-099"), "the end is in view:\n{t}");
+        assert!(!t.contains("line-000"));
+        let InputMode::Modal { scroll, .. } = &u.mode else {
+            panic!()
+        };
+        assert!(
+            *scroll < 100,
+            "the scroll is a place in the text, not u16::MAX: {scroll}"
+        );
+        let end = *scroll;
+        // One key up shows one line more of what is above.
+        let up = super::super::input::scrolled(end, Go::By(-1));
+        assert_eq!(up, end - 1);
+        u.mode = InputMode::Modal {
+            title: "Logs".into(),
+            body: body(),
+            scroll: up,
+        };
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        assert!(t.contains("line-098") && !t.contains("line-099"), "{t}");
+        // The help is held to its end the same way.
+        u.mode = InputMode::Help { scroll: u16::MAX };
+        render(&mut u, &b, &offline(), &[]);
+        let InputMode::Help { scroll } = &u.mode else {
+            panic!()
+        };
+        assert!(*scroll < 500, "{scroll}");
+        // A long line is wrapped to the box, and nothing of it is lost.
+        u.mode = InputMode::Modal {
+            title: "Logs".into(),
+            body: "x".repeat(400),
+            scroll: 0,
+        };
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        assert_eq!(t.matches('x').count(), 400);
+    }
+
+    #[test]
+    fn no_control_character_is_drawn_from_a_row_a_status_a_modal_or_a_question() {
+        let b = board();
+        let kube = offline();
+        let nasty = "a\x1b[2Jb\x1b]52;c;ZXZpbA==\x07c\u{9b}d";
+        let mut p = pod(nasty, "dbc");
+        p.status = nasty.into();
+        p.detail = nasty.into();
+        let drawn = |buf: &Buffer| {
+            buf.content()
+                .iter()
+                .all(|c| !c.symbol().chars().any(|ch| ch.is_control()))
+        };
+        // A row that no landing cleaned: the frame is scrubbed all the same.
+        let mut u = ui(ViewTab::Workloads);
+        u.status = nasty.into();
+        let buf = render(&mut u, &b, &kube, &[&p]);
+        assert!(drawn(&buf));
+        assert!(
+            text(&buf).contains("a"),
+            "and the rest of the text is still there"
+        );
+        u.mode = InputMode::Modal {
+            title: nasty.into(),
+            body: format!("{nasty}\n{nasty}"),
+            scroll: 0,
+        };
+        assert!(drawn(&render(&mut u, &b, &kube, &[&p])));
+        u.mode = confirm_of(Act::Delete, p.clone());
+        assert!(drawn(&render(&mut u, &b, &kube, &[&p])));
+        let mut u = ui(ViewTab::Workloads);
+        u.drawer = Some(Drawer::default());
+        let d = Detail {
+            kind: "pods",
+            title: nasty.into(),
+            stamp: nasty.into(),
+            fields: vec![("status", Some(nasty.into()))],
+            body: Body::Text(nasty.into()),
+        };
+        assert!(drawn(&render_at(
+            AREA,
+            &mut u,
+            &b,
+            &kube,
+            &[&p],
+            None,
+            &[],
+            Some(&d)
+        )));
+    }
+
+    #[test]
+    fn a_name_of_any_length_or_a_terminal_of_any_size_never_overflows_the_layout() {
+        let huge = "n".repeat(70_000);
+        let area = Rect::new(0, 0, 120, 40);
+        let h = header(
+            area,
+            &Head { ns: huge.clone() },
+            Some(huge.as_str()),
+            Some(huge.as_str()),
+            Cloud::Ok,
+        );
+        assert!(
+            h.chips
+                .iter()
+                .all(|c| c.rect.width == 0 || c.rect.right() <= area.right()),
+            "a chip is cut to the room it has, or has none"
+        );
+        let p = Pick::new(
+            Of::Namespace,
+            vec![huge.clone(), "b".into()],
+            Some(0),
+            Some(huge),
+            None,
+        );
+        for (w, ht) in [(120, 40), (1, 1), (2, 2), (0, 0), (3, 1)] {
+            let area = Rect::new(0, 0, w, ht);
+            let r = pick_rect(area, &p);
+            assert!(r.width <= area.width && r.height <= area.height);
+            let _ = pick_lines(area, &p);
+        }
     }
 }
