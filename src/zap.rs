@@ -78,6 +78,32 @@ pub(crate) async fn send(
     token: &str,
     body: Option<&Value>,
 ) -> Result<Reply> {
+    let (status, body) = send_bytes(sock, method, target, token, body).await?;
+    if body.is_empty() {
+        return Ok(Reply {
+            status,
+            body: Value::Null,
+        });
+    }
+    // A body that is not JSON is still the caller's to show — the same rule the
+    // HTTP seam follows, so an error page never becomes a parse failure here.
+    let value = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+    Ok(Reply {
+        status,
+        body: value,
+    })
+}
+
+/// The same exchange with the response body left as the exact bytes the frame
+/// carried: for an answer that is data, not JSON.
+pub(crate) async fn send_bytes(
+    sock: &Path,
+    method: &Method,
+    target: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Vec<u8>)> {
     let payload = match body {
         Some(v) => serde_json::to_vec(v).context("encoding the request body")?,
         None => Vec::new(),
@@ -107,20 +133,7 @@ pub(crate) async fn send(
         .context("reading the response frame")?;
 
     let (status, body) = decode_response(&reply)?;
-    if body.is_empty() {
-        return Ok(Reply {
-            status,
-            body: Value::Null,
-        });
-    }
-    // A body that is not JSON is still the caller's to show — the same rule the
-    // HTTP seam follows, so an error page never becomes a parse failure here.
-    let value = serde_json::from_slice(body)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
-    Ok(Reply {
-        status,
-        body: value,
-    })
+    Ok((status, body.to_vec()))
 }
 
 // ---- framing ----------------------------------------------------------------

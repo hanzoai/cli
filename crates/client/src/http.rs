@@ -190,8 +190,7 @@ impl Http {
         Http { client }
     }
 
-    /// One try: the reply and the wait its `Retry-After` named, or the fault and whether it passes.
-    async fn once(&self, request: &Request) -> Result<(Reply, Option<Duration>), (Error, bool)> {
+    fn prepared(&self, request: &Request) -> reqwest::RequestBuilder {
         let mut call = self.client.request(request.method.clone(), &request.url);
         if let Some(token) = &request.token {
             call = call.bearer_auth(token);
@@ -202,6 +201,24 @@ impl Http {
         if let Some(body) = &request.body {
             call = call.json(body);
         }
+        call
+    }
+
+    /// One fetch of a body that is not text: the status and the exact bytes the server sent.
+    pub async fn bytes(&self, request: &Request) -> Result<(u16, Vec<u8>), Error> {
+        let wire = |e: reqwest::Error| Error::Wire {
+            url: request.url.clone(),
+            cause: e.to_string(),
+        };
+        let answer = self.prepared(request).send().await.map_err(wire)?;
+        let status = answer.status().as_u16();
+        let body = answer.bytes().await.map_err(wire)?;
+        Ok((status, body.to_vec()))
+    }
+
+    /// One try: the reply and the wait its `Retry-After` named, or the fault and whether it passes.
+    async fn once(&self, request: &Request) -> Result<(Reply, Option<Duration>), (Error, bool)> {
+        let call = self.prepared(request);
         let fault = |e: reqwest::Error| {
             (
                 Error::Wire {
