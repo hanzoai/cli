@@ -20,7 +20,7 @@ use clap::{Args, Subcommand};
 use hanzo_client::Method;
 use serde_json::{json, Map, Value};
 
-use crate::commands::product::{enc, Seam};
+use crate::commands::product::{enc, HttpStatusError, Seam};
 
 const JOBS: &str = "/v1/workflow/namespaces/gpu-jobs/activities";
 const FLEET: &str = "/v1/workflow/namespaces/fleet/activities";
@@ -781,7 +781,8 @@ fn render_fleet(rows: &[Value]) -> String {
 // ---------------------------------------------------------------------------
 
 fn is_not_found(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("(404)")
+    e.downcast_ref::<HttpStatusError>()
+        .is_some_and(|err| err.status == 404)
 }
 
 /// What a namespace listing returned, and whether the cap cut it short.
@@ -1457,6 +1458,22 @@ mod tests {
         let ok =
             W::try_parse_from(["w", "--memory-gb", "1", "--attempts", "1", "--", "x"]).unwrap();
         assert_eq!(ok.s.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn text_in_a_gateway_error_cannot_redirect_a_cancel() {
+        let (base, seen) = serve(vec![(
+            "/v1/workflow/namespaces/gpu-jobs/activities/job-1/job-1/cancel",
+            503,
+            json!({"message": "backend (404) unavailable"}),
+        )])
+        .await;
+        let seam = Seam::for_http_test(&base, "tok", None);
+        let err = on_job(&seam, Method::POST, "job-1", "/cancel", Some(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<HttpStatusError>().unwrap().status, 503);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
