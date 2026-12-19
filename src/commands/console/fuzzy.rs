@@ -133,10 +133,6 @@ impl Query {
         self.words.is_empty()
     }
 
-    pub fn words(&self) -> &[String] {
-        &self.words
-    }
-
     /// How well the query fits a row whose searchable text is `fields`, the most
     /// telling first; `None` when a word fits none of them.
     pub fn score(&self, fields: &[&str]) -> Option<i32> {
@@ -213,7 +209,10 @@ mod tests {
 
     #[test]
     fn an_exact_prefix_beats_a_word_start_beats_the_middle() {
-        let got = best("gate", &["agate-1", "hanzo/gateway-1", "gateway", "navigate"]);
+        let got = best(
+            "gate",
+            &["agate-1", "hanzo/gateway-1", "gateway", "navigate"],
+        );
         assert_eq!(got[0], "gateway", "{got:?}");
         assert_eq!(got[1], "hanzo/gateway-1", "{got:?}");
         assert_eq!(got.last(), Some(&"navigate"), "{got:?}");
@@ -236,7 +235,9 @@ mod tests {
         let q = Query::new("gate run");
         assert!(q.score(&["gateway-1", "Running"]).is_some());
         assert!(q.score(&["gateway-1", "Pending"]).is_none());
-        let by_name = Query::new("run").score(&["running-job", "Pending"]).unwrap();
+        let by_name = Query::new("run")
+            .score(&["running-job", "Pending"])
+            .unwrap();
         let by_status = Query::new("run").score(&["gateway", "Running"]).unwrap();
         assert!(by_name > by_status);
     }

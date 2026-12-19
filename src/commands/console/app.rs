@@ -380,9 +380,7 @@ pub(super) fn project<'a>(
 ) -> Shown<'a> {
     let now = board.now();
     let how = lens_ref(ui, board);
-    let (models, mut slice) = machine
-        .map(|m| board.slice_models(m))
-        .unwrap_or_default();
+    let (models, mut slice) = machine.map(|m| board.slice_models(m)).unwrap_or_default();
     let mut shown = Shown {
         rows: Vec::new(),
         svc: Vec::new(),
@@ -800,8 +798,13 @@ impl App {
                 }
                 if let InputMode::Pick(p) = &mut ui.mode {
                     if p.of == Of::Namespace {
-                        let fresh =
-                            pick_for(Of::Namespace, board, &self.names, self.ns.as_deref(), p.anchor);
+                        let fresh = pick_for(
+                            Of::Namespace,
+                            board,
+                            &self.names,
+                            self.ns.as_deref(),
+                            p.anchor,
+                        );
                         p.items = fresh.items;
                         p.current = fresh.current;
                         p.note = fresh.note;
@@ -834,7 +837,9 @@ impl App {
                             scroll: 0,
                         };
                     }
-                    Done::Modal(title, _) => ui.status = format!("{title} is ready: ask for it again"),
+                    Done::Modal(title, _) => {
+                        ui.status = format!("{title} is ready: ask for it again")
+                    }
                 }
             }
         }
@@ -1037,7 +1042,12 @@ impl App {
                 })
             }
             (
-                Act::Describe | Act::Yaml | Act::Logs | Act::PreviousLogs | Act::Restart | Act::Delete,
+                Act::Describe
+                | Act::Yaml
+                | Act::Logs
+                | Act::PreviousLogs
+                | Act::Restart
+                | Act::Delete,
                 Subject::Row(r),
             ) if !matches!(act, Act::Logs | Act::PreviousLogs) || r.kind == ResourceKind::Pods => {
                 self.spawn_act(act, r.clone());
@@ -1328,9 +1338,14 @@ impl App {
             }
             Intent::Palette => {
                 let units = cx.board.units();
-                let rows: Vec<ResourceRow> = self.rows.entries.iter().map(|e| e.row.clone()).collect();
-                let services: Vec<UnifiedWorkload> =
-                    self.services.entries.iter().map(|e| e.row.clone()).collect();
+                let rows: Vec<ResourceRow> =
+                    self.rows.entries.iter().map(|e| e.row.clone()).collect();
+                let services: Vec<UnifiedWorkload> = self
+                    .services
+                    .entries
+                    .iter()
+                    .map(|e| e.row.clone())
+                    .collect();
                 let entries = palette::entries(&self.known(cx.board, &units, &rows, &services));
                 cx.ui.mode = InputMode::Palette(Palette::new(entries, self.recents.clone()));
             }
@@ -1340,13 +1355,7 @@ impl App {
                 self.recents.truncate(palette::RECENT);
                 match entry.what {
                     Pal::Cmd(cmd) => {
-                        return input::apply(
-                            Resolved::Cmd(cmd),
-                            cx.ui,
-                            cx.board,
-                            cx.len,
-                            cx.half,
-                        );
+                        return input::apply(Resolved::Cmd(cmd), cx.ui, cx.board, cx.len, cx.half);
                     }
                     Pal::Tab(tab) => return Some(Intent::Tab(tab)),
                     Pal::Kind(kind) => {
@@ -1357,7 +1366,13 @@ impl App {
                         cx.ui.tab = view_of(kind);
                         cx.ui.status = format!("viewing {}", kind.title());
                     }
-                    Pal::Namespace(ns) => return Some(Intent::Chosen(Of::Namespace, usize::from(ns.is_some()), ns.unwrap_or_else(|| "all".to_string()))),
+                    Pal::Namespace(ns) => {
+                        return Some(Intent::Chosen(
+                            Of::Namespace,
+                            usize::from(ns.is_some()),
+                            ns.unwrap_or_else(|| "all".to_string()),
+                        ))
+                    }
                     Pal::Context(ctx) => {
                         self.kube = KubeProvider::connect(Some(&ctx));
                         self.names = Names::default();
@@ -1641,8 +1656,8 @@ fn run_interactive_kubectl(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::input::scope_of;
+    use super::*;
     use std::time::Duration;
 
     #[test]
@@ -1747,7 +1762,11 @@ mod tests {
         assert_eq!(pod.id(), "hanzo/gw-1");
         assert!(pod.acts().contains(&Act::CopyId) && !pod.acts().contains(&Act::Browse));
         let node = Subject::Row(row(ResourceKind::Nodes, "", "dgx", "-"));
-        assert_eq!(node.id(), "dgx", "a cluster-wide thing has no namespace to name");
+        assert_eq!(
+            node.id(),
+            "dgx",
+            "a cluster-wide thing has no namespace to name"
+        );
         let mut ingress = row(ResourceKind::Ingresses, "hanzo", "web", "-");
         ingress.detail = "https://hanzo.ai, extra".into();
         let ingress = Subject::Row(ingress);
@@ -1777,7 +1796,11 @@ mod tests {
             local: true,
             ..Default::default()
         };
-        assert_eq!(Subject::Model(here, idle).url(), None, "an unloaded model serves nothing");
+        assert_eq!(
+            Subject::Model(here, idle).url(),
+            None,
+            "an unloaded model serves nothing"
+        );
         let machine = Subject::Machine(Unit {
             record: Some("dev_isis".into()),
             label: "isis".into(),
@@ -1809,12 +1832,17 @@ mod tests {
         let t0 = Instant::now();
         board.at = Some(t0);
         let mut a = app();
-        a.rows.observe(t0, vec![pod("gw-1", "Running"), pod("job-1", "Running")]);
-        a.rows.observe(t0 + Duration::from_secs(5), vec![pod("gw-1", "Running")]);
+        a.rows
+            .observe(t0, vec![pod("gw-1", "Running"), pod("job-1", "Running")]);
+        a.rows
+            .observe(t0 + Duration::from_secs(5), vec![pod("gw-1", "Running")]);
         let mut ui = Ui::new(ViewTab::Workloads, String::new());
         let names = |a: &App, ui: &Ui, b: &Board| -> (Vec<String>, Vec<bool>) {
             let s = project(a, ui, b, None);
-            (s.rows.iter().map(|r| r.name.clone()).collect(), s.slice.done.clone())
+            (
+                s.rows.iter().map(|r| r.name.clone()).collect(),
+                s.slice.done.clone(),
+            )
         };
         board.at = Some(t0 + Duration::from_secs(10));
         let (n, done) = names(&a, &ui, &board);
@@ -1822,7 +1850,11 @@ mod tests {
         assert_eq!(done, [false, true], "marked done");
         board.at = Some(t0 + Duration::from_secs(120));
         let (n, _) = names(&a, &ui, &board);
-        assert_eq!(n, ["gw-1"], "after the grace window it leaves the active view");
+        assert_eq!(
+            n,
+            ["gw-1"],
+            "after the grace window it leaves the active view"
+        );
         let slice = project(&a, &ui, &board, None).slice;
         assert_eq!(slice.hidden, 1, "and the title can say so");
         ui.lens[ViewTab::Workloads as usize].history = true;
@@ -1837,7 +1869,11 @@ mod tests {
         let t0 = Instant::now();
         a.rows.observe(
             t0,
-            vec![pod("gateway-1", "Running"), pod("sql-0", "Running"), pod("kv-0", "Failed")],
+            vec![
+                pod("gateway-1", "Running"),
+                pod("sql-0", "Running"),
+                pod("kv-0", "Failed"),
+            ],
         );
         let mut ui = Ui::new(ViewTab::Workloads, String::new());
         ui.lens[ViewTab::Workloads as usize].query = "gw".into();
@@ -1846,12 +1882,19 @@ mod tests {
         assert_eq!(s.rows[0].name, "gateway-1");
         assert_eq!((s.slice.ids.len(), s.slice.total), (1, 3));
         ui.tab = ViewTab::Events;
-        assert_eq!(project(&a, &ui, &board, None).rows.len(), 3, "events keep their own lens");
+        assert_eq!(
+            project(&a, &ui, &board, None).rows.len(),
+            3,
+            "events keep their own lens"
+        );
         ui.tab = ViewTab::Workloads;
         ui.lens[ViewTab::Workloads as usize].query = String::new();
         ui.lens[ViewTab::Workloads as usize].set_facet(Facet::Status, Some("failed".into()));
         let s = project(&a, &ui, &board, None);
-        assert_eq!(s.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["kv-0"]);
+        assert_eq!(
+            s.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["kv-0"]
+        );
     }
 
     #[test]
@@ -1863,7 +1906,10 @@ mod tests {
         a.rows.observe(Instant::now(), vec![pod("gw-1", "Running")]);
         a.reset_read();
         assert_eq!(a.epoch, before + 1);
-        assert!(a.rows.entries.is_empty(), "nothing of the old namespace is kept as done");
+        assert!(
+            a.rows.entries.is_empty(),
+            "nothing of the old namespace is kept as done"
+        );
         a.land(
             Landed::Read {
                 epoch: before,
@@ -1876,7 +1922,10 @@ mod tests {
             &mut ui,
             &mut board,
         );
-        assert!(a.rows.entries.is_empty(), "a read of the old namespace is dropped");
+        assert!(
+            a.rows.entries.is_empty(),
+            "a read of the old namespace is dropped"
+        );
         a.land(
             Landed::Read {
                 epoch: a.epoch,
@@ -1904,10 +1953,21 @@ mod tests {
             &mut ui,
             &mut board,
         );
-        assert_eq!(a.rows.entries.len(), 1, "a failed read keeps the last good list");
-        assert!(a.stamp().starts_with("cluster unreachable · last read"), "{}", a.stamp());
+        assert_eq!(
+            a.rows.entries.len(),
+            1,
+            "a failed read keeps the last good list"
+        );
+        assert!(
+            a.stamp().starts_with("cluster unreachable · last read"),
+            "{}",
+            a.stamp()
+        );
         assert!(ui.status.contains("connection refused"));
-        assert!(a.due > Instant::now(), "a failing cluster is read less often");
+        assert!(
+            a.due > Instant::now(),
+            "a failing cluster is read less often"
+        );
     }
 
     #[test]
@@ -1917,11 +1977,19 @@ mod tests {
         let mut board = Board::default();
         a.jobs = 2;
         ui.mode = InputMode::Help { scroll: 0 };
-        a.land(Landed::Done(Done::Modal("Logs x".into(), "body".into())), &mut ui, &mut board);
+        a.land(
+            Landed::Done(Done::Modal("Logs x".into(), "body".into())),
+            &mut ui,
+            &mut board,
+        );
         assert!(matches!(ui.mode, InputMode::Help { .. }));
         assert!(ui.status.contains("Logs x is ready"));
         ui.mode = InputMode::Normal;
-        a.land(Landed::Done(Done::Modal("Logs y".into(), "body".into())), &mut ui, &mut board);
+        a.land(
+            Landed::Done(Done::Modal("Logs y".into(), "body".into())),
+            &mut ui,
+            &mut board,
+        );
         assert!(matches!(&ui.mode, InputMode::Modal { title, .. } if title == "Logs y"));
         assert_eq!(a.jobs, 0);
     }

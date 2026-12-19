@@ -559,7 +559,13 @@ fn stay(ui: &mut Ui, mut p: Palette, by: isize) -> Option<Intent> {
 }
 
 /// A key while the search is being typed.
-fn search(got: Resolved, ui: &mut Ui, board: &mut Board, len: usize, half: isize) -> Option<Intent> {
+fn search(
+    got: Resolved,
+    ui: &mut Ui,
+    board: &mut Board,
+    len: usize,
+    half: isize,
+) -> Option<Intent> {
     match got {
         Resolved::Cmd(Cmd::Accept) => ui.mode = InputMode::Normal,
         Resolved::Cmd(Cmd::Cancel) => {
@@ -739,7 +745,12 @@ mod tests {
         assert_eq!(ui.table.selected(), Some(5), "half a page is `half` rows");
         type_keys(&mut ui, &mut b, 50, &[ctrl('u')]);
         assert_eq!(ui.table.selected(), Some(0));
-        type_keys(&mut ui, &mut b, 50, &[code(KeyCode::Down), code(KeyCode::Down), code(KeyCode::Up)]);
+        type_keys(
+            &mut ui,
+            &mut b,
+            50,
+            &[code(KeyCode::Down), code(KeyCode::Down), code(KeyCode::Up)],
+        );
         assert_eq!(ui.table.selected(), Some(1));
         // An empty list has no cursor to move.
         let (mut ui, mut b) = table();
@@ -757,15 +768,27 @@ mod tests {
         // Letters that are commands elsewhere are text here.
         type_keys(&mut ui, &mut b, 5, &text("jgate"));
         assert_eq!(ui.lens[ViewTab::Services as usize].query, "jgate");
-        assert_eq!(ui.table.selected(), Some(0), "the list follows the best match");
+        assert_eq!(
+            ui.table.selected(),
+            Some(0),
+            "the list follows the best match"
+        );
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Backspace)]);
         type_keys(&mut ui, &mut b, 5, &[ctrl('w'), ch('g'), ch('w')]);
         assert_eq!(ui.lens[ViewTab::Services as usize].query, "gw");
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Down)]);
-        assert_eq!(ui.table.selected(), Some(1), "arrows move among the results while typing");
+        assert_eq!(
+            ui.table.selected(),
+            Some(1),
+            "arrows move among the results while typing"
+        );
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Enter)]);
         assert!(matches!(ui.mode, InputMode::Normal));
-        assert_eq!(ui.lens[ViewTab::Services as usize].query, "gw", "Enter keeps it");
+        assert_eq!(
+            ui.lens[ViewTab::Services as usize].query,
+            "gw",
+            "Enter keeps it"
+        );
         // Esc in the list clears a kept search before anything else.
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Esc)]);
         assert_eq!(ui.lens[ViewTab::Services as usize].query, "");
@@ -795,7 +818,11 @@ mod tests {
         let lens = |ui: &Ui| ui.lens[ViewTab::Services as usize].clone();
         type_keys(&mut ui, &mut b, 5, &[ch('s')]);
         assert_eq!(lens(&ui).sort, super::super::lens::Sort::Name);
-        assert_eq!(ui.table.selected(), Some(0), "a new order starts from the top");
+        assert_eq!(
+            ui.table.selected(),
+            Some(0),
+            "a new order starts from the top"
+        );
         type_keys(&mut ui, &mut b, 5, &[ch('s'), ch('s')]);
         assert_eq!(lens(&ui).sort, super::super::lens::Sort::Natural);
         assert!(!lens(&ui).history);
@@ -812,10 +839,17 @@ mod tests {
         let d = ui.drawer.as_ref().expect("the drawer opens");
         assert!(d.focused);
         type_keys(&mut ui, &mut b, 5, &text("jjj"));
-        assert_eq!(ui.drawer.as_ref().unwrap().scroll, 3, "j scrolls the drawer");
+        assert_eq!(
+            ui.drawer.as_ref().unwrap().scroll,
+            3,
+            "j scrolls the drawer"
+        );
         assert_eq!(ui.table.selected(), Some(0), "and not the list");
         type_keys(&mut ui, &mut b, 5, &[ch('h')]);
-        assert!(!ui.drawer.as_ref().unwrap().focused, "h gives the keys back");
+        assert!(
+            !ui.drawer.as_ref().unwrap().focused,
+            "h gives the keys back"
+        );
         type_keys(&mut ui, &mut b, 5, &[ch('j')]);
         assert_eq!(ui.table.selected(), Some(1), "the drawer follows the list");
         type_keys(&mut ui, &mut b, 5, &[ch('l')]);
@@ -826,25 +860,48 @@ mod tests {
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Enter)]);
         assert!(type_keys(&mut ui, &mut b, 5, &[ch('q')]).is_none());
         assert!(ui.drawer.is_none());
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('q')]), Some(Intent::Quit)));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('q')]),
+            Some(Intent::Quit)
+        ));
     }
 
     #[test]
     fn q_clears_a_search_before_it_leaves() {
         let (mut ui, mut b) = table();
-        type_keys(&mut ui, &mut b, 5, &[ch('/'), ch('a'), code(KeyCode::Enter)]);
+        type_keys(
+            &mut ui,
+            &mut b,
+            5,
+            &[ch('/'), ch('a'), code(KeyCode::Enter)],
+        );
         assert!(type_keys(&mut ui, &mut b, 5, &[ch('q')]).is_none());
         assert!(ui.lens[ViewTab::Services as usize].query.is_empty());
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('q')]), Some(Intent::Quit)));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('q')]),
+            Some(Intent::Quit)
+        ));
     }
 
     #[test]
     fn views_have_their_digits_and_brackets_and_chords_open_the_header_menus() {
         let (mut ui, mut b) = table();
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('3')]), Some(Intent::Tab(ViewTab::Models))));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('9')]), None), "there is no ninth view");
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch(']')]), Some(Intent::Tab(ViewTab::Network))));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('[')]), Some(Intent::Tab(ViewTab::Models))));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('3')]),
+            Some(Intent::Tab(ViewTab::Models))
+        ));
+        assert!(
+            type_keys(&mut ui, &mut b, 5, &[ch('9')]).is_none(),
+            "there is no ninth view"
+        );
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch(']')]),
+            Some(Intent::Tab(ViewTab::Network))
+        ));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('[')]),
+            Some(Intent::Tab(ViewTab::Models))
+        ));
         assert!(matches!(
             type_keys(&mut ui, &mut b, 5, &[ch('g'), ch('n')]),
             Some(Intent::Open(Of::Namespace))
@@ -857,11 +914,26 @@ mod tests {
             type_keys(&mut ui, &mut b, 5, &[ch('g'), ch('u')]),
             Some(Intent::Open(Of::Account))
         ));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('0')]), Some(Intent::AllNamespaces)));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ctrl('k')]), Some(Intent::Palette)));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch(':')]), Some(Intent::Palette)));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('f')]), Some(Intent::Facets)));
-        assert!(matches!(type_keys(&mut ui, &mut b, 5, &[ch('a')]), Some(Intent::Menu)));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('0')]),
+            Some(Intent::AllNamespaces)
+        ));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ctrl('k')]),
+            Some(Intent::Palette)
+        ));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch(':')]),
+            Some(Intent::Palette)
+        ));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('f')]),
+            Some(Intent::Facets)
+        ));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('a')]),
+            Some(Intent::Menu)
+        ));
         // In a view of one pane the arrows go to the neighbouring view, until the drawer is open.
         assert!(matches!(
             type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Left)]),
@@ -883,7 +955,10 @@ mod tests {
             ('S', Act::Shell),
         ] {
             let got = type_keys(&mut ui, &mut b, 5, &[ch(k)]);
-            assert!(matches!(got, Some(Intent::Run(a)) if a == act), "{k}: {got:?}");
+            assert!(
+                matches!(got, Some(Intent::Run(a)) if a == act),
+                "{k}: {got:?}"
+            );
         }
         let got = type_keys(&mut ui, &mut b, 5, &[ctrl('g')]);
         assert!(matches!(got, Some(Intent::Run(Act::Gpu))));
@@ -904,7 +979,10 @@ mod tests {
         type_keys(&mut ui, &mut b, 5, &[ch('?'), code(KeyCode::Esc)]);
         assert!(matches!(ui.mode, InputMode::Normal));
         type_keys(&mut ui, &mut b, 5, &[ch('?'), ch('q')]);
-        assert!(matches!(ui.mode, InputMode::Normal), "q closes it and does not leave");
+        assert!(
+            matches!(ui.mode, InputMode::Normal),
+            "q closes it and does not leave"
+        );
     }
 
     #[test]
@@ -935,13 +1013,24 @@ mod tests {
         let items: Vec<String> = ["all", "prod", "lab"].map(String::from).to_vec();
         ui.mode = InputMode::Pick(Pick::new(Of::Namespace, items, Some(0), None, None));
         type_keys(&mut ui, &mut b, 5, &[ch('j'), ch('j'), ch('k')]);
-        let InputMode::Pick(p) = &ui.mode else { panic!() };
+        let InputMode::Pick(p) = &ui.mode else {
+            panic!()
+        };
         assert_eq!(p.at, 1);
         type_keys(&mut ui, &mut b, 5, &[ch('/'), ch('l'), ch('a')]);
-        let InputMode::Pick(p) = &ui.mode else { panic!() };
-        assert_eq!(p.shown(), vec![2], "typing narrows, letters are not commands");
+        let InputMode::Pick(p) = &ui.mode else {
+            panic!()
+        };
+        assert_eq!(
+            p.shown(),
+            vec![2],
+            "typing narrows, letters are not commands"
+        );
         let got = type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Enter)]);
-        assert!(matches!(got, Some(Intent::Chosen(Of::Namespace, 2, ref t)) if t == "lab"), "{got:?}");
+        assert!(
+            matches!(got, Some(Intent::Chosen(Of::Namespace, 2, ref t)) if t == "lab"),
+            "{got:?}"
+        );
         assert!(matches!(ui.mode, InputMode::Normal));
         ui.mode = InputMode::Pick(Pick::new(Of::Machine, vec!["a".into()], None, None, None));
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Esc)]);
@@ -973,7 +1062,9 @@ mod tests {
         assert!(matches!(ui.mode, InputMode::Normal));
         open(&mut ui);
         type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Down)]);
-        let InputMode::Palette(p) = &ui.mode else { panic!() };
+        let InputMode::Palette(p) = &ui.mode else {
+            panic!()
+        };
         assert_eq!(p.at, 1);
         let got = type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Esc)]);
         assert!(got.is_none() && matches!(ui.mode, InputMode::Normal));
@@ -981,7 +1072,10 @@ mod tests {
         open(&mut ui);
         type_keys(&mut ui, &mut b, 5, &text("zzzz"));
         assert!(type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Enter)]).is_none());
-        assert!(matches!(ui.mode, InputMode::Palette(_)), "it stays for another try");
+        assert!(
+            matches!(ui.mode, InputMode::Palette(_)),
+            "it stays for another try"
+        );
     }
 
     #[test]
@@ -997,7 +1091,10 @@ mod tests {
         assert_eq!(b.pane, Pane::Workloads);
         assert!(ui.drawer.is_none());
         type_keys(&mut ui, &mut b, 0, &[ch('l')]);
-        assert!(ui.drawer.as_ref().is_some_and(|d| d.focused), "l on the last pane goes into the detail");
+        assert!(
+            ui.drawer.as_ref().is_some_and(|d| d.focused),
+            "l on the last pane goes into the detail"
+        );
         type_keys(&mut ui, &mut b, 0, &[ch('h')]);
         assert!(ui.drawer.as_ref().is_some_and(|d| !d.focused));
         type_keys(&mut ui, &mut b, 0, &[ch('l')]);
@@ -1007,9 +1104,18 @@ mod tests {
             ui.drawer.as_ref().is_some_and(|d| !d.focused),
             "Shift-Tab leaves the detail"
         );
-        type_keys(&mut ui, &mut b, 0, &[code(KeyCode::Esc), code(KeyCode::BackTab)]);
+        type_keys(
+            &mut ui,
+            &mut b,
+            0,
+            &[code(KeyCode::Esc), code(KeyCode::BackTab)],
+        );
         assert!(ui.drawer.is_none());
-        assert_eq!(b.pane, Pane::Models, "and with the detail shut it moves to the pane before");
+        assert_eq!(
+            b.pane,
+            Pane::Models,
+            "and with the detail shut it moves to the pane before"
+        );
     }
 
     #[test]
@@ -1018,7 +1124,10 @@ mod tests {
         let mut b = Board::default();
         type_keys(&mut ui, &mut b, 0, &[ch('>')]);
         assert_eq!(b.layout().cols, 55);
-        assert!(matches!(type_keys(&mut ui, &mut b, 0, &[ch('=')]), Some(Intent::Keep)));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 0, &[ch('=')]),
+            Some(Intent::Keep)
+        ));
         assert_eq!(b.layout(), ConsoleLayout::default());
         let (mut ui, mut b) = table();
         type_keys(&mut ui, &mut b, 5, &[ch('>')]);

@@ -4,9 +4,7 @@
 //! says why.
 
 use super::app::Subject;
-use crate::commands::up::compute::{
-    self, Board, Unit, BORDER_FOCUS, RAISED, RAISED_BORDER,
-};
+use crate::commands::up::compute::{self, Board, Unit, BORDER_FOCUS, RAISED, RAISED_BORDER};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -122,12 +120,26 @@ fn machine(u: &Unit, board: &Board) -> Vec<(&'static str, Option<String>)> {
         field("gpu", gpus.then(|| compute::gpu_name(s))),
         field("load", read.then(|| format!("{:.1}", m.load1))),
         field("cpu", pct(m.cpu_util.filter(|_| read).map(|c| c * 100.0))),
-        field("gpu util", pct((read && gpus).then_some(m.gpu_util * 100.0))),
+        field(
+            "gpu util",
+            pct((read && gpus).then_some(m.gpu_util * 100.0)),
+        ),
         field("memory", pct(compute::mem_pct(s, m).filter(|_| read))),
-        field("gpu temp", m.gpu_temp.filter(|_| read).map(|t| format!("{t:.0}°C"))),
+        field(
+            "gpu temp",
+            m.gpu_temp.filter(|_| read).map(|t| format!("{t:.0}°C")),
+        ),
         field("serving", m.model.clone()),
-        field("decode", m.decode.filter(|_| read).map(|d| format!("{} tok/s", compute::tokens(d)))),
-        field("capacity", board.caps.get(&u.host.to_lowercase()).map(|c| c.held())),
+        field(
+            "decode",
+            m.decode
+                .filter(|_| read)
+                .map(|d| format!("{} tok/s", compute::tokens(d))),
+        ),
+        field(
+            "capacity",
+            board.caps.get(&u.host.to_lowercase()).map(|c| c.held()),
+        ),
         field("record", u.record.clone()),
     ];
     if let Some(h) = host {
@@ -152,12 +164,25 @@ fn model(u: &Unit, m: &compute::ModelRow) -> Vec<(&'static str, Option<String>)>
             }),
         ),
         field("size", m.size_gib.map(|g| format!("{g:.1} GiB"))),
-        field("decode", met.decode.filter(|_| live).map(|d| format!("{} tok/s", compute::tokens(d)))),
-        field("prefill", met.prefill.filter(|_| live).map(|d| format!("{} tok/s", compute::tokens(d)))),
+        field(
+            "decode",
+            met.decode
+                .filter(|_| live)
+                .map(|d| format!("{} tok/s", compute::tokens(d))),
+        ),
+        field(
+            "prefill",
+            met.prefill
+                .filter(|_| live)
+                .map(|d| format!("{} tok/s", compute::tokens(d))),
+        ),
         field("ttft", met.ttft.filter(|_| live).map(compute::seconds)),
         field("running", met.running.filter(|_| live)),
         field("waiting", met.waiting.filter(|_| live)),
-        field("kv cache", pct(met.kv_cache.filter(|_| live).map(|k| k * 100.0))),
+        field(
+            "kv cache",
+            pct(met.kv_cache.filter(|_| live).map(|k| k * 100.0)),
+        ),
     ]
 }
 
@@ -254,7 +279,10 @@ impl Detail {
     fn lines(&self, spin: &str) -> Vec<Line<'static>> {
         let dim = Style::default().fg(Color::DarkGray);
         let plain = Style::default().fg(Color::Gray);
-        let mut out = vec![Line::from(Span::styled(self.stamp.clone(), dim)), Line::default()];
+        let mut out = vec![
+            Line::from(Span::styled(self.stamp.clone(), dim)),
+            Line::default(),
+        ];
         for (name, value) in &self.fields {
             out.push(Line::from(vec![
                 Span::styled(format!("{name:<11} "), dim),
@@ -280,7 +308,10 @@ impl Detail {
             Body::Text(text) => {
                 out.push(Line::default());
                 out.push(Line::from(Span::styled("── describe ──", dim)));
-                out.extend(text.lines().map(|l| Line::from(Span::styled(l.to_string(), plain))));
+                out.extend(
+                    text.lines()
+                        .map(|l| Line::from(Span::styled(l.to_string(), plain))),
+                );
             }
         }
         out
@@ -298,14 +329,18 @@ fn height(lines: &[Line], width: u16) -> usize {
 /// Draws the drawer over `area`, keeping its scroll inside what it holds.
 pub(super) fn draw(f: &mut Frame, area: Rect, d: &mut Drawer, detail: &Detail, spin: &str) {
     f.render_widget(Clear, area);
-    let border = if d.focused { BORDER_FOCUS } else { RAISED_BORDER };
+    let border = if d.focused {
+        BORDER_FOCUS
+    } else {
+        RAISED_BORDER
+    };
     let block = Block::default()
         .title(format!(" {} {} ", detail.kind, detail.title))
-        .title_style(
-            Style::default()
-                .fg(Color::Gray)
-                .add_modifier(if d.focused { Modifier::BOLD } else { Modifier::empty() }),
-        )
+        .title_style(Style::default().fg(Color::Gray).add_modifier(if d.focused {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        }))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border))
         .style(Style::default().bg(RAISED));
@@ -350,7 +385,11 @@ mod tests {
         term.draw(|f| draw(f, f.area(), d, detail, "⠋")).unwrap();
         let buf = term.backend().buffer().clone();
         (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -367,16 +406,14 @@ mod tests {
 
     #[test]
     fn a_field_the_source_did_not_state_reads_absent_never_zero() {
-        let d = detail(
-            &Subject::Row(pod()),
-            &Board::default(),
-            None,
-            Body::None,
-        );
+        let d = detail(&Subject::Row(pod()), &Board::default(), None, Body::None);
         assert_eq!(d.stamp, "no reading yet");
         let mut u = Drawer::default();
         let text = shown(&mut u, &d, 60, 20);
-        assert!(text.contains("gateway-1") && text.contains("10.0.0.7"), "{text}");
+        assert!(
+            text.contains("gateway-1") && text.contains("10.0.0.7"),
+            "{text}"
+        );
         let owner = text.lines().find(|l| l.contains("owner")).unwrap();
         assert!(owner.contains('—'), "{owner}");
         // A machine nobody has heard from has no load, no cpu and no memory: all absent.
@@ -388,7 +425,10 @@ mod tests {
         let d = detail(&Subject::Machine(unit), &Board::default(), None, Body::None);
         let text = shown(&mut Drawer::default(), &d, 60, 24);
         for name in ["load", "cpu", "memory", "gpu util"] {
-            let line = text.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("{name}:\n{text}"));
+            let line = text
+                .lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("{name}:\n{text}"));
             assert!(line.contains('—') && !line.contains('0'), "{name}: {line}");
         }
         assert!(text.contains("no reading yet"), "{text}");
@@ -400,18 +440,42 @@ mod tests {
         let board = Board::default();
         let loading = detail(&row, &board, Some(Instant::now()), Body::Loading);
         let text = shown(&mut Drawer::default(), &loading, 60, 24);
-        assert!(text.contains("⠋ reading…") && text.contains("read 0s ago"), "{text}");
-        let failed = detail(&row, &board, None, Body::Failed("HTTP 403\nforbidden".into()));
+        assert!(
+            text.contains("⠋ reading…") && text.contains("read 0s ago"),
+            "{text}"
+        );
+        let failed = detail(
+            &row,
+            &board,
+            None,
+            Body::Failed("HTTP 403\nforbidden".into()),
+        );
         let text = shown(&mut Drawer::default(), &failed, 60, 24);
-        assert!(text.contains("could not read: HTTP 403") && !text.contains("forbidden"), "{text}");
-        let done = detail(&row, &board, None, Body::Text("Name: gateway-1\nNode: dgx".into()));
+        assert!(
+            text.contains("could not read: HTTP 403") && !text.contains("forbidden"),
+            "{text}"
+        );
+        let done = detail(
+            &row,
+            &board,
+            None,
+            Body::Text("Name: gateway-1\nNode: dgx".into()),
+        );
         let text = shown(&mut Drawer::default(), &done, 60, 24);
-        assert!(text.contains("── describe ──") && text.contains("Node: dgx"), "{text}");
+        assert!(
+            text.contains("── describe ──") && text.contains("Node: dgx"),
+            "{text}"
+        );
     }
 
     #[test]
     fn the_scroll_stops_at_the_end_of_what_the_drawer_holds() {
-        let long = Body::Text((0..80).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"));
+        let long = Body::Text(
+            (0..80)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let d = detail(&Subject::Row(pod()), &Board::default(), None, long);
         let mut state = Drawer {
             scroll: 5000,

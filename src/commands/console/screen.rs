@@ -7,9 +7,7 @@
 use super::app::{Act, ViewTab};
 use super::drawer::{self, Detail};
 use super::fuzzy::Query;
-use super::input::{
-    nav, scope_of, scrolled, Go, InputMode, Intent, Of, Pick, Ui,
-};
+use super::input::{nav, scope_of, scrolled, Go, InputMode, Intent, Of, Pick, Ui};
 use super::keys::{self, Cmd, HelpLine, Hint};
 use super::lens::{self, lit, Lens, Slice};
 use super::palette::Palette;
@@ -198,7 +196,11 @@ const LISTED: usize = 12;
 pub(super) fn palette_rect(area: Rect, p: &Palette) -> Rect {
     let w = area.width.saturating_sub(4).clamp(20, 76).min(area.width);
     let rows = p.len().clamp(1, LISTED) as u16;
-    let h = (rows + 3).min(area.height.saturating_sub(2));
+    // Under the header and above the footer's three lines.
+    let h = (rows + 3)
+        .min(area.height.saturating_sub(6))
+        .max(3)
+        .min(area.height);
     Rect::new(
         area.x + (area.width - w) / 2,
         area.y + 3.min(area.height.saturating_sub(h)),
@@ -215,7 +217,12 @@ fn palette_lines(area: Rect, p: &Palette) -> Vec<(Rect, usize)> {
     (first..p.len().min(first + LISTED))
         .map(|k| {
             (
-                Rect::new(r.x + 1, r.y + 2 + (k - first) as u16, r.width.saturating_sub(2), 1),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 2 + (k - first) as u16,
+                    r.width.saturating_sub(2),
+                    1,
+                ),
                 k,
             )
         })
@@ -322,7 +329,7 @@ pub(super) fn press(
     let at = Rect::new(m.column, m.row, 1, 1);
     let left = m.kind == MouseEventKind::Down(MouseButton::Left);
     let right = m.kind == MouseEventKind::Down(MouseButton::Right);
-    let wheel = match m.kind {
+    let wheel: Option<isize> = match m.kind {
         MouseEventKind::ScrollDown => Some(1),
         MouseEventKind::ScrollUp => Some(-1),
         _ => None,
@@ -363,7 +370,7 @@ pub(super) fn press(
         }
         InputMode::Palette(mut p) => {
             if let Some(by) = wheel {
-                p.step(by as isize);
+                p.step(by);
                 ui.mode = InputMode::Palette(p);
                 return None;
             }
@@ -389,7 +396,7 @@ pub(super) fn press(
         }
         InputMode::Modal { .. } | InputMode::Help { .. } => {
             if let Some(by) = wheel {
-                let go = Go::By(3 * by as isize);
+                let go = Go::By(3 * by);
                 match &mut ui.mode {
                     InputMode::Modal { scroll, .. } | InputMode::Help { scroll } => {
                         *scroll = scrolled(*scroll, go)
@@ -405,7 +412,7 @@ pub(super) fn press(
             if let Some(by) = wheel {
                 if in_drawer {
                     if let Some(d) = ui.drawer.as_mut() {
-                        d.scroll = scrolled(d.scroll, Go::By(3 * by as isize));
+                        d.scroll = scrolled(d.scroll, Go::By(3 * by));
                     }
                     return None;
                 }
@@ -419,7 +426,7 @@ pub(super) fn press(
                         board.pane = pane;
                     }
                 }
-                nav(ui, board, len, Go::By(by as isize));
+                nav(ui, board, len, Go::By(by));
                 return None;
             }
             if ui.tab == ViewTab::Machines && !(left && in_drawer) {
@@ -447,7 +454,7 @@ pub(super) fn press(
                 }
                 Target::Row(pane, row) => {
                     let double =
-                        left && row.is_some() && ui.clicks.press(Instant::now(), m.column, m.row);
+                        left && row.is_some_and(|r| ui.clicks.press(Instant::now(), pane as u8, r));
                     board.press(pane, row);
                     if right && row.is_some() {
                         Some(Intent::Menu)
@@ -456,7 +463,7 @@ pub(super) fn press(
                     }
                 }
                 Target::Cell(i) => {
-                    let double = left && ui.clicks.press(Instant::now(), m.column, m.row);
+                    let double = left && ui.clicks.press(Instant::now(), u8::MAX, i);
                     ui.table.select(Some(i));
                     if right {
                         Some(Intent::Menu)
@@ -781,7 +788,11 @@ fn draw_services(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
                 Cell::from(w.runtime.label()),
                 Cell::from(w.host.clone()),
                 Cell::from(w.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())),
-                Cell::from(if done { "done".to_string() } else { w.status.clone() }),
+                Cell::from(if done {
+                    "done".to_string()
+                } else {
+                    w.status.clone()
+                }),
                 Cell::from(format!("{:.1}", w.cpu_pct)),
                 Cell::from(w.detail.clone()),
             ])
@@ -1059,7 +1070,9 @@ fn draw_palette(f: &mut Frame, area: Rect, p: &Palette) {
     for (k, e) in p.list().enumerate().skip(first).take(LISTED) {
         let at = k == p.at;
         let base = if at {
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::Gray)
         };
@@ -1108,10 +1121,7 @@ fn help_lines() -> Vec<Line<'static>> {
                 )));
             }
             HelpLine::Row { keys, help } => out.push(Line::from(vec![
-                Span::styled(
-                    format!("  {keys:<22}"),
-                    Style::default().fg(Color::Gray),
-                ),
+                Span::styled(format!("  {keys:<22}"), Style::default().fg(Color::Gray)),
                 Span::styled(help, dim()),
             ])),
         }
@@ -1121,13 +1131,15 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn draw_overlay(f: &mut Frame, ui: &Ui) {
     let area = f.area();
+    // A dialog sits in the body: the footer under it still shows its keys.
+    let inside = frame(area)[1];
     match &ui.mode {
         InputMode::Modal {
             title,
             body,
             scroll,
         } => {
-            let r = centered_rect(86, 82, area);
+            let r = centered_rect(86, 82, inside);
             f.render_widget(Clear, r);
             f.render_widget(
                 Paragraph::new(body.as_str())
@@ -1141,7 +1153,7 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
             );
         }
         InputMode::Help { scroll } => {
-            let r = centered_rect(80, 88, area);
+            let r = centered_rect(80, 88, inside);
             f.render_widget(Clear, r);
             let lines = help_lines();
             let room = r.height.saturating_sub(2) as usize;
@@ -1157,7 +1169,7 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
             );
         }
         InputMode::Confirm { act, subject } => {
-            let r = centered_rect(54, 24, area);
+            let r = centered_rect(54, 24, inside);
             f.render_widget(Clear, r);
             f.render_widget(
                 Paragraph::new(format!(
@@ -1179,9 +1191,9 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::super::app::{keep_layout, kept_layout, Subject};
-    use super::super::keys::Resolved;
     use super::super::drawer::{Body, Drawer};
     use super::super::input::{lens_ref, pick_for, Names, PickKey};
+    use super::super::keys::{Resolved, Scope};
     use super::super::lens::narrow;
     use super::super::palette::{Entry, Pal};
     use super::*;
@@ -1983,7 +1995,9 @@ mod tests {
 
     /// The column of `needle` in a line of the screen.
     fn col_of(line: &str, needle: &str) -> u16 {
-        let at = line.find(needle).unwrap_or_else(|| panic!("`{needle}` is not in `{line}`"));
+        let at = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` is not in `{line}`"));
         line[..at].chars().count() as u16
     }
 
@@ -1997,33 +2011,77 @@ mod tests {
         };
         let plain = footer(&[]);
         for want in [
-            "j/k move", "Enter open", "/ search", "f facets", "s sort", "t done", ": palette",
-            "? help", "q quit",
+            "j/k move",
+            "Enter open",
+            "/ search",
+            "f facets",
+            "s sort",
+            "t done",
+            ": palette",
+            "? help",
+            "q quit",
         ] {
             assert!(plain.contains(want), "{want}: {plain}");
         }
-        assert!(!plain.contains("logs") && !plain.contains("restart"), "{plain}");
+        assert!(
+            !plain.contains("logs") && !plain.contains("restart"),
+            "{plain}"
+        );
         let pod = footer(&[Act::Describe, Act::Logs, Act::Delete, Act::CopyId]);
-        for want in ["d describe", "L logs", "x delete", "y copy id", "/ search", "? help"] {
+        for want in [
+            "d describe",
+            "L logs",
+            "x delete",
+            "y copy id",
+            "/ search",
+            "? help",
+        ] {
             assert!(pod.contains(want), "{want}: {pod}");
         }
         assert!(!pod.contains("gpu") && !pod.contains("restart"), "{pod}");
         let machine = footer(&[Act::Open, Act::Gpu, Act::CopyId]);
-        assert!(machine.contains("^G gpu") && !machine.contains("logs"), "{machine}");
+        assert!(
+            machine.contains("^G gpu") && !machine.contains("logs"),
+            "{machine}"
+        );
     }
 
     #[test]
     fn a_press_on_a_hint_is_the_key_it_shows_in_every_mode() {
         let (mut b, head) = (board(), head_of(&offline()));
         let mut u = ui(ViewTab::Machines);
-        let buf = render_at(AREA, &mut u, &b, &offline(), &[], None, &[Act::Describe], None);
+        let buf = render_at(
+            AREA,
+            &mut u,
+            &b,
+            &offline(),
+            &[],
+            None,
+            &[Act::Describe],
+            None,
+        );
         let hint = |u: &Ui, cmd: Cmd| u.hints.iter().find(|(_, c)| *c == cmd).map(|(r, _)| *r);
         let search = hint(&u, Cmd::Search).expect("a search hint");
-        assert_eq!(search.y, AREA.height - 2, "the hints are on the line under the rule");
+        assert_eq!(
+            search.y,
+            AREA.height - 2,
+            "the hints are on the line under the rule"
+        );
         assert_eq!(under(&buf, search), "/ search");
-        let got = press(click(search.x + 2, search.y), AREA, &mut u, &mut b, &head, 0);
+        let got = press(
+            click(search.x + 2, search.y),
+            AREA,
+            &mut u,
+            &mut b,
+            &head,
+            0,
+        );
         assert!(matches!(got, Some(Intent::Cmd(Cmd::Search))), "{got:?}");
-        for (cmd, label) in [(Cmd::Palette, ": palette"), (Cmd::Help, "? help"), (Cmd::Act(Act::Describe), "d describe")] {
+        for (cmd, label) in [
+            (Cmd::Palette, ": palette"),
+            (Cmd::Help, "? help"),
+            (Cmd::Act(Act::Describe), "d describe"),
+        ] {
             let r = hint(&u, cmd).unwrap_or_else(|| panic!("{label}"));
             assert_eq!(under(&buf, r), label);
         }
@@ -2038,7 +2096,14 @@ mod tests {
         let got = press(click(yes.x, yes.y), AREA, &mut u, &mut b, &head, 0);
         assert!(matches!(got, Some(Intent::Cmd(Cmd::Yes))), "{got:?}");
         // The rest of the footer line is not a button.
-        let got = press(click(AREA.width - 1, AREA.height - 2), AREA, &mut u, &mut b, &head, 0);
+        let got = press(
+            click(AREA.width - 1, AREA.height - 2),
+            AREA,
+            &mut u,
+            &mut b,
+            &head,
+            0,
+        );
         assert!(got.is_none());
     }
 
@@ -2049,8 +2114,14 @@ mod tests {
             let area = Rect::new(0, 0, w, 24);
             let mut u = ui(ViewTab::Machines);
             let buf = render_at(
-                area, &mut u, &b, &offline(), &[], None,
-                &[Act::Describe, Act::Logs, Act::Delete, Act::CopyId], None,
+                area,
+                &mut u,
+                &b,
+                &offline(),
+                &[],
+                None,
+                &[Act::Describe, Act::Logs, Act::Delete, Act::CopyId],
+                None,
             );
             let line = lines(&buf)[area.height as usize - 2].clone();
             assert!(line.contains("? help"), "{w}: {line}");
@@ -2068,16 +2139,30 @@ mod tests {
         let mut u = ui(ViewTab::Workloads);
         u.mode = InputMode::Search;
         u.lens[ViewTab::Workloads as usize].query = "gw".into();
-        let s = narrow(all.iter().map(|r| (r, None)), &u.lens[ViewTab::Workloads as usize], Instant::now());
+        let s = narrow(
+            all.iter().map(|r| (r, None)),
+            &u.lens[ViewTab::Workloads as usize],
+            Instant::now(),
+        );
         let rows: Vec<&ResourceRow> = s.ids.iter().map(|&i| &all[i]).collect();
         u.table.select(Some(0));
         let buf = render_at(AREA, &mut u, &b, &offline(), &rows, Some(&s), &[], None);
         let ls = lines(&buf);
         let foot = &ls[AREA.height as usize - 2];
         assert!(foot.contains("/gw_") && foot.contains("1/2"), "{foot}");
-        assert!(ls[3].contains("/gw 1/2"), "the pane title carries the count: {}", ls[3]);
-        let row = ls.iter().position(|l| l.contains("gateway-1")).expect("the match is listed");
-        assert!(!ls.iter().any(|l| l.contains("sql-0")), "what does not match is not");
+        assert!(
+            ls[3].contains("/gw 1/2"),
+            "the pane title carries the count: {}",
+            ls[3]
+        );
+        let row = ls
+            .iter()
+            .position(|l| l.contains("gateway-1"))
+            .expect("the match is listed");
+        assert!(
+            !ls.iter().any(|l| l.contains("sql-0")),
+            "what does not match is not"
+        );
         let x = col_of(&ls[row], "gateway-1");
         let lit = |i: u16| buf[(x + i, row as u16)].fg == Color::Yellow;
         assert!(lit(0) && lit(4), "g and w are lit on the cursor row");
@@ -2108,11 +2193,15 @@ mod tests {
         let ls = lines(&buf);
         let foot = &ls[AREA.height as usize - 2];
         assert!(foot.contains("/dg_") && foot.contains("1/3"), "{foot}");
-        let row = ls.iter().position(|l| l.contains("dgx") && l.contains("●")).unwrap_or_else(|| {
-            ls.iter().position(|l| l.contains("dgx")).expect("dgx is listed")
-        });
-        let x = col_of(&ls[row], "dgx");
-        assert_eq!(buf[(x, row as u16)].fg, Color::Yellow, "{}", ls[row]);
+        let panel = page(&b).machines;
+        let row = (panel.y..panel.bottom())
+            .find(|&y| under(&buf, Rect::new(panel.x, y, panel.width, 1)).contains("dgx"))
+            .expect("dgx is listed in the machines panel");
+        let line = under(&buf, Rect::new(panel.x, row, panel.width, 1));
+        let x = panel.x + col_of(&line, "dgx");
+        assert_eq!(buf[(x, row)].fg, Color::Yellow, "{line}");
+        assert_eq!(buf[(x + 1, row)].fg, Color::Yellow, "{line}");
+        assert_ne!(buf[(x + 2, row)].fg, Color::Yellow, "{line}");
     }
 
     #[test]
@@ -2127,11 +2216,24 @@ mod tests {
         };
         let mut u = ui(ViewTab::Workloads);
         u.table.select(Some(0));
-        let buf = render_at(AREA, &mut u, &b, &offline(), &[&live, &gone], Some(&s), &[], None);
+        let buf = render_at(
+            AREA,
+            &mut u,
+            &b,
+            &offline(),
+            &[&live, &gone],
+            Some(&s),
+            &[],
+            None,
+        );
         let ls = lines(&buf);
         assert!(ls[3].contains("3 done hidden (t)"), "{}", ls[3]);
         let row = ls.iter().position(|l| l.contains("job-1")).unwrap();
-        assert!(ls[row].contains("✓") && ls[row].contains("done"), "{}", ls[row]);
+        assert!(
+            ls[row].contains("✓") && ls[row].contains("done"),
+            "{}",
+            ls[row]
+        );
         let x = col_of(&ls[row], "job-1");
         assert_eq!(buf[(x, row as u16)].fg, Color::DarkGray);
         // Nothing left but hidden ones says where they went.
@@ -2139,7 +2241,16 @@ mod tests {
             hidden: 2,
             ..Slice::default()
         };
-        let t = text(&render_at(AREA, &mut ui(ViewTab::Workloads), &b, &offline(), &[], Some(&s), &[], None));
+        let t = text(&render_at(
+            AREA,
+            &mut ui(ViewTab::Workloads),
+            &b,
+            &offline(),
+            &[],
+            Some(&s),
+            &[],
+            None,
+        ));
         assert!(t.contains("2 finished hidden — t shows them"), "{t}");
     }
 
@@ -2159,20 +2270,42 @@ mod tests {
         u.drawer = Some(Drawer::default());
         let buf = render_at(AREA, &mut u, &b, &offline(), &[&p], None, &[], Some(&d));
         let t = text(&buf);
-        for want in ["pods hanzo/gateway-1", "read 3s ago", "status", "Running", "node", "—", "Name: gateway-1"] {
+        for want in [
+            "pods hanzo/gateway-1",
+            "read 3s ago",
+            "status",
+            "Running",
+            "node",
+            "—",
+            "Name: gateway-1",
+        ] {
             assert!(t.contains(want), "{want}:\n{t}");
         }
         let body = frame(AREA)[1];
         let r = drawer::rect(body);
-        assert!(r.width < body.width && r.right() == body.right(), "beside the list: {r:?}");
+        assert!(
+            r.width < body.width && r.right() == body.right(),
+            "beside the list: {r:?}"
+        );
         assert!(!u.drawer.as_ref().unwrap().full);
         // A press inside it gives it the keys; the rows under it do not answer.
         let got = press(click(r.x + 3, r.y + 3), AREA, &mut u, &mut b, &head, 1);
         assert!(got.is_none() && u.drawer.as_ref().unwrap().focused);
         assert_eq!(u.table.selected(), Some(0));
-        let got = press(mouse(MouseEventKind::ScrollDown, r.x + 3, r.y + 3), AREA, &mut u, &mut b, &head, 1);
+        let got = press(
+            mouse(MouseEventKind::ScrollDown, r.x + 3, r.y + 3),
+            AREA,
+            &mut u,
+            &mut b,
+            &head,
+            1,
+        );
         assert!(got.is_none());
-        assert_eq!(u.drawer.as_ref().unwrap().scroll, 3, "the wheel scrolls the drawer under it");
+        assert_eq!(
+            u.drawer.as_ref().unwrap().scroll,
+            3,
+            "the wheel scrolls the drawer under it"
+        );
         // On 80 columns it is the whole body, and so has the keys.
         let area = Rect::new(0, 0, 80, 24);
         let mut u = ui(ViewTab::Workloads);
@@ -2185,7 +2318,16 @@ mod tests {
         // An open drawer with nothing to show says so.
         let mut u = ui(ViewTab::Workloads);
         u.drawer = Some(Drawer::default());
-        let t = text(&render_at(AREA, &mut u, &b, &offline(), &[], None, &[], Some(&Detail::nothing())));
+        let t = text(&render_at(
+            AREA,
+            &mut u,
+            &b,
+            &offline(),
+            &[],
+            None,
+            &[],
+            Some(&Detail::nothing()),
+        ));
         assert!(t.contains("nothing selected"), "{t}");
     }
 
@@ -2201,15 +2343,18 @@ mod tests {
         assert_eq!(u.table.selected(), Some(1));
         let got = press(click(x, y), AREA, &mut u, &mut b, &head, 2);
         assert!(matches!(got, Some(Intent::Cmd(Cmd::Open))), "{got:?}");
-        // The machines page does the same on a machine.
+        // The machines page does the same on a machine. The first press brings the
+        // page to that machine and may move the rows, so the second is aimed at
+        // where the row is now.
         let mut u = ui(ViewTab::Machines);
         let (x, y) = first_row(page(&b).machines, 1, 1);
         assert!(press(click(x, y), AREA, &mut u, &mut b, &head, 0).is_none());
+        let (x, y) = first_row(page(&b).machines, 1, 1);
         let got = press(click(x, y), AREA, &mut u, &mut b, &head, 0);
         assert!(matches!(got, Some(Intent::Cmd(Cmd::Open))), "{got:?}");
-        // Two clicks on different rows are two selections.
-        let (x2, y2) = first_row(page(&b).machines, 1, 2);
-        assert!(press(click(x2, y2), AREA, &mut u, &mut b, &head, 0).is_none());
+        // A press on another row is a selection, not the second of a pair.
+        let (x, y) = first_row(page(&b).machines, 1, 2);
+        assert!(press(click(x, y), AREA, &mut u, &mut b, &head, 0).is_none());
     }
 
     #[test]
@@ -2220,15 +2365,36 @@ mod tests {
         let refs: Vec<&ResourceRow> = rows.iter().collect();
         u.table.select(Some(0));
         render(&mut u, &b, &offline(), &refs);
-        for want in [1, 2, 2] {
-            press(mouse(MouseEventKind::ScrollDown, 30, 12), AREA, &mut u, &mut b, &head, 5);
-            assert_eq!(u.table.selected(), Some(want.min(2).max(1).min(want)));
+        for want in [1, 2, 3] {
+            press(
+                mouse(MouseEventKind::ScrollDown, 30, 12),
+                AREA,
+                &mut u,
+                &mut b,
+                &head,
+                5,
+            );
+            assert_eq!(u.table.selected(), Some(want));
         }
         for _ in 0..9 {
-            press(mouse(MouseEventKind::ScrollDown, 30, 12), AREA, &mut u, &mut b, &head, 5);
+            press(
+                mouse(MouseEventKind::ScrollDown, 30, 12),
+                AREA,
+                &mut u,
+                &mut b,
+                &head,
+                5,
+            );
         }
         assert_eq!(u.table.selected(), Some(4), "it stops at the last row");
-        press(mouse(MouseEventKind::ScrollUp, 30, 12), AREA, &mut u, &mut b, &head, 5);
+        press(
+            mouse(MouseEventKind::ScrollUp, 30, 12),
+            AREA,
+            &mut u,
+            &mut b,
+            &head,
+            5,
+        );
         assert_eq!(u.table.selected(), Some(3));
     }
 
@@ -2238,7 +2404,14 @@ mod tests {
         let mut u = ui(ViewTab::Machines);
         u.mode = InputMode::Help { scroll: 0 };
         let t = text(&render(&mut u, &b, &offline(), &[]));
-        for want in ["Move", "Panes and views", "Search and filter", "j Down", "move down", "keys"] {
+        for want in [
+            "Move",
+            "Panes and views",
+            "Search and filter",
+            "j Down",
+            "move down",
+            "keys",
+        ] {
             assert!(t.contains(want), "{want}:\n{t}");
         }
         for row in keys::help() {
@@ -2279,17 +2452,33 @@ mod tests {
         u.mode = InputMode::Palette(p.clone());
         let buf = render(&mut u, &b, &offline(), &[]);
         let ls = lines(&buf);
-        let first = ls.iter().position(|l| l.contains("restart gateway")).expect("the best match");
-        assert!(ls.iter().any(|l| l.contains(": re_")), "the query is typed on the first line");
-        assert!(ls[first].contains("deployments · hanzo") && ls[first].contains("▶"), "{}", ls[first]);
+        let first = ls
+            .iter()
+            .position(|l| l.contains("restart gateway"))
+            .expect("the best match");
+        assert!(
+            ls.iter().any(|l| l.contains(": re_")),
+            "the query is typed on the first line"
+        );
+        assert!(
+            ls[first].contains("deployments · hanzo") && ls[first].contains("▶"),
+            "{}",
+            ls[first]
+        );
         let x = col_of(&ls[first], "restart");
         assert_eq!(buf[(x, first as u16)].fg, Color::Yellow, "r is lit");
-        assert!(!ls.iter().any(|l| l.contains("go nodes")), "what does not fit is not listed");
-        assert_eq!(buf[(x - 2, first as u16)].bg, SOFT, "the cursor row sits on the soft fill");
+        assert!(
+            !ls.iter().any(|l| l.contains("go nodes")),
+            "what does not fit is not listed"
+        );
+        assert_eq!(
+            buf[(x - 2, first as u16)].bg,
+            SOFT,
+            "the cursor row sits on the soft fill"
+        );
         let r = palette_rect(AREA, &p);
         assert_eq!(buf[(r.x, r.y)].bg, RAISED, "raised off the page");
         // A click on a result sets the cursor there and asks for it to be run.
-        let mut p = p;
         p.edit(&Resolved::Cmd(Cmd::EraseAll));
         u.mode = InputMode::Palette(p.clone());
         render(&mut u, &b, &offline(), &[]);
@@ -2329,11 +2518,24 @@ mod tests {
                         u.mode = mode.clone();
                         u.table.select(Some(0));
                         u.drawer = drawer_open.then(Drawer::default);
-                        let buf = render_at(area, &mut u, &b, &offline(), &[&p], None, &[], drawer_open.then_some(&d));
+                        let buf = render_at(
+                            area,
+                            &mut u,
+                            &b,
+                            &offline(),
+                            &[&p],
+                            None,
+                            &[],
+                            drawer_open.then_some(&d),
+                        );
                         assert_eq!(buf.area, area);
                         let foot = lines(&buf)[h as usize - 2].clone();
-                        assert!(foot.contains("? help") || foot.contains("back") || foot.contains("accept"),
-                            "{w}x{h} {tab:?} {mode:?}: {foot}");
+                        assert!(
+                            foot.contains("? help")
+                                || foot.contains("back")
+                                || foot.contains("accept"),
+                            "{w}x{h} {tab:?} {mode:?}: {foot}"
+                        );
                     }
                 }
             }
@@ -2355,8 +2557,16 @@ mod tests {
             "sixteen colours"
         );
         finish(&mut buf, Depth::Mono);
-        assert!(buf.content().iter().any(|c| c.modifier.contains(Modifier::REVERSED)), "the cursor");
-        assert!(buf.content().iter().all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+        assert!(
+            buf.content()
+                .iter()
+                .any(|c| c.modifier.contains(Modifier::REVERSED)),
+            "the cursor"
+        );
+        assert!(buf
+            .content()
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
         assert!(text(&buf).contains("isis"), "and nothing was lost");
     }
 

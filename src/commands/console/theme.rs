@@ -123,16 +123,33 @@ mod tests {
     use ratatui::style::Style;
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
     }
 
     #[test]
     fn no_color_wins_then_the_terminal_says_what_it_has() {
-        assert_eq!(Depth::from_env(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])), Depth::Mono);
-        assert_eq!(Depth::from_env(env(&[("NO_COLOR", ""), ("COLORTERM", "truecolor")])), Depth::True);
+        assert_eq!(
+            Depth::from_env(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
+            Depth::Mono
+        );
+        assert_eq!(
+            Depth::from_env(env(&[("NO_COLOR", ""), ("COLORTERM", "truecolor")])),
+            Depth::True
+        );
         assert_eq!(Depth::from_env(env(&[("COLORTERM", "24bit")])), Depth::True);
-        assert_eq!(Depth::from_env(env(&[("TERM", "xterm-direct")])), Depth::True);
-        assert_eq!(Depth::from_env(env(&[("TERM", "xterm-256color")])), Depth::Ansi16);
+        assert_eq!(
+            Depth::from_env(env(&[("TERM", "xterm-direct")])),
+            Depth::True
+        );
+        assert_eq!(
+            Depth::from_env(env(&[("TERM", "xterm-256color")])),
+            Depth::Ansi16
+        );
         assert_eq!(Depth::from_env(env(&[])), Depth::Ansi16);
     }
 
@@ -161,10 +178,17 @@ mod tests {
         assert_eq!(b[(0, 0)].fg, Color::Gray, "the focused border is lighter");
         let mut b = cell(Color::White, SOFT, Modifier::BOLD);
         finish(&mut b, Depth::Ansi16);
-        assert_eq!((b[(0, 0)].fg, b[(0, 0)].bg), (Color::White, Color::DarkGray));
+        assert_eq!(
+            (b[(0, 0)].fg, b[(0, 0)].bg),
+            (Color::White, Color::DarkGray)
+        );
         let mut b = cell(Color::DarkGray, SOFT, Modifier::empty());
         finish(&mut b, Depth::Ansi16);
-        assert_eq!(b[(0, 0)].fg, Color::Gray, "dim text stays readable on the fill");
+        assert_eq!(
+            b[(0, 0)].fg,
+            Color::Gray,
+            "dim text stays readable on the fill"
+        );
         let mut b = cell(Color::Gray, RAISED, Modifier::empty());
         finish(&mut b, Depth::Ansi16);
         for c in b.content() {

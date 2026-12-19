@@ -300,9 +300,7 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
 pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
     let l = &board.lens[Pane::Models as usize];
     let q = l.query.trim();
-    let (shown, slice) = unit
-        .map(|u| board.slice_models(u))
-        .unwrap_or_default();
+    let (shown, slice) = unit.map(|u| board.slice_models(u)).unwrap_or_default();
     let loaded = shown.iter().filter(|m| m.loaded).count();
     let who = unit.map(|u| u.label.as_str()).unwrap_or("");
     let title = format!(
