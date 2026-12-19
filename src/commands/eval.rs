@@ -128,6 +128,10 @@ pub struct EvalArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub samples: Option<u32>,
 
+    /// Directory for `<run_id>.report.json` and `<run_id>.raw.jsonl` (written only when given)
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+
     /// Emit structured JSON output
     #[arg(long)]
     pub json: bool,
@@ -165,7 +169,8 @@ pub struct HarnessItem {
     pub id: String,
     pub prompt: String,
     pub expected_answer: String,
-    /// Grading strategy: `"contains_exact"` | `"numbers_csv"` | `"json_status_count"`
+    /// Grading strategy: `"contains_exact"` | `"numbers_csv"` | `"json_status_count"` |
+    /// `"choice_last"` (the last line starting `ANSWER: <A-J>` equals `expected_answer`)
     #[serde(default = "default_grader")]
     pub grader: String,
 }
@@ -174,7 +179,12 @@ fn default_grader() -> String {
     "contains_exact".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Seconds a single item may take when the manifest names no `timeout_secs`.
+const DEFAULT_ITEM_TIMEOUT_SECS: u64 = 60;
+/// A reasoning benchmark may think for hours; nothing longer is a measurement.
+const MAX_ITEM_TIMEOUT_SECS: u64 = 86_400;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HarnessManifest {
     pub study_id: String,
     pub benchmark: String,
@@ -183,16 +193,81 @@ pub struct HarnessManifest {
     pub dataset_digest: String,
     pub prompt_digest: String,
     pub max_tokens: u32,
+    /// Per-item HTTP timeout in seconds (default 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Sampling temperature (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Sampling seed, sent to the engine when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub items: Vec<HarnessItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// What the engine is asked for every item of a run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunParams {
+    pub timeout: Duration,
+    pub temperature: f64,
+    pub seed: Option<u64>,
+}
+
+impl Default for RunParams {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(DEFAULT_ITEM_TIMEOUT_SECS),
+            temperature: 0.0,
+            seed: None,
+        }
+    }
+}
+
+impl HarnessManifest {
+    pub fn params(&self) -> RunParams {
+        RunParams {
+            timeout: Duration::from_secs(self.timeout_secs.unwrap_or(DEFAULT_ITEM_TIMEOUT_SECS)),
+            temperature: self.temperature.unwrap_or(0.0),
+            seed: self.seed,
+        }
+    }
+
+    /// Refuse a manifest whose knobs or answers cannot be honoured.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(t) = self.timeout_secs {
+            if t == 0 || t > MAX_ITEM_TIMEOUT_SECS {
+                bail!("timeout_secs must be between 1 and {MAX_ITEM_TIMEOUT_SECS} (got {t})");
+            }
+        }
+        if let Some(t) = self.temperature {
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                bail!("temperature must be between 0 and 2 (got {t})");
+            }
+        }
+        for item in self.items.iter().filter(|i| i.grader == "choice_last") {
+            if choice_letter(&item.expected_answer).is_none() {
+                bail!(
+                    "item {} uses grader choice_last, so expected_answer must be one letter A-J (got {:?})",
+                    item.id,
+                    item.expected_answer
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudySpec {
     pub id: String,
     pub title: String,
     pub benchmark: String,
     pub split: String,
     pub max_tokens: u32,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub prompt_digest: Option<String>,
     pub dataset_digest: Option<String>,
     pub harness_required: bool,
@@ -238,6 +313,9 @@ pub struct EvalSample {
     pub passed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The response held no readable answer for its grader; it was graded wrong.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unparsed: bool,
     pub response: String,
 }
 
@@ -275,6 +353,12 @@ pub struct SubmissionReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publish_blocked_reason: Option<String>,
     pub shared_raw_samples: bool,
+    /// Status of the raw-outputs artifact upload; present only with `--share-raw`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_artifact_status: Option<u16>,
+    /// Why the upload failed, when `--share-raw` was asked and it did; the run itself was posted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_artifact_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,6 +375,12 @@ pub struct EvalReport {
     pub offline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission: Option<SubmissionReceipt>,
+    /// Where the per-item outputs were written, as JSON lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_outputs: Option<String>,
+    /// Why `--out` could not be written, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_error: Option<String>,
     #[serde(skip_serializing)]
     pub raw_samples: Vec<EvalSample>,
 }
@@ -412,6 +502,47 @@ fn sha256_prefixed(input: &str) -> String {
     hex
 }
 
+/// `A`-`J` from a one-letter answer, any case.
+fn choice_letter(raw: &str) -> Option<char> {
+    let mut it = raw.trim().chars();
+    let c = it.next()?.to_ascii_uppercase();
+    (it.next().is_none() && ('A'..='J').contains(&c)).then_some(c)
+}
+
+/// What one line says: `None` when it is not an `ANSWER:` line, `Some(None)` when it
+/// is one but names no letter, `Some(Some(c))` when it names `c`.
+///
+/// The key is `ANSWER:` at the start of the line (leading space, `*` and `#` are
+/// markdown), then an UPPERCASE `A`-`J`, optionally wrapped in `*`, `**` or `( )`,
+/// then the end of the line or a non-alphanumeric.
+fn answer_line(line: &str) -> Option<Option<char>> {
+    let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '*' || c == '#');
+    let rest = line.strip_prefix("ANSWER:")?;
+    let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '\t' || c == '*');
+    let rest = rest.strip_prefix('(').unwrap_or(rest);
+    let mut chars = rest.chars();
+    let letter = chars
+        .next()
+        .filter(|c| ('A'..='J').contains(c))
+        .filter(|_| !chars.clone().next().is_some_and(char::is_alphanumeric));
+    Some(letter)
+}
+
+/// The letter of the LAST `ANSWER:` line, so a model that reasons aloud and revises
+/// is graded on where it ended. If that line names no letter there is no answer: an
+/// earlier line never stands in for it.
+pub fn last_choice(response: &str) -> Option<char> {
+    response.lines().filter_map(answer_line).last().flatten()
+}
+
+/// A `choice_last` item whose response gives no readable answer.
+fn is_unparsed(item: &HarnessItem, response: &str) -> bool {
+    item.grader == "choice_last"
+        && !item.expected_answer.trim().is_empty()
+        && !response.trim().is_empty()
+        && last_choice(response).is_none()
+}
+
 /// Deterministic per-item grader — NEVER treats non-empty output as correct.
 /// Returns `None` when the item is ungraded (`grader == "none"` or empty `expected_answer`),
 /// ensuring perf-only / ungraded items are explicitly recorded as `ungraded`, never `passed`.
@@ -439,6 +570,8 @@ pub fn grade_item(item: &HarnessItem, response: &str) -> Option<bool> {
                 .collect();
             got.len() == expected.len() && got.iter().zip(expected).all(|(a, b)| a == b)
         }
+        "choice_last" => choice_letter(&item.expected_answer)
+            .is_some_and(|want| last_choice(trimmed) == Some(want)),
         "json_status_count" => {
             let Some(start) = trimmed.find('{') else {
                 return Some(false);
@@ -682,6 +815,7 @@ pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<Pars
             completion_tokens: i.completion_tokens,
             passed: i.correct,
             error: None,
+            unparsed: false,
             response: String::new(),
         })
         .collect::<Vec<_>>();
@@ -743,23 +877,28 @@ async fn run_loopback_item(
     engine_url: &reqwest::Url,
     model: &str,
     max_tokens: u32,
+    params: &RunParams,
     item: &HarnessItem,
 ) -> (EvalSample, Option<String>, Option<String>) {
     let base = engine_url.as_str().trim_end_matches('/');
     let url = format!("{base}/v1/chat/completions");
     let t0 = Instant::now();
 
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": item.prompt}],
+        "max_tokens": max_tokens,
+        "temperature": params.temperature,
+        "stream": false
+    });
+    if let Some(seed) = params.seed {
+        body["seed"] = json!(seed);
+    }
     let resp = match loopback_client
         .post(&url)
         .header("Content-Type", "application/json")
-        .json(&json!({
-            "model": model,
-            "messages": [{"role": "user", "content": item.prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": false
-        }))
-        .timeout(Duration::from_secs(60))
+        .json(&body)
+        .timeout(params.timeout)
         .send()
         .await
     {
@@ -777,6 +916,7 @@ async fn run_loopback_item(
                     completion_tokens: None,
                     passed: None,
                     error: Some(e.to_string()),
+                    unparsed: false,
                     response: String::new(),
                 },
                 None,
@@ -809,6 +949,7 @@ async fn run_loopback_item(
                 error: Some(format!(
                     "loopback-only violation: local engine attempted HTTP {status} redirect"
                 )),
+                unparsed: false,
                 response: String::new(),
             },
             engine_rev,
@@ -830,6 +971,7 @@ async fn run_loopback_item(
                 completion_tokens: None,
                 passed: None,
                 error: Some(format!("HTTP {status}: {body}")),
+                unparsed: false,
                 response: String::new(),
             },
             engine_rev,
@@ -931,6 +1073,7 @@ async fn run_loopback_item(
                 completion_tokens,
                 passed,
                 error: None,
+                unparsed: is_unparsed(item, &content),
                 response: content,
             },
             engine_rev,
@@ -953,6 +1096,7 @@ async fn run_loopback_item(
                     completion_tokens: None,
                     passed: None,
                     error: Some(format!("invalid JSON from local engine: {e}")),
+                    unparsed: false,
                     response: String::new(),
                 },
                 engine_rev,
@@ -1037,6 +1181,7 @@ async fn run_loopback_item(
             completion_tokens,
             passed,
             error: None,
+            unparsed: is_unparsed(item, &content),
             response: content,
         },
         engine_rev,
@@ -1092,6 +1237,8 @@ pub async fn execute_eval(
             if m.items.is_empty() {
                 bail!("harness manifest {} contains zero items", path.display());
             }
+            m.validate()
+                .with_context(|| format!("invalid harness manifest {}", path.display()))?;
             if !is_valid_sha256_digest(&m.dataset_digest)
                 || !is_valid_sha256_digest(&m.prompt_digest)
             {
@@ -1102,19 +1249,22 @@ pub async fn execute_eval(
         None => None,
     };
 
-    let (items, study, mut harness_commit) = if let Some(m) = manifest {
+    let (items, study, mut harness_commit, params) = if let Some(m) = manifest {
+        let params = m.params();
         let study = StudySpec {
             id: m.study_id.clone(),
             title: m.study_id.clone(),
             benchmark: m.benchmark.clone(),
             split: m.split.clone(),
             max_tokens: m.max_tokens,
+            temperature: params.temperature,
+            seed: params.seed,
             prompt_digest: Some(m.prompt_digest.clone()),
             dataset_digest: Some(m.dataset_digest.clone()),
             harness_required: true,
             source: "harness-manifest".to_string(),
         };
-        (m.items, study, Some(m.harness_commit))
+        (m.items, study, Some(m.harness_commit), params)
     } else if let Some(study_id) = args
         .study
         .as_deref()
@@ -1140,6 +1290,8 @@ pub async fn execute_eval(
             benchmark: study_id.to_string(),
             split: "all".to_string(),
             max_tokens: 256,
+            temperature: 0.0,
+            seed: None,
             prompt_digest: rec.prompt_digest,
             dataset_digest: rec.dataset_digest,
             harness_required: true,
@@ -1190,12 +1342,14 @@ pub async fn execute_eval(
             benchmark: "zen7-quick-perf".to_string(),
             split: "smoke-3".to_string(),
             max_tokens: 128,
+            temperature: 0.0,
+            seed: None,
             prompt_digest: Some(prompt_digest),
             dataset_digest: Some(dataset_digest),
             harness_required: false,
             source: "builtin-quick".to_string(),
         };
-        (items, study, None)
+        (items, study, None, RunParams::default())
     };
 
     let hardware = detect_hardware();
@@ -1210,8 +1364,15 @@ pub async fn execute_eval(
 
     let mut samples = Vec::with_capacity(run_count);
     for item in items.iter().take(run_count) {
-        let (sample, rev, obs_model) =
-            run_loopback_item(&loopback_client, &engine_url, model, study.max_tokens, item).await;
+        let (sample, rev, obs_model) = run_loopback_item(
+            &loopback_client,
+            &engine_url,
+            model,
+            study.max_tokens,
+            &params,
+            item,
+        )
+        .await;
         if let Some(r) = rev {
             observed.engine_revision = Some(r);
         }
@@ -1378,9 +1539,10 @@ async fn finalize_report(
         metrics,
         offline: !args.submit,
         submission: None,
+        raw_outputs: None,
+        output_error: None,
         raw_samples: samples,
     };
-
     if args.submit {
         let base = api_base
             .map(|s| s.trim_end_matches('/'))
@@ -1400,6 +1562,16 @@ async fn finalize_report(
         )
         .await?;
         report.submission = Some(receipt);
+    }
+
+    // Files come last, so `report.json` holds the receipt; a failed write is
+    // reported and never costs the run its results or its submission.
+    if let Some(dir) = args.out.as_deref() {
+        if let Err(e) = write_outputs(&mut report, dir) {
+            let msg = format!("{e:#}");
+            eprintln!("warning: outputs not written: {msg}");
+            report.output_error = Some(msg);
+        }
     }
 
     Ok(report)
@@ -1551,7 +1723,8 @@ async fn submit_report(
             "version": report.provenance.engine_revision.clone().unwrap_or_default(),
             "study": report.study.id,
             "reader": report.model,
-            "temperature": 0.0,
+            "temperature": report.study.temperature,
+            "seed": report.study.seed,
             "max_tokens": report.study.max_tokens,
             "prompt": report.study.id,
             "prompt_digest": report.study.prompt_digest.clone().unwrap_or_default(),
@@ -1682,6 +1855,24 @@ async fn submit_report(
         None
     };
 
+    // The run is already posted: a failed upload is recorded, never raised, so a
+    // retry of the command cannot duplicate the run.
+    let (raw_artifact_status, raw_artifact_error) = if share_raw {
+        match upload_raw_outputs(client, api_base, token, report).await {
+            Ok(code) => (Some(code), None),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                eprintln!(
+                    "warning: raw outputs not uploaded (run {} was submitted): {msg}",
+                    report.run_id
+                );
+                (None, Some(msg))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     Ok(SubmissionReceipt {
         run_id: report.run_id.clone(),
         runs_status,
@@ -1690,7 +1881,73 @@ async fn submit_report(
         visibility: if can_publish { "public" } else { "private" }.to_string(),
         publish_blocked_reason,
         shared_raw_samples: share_raw,
+        raw_artifact_status,
+        raw_artifact_error,
     })
+}
+
+/// One JSON line per item: the response, the gold answer and the grade.
+pub fn raw_jsonl(samples: &[EvalSample]) -> Result<String> {
+    let mut out = String::new();
+    for s in samples {
+        out.push_str(&serde_json::to_string(s)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Write `<run_id>.raw.jsonl`, then `<run_id>.report.json` (which names it).
+fn write_outputs(report: &mut EvalReport, dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create output directory {}", dir.display()))?;
+    let stem: String = report
+        .run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let raw = dir.join(format!("{stem}.raw.jsonl"));
+    std::fs::write(&raw, raw_jsonl(&report.raw_samples)?)
+        .with_context(|| format!("failed to write {}", raw.display()))?;
+    report.raw_outputs = Some(raw.display().to_string());
+    let summary = dir.join(format!("{stem}.report.json"));
+    std::fs::write(&summary, serde_json::to_string_pretty(&*report)?)
+        .with_context(|| format!("failed to write {}", summary.display()))?;
+    Ok(())
+}
+
+/// Attach the per-item outputs to the run as a content-addressed artifact.
+async fn upload_raw_outputs(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    report: &EvalReport,
+) -> Result<u16> {
+    use base64::Engine as _;
+    let bytes = raw_jsonl(&report.raw_samples)?;
+    let resp = client
+        .post(format!("{api_base}/v1/research/artifacts"))
+        .bearer_auth(token)
+        .json(&json!({
+            "kind": "result",
+            "artifact_id": format!("{}.raw.jsonl", report.run_id),
+            "run_id": report.run_id,
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes.as_bytes()),
+        }))
+        .send()
+        .await
+        .context("POST /v1/research/artifacts failed")?;
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let detail = resp.text().await.unwrap_or_default();
+        bail!("POST /v1/research/artifacts returned HTTP {code}: {detail}");
+    }
+    Ok(code)
 }
 
 fn resolve_engine_url(explicit: Option<&str>) -> String {
@@ -1844,6 +2101,19 @@ pub fn format_report(report: &EvalReport) -> String {
         ));
     } else {
         out.push_str("  visibility  local-only (private; re-run with --submit to upload)\n");
+    }
+    if let Some(raw) = &report.raw_outputs {
+        out.push_str(&format!("  raw         {raw}\n"));
+    }
+    if let Some(e) = &report.output_error {
+        out.push_str(&format!("  outputs     not written: {e}\n"));
+    }
+    if let Some(e) = report
+        .submission
+        .as_ref()
+        .and_then(|s| s.raw_artifact_error.as_ref())
+    {
+        out.push_str(&format!("  raw upload  failed (run was submitted): {e}\n"));
     }
     out
 }
@@ -2010,6 +2280,7 @@ mod tests {
             share_raw: false,
             engine_url: None,
             samples: None,
+            out: None,
             json: false,
         }
     }
@@ -2158,6 +2429,9 @@ mod tests {
             dataset_digest: VALID_DATA_SHA.to_string(),
             prompt_digest: VALID_DATA_SHA.to_string(),
             max_tokens: 128,
+            timeout_secs: None,
+            temperature: None,
+            seed: None,
             items: vec![
                 HarnessItem {
                     id: "q1".to_string(),
@@ -2240,6 +2514,7 @@ mod tests {
         api_reqs.lock().unwrap().clear();
         let mut pub_args = base_args();
         pub_args.manifest = Some(manifest_path.clone());
+        pub_args.out = Some(dir.path().join("out"));
         pub_args.submit = true;
         pub_args.public = true;
         let r_pub = execute_eval(&pub_args, &engine_url, Some(&api_url), Some("tok-2"), false)
@@ -2269,6 +2544,7 @@ mod tests {
         api_reqs.lock().unwrap().clear();
         let mut raw_args = base_args();
         raw_args.manifest = Some(manifest_path);
+        raw_args.out = Some(dir.path().join("out"));
         raw_args.submit = true;
         raw_args.share_raw = true;
         let r_raw = execute_eval(&raw_args, &engine_url, Some(&api_url), Some("tok-3"), false)
@@ -2278,12 +2554,280 @@ mod tests {
         assert_eq!(sub_raw.visibility, "private");
         assert!(sub_raw.shared_raw_samples);
         assert!(sub_raw.grant_status.is_none());
+        assert_eq!(sub_raw.raw_artifact_status, Some(200));
         {
             let reqs = api_reqs.lock().unwrap();
             let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-            assert_eq!(paths, vec!["/v1/research/runs", "/v1/research/experiments"]);
+            assert_eq!(
+                paths,
+                vec![
+                    "/v1/research/runs",
+                    "/v1/research/experiments",
+                    "/v1/research/artifacts"
+                ]
+            );
             assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(2));
+            // The artifact is the JSONL on disk, tied to the run.
+            let art = &reqs[2].body;
+            assert_eq!(art["run_id"], r_raw.run_id.as_str());
+            assert_eq!(art["kind"], "result");
+            use base64::Engine as _;
+            let sent = base64::engine::general_purpose::STANDARD
+                .decode(art["content"].as_str().unwrap())
+                .unwrap();
+            let on_disk = std::fs::read(r_raw.raw_outputs.as_ref().unwrap()).unwrap();
+            assert_eq!(sent, on_disk);
+            assert_eq!(String::from_utf8(sent).unwrap().lines().count(), 2);
         }
+        // Without --share-raw nothing is uploaded, but the file is still written.
+        assert!(r_pub
+            .raw_outputs
+            .as_ref()
+            .is_some_and(|p| std::path::Path::new(p).exists()));
+        let report_json = std::path::Path::new(r_raw.raw_outputs.as_ref().unwrap())
+            .with_file_name(format!("{}.report.json", r_raw.run_id));
+        // report.json is written after the submission, so it carries the receipt.
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_json).unwrap()).unwrap();
+        assert_eq!(on_disk["submission"]["raw_artifact_status"], 200);
+    }
+
+    fn choice_item(expected: &str) -> HarnessItem {
+        HarnessItem {
+            id: "c1".to_string(),
+            prompt: "q".to_string(),
+            expected_answer: expected.to_string(),
+            grader: "choice_last".to_string(),
+        }
+    }
+
+    #[test]
+    fn choice_last_takes_the_last_anchored_answer_line() {
+        let item = choice_item("C");
+        assert_eq!(grade_item(&item, "think...\nANSWER: C"), Some(true));
+        // Markdown around the key and the letter is allowed.
+        assert_eq!(grade_item(&item, "**ANSWER: C**"), Some(true));
+        assert_eq!(grade_item(&item, "## ANSWER: (C)"), Some(true));
+        assert_eq!(grade_item(&item, "  ANSWER: **C**."), Some(true));
+        assert_eq!(grade_item(&item, "ANSWER:C"), Some(true));
+        // The key is upper case and the letter is upper case.
+        assert_eq!(grade_item(&item, "answer: c"), Some(false));
+        assert_eq!(grade_item(&item, "ANSWER: (c)"), Some(false));
+        // Prose that merely contains the words is not an answer line.
+        assert_eq!(last_choice("the answer: a lot of things"), None);
+        assert_eq!(last_choice("Answer: I think it is C"), None);
+        assert_eq!(last_choice("so ANSWER: C is it"), None);
+        // The last answer line wins, even over a right first one.
+        assert_eq!(
+            grade_item(&item, "ANSWER: B\nrevising\nANSWER: C"),
+            Some(true)
+        );
+        assert_eq!(grade_item(&item, "ANSWER: C\nANSWER: D"), Some(false));
+        // A last line that names no letter leaves no answer: the earlier one does not stand in.
+        assert_eq!(last_choice("ANSWER: C\nANSWER: unsure"), None);
+        assert_eq!(grade_item(&item, "ANSWER: C\nANSWER: unsure"), Some(false));
+        assert!(is_unparsed(&item, "ANSWER: C\nANSWER: unsure"));
+        assert!(!is_unparsed(&item, "ANSWER: C"));
+        // A word that starts with a letter, and letters outside A-J, are not letters.
+        assert_eq!(last_choice("ANSWER: Cats"), None);
+        assert_eq!(grade_item(&choice_item("J"), "ANSWER: K"), Some(false));
+        assert_eq!(grade_item(&choice_item("J"), "ANSWER: J"), Some(true));
+        assert_eq!(grade_item(&item, ""), Some(false));
+        assert!(!is_unparsed(&item, ""));
+    }
+
+    #[tokio::test]
+    async fn outputs_are_opt_in_a_failed_write_keeps_the_run_and_a_failed_upload_keeps_the_receipt()
+    {
+        let (engine_url, _) = spawn_mock_server(|req| {
+            if req.path == "/v1/models" {
+                return (200, None, json!({"data": [{"id": "zen7"}]}));
+            }
+            (
+                200,
+                None,
+                json!({"choices": [{"message": {"content": "ANSWER: B"}}],
+                       "usage": {"prompt_tokens": 3, "completion_tokens": 4}}),
+            )
+        })
+        .await;
+        let (api_url, api_reqs) = spawn_mock_server(|req| {
+            if req.path == "/v1/research/artifacts" {
+                (503, None, json!({"error": "down"}))
+            } else {
+                (200, None, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("m.json");
+        let manifest = HarnessManifest {
+            study_id: "reasoning".to_string(),
+            benchmark: "reasoning".to_string(),
+            split: "all".to_string(),
+            harness_commit: "deadbeef12345678".to_string(),
+            dataset_digest: VALID_DATA_SHA.to_string(),
+            prompt_digest: VALID_DATA_SHA.to_string(),
+            max_tokens: 64,
+            timeout_secs: None,
+            temperature: Some(0.6),
+            seed: Some(42),
+            items: vec![choice_item("B")],
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        // No --out: nothing but the manifest is in the directory.
+        let mut args = base_args();
+        args.manifest = Some(manifest_path.clone());
+        let r = execute_eval(&args, &engine_url, None, None, false)
+            .await
+            .unwrap();
+        assert!(r.raw_outputs.is_none() && r.output_error.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // --out under a path that is a file: the write fails, the run is still returned and submitted.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"a file").unwrap();
+        args.out = Some(blocked.join("sub"));
+        args.submit = true;
+        args.share_raw = true;
+        let r = execute_eval(&args, &engine_url, Some(&api_url), Some("tok"), false)
+            .await
+            .unwrap();
+        assert!(r.output_error.is_some() && r.raw_outputs.is_none());
+        assert_eq!(r.metrics.passed, 1);
+
+        // The artifact upload failed after the run was posted: recorded, not raised.
+        let sub = r.submission.as_ref().unwrap();
+        assert_eq!(sub.runs_status, 200);
+        assert_eq!(sub.raw_artifact_status, None);
+        assert!(sub.raw_artifact_error.as_deref().unwrap().contains("503"));
+        let reqs = api_reqs.lock().unwrap();
+        // The seed rides in the run payload.
+        assert_eq!(reqs[0].path, "/v1/research/runs");
+        assert_eq!(reqs[0].body["runs"][0]["seed"], 42);
+    }
+
+    #[test]
+    fn manifest_knobs_default_and_validate() {
+        let base = |extra: &str| -> HarnessManifest {
+            serde_json::from_str(&format!(
+                r#"{{"study_id":"s","benchmark":"b","split":"all","harness_commit":"abc",
+                "dataset_digest":"{VALID_DATA_SHA}","prompt_digest":"{VALID_DATA_SHA}",
+                "max_tokens":64,{extra}
+                "items":[{{"id":"i","prompt":"p","expected_answer":"A","grader":"choice_last"}}]}}"#
+            ))
+            .unwrap()
+        };
+        // An existing manifest, with none of the new keys, keeps its old behaviour.
+        let old = base("");
+        assert_eq!(old.params(), RunParams::default());
+        assert_eq!(RunParams::default().timeout, Duration::from_secs(60));
+        assert!(old.validate().is_ok());
+
+        let m = base(r#""timeout_secs":900,"temperature":0.6,"seed":7,"#);
+        assert_eq!(
+            m.params(),
+            RunParams {
+                timeout: Duration::from_secs(900),
+                temperature: 0.6,
+                seed: Some(7)
+            }
+        );
+        assert!(m.validate().is_ok());
+        assert!(base(r#""timeout_secs":0,"#).validate().is_err());
+        assert!(base(r#""timeout_secs":86401,"#).validate().is_err());
+        assert!(base(r#""temperature":-0.1,"#).validate().is_err());
+        assert!(base(r#""temperature":3,"#).validate().is_err());
+
+        let mut bad = base("");
+        bad.items[0].expected_answer = "K".to_string();
+        assert!(bad.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn manifest_temperature_and_seed_reach_the_engine() {
+        let (engine_url, reqs) = spawn_mock_server(|req| {
+            if req.path == "/v1/models" {
+                return (200, None, json!({"data": [{"id": "zen7"}]}));
+            }
+            (
+                200,
+                None,
+                json!({"choices": [{"message": {"content": "ANSWER: B"}}],
+                       "usage": {"prompt_tokens": 3, "completion_tokens": 4}}),
+            )
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("m.json");
+        let manifest = HarnessManifest {
+            study_id: "reasoning".to_string(),
+            benchmark: "reasoning".to_string(),
+            split: "all".to_string(),
+            harness_commit: "deadbeef12345678".to_string(),
+            dataset_digest: VALID_DATA_SHA.to_string(),
+            prompt_digest: VALID_DATA_SHA.to_string(),
+            max_tokens: 64,
+            timeout_secs: Some(600),
+            temperature: Some(0.6),
+            seed: Some(42),
+            items: vec![choice_item("B")],
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+        let mut args = base_args();
+        args.manifest = Some(manifest_path);
+        args.out = Some(dir.path().join("out"));
+        let report = execute_eval(&args, &engine_url, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(report.metrics.passed, 1);
+        assert_eq!(report.study.temperature, 0.6);
+        assert_eq!(report.study.seed, Some(42));
+        let reqs = reqs.lock().unwrap();
+        let chat = reqs
+            .iter()
+            .find(|r| r.path == "/v1/chat/completions")
+            .unwrap();
+        assert_eq!(chat.body["temperature"], 0.6);
+        assert_eq!(chat.body["seed"], 42);
+        // The raw output of the item is on disk, one line, graded.
+        let line = std::fs::read_to_string(report.raw_outputs.unwrap()).unwrap();
+        let row: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(row["response"], "ANSWER: B");
+        assert_eq!(row["passed"], true);
+    }
+
+    #[tokio::test]
+    async fn the_manifest_timeout_bounds_one_item() {
+        // An engine that accepts and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let item = choice_item("A");
+        let url = reqwest::Url::parse(&engine_url).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let params = RunParams {
+            timeout: Duration::from_secs(1),
+            ..RunParams::default()
+        };
+        let t0 = Instant::now();
+        let (sample, _, _) = run_loopback_item(&client, &url, "zen7", 8, &params, &item).await;
+        let took = t0.elapsed();
+        assert!(
+            sample.error.is_some(),
+            "a silent engine must fault the item"
+        );
+        assert!(sample.passed.is_none());
+        assert!(
+            took >= Duration::from_millis(900) && took < Duration::from_secs(10),
+            "{took:?}"
+        );
     }
 
     #[tokio::test]
@@ -2329,6 +2873,9 @@ mod tests {
             dataset_digest: VALID_DATA_SHA.to_string(),
             prompt_digest: VALID_DATA_SHA.to_string(),
             max_tokens: 64,
+            timeout_secs: None,
+            temperature: None,
+            seed: None,
             items: vec![
                 HarnessItem {
                     id: "perf-1".to_string(),
