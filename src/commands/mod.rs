@@ -44,6 +44,8 @@ pub mod dev;
 pub mod dev_server;
 pub mod devices;
 pub mod inbox;
+pub mod queue;
+pub mod research;
 pub mod science;
 pub mod prompt;
 
