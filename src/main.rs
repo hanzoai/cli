@@ -801,6 +801,12 @@ async fn entry() -> std::process::ExitCode {
 async fn run() -> Result<()> {
     {
         let argv: Vec<String> = std::env::args().skip(1).collect();
+        // Forward Gen's headless flags before the coding-session parser
+        // interprets the prompt or expands backend aliases.
+        if matches!(argv.as_slice(), [gen, exec, ..] if gen == "gen" && exec == "exec") {
+            let host = commands::dev::Store::host(config::Config::load(None)?);
+            return hanzo_gen::exec::run_argv(&argv[2..], hanzo_gen::Root::need()?, host).await;
+        }
         if argv.first().map(String::as_str) == Some("__mcp") {
             return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &argv[1..]).await;
         }
