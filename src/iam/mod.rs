@@ -29,3 +29,5 @@ pub mod provider;
 pub mod secret;
 pub mod store;
 pub use hanzo_identity::{identity, token};
+
+pub(crate) mod run_credential;

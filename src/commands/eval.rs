@@ -727,6 +727,7 @@ fn try_local_engine_binary(
         .env_remove("https_proxy")
         .env_remove("all_proxy")
         .env_remove("HANZO_API_KEY")
+        .env_remove("HANZO_API_KEY_FILE")
         .env("NO_PROXY", "127.0.0.1,localhost,::1")
         .output()
         .ok()?;
@@ -1567,9 +1568,12 @@ async fn submit_report(
         }]
     });
 
+    // The local benchmark may have outlived the token it started with. Read
+    // the runner-owned file again before each submission, never a stored login.
+    let current = crate::iam::run_credential::current()?;
     let runs_resp = client
         .post(format!("{api_base}/v1/research/runs"))
-        .bearer_auth(token)
+        .bearer_auth(current.as_deref().unwrap_or(token))
         .json(&runs_body)
         .send()
         .await
@@ -1639,9 +1643,10 @@ async fn submit_report(
         "attempts": attempts,
     });
 
+    let current = crate::iam::run_credential::current()?;
     let exp_resp = client
         .post(format!("{api_base}/v1/research/experiments"))
-        .bearer_auth(token)
+        .bearer_auth(current.as_deref().unwrap_or(token))
         .json(&exp_body)
         .send()
         .await
@@ -1653,9 +1658,10 @@ async fn submit_report(
     }
 
     let grant_status = if can_publish {
+        let current = crate::iam::run_credential::current()?;
         let grant_resp = client
             .post(format!("{api_base}/v1/research/grants"))
-            .bearer_auth(token)
+            .bearer_auth(current.as_deref().unwrap_or(token))
             .json(&json!({
                 "id": report.run_id,
                 "kind": "run",
@@ -1860,8 +1866,9 @@ pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
         return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
     }
 
-    let env_api_key = std::env::var("HANZO_API_KEY").ok();
     let token = if args.submit {
+        let env_api_key = crate::iam::run_credential::current()?
+            .or_else(|| std::env::var("HANZO_API_KEY").ok());
         Some(resolve_submit_token(cfg, env_api_key.as_deref()).await?)
     } else {
         None
