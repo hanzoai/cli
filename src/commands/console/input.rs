@@ -40,12 +40,14 @@ pub(super) enum InputMode {
 
 /// What a dropdown picks. Every header item, the facets and the actions menu are
 /// the same list with a different `Of`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum Of {
     Account,
     Namespace,
     Machine,
-    Action(Vec<Act>),
+    /// The actions of one thing: the thing goes with them, so the menu does what
+    /// it was opened on however the lists have moved since.
+    Action(Vec<Act>, Box<Subject>),
     /// Which facet to filter by: its items are the facets, then `clear all`.
     Facets(Vec<String>),
     /// The values of one facet: `any` first.
@@ -53,12 +55,17 @@ pub(super) enum Of {
 }
 
 impl Of {
+    /// Whether both are the same kind of dropdown.
+    pub(super) fn is(&self, other: &Of) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
     pub(super) fn title(&self) -> &'static str {
         match self {
             Of::Account => "accounts",
             Of::Namespace => "namespaces",
             Of::Machine => "machines",
-            Of::Action(_) => "actions",
+            Of::Action(..) => "actions",
             Of::Facets(_) => "filter by",
             Of::Facet(f, _) => f.label(),
         }
@@ -241,7 +248,7 @@ pub(super) fn pick_for(
             None,
             anchor,
         ),
-        Of::Action(ref acts) => {
+        Of::Action(ref acts, _) => {
             let items = acts
                 .iter()
                 .map(|a| match a.mutates() {
@@ -277,6 +284,13 @@ pub(super) struct Ui {
     /// Something is being read; the footer spins.
     pub busy: bool,
     pub spin: usize,
+    /// Whether the question of a dialog was drawn whole: `y` is not taken until it
+    /// was, so nothing is confirmed that could not be read.
+    pub asked: bool,
+    /// The row the cursor is on, by what it is and not by its place: the lists
+    /// move under the cursor when the cluster is read again, and it moves with
+    /// its row. A key or a click starts over from where the cursor is put.
+    pub follow: Option<(ViewTab, String)>,
 }
 
 impl Ui {
@@ -293,6 +307,8 @@ impl Ui {
             hints: Vec::new(),
             busy: false,
             spin: 0,
+            asked: false,
+            follow: None,
         }
     }
 }
@@ -309,6 +325,8 @@ pub(super) enum Intent {
     /// An item was chosen: its list, its place among the items and its text.
     Chosen(Of, usize, String),
     Run(Act),
+    /// An act on a thing already chosen: from a menu opened on it.
+    Do(Act, Box<Subject>),
     Confirmed(Act, Box<Subject>),
     /// Sign in again: the same device login as `hanzo auth login`.
     SignIn,
@@ -530,6 +548,12 @@ pub(super) fn apply(
             None
         }
         InputMode::Confirm { act, subject } => match got {
+            Resolved::Cmd(Cmd::Yes) if !ui.asked => {
+                ui.status =
+                    "the question does not fit this terminal: make it larger, or n".to_string();
+                ui.mode = InputMode::Confirm { act, subject };
+                None
+            }
             Resolved::Cmd(Cmd::Yes) => Some(Intent::Confirmed(act, subject)),
             Resolved::Cmd(Cmd::No) => {
                 ui.status = format!("{} cancelled", act.label());
@@ -995,6 +1019,7 @@ mod tests {
             }
         };
         ask(&mut ui);
+        ui.asked = true;
         assert!(type_keys(&mut ui, &mut b, 5, &[ch('j'), ch('x')]).is_none());
         assert!(matches!(ui.mode, InputMode::Confirm { .. }));
         assert!(matches!(
@@ -1005,6 +1030,33 @@ mod tests {
         assert!(type_keys(&mut ui, &mut b, 5, &[code(KeyCode::Esc)]).is_none());
         assert!(matches!(ui.mode, InputMode::Normal));
         assert_eq!(ui.status, "delete cancelled");
+    }
+
+    #[test]
+    fn a_yes_is_not_taken_for_a_question_that_was_not_shown_whole() {
+        let (mut ui, mut b) = table();
+        ui.mode = InputMode::Confirm {
+            act: Act::Delete,
+            subject: Box::new(Subject::Machine(Default::default())),
+        };
+        ui.asked = false;
+        assert!(type_keys(&mut ui, &mut b, 5, &[ch('y')]).is_none());
+        assert!(
+            matches!(ui.mode, InputMode::Confirm { .. }),
+            "it is still asking"
+        );
+        assert!(ui.status.contains("does not fit"), "{}", ui.status);
+        assert!(type_keys(&mut ui, &mut b, 5, &[ch('n')]).is_none());
+        assert!(matches!(ui.mode, InputMode::Normal), "no is always taken");
+        ui.mode = InputMode::Confirm {
+            act: Act::Delete,
+            subject: Box::new(Subject::Machine(Default::default())),
+        };
+        ui.asked = true;
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('y')]),
+            Some(Intent::Confirmed(Act::Delete, _))
+        ));
     }
 
     #[test]

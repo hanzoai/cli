@@ -964,9 +964,15 @@ impl Board {
     /// bearer. Returns the line to show now; the answer arrives as a notice.
     pub fn toggle_gpu(&mut self) -> String {
         let units = self.units();
-        let Some(u) = units.get(self.selected) else {
-            return "no machine selected".into();
-        };
+        match units.get(self.selected) {
+            Some(u) => self.toggle_gpu_of(u),
+            None => "no machine selected".into(),
+        }
+    }
+
+    /// The same for a machine that was chosen, which is not always the one the
+    /// cursor is on: a dialog asked about this one.
+    pub fn toggle_gpu_of(&mut self, u: &Unit) -> String {
         let label = u.label.clone();
         if !u.local {
             return format!("{label}: GPU toggle is local only until hanzod signs its cards");

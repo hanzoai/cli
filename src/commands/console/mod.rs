@@ -2,6 +2,7 @@
 //! Every interactive capability is also exposed as a scriptable subcommand with `--json`.
 
 pub mod app;
+mod clean;
 mod drawer;
 pub mod fuzzy;
 mod input;

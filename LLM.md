@@ -337,7 +337,7 @@ GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs ar
 power.limit,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks_throttle_reasons.active`
 (`[N/A]` is unknown, a PCIe link under x16 and a throttle reason are marked); a sibling's
 heartbeat carries one scalar set, so with several GPUs each one's figures read `—`. A
-click on the GPU line (or `Ctrl-g`, or the `a` menu) opens the per-GPU list. Driver/CUDA
+click on the GPU line (or `gpu list` in the `a` menu) opens the per-GPU list; `Ctrl-g` turns the machine's GPU on or off, and asks first. Driver/CUDA
 versions print only when they are version numbers. Filter words: plain text, `gpu:5090`,
 `mem:discrete|unified`, all of them must match. Header items are dropdowns by ONE mechanism
 (`Pick`/`Target`): namespace, machine, account (`n`, `m`, `u`, click; arrows, Enter, `/`
@@ -383,8 +383,9 @@ the list from 100 columns and the whole body under that. In `app.rs` nothing blo
 frame: reads, describes and acts run in `tokio::spawn`, land on one channel as `Landed`,
 a stale `epoch` is dropped, failures back off (`3<<n` s, max 30) and keep the last good
 rows with `cluster unreachable - last read Ns ago`. `o` opens only a real URL (a loaded
-model's local port, an http(s) URL in the row), `y` copies the id over OSC 52. No console
-row carries an image today, so the in-tree `hanzo-lens` preview is not wired to it.
+model's local port, an http(s) URL in the row), after a dialog that shows it whole; `y`
+copies the id over OSC 52. No console row carries an image today, so the in-tree
+`hanzo-lens` preview is not wired to it.
 
 Console keymap (the `BINDINGS` table in `keys.rs` is the source; `?` prints it live):
 
@@ -394,11 +395,29 @@ Console keymap (the `BINDINGS` table in `keys.rs` is the source; `?` prints it l
 | Panes and views | `h`/`l` or arrows, `Tab`/`Shift-Tab` between panes; `1`-`9` jump to a view; `[` `]` previous/next view; `Enter` opens the detail drawer, `h` or `Esc` leaves it |
 | Search and filter | `/` fuzzy search the focused list (live; `Enter` keeps, `Esc` clears; the title shows `/query x/y`); `f` facets (status, org, node, model); `s` cycles sort (natural, name, state); `t` shows or hides finished items |
 | Go | `:` or `ctrl-k` palette over every action and resource, recent first; `gn` namespace, `gm` machine, `gu` account; `0` all namespaces; `?` help; `Esc` closes the top layer; `q` closes, then quits |
-| Row actions | `d` describe, `Y` yaml (secrets redacted), `L` logs, `P` previous logs, `S` shell, `F` port-forward, `r` restart, `x` delete/stop (both ask `y`/`n`), `ctrl-g` GPU on/off, `y` copy id, `o` open URL, `a` menu of what the row has |
+| Row actions | `d` describe, `Y` yaml (secrets redacted), `L` logs, `P` previous logs, `S` shell, `F` port-forward, `r` restart, `x` delete/stop, `ctrl-g` GPU on/off, `y` copy id, `o` open URL, `a` menu of what the row has. `S`, `r`, `x`, `ctrl-g` need `--allow-mutations` and a `y`; `o` asks `y` too |
 | Layout | `<` `>` `+` `-` or `ctrl-arrows` resize, `=` resets the split |
 | Typing (search, palette, dropdown filter) | `Enter` accept, `Esc` or `ctrl-k` cancel, `ctrl-n`/`ctrl-p` or arrows move, `ctrl-w` erase word, `ctrl-u` erase all |
-| Mouse | click selects a row, view or header item; double-click opens the drawer; right-click the row's actions; wheel scrolls the list under the pointer; click a footer hint to press it; drag a border to resize | The older
-`hanzo up` board uses the same panels in its own layout (`grid()`).
+| Mouse | click selects a row, view or header item; double-click opens the drawer; right-click the row's actions; wheel scrolls the list under the pointer; click a footer hint to press it; drag a border to resize |
+
+What changed from the old console's keys: `Enter` on a machine opens its drawer (it used to
+toggle the GPU list: that is `a` then `gpu list`, or a click on the GPU line); the `:` text
+commands are palette entries (`:` then `ns <name>` goes to ANY namespace, listed or not;
+`report pulse`, `report diagnose`, ... are the old reports; `view <name>` and `go <kind>`
+are the views and kinds); `/` is a fuzzy match, no longer a substring; the wheel scrolls the
+list under the pointer, not the focused one; `S` (shell) now needs `--allow-mutations` and a
+`y`, like `r`, `x` and `ctrl-g`; `o` shows the address and asks; `x` is not offered for
+namespaces, nodes, PVs or CRDs, and its dialog names the kind, name, namespace and context
+and takes no `y` until all of it is on screen. The cursor follows its row when a list is read
+again, and an `a` menu does its act to the row it was opened on. The drawer reads a row only
+after the cursor has rested on it for 300 ms, one read at a time, and never a Secret or a
+Helm release until `d` or `Y` asks. Every text from the cluster, the cloud or a process is
+cleaned where it lands (`clean.rs`: control characters, C1 and bidirectional overrides go,
+tabs become spaces) and the finished frame is scrubbed again before it is flushed. A panic
+of a task beside the loop does not give the terminal back (`raw::panicked` says it on the
+status line), and SIGTERM or SIGHUP leave the loop so the terminal is restored.
+
+The older `hanzo up` board uses the same panels in its own layout (`grid()`).
 ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the

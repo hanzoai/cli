@@ -105,6 +105,16 @@ impl ResourceKind {
         }
     }
 
+    /// Whether the console deletes one of this kind. A namespace takes everything
+    /// in it, a node, a volume or a CRD takes what depends on it: those are done
+    /// with `kubectl` on purpose, not from a list.
+    pub fn deletable(self) -> bool {
+        !matches!(
+            self,
+            Self::Namespaces | Self::Nodes | Self::PersistentVolumes | Self::Crds
+        )
+    }
+
     pub fn is_cluster_scoped(self) -> bool {
         matches!(
             self,
@@ -582,6 +592,9 @@ impl KubeProvider {
         if read_only {
             bail!("read-only mode is active; pass --allow-mutations to delete resources");
         }
+        if !kind.deletable() {
+            bail!("the console does not delete {}; use kubectl", kind.title());
+        }
         let client = self.client()?;
         let group = match kind {
             ResourceKind::Deployments
@@ -1015,5 +1028,26 @@ mod tests {
         assert!(secret["metadata"]["annotations"]
             .get("kubectl.kubernetes.io/last-applied-configuration")
             .is_none());
+    }
+
+    #[test]
+    fn what_takes_other_things_with_it_is_not_deleted_from_a_list() {
+        for kind in [
+            ResourceKind::Namespaces,
+            ResourceKind::Nodes,
+            ResourceKind::PersistentVolumes,
+            ResourceKind::Crds,
+        ] {
+            assert!(!kind.deletable(), "{}", kind.title());
+        }
+        for kind in [
+            ResourceKind::Pods,
+            ResourceKind::Deployments,
+            ResourceKind::Jobs,
+            ResourceKind::ConfigMaps,
+            ResourceKind::PersistentVolumeClaims,
+        ] {
+            assert!(kind.deletable(), "{}", kind.title());
+        }
     }
 }

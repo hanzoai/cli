@@ -974,10 +974,14 @@ pub fn edit(text: &mut String, key: &Resolved) -> bool {
             }
         }
         Resolved::Cmd(Cmd::EraseWord) => {
+            // The cut is just after the last space of the text before its trailing
+            // spaces: past the whole character, whatever its width in bytes.
             let kept = text
                 .trim_end()
-                .rfind(char::is_whitespace)
-                .map_or(0, |i| i + 1);
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(0, |(i, c)| i + c.len_utf8());
             if text.len() == kept {
                 return false;
             }
@@ -1341,6 +1345,23 @@ mod tests {
         assert!(edit(&mut t, &Resolved::Cmd(Cmd::EraseAll)));
         assert!(!edit(&mut t, &Resolved::Cmd(Cmd::Erase)));
         assert!(!edit(&mut t, &Resolved::Cmd(Cmd::Down)));
+    }
+
+    #[test]
+    fn erasing_a_word_cuts_after_a_space_of_any_width() {
+        for space in ['\u{a0}', '\u{2003}', '\u{3000}', '\t'] {
+            let mut t = format!("ns{space}foo");
+            assert!(edit(&mut t, &Resolved::Cmd(Cmd::EraseWord)), "{space:?}");
+            assert_eq!(t, format!("ns{space}"));
+            assert!(edit(&mut t, &Resolved::Cmd(Cmd::EraseWord)));
+            assert_eq!(t, "");
+        }
+        let mut t = String::from("日本語\u{3000}日本");
+        assert!(edit(&mut t, &Resolved::Cmd(Cmd::EraseWord)));
+        assert_eq!(t, "日本語\u{3000}");
+        let mut t = String::from("a\u{3000}\u{3000}");
+        assert!(edit(&mut t, &Resolved::Cmd(Cmd::EraseWord)));
+        assert_eq!(t, "");
     }
 
     #[test]

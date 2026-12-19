@@ -50,6 +50,37 @@ pub(super) struct Palette {
     entries: Vec<Entry>,
     recent: Vec<String>,
     shown: Vec<usize>,
+    /// A namespace typed whole (`ns foo`) that no list had: it is offered first.
+    typed: Option<Box<Entry>>,
+}
+
+/// Whether `s` can name a namespace: a DNS label.
+fn is_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The namespace a query names whole, as `ns <name>` or `namespace <name>`: any
+/// namespace can be gone to, the cluster's list or not.
+fn typed_namespace(query: &str) -> Option<Entry> {
+    let mut words = query.split_whitespace();
+    let (verb, name) = (words.next()?, words.next()?);
+    if words.next().is_some()
+        || !matches!(verb.to_ascii_lowercase().as_str(), "ns" | "namespace")
+        || !is_label(name)
+    {
+        return None;
+    }
+    Some(Entry {
+        text: format!("namespace {name}"),
+        also: String::new(),
+        hint: "any namespace".to_string(),
+        what: Pal::Namespace(Some(name.to_string())),
+    })
 }
 
 /// What the console has read, for the palette to offer.
@@ -195,9 +226,17 @@ impl Palette {
             entries,
             recent,
             shown: Vec::new(),
+            typed: None,
         };
         p.rank();
         p
+    }
+
+    /// Takes a new set of entries, the query and the cursor kept: what was read
+    /// while the palette was open is found by what is already typed.
+    pub(super) fn refill(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.rank();
     }
 
     /// Lists what the query finds, best first. What was run lately gets a lead
@@ -223,24 +262,30 @@ impl Palette {
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         self.shown = scored.into_iter().take(MOST).map(|(_, i)| i).collect();
-        self.at = self.at.min(self.shown.len().saturating_sub(1));
+        self.typed = typed_namespace(&self.query)
+            .filter(|t| !self.entries.iter().any(|e| e.text == t.text))
+            .map(Box::new);
+        self.at = self.at.min(self.len().saturating_sub(1));
     }
 
     /// The listed entries, best first.
     pub(super) fn list(&self) -> impl Iterator<Item = &Entry> {
-        self.shown.iter().map(|&i| &self.entries[i])
+        self.typed
+            .as_deref()
+            .into_iter()
+            .chain(self.shown.iter().map(|&i| &self.entries[i]))
     }
 
     pub(super) fn len(&self) -> usize {
-        self.shown.len()
+        self.shown.len() + usize::from(self.typed.is_some())
     }
 
     pub(super) fn chosen(&self) -> Option<&Entry> {
-        self.shown.get(self.at).map(|&i| &self.entries[i])
+        self.list().nth(self.at)
     }
 
     pub(super) fn step(&mut self, by: isize) {
-        let n = self.shown.len();
+        let n = self.len();
         if n > 0 {
             self.at = (self.at as isize + by).clamp(0, n as isize - 1) as usize;
         }
@@ -408,5 +453,63 @@ mod tests {
         assert_eq!(p.at, 0, "the cursor stops at the top");
         p.step(10_000);
         assert_eq!(p.at, p.len() - 1, "and at the bottom");
+    }
+
+    #[test]
+    fn any_namespace_typed_whole_is_gone_to_the_list_or_not() {
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "ns gamma");
+        let first = p.chosen().unwrap();
+        assert_eq!(first.text, "namespace gamma");
+        assert!(matches!(&first.what, Pal::Namespace(Some(n)) if n == "gamma"));
+        assert_eq!(first.hint, "any namespace");
+        // The long word does as well, and the capital does not matter for the verb.
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "namespace delta-2");
+        assert_eq!(top(&p), "namespace delta-2");
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "NS gamma");
+        assert_eq!(top(&p), "namespace gamma", "the verb may be in capitals");
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "ns lab");
+        assert_eq!(
+            p.list().filter(|e| e.text == "namespace lab").count(),
+            1,
+            "one the cluster listed is not offered twice"
+        );
+        // What cannot name a namespace is not offered as one: it would reach a URL.
+        for bad in [
+            "ns Gamma", "ns ../x", "ns a/b", "ns -x", "ns x-", "ns a b", "ns ",
+        ] {
+            let mut p = palette(Vec::new());
+            type_in(&mut p, bad);
+            assert!(
+                !p.list().any(|e| e.hint == "any namespace"),
+                "{bad:?} is not a namespace"
+            );
+        }
+        let long = format!("ns {}", "a".repeat(64));
+        let mut p = palette(Vec::new());
+        type_in(&mut p, &long);
+        assert!(!p.list().any(|e| e.hint == "any namespace"), "63 at most");
+    }
+
+    #[test]
+    fn what_is_read_while_the_palette_is_open_is_found_by_what_is_typed() {
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "namespace zeta");
+        assert!(!p
+            .list()
+            .any(|e| e.text == "namespace zeta" && e.hint == "namespace"));
+        let entry = |text: &str| Entry {
+            text: text.into(),
+            also: String::new(),
+            hint: "namespace".into(),
+            what: Pal::Namespace(Some("zeta".into())),
+        };
+        p.refill(vec![entry("namespace zeta"), entry("namespace other")]);
+        assert_eq!(p.query, "namespace zeta", "the query is kept");
+        assert_eq!(top(&p), "namespace zeta");
+        assert_eq!(p.len(), 1, "only what the query finds");
     }
 }
