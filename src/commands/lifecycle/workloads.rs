@@ -385,6 +385,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
                 model: None,
                 learn: false,
                 no_learn: false,
+                limits: Default::default(),
                 effort: None,
                 profile: None,
                 positional: (!args.is_empty()).then(|| args.join(" ")),
