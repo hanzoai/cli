@@ -39,6 +39,18 @@ brand a session runs as. Below,
 rev bump here; `[patch."https://github.com/hanzoai/cli"]` resolves Gen's `hanzo-client`
 to `crates/client`, so one copy links.
 
+`hanzo rsi`, `hanzo wsp`, `hanzo autopilot` and `hanzo eval run|suites|results|inspect|bench|fhe-keygen`
+are pass-throughs: `commands/forward.rs` and `commands/eval.rs` hand the argument list,
+unparsed, to `hanzo_gen::{rsi,wsp,autopilot}::cli::run_argv` and
+`hanzo_gen::embedded::minimal::cli::run`. Parsing, `--help` and every refusal are Gen's; the
+CLI decides nothing (`tests/forward.rs`, `main_product_tests.rs`). A measured run (`eval run`,
+`rsi run`) names the engine's own URL and the base model it must serve, `--engine-url` with
+`--checkpoint-sha256`, never a gateway alias; limits are `--max-steps` and `--run-max-cost-usd`,
+`--run-max-tokens`, `--run-max-wall-secs` for a run. The per-turn limits (`--max-steps`,
+`--max-wall-secs`, `--max-cost-usd`, `--max-tokens`) are Gen's `Limits`, flattened into
+`hanzo dev` with `hanzo_gen::Args`; a new field in that struct breaks its one literal in
+`commands/lifecycle/workloads.rs`, and the rev bump is where it shows.
+
 **This binary answers to TWO names, and that is by design.** cloud's Go control
 binary (`hanzoai/cloud`, `cmd/hanzo`) owns a small set of control verbs and
 delegates every other verb to US, through `cloud/cli/link.go` `fabricCLI()`,
