@@ -16,6 +16,9 @@
 #   HANZO_INSTALL_REPO   owning repo            (default hanzoai/cli)
 #   HANZO_INSTALL_BIN    binary + asset prefix  (default hanzo)
 #   HANZO_INSTALL_ALIAS  second name, same build (default hanzo-cli; "" = none)
+#   HANZO_INSTALL_VARIANT build flavour suffix  (default none; e.g. cuda-sm121 selects
+#                        <BIN>-<os>-<arch>-cuda-sm121.tar.gz). The caller decides the
+#                        flavour; this script only names the asset.
 #   HANZO_INSTALL_PREFIX install dir            (default /usr/local/bin as root on Linux, else ~/.local/bin)
 #   HANZO_INSTALL_MODE   auto | system | user   (default auto; --user / --system)
 #   HANZO_VERSION        pin a tag              (default: highest stable semver)
@@ -24,7 +27,7 @@
 #                        such a tool is installed from vX.Y.Z tags only
 #
 # The convention every published Hanzo binary follows, and the only thing this
-# needs to know: the asset is <BIN>-<os>-<arch>.tar.gz, it is accompanied by
+# needs to know: the asset is <BIN>-<os>-<arch>[-<VARIANT>].tar.gz, it is accompanied by
 # <asset>.sha256, and it unpacks to a single file named <BIN>.
 set -eu
 
@@ -34,6 +37,7 @@ BIN="${HANZO_INSTALL_BIN:-hanzo}"
 # delegates to. One build, two names — never two versions.
 DELEGATE="${HANZO_INSTALL_ALIAS-hanzo-cli}"
 SIGNER="${HANZO_INSTALL_SIGNER:-}"
+VARIANT="${HANZO_INSTALL_VARIANT:-}"
 STRICT="${HANZO_INSTALL_STRICT:-0}"
 INSTALL_MODE="${HANZO_INSTALL_MODE:-auto}"
 PRINT_SYSTEMD_UNIT=0
@@ -236,7 +240,10 @@ staged_alias=""
 staged_unit=""
 trap 'rm -rf "$tmp" ${staged_bin:+"$staged_bin"} ${staged_alias:+"$staged_alias"} ${staged_unit:+"$staged_unit"}' EXIT
 
-asset="${BIN}-${target}.tar.gz"
+case "$VARIANT" in
+  *[!A-Za-z0-9_.-]*) die "HANZO_INSTALL_VARIANT may only contain letters, digits, '.', '_' and '-'" ;;
+esac
+asset="${BIN}-${target}${VARIANT:+-$VARIANT}.tar.gz"
 
 # The tags come from git's ref advertisement, not the REST API. github.com serves
 # it without the API's limit of 60 anonymous calls an hour per address, and
@@ -295,7 +302,7 @@ if [ -z "$TAG" ]; then
   while read -r candidate; do
     if has "$candidate"; then TAG="$candidate"; break; fi
   done < "$tmp/tags"
-  [ -n "$TAG" ] || die "no stable release of $REPO has a build for $target.
+  [ -n "$TAG" ] || die "no stable release of $REPO has a build for ${target}${VARIANT:+ ($VARIANT)}.
   If $REPO is private, set GH_TOKEN (or run \`gh auth login\`); or pin HANZO_VERSION=vX.Y.Z."
 fi
 
@@ -322,9 +329,9 @@ fetch() { # fetch <asset-name> <dest>
     "https://api.github.com/repos/$REPO/releases/assets/$id" -o "$2"
 }
 
-printf '%s: %s %s\n' "$BIN" "$TAG" "$target"
+printf '%s: %s %s%s\n' "$BIN" "$TAG" "$target" "${VARIANT:+ ($VARIANT)}"
 fetch "$asset" "$tmp/$asset" \
-  || die "no published build for $target at $TAG."
+  || die "no published build for ${target}${VARIANT:+ ($VARIANT)} at $TAG."
 fetch "$asset.sha256" "$tmp/$asset.sha256" \
   || die "release $TAG has no checksum for $target — refusing to install unverified"
 
