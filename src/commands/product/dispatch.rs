@@ -79,10 +79,21 @@ pub(super) fn async_body(r: &str, body: Option<Value>) -> Result<Value> {
     if r.trim().is_empty() {
         bail!("an agent run needs a ref");
     }
+    if let Some(budget) = obj.get("budget_micro_usd") {
+        let valid = budget.as_u64().is_some_and(|v| v > 0);
+        if !valid {
+            bail!("budget_micro_usd must be a positive integer (> 0)");
+        }
+    }
+    let idem = match obj.get("idempotency_key") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => bail!("idempotency_key must be a non-empty string"),
+        None => None,
+    };
     obj.entry("agentRef".to_string())
         .or_insert_with(|| json!(r));
     obj.entry("requestId".to_string())
-        .or_insert_with(|| json!(request_id()));
+        .or_insert_with(|| json!(idem.unwrap_or_else(request_id)));
     Ok(Value::Object(obj))
 }
 
@@ -167,8 +178,14 @@ pub(crate) fn request_id() -> String {
 pub(super) fn named(op: &Op, mut body: Value) -> Value {
     if op.fields.iter().any(|f| f.key == "requestId" && !f.query) {
         if let Some(map) = body.as_object_mut() {
+            let idem = map
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             map.entry("requestId")
-                .or_insert_with(|| json!(request_id()));
+                .or_insert_with(|| json!(idem.unwrap_or_else(request_id)));
         }
     }
     body
@@ -561,7 +578,7 @@ pub(crate) fn auth_hint(status: u16, detail: &str) -> Option<&'static str> {
         let lower = detail.to_ascii_lowercase();
         if lower.contains("delegated for model calls only") {
             return Some(
-                "this token is scoped to model calls only (check HANZO_API_KEY); unset it or sign in with `hanzo auth login`",
+                "this run credential is confined (HANZO_API_KEY); ask the run creator for an authorized science run rather than replacing its identity",
             );
         }
         if lower.contains("machine token cannot") || lower.contains("sources belong to a person") {
@@ -583,6 +600,10 @@ pub(crate) struct Seam {
     /// so a request that names no org acts in the caller's own — which is every
     /// request unless [`Seam::org`] is set.
     pub(crate) token: String,
+    /// Runner-owned credential file (`HANZO_API_KEY_FILE`). When set, every
+    /// request re-reads this file so atomic renewals take effect and removal/
+    /// truncation fails closed instead of falling back to a stale identity.
+    credential_file: Option<std::path::PathBuf>,
     /// The org to act in, when the caller named one (`--org`).
     ///
     /// It rides as `X-Org-Id` and is a SELECTION, not an assertion: the gateway
@@ -604,6 +625,19 @@ impl Seam {
         // party.
         let origin = host::origin(cfg).await?;
 
+        // Run-scoped credential file takes strict precedence and fails closed if
+        // missing, unreadable, or empty — never falling back to HANZO_API_KEY or
+        // a stored personal login.
+        if let Some((path, token)) = crate::iam::run_credential::current_with_path()? {
+            return Ok(Self {
+                origin,
+                token,
+                credential_file: Some(path),
+                org: cfg.org.clone(),
+                wire: Http::default(),
+            });
+        }
+
         // A MACHINE CALLER'S KEY, read at the point of use. An API key names no
         // principal, so it is never filed as an identity (Identity::from_access_token
         // refuses one); a caller that holds only a key — a bot in a sandbox, a CI
@@ -616,6 +650,7 @@ impl Seam {
             return Ok(Self {
                 origin,
                 token,
+                credential_file: None,
                 org: cfg.org.clone(),
                 wire: Http::default(),
             });
@@ -633,6 +668,7 @@ impl Seam {
         Ok(Self {
             origin,
             token,
+            credential_file: None,
             org: cfg.org.clone(),
             wire: Http::default(),
         })
@@ -642,12 +678,22 @@ impl Seam {
     /// and a stored session are absent.
     pub(crate) async fn open_with_token_fallback(cfg: &mut Config, brand: &str) -> Result<Self> {
         let mut seam = Self::open(cfg, brand).await?;
-        if seam.token.is_empty() {
+        if seam.token.is_empty() && seam.credential_file.is_none() {
             if let Some(tok) = machine_key(std::env::var_os("HANZO_API_TOKEN")) {
                 seam.token = tok;
             }
         }
         Ok(seam)
+    }
+
+    /// Resolve the live bearer token for the next request. When backed by
+    /// `HANZO_API_KEY_FILE`, re-reads the file on every call and fails closed
+    /// if it is missing, unreadable, or empty.
+    pub(crate) fn current_token(&self) -> Result<String> {
+        if let Some(path) = &self.credential_file {
+            return crate::iam::run_credential::read(path);
+        }
+        Ok(self.token.clone())
     }
 
     #[cfg(test)]
@@ -659,9 +705,16 @@ impl Seam {
         Self {
             origin: Origin::Http(base_url.into().trim_end_matches('/').to_string()),
             token: token.into(),
+            credential_file: None,
             org,
             wire: Http::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_credential_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.credential_file = Some(path.into());
+        self
     }
 
     /// Send a request (honoring `HANZO_API_URL` override when set) and decode a
@@ -702,13 +755,13 @@ impl Seam {
         if reply.status == 401 {
             bail!("{action}: {SIGNED_OUT_HINT}");
         }
-        if let Some(hint) = auth_hint(reply.status, &detail) {
-            bail!(
-                "{action} failed ({}): {detail}\n  hint: {hint}",
-                reply.status
-            );
+        Err(HttpStatusError {
+            path: path.to_string(),
+            status: reply.status,
+            hint: auth_hint(reply.status, &detail),
+            detail,
         }
-        bail!("{action} failed ({}): {detail}", reply.status)
+        .into())
     }
 
     /// The seam with nobody behind it: a public route answers, any other says 401.
@@ -716,6 +769,7 @@ impl Seam {
         Ok(Self {
             origin: host::origin(cfg).await?,
             token: String::new(),
+            credential_file: None,
             org: None,
             wire: Http::default(),
         })
@@ -756,7 +810,8 @@ impl Seam {
         match &self.origin {
             #[cfg(unix)]
             Origin::Local(sock) => {
-                zap::send(sock, &method, &target, &self.token, body.as_ref()).await
+                let token = self.current_token()?;
+                zap::send(sock, &method, &target, &token, body.as_ref()).await
             }
             #[cfg(not(unix))]
             Origin::Local(base) => {
@@ -771,7 +826,8 @@ impl Seam {
     }
 
     async fn over_http(&self, url: &str, method: Method, body: Option<Value>) -> Result<Reply> {
-        let mut request = Request::new(method, url).token(&self.token);
+        let token = self.current_token()?;
+        let mut request = Request::new(method, url).token(&token);
         if let Some(org) = &self.org {
             request = request.org(org);
         }
@@ -1176,5 +1232,138 @@ mod auth_hint_tests {
         .contains("personal login"));
         assert_eq!(auth_hint(403, "insufficient role"), None);
         assert_eq!(auth_hint(500, "internal error"), None);
+    }
+
+    #[tokio::test]
+    async fn seam_rereads_rotated_credential_file_and_fails_closed_when_removed() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_auth);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(auth) = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    }) {
+                        seen.lock().unwrap().push(auth);
+                    }
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("run.token");
+        std::fs::write(&cred, "tok-v1").unwrap();
+
+        let seam =
+            super::Seam::for_http_test(format!("http://127.0.0.1:{}", addr.port()), "stale", None)
+                .with_credential_file(&cred);
+
+        // Request 1 uses tok-v1 from file (ignoring stale snapshot)
+        seam.send_json(
+            hanzo_client::Method::GET,
+            "/v1/research/runs",
+            &[],
+            None,
+            "first",
+        )
+        .await
+        .unwrap();
+
+        // Atomic rotation to tok-v2
+        let next = dir.path().join("run.token.next");
+        std::fs::write(&next, "tok-v2\n").unwrap();
+        std::fs::rename(&next, &cred).unwrap();
+
+        seam.send_json(
+            hanzo_client::Method::GET,
+            "/v1/research/runs",
+            &[],
+            None,
+            "second",
+        )
+        .await
+        .unwrap();
+
+        // Remove file -> must fail closed WITHOUT sending any third request
+        std::fs::remove_file(&cred).unwrap();
+        assert!(seam
+            .send_json(
+                hanzo_client::Method::GET,
+                "/v1/research/runs",
+                &[],
+                None,
+                "third"
+            )
+            .await
+            .is_err());
+
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec!["Bearer tok-v1".to_string(), "Bearer tok-v2".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_json_preserves_typed_403_http_status_and_never_misclassifies_as_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"error":"this token was delegated for model calls only; 404 not found in message text"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let seam =
+            super::Seam::for_http_test(format!("http://127.0.0.1:{}", addr.port()), "tok", None);
+        let err = seam
+            .send_json(
+                hanzo_client::Method::POST,
+                "/v1/science/runs",
+                &[],
+                Some(serde_json::json!({})),
+                "dispatch",
+            )
+            .await
+            .unwrap_err();
+        let http = err
+            .downcast_ref::<crate::commands::product::HttpStatusError>()
+            .expect("must return typed HttpStatusError");
+        assert_eq!(http.status, 403);
+        assert!(http.hint.unwrap().contains("HANZO_API_KEY"));
+        assert!(!crate::commands::science::is_science_unavailable_error(
+            &err
+        ));
     }
 }
