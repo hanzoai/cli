@@ -1,23 +1,33 @@
 //! Drawing the console and reading the pointer. The two share one set of
 //! rectangles, so what a click lands on is what was drawn there: every clickable
 //! thing is a `Target` at a `Rect`, found the same way whether it is a tab, a
-//! header item, a list row or an item of an open dropdown.
+//! header item, a list row or an item of an open dropdown. The footer's hints are
+//! recorded as they are drawn, so a press on one is the key it shows.
 
-use super::app::{nav, InputMode, Intent, Of, Pick, Ui, ViewTab};
+use super::app::{Act, ViewTab};
+use super::drawer::{self, Detail};
+use super::fuzzy::Query;
+use super::input::{
+    nav, scope_of, scrolled, Go, InputMode, Intent, Of, Pick, Ui,
+};
+use super::keys::{self, Cmd, HelpLine, Hint};
+use super::lens::{self, lit, Lens, Slice};
+use super::palette::Palette;
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
 use crate::commands::up::compute::{
     self, Board, Cloud, Drag, ModelRow, Pane, Unit, BORDER, RAISED, RAISED_BORDER, SOFT,
 };
-use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
+use std::time::Instant;
 
 /// What the screen shows: the data the views read, already narrowed to the
-/// machine in focus.
+/// machine in focus and by the lens of each list.
 pub(super) struct View<'a> {
     pub kind: ResourceKind,
     pub ns: Option<&'a str>,
@@ -29,6 +39,16 @@ pub(super) struct View<'a> {
     pub models: &'a [ModelRow],
     pub census: &'a CensusSnapshot,
     pub machine: Option<&'a Unit>,
+    /// What the lens of the table in front left, parallel to its rows.
+    pub slice: &'a Slice,
+    /// How the table in front is narrowed.
+    pub lens: &'a Lens,
+    /// What the row under the cursor can do: the footer lists those.
+    pub acts: &'a [Act],
+    /// The drawer's reading of the row under the cursor, while it is open.
+    pub detail: Option<&'a Detail>,
+    /// How fresh the cluster's lists are.
+    pub stamp: &'a str,
 }
 
 /// What the header says of the cluster: the namespace it reads.
@@ -44,14 +64,14 @@ impl Head {
     }
 }
 
-/// Header, body, footer.
+/// Header, body, footer: the footer is a rule, a line of hints and a line of status.
 pub(super) fn frame(area: Rect) -> [Rect; 3] {
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(2),
+            Constraint::Length(3),
         ])
         .split(area);
     [parts[0], parts[1], parts[2]]
@@ -170,6 +190,39 @@ fn pick_lines(area: Rect, p: &Pick) -> Vec<(Rect, usize)> {
         .collect()
 }
 
+/// The most results the palette lists at once.
+const LISTED: usize = 12;
+
+/// Where the palette is: a raised box under the header, wide enough for a command
+/// and the thing it is about.
+pub(super) fn palette_rect(area: Rect, p: &Palette) -> Rect {
+    let w = area.width.saturating_sub(4).clamp(20, 76).min(area.width);
+    let rows = p.len().clamp(1, LISTED) as u16;
+    let h = (rows + 3).min(area.height.saturating_sub(2));
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + 3.min(area.height.saturating_sub(h)),
+        w,
+        h,
+    )
+}
+
+/// The palette's visible results, with where each sits: the window that keeps the
+/// cursor in view, under the line the query is typed on.
+fn palette_lines(area: Rect, p: &Palette) -> Vec<(Rect, usize)> {
+    let r = palette_rect(area, p);
+    let first = (p.at + 1).saturating_sub(LISTED);
+    (first..p.len().min(first + LISTED))
+        .map(|k| {
+            (
+                Rect::new(r.x + 1, r.y + 2 + (k - first) as u16, r.width.saturating_sub(2), 1),
+                k,
+            )
+        })
+        .filter(|(l, _)| l.bottom() < r.bottom())
+        .collect()
+}
+
 /// Everything on the screen that answers a press.
 pub(super) enum Target {
     Tab(ViewTab),
@@ -185,10 +238,13 @@ pub(super) enum Target {
     Cell(usize),
     /// An item of the open dropdown, by its place among the visible ones.
     Item(usize),
+    /// The detail drawer: a press gives it the keys.
+    Drawer,
 }
 
 /// The cells that answer a press now, in the order they win. While a dropdown is
-/// open only its items do; a press anywhere else closes it.
+/// open only its items do; a press anywhere else closes it. The drawer covers the
+/// lists under it.
 pub(super) fn targets(
     area: Rect,
     ui: &Ui,
@@ -202,6 +258,12 @@ pub(super) fn targets(
             .map(|(r, k)| (r, Target::Item(k)))
             .collect();
     }
+    if let InputMode::Palette(p) = &ui.mode {
+        return palette_lines(area, p)
+            .into_iter()
+            .map(|(r, k)| (r, Target::Item(k)))
+            .collect();
+    }
     let [top, body, _] = frame(area);
     let machine = board.machine();
     let h = header(
@@ -211,11 +273,11 @@ pub(super) fn targets(
         board.account.as_deref(),
         board.cloud(),
     );
-    let mut out: Vec<(Rect, Target)> = h
-        .chips
-        .iter()
-        .map(|c| (c.rect, Target::Chip(c.of.clone())))
-        .collect();
+    let mut out: Vec<(Rect, Target)> = Vec::new();
+    if ui.drawer.is_some() {
+        out.push((drawer::rect(body), Target::Drawer));
+    }
+    out.extend(h.chips.iter().map(|c| (c.rect, Target::Chip(c.of.clone()))));
     if board.cloud().signs_in() {
         out.push((h.auth, Target::SignIn));
     }
@@ -265,6 +327,12 @@ pub(super) fn press(
         MouseEventKind::ScrollUp => Some(-1),
         _ => None,
     };
+    // A hint in the footer is the key it shows, in whatever mode the screen is in.
+    if left {
+        if let Some((_, cmd)) = ui.hints.iter().find(|(r, _)| r.intersects(at)) {
+            return Some(Intent::Cmd(*cmd));
+        }
+    }
     match ui.mode.clone() {
         InputMode::Pick(mut p) => {
             if let Some(by) = wheel {
@@ -293,27 +361,68 @@ pub(super) fn press(
                 }
             }
         }
-        InputMode::Modal { .. } => {
-            if let (Some(by), InputMode::Modal { scroll, .. }) = (wheel, &mut ui.mode) {
-                *scroll = if by < 0 {
-                    scroll.saturating_sub(3)
-                } else {
-                    scroll.saturating_add(3)
-                };
+        InputMode::Palette(mut p) => {
+            if let Some(by) = wheel {
+                p.step(by as isize);
+                ui.mode = InputMode::Palette(p);
+                return None;
+            }
+            if !(left || right) {
+                return None;
+            }
+            match palette_lines(area, &p)
+                .into_iter()
+                .find(|(r, _)| r.intersects(at))
+            {
+                Some((_, k)) => {
+                    p.at = k;
+                    ui.mode = InputMode::Palette(p);
+                    Some(Intent::Cmd(Cmd::Accept))
+                }
+                None => {
+                    if !palette_rect(area, &p).intersects(at) {
+                        ui.mode = InputMode::Normal;
+                    }
+                    None
+                }
+            }
+        }
+        InputMode::Modal { .. } | InputMode::Help { .. } => {
+            if let Some(by) = wheel {
+                let go = Go::By(3 * by as isize);
+                match &mut ui.mode {
+                    InputMode::Modal { scroll, .. } | InputMode::Help { scroll } => {
+                        *scroll = scrolled(*scroll, go)
+                    }
+                    _ => {}
+                }
             }
             None
         }
-        InputMode::Normal => {
+        InputMode::Confirm { .. } => None,
+        InputMode::Normal | InputMode::Search => {
+            let in_drawer = ui.drawer.is_some() && drawer::rect(body).intersects(at);
             if let Some(by) = wheel {
-                nav(
-                    ui,
-                    board,
-                    len,
-                    if by < 0 { KeyCode::Up } else { KeyCode::Down },
-                );
+                if in_drawer {
+                    if let Some(d) = ui.drawer.as_mut() {
+                        d.scroll = scrolled(d.scroll, Go::By(3 * by as isize));
+                    }
+                    return None;
+                }
+                // The list under the pointer scrolls, and has the keys from then on.
+                if ui.tab == ViewTab::Machines {
+                    if let Some((_, pane, _)) = board
+                        .hits(body)
+                        .into_iter()
+                        .find(|(r, _, _)| r.intersects(at))
+                    {
+                        board.pane = pane;
+                    }
+                }
+                nav(ui, board, len, Go::By(by as isize));
                 return None;
             }
-            if ui.tab == ViewTab::Machines {
+            if ui.tab == ViewTab::Machines && !(left && in_drawer) {
                 match board.drag(m, body) {
                     Drag::Held => return None,
                     Drag::Released => return Some(Intent::Keep),
@@ -337,17 +446,33 @@ pub(super) fn press(
                     None
                 }
                 Target::Row(pane, row) => {
+                    let double =
+                        left && row.is_some() && ui.clicks.press(Instant::now(), m.column, m.row);
                     board.press(pane, row);
-                    (right && row.is_some()).then_some(Intent::Menu)
+                    if right && row.is_some() {
+                        Some(Intent::Menu)
+                    } else {
+                        double.then_some(Intent::Cmd(Cmd::Open))
+                    }
                 }
                 Target::Cell(i) => {
+                    let double = left && ui.clicks.press(Instant::now(), m.column, m.row);
                     ui.table.select(Some(i));
-                    right.then_some(Intent::Menu)
+                    if right {
+                        Some(Intent::Menu)
+                    } else {
+                        double.then_some(Intent::Cmd(Cmd::Open))
+                    }
+                }
+                Target::Drawer => {
+                    if let Some(d) = ui.drawer.as_mut() {
+                        d.focused = true;
+                    }
+                    None
                 }
                 Target::Item(_) => None,
             }
         }
-        _ => None,
     }
 }
 
@@ -370,6 +495,8 @@ fn heading() -> Style {
         .fg(Color::Gray)
         .add_modifier(Modifier::BOLD)
 }
+
+const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
     let [head, body, foot] = frame(f.area());
@@ -404,7 +531,17 @@ pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
             draw_cluster(f, body, ui, v)
         }
     }
-    draw_footer(f, foot, ui, v.board);
+    let spin = SPIN[ui.spin % SPIN.len()];
+    if let (Some(d), Some(detail)) = (ui.drawer.as_mut(), v.detail) {
+        let r = drawer::rect(body);
+        // On a narrow terminal the drawer is the whole body, so it has the keys.
+        d.full = r == body;
+        if d.full {
+            d.focused = true;
+        }
+        drawer::draw(f, r, d, detail, spin);
+    }
+    draw_footer(f, foot, ui, v);
     draw_overlay(f, ui);
 }
 
@@ -503,16 +640,24 @@ fn table(
     }
     let t = Table::new(rows, widths.to_vec())
         .header(Row::new(head.to_vec()).style(heading()))
-        .row_highlight_style(selected())
+        .row_highlight_style(Style::default().bg(SOFT).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ")
         .block(block);
     f.render_stateful_widget(t, area, state);
 }
 
 /// What to say in a list with nothing in it.
-fn nothing(filter: &str, machine: Option<&Unit>, cluster: Option<&KubeProvider>) -> String {
-    if !filter.trim().is_empty() {
+fn nothing(
+    lens: &Lens,
+    slice: &Slice,
+    machine: Option<&Unit>,
+    cluster: Option<&KubeProvider>,
+) -> String {
+    if lens.narrows() {
         return "no match — Esc clears the filter".into();
+    }
+    if slice.hidden > 0 {
+        return format!("{} finished hidden — t shows them", slice.hidden);
     }
     match cluster.map(|k| &k.health) {
         Some(ClusterHealth::Offline(why)) => format!("cluster offline: {why}"),
@@ -533,21 +678,37 @@ fn on(machine: Option<&Unit>) -> String {
         .unwrap_or_default()
 }
 
+/// A name cell: a ✓ before it when the row has finished, and the letters the
+/// search matched lit.
+fn name_cell(name: &str, done: bool, q: &Query, base: Style) -> Cell<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if done {
+        spans.push(Span::styled("✓ ", dim()));
+    }
+    spans.extend(lit(name, &q.marks(name), base));
+    Cell::from(Line::from(spans))
+}
+
 fn draw_cluster(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
+    let q = Query::new(&v.lens.query);
     let items: Vec<Row> = v
         .rows
         .iter()
-        .map(|r| {
-            let style = Style::default().fg(if r.unhealthy {
+        .enumerate()
+        .map(|(i, r)| {
+            let done = v.slice.done.get(i).copied().unwrap_or(false);
+            let style = Style::default().fg(if done {
+                Color::DarkGray
+            } else if r.unhealthy {
                 Color::Yellow
             } else {
                 Color::Gray
             });
             Row::new([
                 Cell::from(r.namespace.as_str()),
-                Cell::from(r.name.as_str()),
+                name_cell(&r.name, done, &q, style),
                 Cell::from(r.ready.as_str()),
-                Cell::from(r.status.as_str()),
+                Cell::from(if done { "done" } else { r.status.as_str() }),
                 Cell::from(r.restarts.to_string()),
                 Cell::from(r.node.as_str()),
                 Cell::from(r.age.as_str()),
@@ -561,20 +722,15 @@ fn draw_cluster(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
         ResourceKind::Pods | ResourceKind::Nodes | ResourceKind::Events
     );
     let who = if scoped { v.machine } else { None };
-    let q = ui.filter.trim();
     let title = format!(
         " {}({}) [{}]{}{} ",
         v.kind.title(),
         v.ns.unwrap_or("all"),
         v.rows.len(),
         on(who),
-        if q.is_empty() {
-            String::new()
-        } else {
-            format!(" /{q}")
-        },
+        lens::tag(v.lens, v.slice),
     );
-    let empty = nothing(&ui.filter, who, Some(v.kube));
+    let empty = nothing(v.lens, v.slice, who, Some(v.kube));
     table(
         f,
         area,
@@ -606,38 +762,39 @@ fn draw_cluster(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
 }
 
 fn draw_services(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
+    let q = Query::new(&v.lens.query);
     let rows: Vec<Row> = v
         .svc
         .iter()
-        .map(|w| {
-            Row::new([
-                Cell::from(w.name.clone()),
-                Cell::from(w.runtime.label()),
-                Cell::from(w.host.clone()),
-                Cell::from(w.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())),
-                Cell::from(w.status.clone()),
-                Cell::from(format!("{:.1}", w.cpu_pct)),
-                Cell::from(w.detail.clone()),
-            ])
-            .style(Style::default().fg(if w.unhealthy {
+        .enumerate()
+        .map(|(i, w)| {
+            let done = v.slice.done.get(i).copied().unwrap_or(false);
+            let style = Style::default().fg(if done {
+                Color::DarkGray
+            } else if w.unhealthy {
                 Color::Yellow
             } else {
                 Color::Gray
-            }))
+            });
+            Row::new([
+                name_cell(&w.name, done, &q, style),
+                Cell::from(w.runtime.label()),
+                Cell::from(w.host.clone()),
+                Cell::from(w.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())),
+                Cell::from(if done { "done".to_string() } else { w.status.clone() }),
+                Cell::from(format!("{:.1}", w.cpu_pct)),
+                Cell::from(w.detail.clone()),
+            ])
+            .style(style)
         })
         .collect();
-    let q = ui.filter.trim();
     let title = format!(
         " Services & Cloud plugins [{}]{}{} ",
         v.svc.len(),
         on(v.machine),
-        if q.is_empty() {
-            String::new()
-        } else {
-            format!(" /{q}")
-        },
+        lens::tag(v.lens, v.slice),
     );
-    let empty = nothing(&ui.filter, v.machine, None);
+    let empty = nothing(v.lens, v.slice, v.machine, None);
     table(
         f,
         area,
@@ -659,6 +816,7 @@ fn draw_services(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
 }
 
 fn draw_models(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
+    let q = Query::new(&v.lens.query);
     let rows: Vec<Row> = v
         .models
         .iter()
@@ -670,7 +828,7 @@ fn draw_models(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
                 (false, _) => ("○ on disk".to_string(), Color::DarkGray),
             };
             Row::new([
-                Cell::from(m.id.clone()),
+                name_cell(&m.id, false, &q, Style::default().fg(Color::Gray)),
                 Cell::from(state).style(Style::default().fg(color)),
                 Cell::from(m.port.map(|p| format!(":{p}")).unwrap_or_default()),
                 Cell::from(m.size_gib.map(|g| format!("{g:.1}G")).unwrap_or_default()),
@@ -678,17 +836,13 @@ fn draw_models(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
         })
         .collect();
     let loaded = v.models.iter().filter(|m| m.loaded).count();
-    let q = v.board.filters[Pane::Models as usize].trim().to_string();
-    let title = if q.is_empty() {
-        format!(
-            " Models{} · {loaded} loaded · {} total ",
-            on(v.machine),
-            v.models.len()
-        )
-    } else {
-        format!(" Models{} · {} match /{q} ", on(v.machine), v.models.len())
-    };
-    let empty = nothing(&q, v.machine, None);
+    let title = format!(
+        " Models{} · {loaded} loaded · {} total{} ",
+        on(v.machine),
+        v.models.len(),
+        lens::tag(v.lens, v.slice),
+    );
+    let empty = nothing(v.lens, v.slice, v.machine, None);
     table(
         f,
         area,
@@ -706,64 +860,117 @@ fn draw_models(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
     );
 }
 
-/// The keys that do something now, for the list that has them.
-fn legend(ui: &Ui, board: &Board) -> &'static str {
-    match (&ui.mode, ui.tab) {
-        (InputMode::Pick(p), _) if p.typing.is_some() => {
-            "type to narrow  ↑/↓ choose  Enter apply  Esc clears"
-        }
-        (InputMode::Pick(_), _) => "↑/↓ choose  Enter apply  / filter  click an item  Esc close",
-        (InputMode::Confirm { .. }, _) => "y confirm  n/Esc cancel",
-        (InputMode::Modal { .. }, _) => "↑/↓ scroll  Esc close",
-        (_, ViewTab::Machines) => match board.pane {
-            Pane::Machines => {
-                "↑/↓ machine  Enter detail  a actions  / filter  Tab pane  n namespace  u account  ? help"
-            }
-            Pane::Models => {
-                "↑/↓ model  Enter detail  a actions  / filter  Tab pane  n namespace  u account  ? help"
-            }
-            Pane::Workloads => {
-                "↑/↓ workload  Enter detail  l logs  a actions  / filter  Tab pane  n namespace  ? help"
-            }
+/// What the search has found in the list that has the keys: how many of how many.
+fn found(ui: &Ui, v: &View) -> (usize, usize) {
+    let s = match ui.tab {
+        ViewTab::Machines => match v.board.pane {
+            Pane::Machines => v.board.slice_units(&v.board.units()),
+            Pane::Models => v
+                .machine
+                .map(|u| v.board.slice_models(u).1)
+                .unwrap_or_default(),
+            Pane::Workloads => v.board.slice_work(v.machine).1,
         },
-        (_, ViewTab::Models | ViewTab::Services) => {
-            "↑/↓ select  Enter detail  a actions  / filter  m machine  n namespace  u account  ? help"
-        }
-        (_, ViewTab::Usage) => "←/→ view  m machine  n namespace  u account  ? help",
-        _ => "↑/↓ select  Enter describe  y yaml  l logs  s shell  a actions  / filter  m machine  n namespace  ? help",
-    }
+        _ => v.slice.clone(),
+    };
+    (s.ids.len(), s.total)
 }
 
-fn draw_footer(f: &mut Frame, area: Rect, ui: &Ui, board: &Board) {
-    let slot = match ui.tab {
-        ViewTab::Machines => &board.filters[board.pane as usize],
-        ViewTab::Models => &board.filters[Pane::Models as usize],
-        _ => &ui.filter,
-    };
-    let text = match &ui.mode {
-        InputMode::Command(buf) => format!(":{buf}_"),
-        InputMode::Filter => {
-            format!("/{slot}_   (type to narrow · ↑/↓ select · Enter keeps · Esc clears)")
+/// What the footer lets go of first when it is too narrow: the keys everyone
+/// has learnt, before the actions of the row, and the help never.
+const SHED: [Cmd; 5] = [Cmd::Back, Cmd::Quit, Cmd::Done, Cmd::Sort, Cmd::Facets];
+
+/// The hints that fit in `room` columns.
+fn fit(hints: Vec<Hint>, room: usize) -> Vec<Hint> {
+    let cost = |h: &Hint| h.keys.chars().count() + 1 + h.label.chars().count() + 2;
+    let mut keep = hints;
+    while keep.iter().map(cost).sum::<usize>() > room {
+        let gone = SHED
+            .iter()
+            .find_map(|c| keep.iter().position(|h| h.cmd == *c))
+            .or_else(|| keep.iter().rposition(|h| h.cmd != Cmd::Help));
+        match gone {
+            Some(i) => {
+                keep.remove(i);
+            }
+            None => break,
         }
-        _ => {
-            let chip = if slot.is_empty() {
-                String::new()
-            } else {
-                format!("[/{slot}  Esc clears]  ")
-            };
-            format!(" {chip}{}  |  {}", legend(ui, board), ui.status)
-        }
-    };
+    }
+    keep
+}
+
+/// The footer: a rule, the keys that do something now (each a press target) or the
+/// search being typed, and a status line with the spinner and how fresh the lists are.
+fn draw_footer(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
     f.render_widget(
-        Paragraph::new(text)
-            .style(Style::default().fg(Color::Gray))
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(BORDER)),
-            ),
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(BORDER)),
         area,
     );
+    ui.hints.clear();
+    let line = Rect::new(area.x, area.y + 1, area.width, 1).intersection(area);
+    let note = Rect::new(area.x, area.y + 2, area.width, 1).intersection(area);
+    let mut from = area.x + 1;
+    if matches!(ui.mode, InputMode::Search) {
+        let (x, y) = found(ui, v);
+        let prompt = format!("/{}_  {x}/{y}", v.lens_query(ui));
+        let w = prompt.chars().count() as u16 + 3;
+        f.render_widget(
+            Paragraph::new(Span::styled(prompt, Style::default().fg(Color::White))),
+            Rect::new(from, line.y, w.min(area.width), 1).intersection(line),
+        );
+        from += w;
+    }
+    let room = (line.right().saturating_sub(from)) as usize;
+    let hints = fit(keys::hints(scope_of(ui), v.acts), room);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut x = from;
+    for h in hints {
+        let w = (h.keys.chars().count() + 1 + h.label.chars().count()) as u16;
+        ui.hints
+            .push((Rect::new(x, line.y, w, 1).intersection(line), h.cmd));
+        spans.push(Span::styled(
+            h.keys,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {}", h.label), dim()));
+        spans.push(Span::raw("  "));
+        x += w + 2;
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(from, line.y, line.right().saturating_sub(from), 1),
+    );
+    let stamp = format!("{} ", v.stamp);
+    let stamp_w = (stamp.chars().count() as u16).min(note.width);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(stamp_w)])
+        .split(note);
+    let (left, right) = (cols[0], cols[1]);
+    let spin = if ui.busy {
+        format!("{} ", SPIN[ui.spin % SPIN.len()])
+    } else {
+        String::new()
+    };
+    f.render_widget(
+        Paragraph::new(format!(" {spin}{}", ui.status)).style(Style::default().fg(Color::Gray)),
+        left,
+    );
+    f.render_widget(Paragraph::new(stamp).style(dim()), right);
+}
+
+impl View<'_> {
+    /// What is typed in the search of the list that has the keys.
+    fn lens_query(&self, ui: &Ui) -> String {
+        match ui.tab {
+            ViewTab::Machines => self.board.lens[self.board.pane as usize].query.clone(),
+            _ => self.lens.query.clone(),
+        }
+    }
 }
 
 fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
@@ -835,6 +1042,45 @@ fn draw_pick(f: &mut Frame, area: Rect, p: &Pick) {
     f.render_widget(Paragraph::new(lines).block(raised(title, RAISED_BORDER)), r);
 }
 
+/// The palette: what is typed on the first line, and under it what the query
+/// finds, best first, each with the letters it matched lit and what it is dim at
+/// the end of its line.
+fn draw_palette(f: &mut Frame, area: Rect, p: &Palette) {
+    let r = palette_rect(area, p);
+    f.render_widget(Clear, r);
+    let q = Query::new(&p.query);
+    let width = r.width.saturating_sub(2) as usize;
+    let first = (p.at + 1).saturating_sub(LISTED);
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled(": ", dim()),
+        Span::styled(format!("{}_", p.query), Style::default().fg(Color::White)),
+    ])];
+    let mut listed = 0;
+    for (k, e) in p.list().enumerate().skip(first).take(LISTED) {
+        let at = k == p.at;
+        let base = if at {
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let used = 2 + e.text.chars().count() + e.hint.chars().count() + 2;
+        let mut spans = vec![Span::raw(if at { "▶ " } else { "  " })];
+        spans.extend(lit(&e.text, &q.marks(&e.text), base));
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used).max(1))));
+        spans.push(Span::styled(e.hint.clone(), dim()));
+        let line = Line::from(spans);
+        lines.push(if at { line.style(selected()) } else { line });
+        listed += 1;
+    }
+    if listed == 0 {
+        lines.push(Line::from(Span::styled(" nothing matches", dim())));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(raised(format!(" palette · {} ", p.len()), RAISED_BORDER)),
+        r,
+    );
+}
+
 /// A popup's frame: its own background, a lighter grey border, a light grey title.
 fn raised(title: String, border: Color) -> Block<'static> {
     Block::default()
@@ -843,6 +1089,34 @@ fn raised(title: String, border: Color) -> Block<'static> {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border))
         .style(Style::default().bg(RAISED))
+}
+
+/// The help: every key of the table, by group, as `keys.rs` lists them.
+fn help_lines() -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for l in keys::help() {
+        match l {
+            HelpLine::Group(g) => {
+                if !out.is_empty() {
+                    out.push(Line::default());
+                }
+                out.push(Line::from(Span::styled(
+                    g,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            HelpLine::Row { keys, help } => out.push(Line::from(vec![
+                Span::styled(
+                    format!("  {keys:<22}"),
+                    Style::default().fg(Color::Gray),
+                ),
+                Span::styled(help, dim()),
+            ])),
+        }
+    }
+    out
 }
 
 fn draw_overlay(f: &mut Frame, ui: &Ui) {
@@ -866,6 +1140,22 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
                 r,
             );
         }
+        InputMode::Help { scroll } => {
+            let r = centered_rect(80, 88, area);
+            f.render_widget(Clear, r);
+            let lines = help_lines();
+            let room = r.height.saturating_sub(2) as usize;
+            let most = lines.len().saturating_sub(room) as u16;
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(raised(
+                        " keys · from the one table · ? or Esc closes · j/k scroll ".into(),
+                        RAISED_BORDER,
+                    ))
+                    .scroll(((*scroll).min(most), 0)),
+                r,
+            );
+        }
         InputMode::Confirm { act, subject } => {
             let r = centered_rect(54, 24, area);
             f.render_widget(Clear, r);
@@ -881,20 +1171,26 @@ fn draw_overlay(f: &mut Frame, ui: &Ui) {
             );
         }
         InputMode::Pick(p) => draw_pick(f, area, p),
-        _ => {}
+        InputMode::Palette(p) => draw_palette(f, area, p),
+        InputMode::Normal | InputMode::Search => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::{keep_layout, kept_layout, pick_for, Act, Names, PickKey};
+    use super::super::app::{keep_layout, kept_layout, Subject};
+    use super::super::keys::Resolved;
+    use super::super::drawer::{Body, Drawer};
+    use super::super::input::{lens_ref, pick_for, Names, PickKey};
+    use super::super::lens::narrow;
+    use super::super::palette::{Entry, Pal};
     use super::*;
     use crate::commands::console::providers::kubernetes::ResourceKind;
     use crate::commands::console::providers::workloads::CensusSnapshot;
     use crate::commands::up::compute::tests::light;
     use crate::commands::up::compute::{Linked, Target as Registered, TopRow, Update};
     use crate::config::ConsoleLayout;
-    use crossterm::event::KeyModifiers;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use hanzo_gen::context::{Gpu, Machine, Metrics, Spec};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1002,11 +1298,11 @@ mod tests {
             mem: 1.0,
             bad: false,
         };
-        b.top = vec![
+        b.set_top(vec![
             work("hanzo/gateway-1", "dbc", 4.0),
             work("hanzo/sql-0", "dbc", 2.0),
             work("hanzo/other-0", "dgx", 1.0),
-        ];
+        ]);
         b
     }
 
@@ -1026,13 +1322,7 @@ mod tests {
     }
 
     fn ui(tab: ViewTab) -> Ui {
-        Ui {
-            tab,
-            mode: InputMode::Normal,
-            table: TableState::default(),
-            filter: String::new(),
-            status: "Read-only mode".into(),
-        }
+        Ui::new(tab, "Read-only mode".into())
     }
 
     fn pod(name: &str, node: &str) -> ResourceRow {
@@ -1056,13 +1346,39 @@ mod tests {
     }
 
     fn render(ui: &mut Ui, board: &Board, kube: &KubeProvider, rows: &[&ResourceRow]) -> Buffer {
+        render_at(AREA, ui, board, kube, rows, None, &[], None)
+    }
+
+    /// The screen at `area`. `slice` is what the lens left of `rows`; without one
+    /// the rows are all there are.
+    #[allow(clippy::too_many_arguments)]
+    fn render_at(
+        area: Rect,
+        ui: &mut Ui,
+        board: &Board,
+        kube: &KubeProvider,
+        rows: &[&ResourceRow],
+        slice: Option<&Slice>,
+        acts: &[Act],
+        detail: Option<&Detail>,
+    ) -> Buffer {
         let head = head_of(kube);
-        let models = board
-            .machine()
-            .map(|u| board.shown_models(&u))
-            .unwrap_or_default();
         let machine = board.machine();
-        let mut term = Terminal::new(TestBackend::new(AREA.width, AREA.height)).unwrap();
+        let (models, mut slice_of) = machine
+            .as_ref()
+            .map(|u| board.slice_models(u))
+            .unwrap_or_default();
+        if ui.tab != ViewTab::Models {
+            slice_of = Slice {
+                ids: (0..rows.len()).collect(),
+                done: vec![false; rows.len()],
+                total: rows.len(),
+                hidden: 0,
+            };
+        }
+        let slice = slice.cloned().unwrap_or(slice_of);
+        let lens = lens_ref(ui, board).clone();
+        let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         term.draw(|f| {
             draw(
                 f,
@@ -1078,6 +1394,11 @@ mod tests {
                     models: &models,
                     census: &census(),
                     machine: machine.as_ref(),
+                    slice: &slice,
+                    lens: &lens,
+                    acts,
+                    detail,
+                    stamp: "read 3s ago",
                 },
             )
         })
@@ -1134,6 +1455,17 @@ mod tests {
         ui.mode = InputMode::Pick(pick_for(of, b, names, Some("hanzo"), anchor));
     }
 
+    /// A key into an open dropdown, the way the loop sends it.
+    fn pk(p: &mut Pick, code: KeyCode) -> PickKey {
+        let scope = if p.typing.is_some() {
+            Scope::Type
+        } else {
+            Scope::Pick
+        };
+        let got = keys::lookup(scope, &mut None, KeyEvent::new(code, KeyModifiers::NONE));
+        p.input(got)
+    }
+
     fn page(b: &Board) -> compute::Page {
         compute::page(frame(AREA)[1], b, &b.units())
     }
@@ -1173,8 +1505,8 @@ mod tests {
                 let lines = lines(&buf);
                 let all = lines.join("\n").to_lowercase();
                 for word in ["live", "serving", "serve"] {
-                    // The footer's legend and the model names are the only places it may appear.
-                    let body: String = lines[..lines.len() - 2].join("\n").to_lowercase();
+                    // The footer's hints and the model names are the only places it may appear.
+                    let body: String = lines[..lines.len() - 3].join("\n").to_lowercase();
                     assert!(!body.contains(word), "{tab:?} says {word}:\n{all}");
                 }
                 assert!(
@@ -1458,6 +1790,7 @@ mod tests {
         let names = Names {
             list: vec!["hanzo".into(), "tenant-a".into()],
             fresh: false,
+            ..Names::default()
         };
         open(Of::Namespace, &kube, &b, &names, &mut u);
         let t = text(&render(&mut u, &b, &kube, &[]));
@@ -1498,14 +1831,15 @@ mod tests {
         let names = Names {
             list: vec!["prod".into(), "lab".into()],
             fresh: true,
+            ..Names::default()
         };
         open(Of::Namespace, &kube, &b, &names, &mut u);
         let InputMode::Pick(mut p) = u.mode.clone() else {
             panic!()
         };
-        assert!(matches!(p.key(KeyCode::Char('/')), PickKey::Stay));
+        assert!(matches!(pk(&mut p, KeyCode::Char('/')), PickKey::Stay));
         for c in "pro".chars() {
-            p.key(KeyCode::Char(c));
+            pk(&mut p, KeyCode::Char(c));
         }
         assert_eq!(p.shown(), vec![1]);
         u.mode = InputMode::Pick(p.clone());
@@ -1514,18 +1848,18 @@ mod tests {
             t.contains("/pro_") && t.contains("prod") && !t.contains("lab"),
             "{t}"
         );
-        assert!(matches!(p.key(KeyCode::Enter), PickKey::Choose(1)));
+        assert!(matches!(pk(&mut p, KeyCode::Enter), PickKey::Choose(1)));
         for c in "zz".chars() {
-            p.key(KeyCode::Char(c));
+            pk(&mut p, KeyCode::Char(c));
         }
         u.mode = InputMode::Pick(p.clone());
         assert!(text(&render(&mut u, &b, &kube, &[])).contains("no match"));
         assert!(
-            matches!(p.key(KeyCode::Esc), PickKey::Stay),
+            matches!(pk(&mut p, KeyCode::Esc), PickKey::Stay),
             "Esc clears the filter first"
         );
         assert!(
-            matches!(p.key(KeyCode::Esc), PickKey::Close),
+            matches!(pk(&mut p, KeyCode::Esc), PickKey::Close),
             "and closes the second time"
         );
     }
@@ -1550,17 +1884,20 @@ mod tests {
             "the row under the pointer is picked first"
         );
         b.select(0);
-        b.focus(1);
-        assert_eq!(b.pane, Pane::Models);
+        let (x, y) = first_row(page(&b).models, 0, 0);
         press(
-            mouse(MouseEventKind::ScrollDown, 10, 10),
+            mouse(MouseEventKind::ScrollDown, x, y),
             AREA,
             &mut u,
             &mut b,
             &head,
             0,
         );
-        assert_eq!(b.model, 1, "the wheel moves the list that has the keys");
+        assert_eq!(
+            (b.pane, b.model),
+            (Pane::Models, 1),
+            "the wheel moves the list under the pointer, which has the keys from then on"
+        );
     }
 
     #[test]
@@ -1595,7 +1932,7 @@ mod tests {
     #[test]
     fn a_filter_narrows_the_focused_list_and_no_match_says_so() {
         let mut b = board();
-        b.filters[Pane::Machines as usize] = "dg".into();
+        b.lens[Pane::Machines as usize].query = "dg".into();
         b.settle();
         assert_eq!(
             b.machine().unwrap().label,
@@ -1607,7 +1944,7 @@ mod tests {
 
         let mut b = board();
         b.focus(1);
-        b.filters[Pane::Models as usize] = "zzz".into();
+        b.lens[Pane::Models as usize].query = "zzz".into();
         let t = text(&render(&mut ui(ViewTab::Machines), &b, &offline(), &[]));
         assert!(
             t.contains("models · isis · /zzz") && t.contains("no match"),
@@ -1615,7 +1952,7 @@ mod tests {
         );
 
         let mut u = ui(ViewTab::Workloads);
-        u.filter = "zzz".into();
+        u.lens[ViewTab::Workloads as usize].query = "zzz".into();
         let t = text(&render(&mut u, &board(), &offline(), &[]));
         assert!(t.contains("no match") && t.contains("/zzz"), "{t}");
     }
@@ -1639,18 +1976,388 @@ mod tests {
         );
     }
 
+    /// The text under a rectangle of the screen.
+    fn under(buf: &Buffer, r: Rect) -> String {
+        (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect()
+    }
+
+    /// The column of `needle` in a line of the screen.
+    fn col_of(line: &str, needle: &str) -> u16 {
+        let at = line.find(needle).unwrap_or_else(|| panic!("`{needle}` is not in `{line}`"));
+        line[..at].chars().count() as u16
+    }
+
     #[test]
-    fn the_footer_names_the_keys_of_the_focused_list() {
-        let mut b = board();
-        let footer = |b: &Board| {
-            lines(&render(&mut ui(ViewTab::Machines), b, &offline(), &[]))[AREA.height as usize - 1]
-                .clone()
+    fn the_footer_lists_the_keys_and_only_the_actions_the_row_has() {
+        let b = board();
+        let footer = |acts: &[Act]| {
+            let mut u = ui(ViewTab::Machines);
+            let buf = render_at(AREA, &mut u, &b, &offline(), &[], None, acts, None);
+            lines(&buf)[AREA.height as usize - 2].clone()
         };
-        assert!(footer(&b).contains("↑/↓ machine"));
-        b.focus(1);
-        assert!(footer(&b).contains("↑/↓ model"));
-        b.focus(1);
-        assert!(footer(&b).contains("l logs"));
+        let plain = footer(&[]);
+        for want in [
+            "j/k move", "Enter open", "/ search", "f facets", "s sort", "t done", ": palette",
+            "? help", "q quit",
+        ] {
+            assert!(plain.contains(want), "{want}: {plain}");
+        }
+        assert!(!plain.contains("logs") && !plain.contains("restart"), "{plain}");
+        let pod = footer(&[Act::Describe, Act::Logs, Act::Delete, Act::CopyId]);
+        for want in ["d describe", "L logs", "x delete", "y copy id", "/ search", "? help"] {
+            assert!(pod.contains(want), "{want}: {pod}");
+        }
+        assert!(!pod.contains("gpu") && !pod.contains("restart"), "{pod}");
+        let machine = footer(&[Act::Open, Act::Gpu, Act::CopyId]);
+        assert!(machine.contains("^G gpu") && !machine.contains("logs"), "{machine}");
+    }
+
+    #[test]
+    fn a_press_on_a_hint_is_the_key_it_shows_in_every_mode() {
+        let (mut b, head) = (board(), head_of(&offline()));
+        let mut u = ui(ViewTab::Machines);
+        let buf = render_at(AREA, &mut u, &b, &offline(), &[], None, &[Act::Describe], None);
+        let hint = |u: &Ui, cmd: Cmd| u.hints.iter().find(|(_, c)| *c == cmd).map(|(r, _)| *r);
+        let search = hint(&u, Cmd::Search).expect("a search hint");
+        assert_eq!(search.y, AREA.height - 2, "the hints are on the line under the rule");
+        assert_eq!(under(&buf, search), "/ search");
+        let got = press(click(search.x + 2, search.y), AREA, &mut u, &mut b, &head, 0);
+        assert!(matches!(got, Some(Intent::Cmd(Cmd::Search))), "{got:?}");
+        for (cmd, label) in [(Cmd::Palette, ": palette"), (Cmd::Help, "? help"), (Cmd::Act(Act::Describe), "d describe")] {
+            let r = hint(&u, cmd).unwrap_or_else(|| panic!("{label}"));
+            assert_eq!(under(&buf, r), label);
+        }
+        // A dialog has its own: yes and no.
+        let mut u = ui(ViewTab::Machines);
+        u.mode = InputMode::Confirm {
+            act: Act::Delete,
+            subject: Box::new(Subject::Machine(Unit::default())),
+        };
+        render_at(AREA, &mut u, &b, &offline(), &[], None, &[], None);
+        let yes = hint(&u, Cmd::Yes).expect("a yes hint");
+        let got = press(click(yes.x, yes.y), AREA, &mut u, &mut b, &head, 0);
+        assert!(matches!(got, Some(Intent::Cmd(Cmd::Yes))), "{got:?}");
+        // The rest of the footer line is not a button.
+        let got = press(click(AREA.width - 1, AREA.height - 2), AREA, &mut u, &mut b, &head, 0);
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn a_narrow_footer_drops_hints_from_the_less_needed_end_and_keeps_the_help() {
+        let b = board();
+        for w in [50u16, 40, 30] {
+            let area = Rect::new(0, 0, w, 24);
+            let mut u = ui(ViewTab::Machines);
+            let buf = render_at(
+                area, &mut u, &b, &offline(), &[], None,
+                &[Act::Describe, Act::Logs, Act::Delete, Act::CopyId], None,
+            );
+            let line = lines(&buf)[area.height as usize - 2].clone();
+            assert!(line.contains("? help"), "{w}: {line}");
+            for (r, _) in &u.hints {
+                assert!(r.right() <= w, "{w}: a hint runs off the screen");
+            }
+            assert!(u.hints.len() < 14, "{w}: something was shed");
+        }
+    }
+
+    #[test]
+    fn the_search_shows_what_is_typed_the_count_and_the_letters_it_matched() {
+        let b = board();
+        let all = [pod("gateway-1", "dbc"), pod("sql-0", "dbc")];
+        let mut u = ui(ViewTab::Workloads);
+        u.mode = InputMode::Search;
+        u.lens[ViewTab::Workloads as usize].query = "gw".into();
+        let s = narrow(all.iter().map(|r| (r, None)), &u.lens[ViewTab::Workloads as usize], Instant::now());
+        let rows: Vec<&ResourceRow> = s.ids.iter().map(|&i| &all[i]).collect();
+        u.table.select(Some(0));
+        let buf = render_at(AREA, &mut u, &b, &offline(), &rows, Some(&s), &[], None);
+        let ls = lines(&buf);
+        let foot = &ls[AREA.height as usize - 2];
+        assert!(foot.contains("/gw_") && foot.contains("1/2"), "{foot}");
+        assert!(ls[3].contains("/gw 1/2"), "the pane title carries the count: {}", ls[3]);
+        let row = ls.iter().position(|l| l.contains("gateway-1")).expect("the match is listed");
+        assert!(!ls.iter().any(|l| l.contains("sql-0")), "what does not match is not");
+        let x = col_of(&ls[row], "gateway-1");
+        let lit = |i: u16| buf[(x + i, row as u16)].fg == Color::Yellow;
+        assert!(lit(0) && lit(4), "g and w are lit on the cursor row");
+        assert!(!lit(1) && !lit(2), "the letters between are not");
+        // On a row that is not the cursor's they are lit as well.
+        let mut u = ui(ViewTab::Workloads);
+        u.lens[ViewTab::Workloads as usize].query = "gw".into();
+        let rows = [&all[1], &all[0]];
+        let s = Slice {
+            ids: vec![0, 1],
+            done: vec![false; 2],
+            total: 2,
+            hidden: 0,
+        };
+        u.table.select(Some(0));
+        let buf = render_at(AREA, &mut u, &b, &offline(), &rows, Some(&s), &[], None);
+        let ls = lines(&buf);
+        let row = ls.iter().position(|l| l.contains("gateway-1")).unwrap();
+        let x = col_of(&ls[row], "gateway-1");
+        assert_eq!(buf[(x, row as u16)].fg, Color::Yellow);
+        // The machines page lights its own.
+        let mut b = board();
+        b.lens[Pane::Machines as usize].query = "dg".into();
+        b.settle();
+        let mut u = ui(ViewTab::Machines);
+        u.mode = InputMode::Search;
+        let buf = render_at(AREA, &mut u, &b, &offline(), &[], None, &[], None);
+        let ls = lines(&buf);
+        let foot = &ls[AREA.height as usize - 2];
+        assert!(foot.contains("/dg_") && foot.contains("1/3"), "{foot}");
+        let row = ls.iter().position(|l| l.contains("dgx") && l.contains("●")).unwrap_or_else(|| {
+            ls.iter().position(|l| l.contains("dgx")).expect("dgx is listed")
+        });
+        let x = col_of(&ls[row], "dgx");
+        assert_eq!(buf[(x, row as u16)].fg, Color::Yellow, "{}", ls[row]);
+    }
+
+    #[test]
+    fn a_finished_row_is_marked_dim_and_its_hidden_siblings_are_counted_in_the_title() {
+        let b = board();
+        let (live, gone) = (pod("gateway-1", "dbc"), pod("job-1", "dbc"));
+        let s = Slice {
+            ids: vec![0, 1],
+            done: vec![false, true],
+            total: 2,
+            hidden: 3,
+        };
+        let mut u = ui(ViewTab::Workloads);
+        u.table.select(Some(0));
+        let buf = render_at(AREA, &mut u, &b, &offline(), &[&live, &gone], Some(&s), &[], None);
+        let ls = lines(&buf);
+        assert!(ls[3].contains("3 done hidden (t)"), "{}", ls[3]);
+        let row = ls.iter().position(|l| l.contains("job-1")).unwrap();
+        assert!(ls[row].contains("✓") && ls[row].contains("done"), "{}", ls[row]);
+        let x = col_of(&ls[row], "job-1");
+        assert_eq!(buf[(x, row as u16)].fg, Color::DarkGray);
+        // Nothing left but hidden ones says where they went.
+        let s = Slice {
+            hidden: 2,
+            ..Slice::default()
+        };
+        let t = text(&render_at(AREA, &mut ui(ViewTab::Workloads), &b, &offline(), &[], Some(&s), &[], None));
+        assert!(t.contains("2 finished hidden — t shows them"), "{t}");
+    }
+
+    #[test]
+    fn the_drawer_sits_beside_the_list_and_fills_a_narrow_terminal() {
+        let (mut b, head) = (board(), head_of(&offline()));
+        let d = Detail {
+            kind: "pods",
+            title: "hanzo/gateway-1".into(),
+            stamp: "read 3s ago".into(),
+            fields: vec![("status", Some("Running".into())), ("node", None)],
+            body: Body::Text("Name: gateway-1".into()),
+        };
+        let p = pod("gateway-1", "dbc");
+        let mut u = ui(ViewTab::Workloads);
+        u.table.select(Some(0));
+        u.drawer = Some(Drawer::default());
+        let buf = render_at(AREA, &mut u, &b, &offline(), &[&p], None, &[], Some(&d));
+        let t = text(&buf);
+        for want in ["pods hanzo/gateway-1", "read 3s ago", "status", "Running", "node", "—", "Name: gateway-1"] {
+            assert!(t.contains(want), "{want}:\n{t}");
+        }
+        let body = frame(AREA)[1];
+        let r = drawer::rect(body);
+        assert!(r.width < body.width && r.right() == body.right(), "beside the list: {r:?}");
+        assert!(!u.drawer.as_ref().unwrap().full);
+        // A press inside it gives it the keys; the rows under it do not answer.
+        let got = press(click(r.x + 3, r.y + 3), AREA, &mut u, &mut b, &head, 1);
+        assert!(got.is_none() && u.drawer.as_ref().unwrap().focused);
+        assert_eq!(u.table.selected(), Some(0));
+        let got = press(mouse(MouseEventKind::ScrollDown, r.x + 3, r.y + 3), AREA, &mut u, &mut b, &head, 1);
+        assert!(got.is_none());
+        assert_eq!(u.drawer.as_ref().unwrap().scroll, 3, "the wheel scrolls the drawer under it");
+        // On 80 columns it is the whole body, and so has the keys.
+        let area = Rect::new(0, 0, 80, 24);
+        let mut u = ui(ViewTab::Workloads);
+        u.drawer = Some(Drawer::default());
+        let buf = render_at(area, &mut u, &b, &offline(), &[&p], None, &[], Some(&d));
+        let f = u.drawer.as_ref().unwrap();
+        assert!(f.full && f.focused);
+        assert!(text(&buf).contains("hanzo/gateway-1"));
+        assert!(!text(&buf).contains("NAMESPACE"), "the list is under it");
+        // An open drawer with nothing to show says so.
+        let mut u = ui(ViewTab::Workloads);
+        u.drawer = Some(Drawer::default());
+        let t = text(&render_at(AREA, &mut u, &b, &offline(), &[], None, &[], Some(&Detail::nothing())));
+        assert!(t.contains("nothing selected"), "{t}");
+    }
+
+    #[test]
+    fn a_double_click_on_a_row_opens_it_and_a_single_one_only_selects() {
+        let (mut b, head) = (board(), head_of(&offline()));
+        let mut u = ui(ViewTab::Workloads);
+        let (p1, p2) = (pod("a-1", "dgx"), pod("b-2", "dgx"));
+        render(&mut u, &b, &offline(), &[&p1, &p2]);
+        let body = frame(AREA)[1];
+        let (x, y) = (8, body.y + 3);
+        assert!(press(click(x, y), AREA, &mut u, &mut b, &head, 2).is_none());
+        assert_eq!(u.table.selected(), Some(1));
+        let got = press(click(x, y), AREA, &mut u, &mut b, &head, 2);
+        assert!(matches!(got, Some(Intent::Cmd(Cmd::Open))), "{got:?}");
+        // The machines page does the same on a machine.
+        let mut u = ui(ViewTab::Machines);
+        let (x, y) = first_row(page(&b).machines, 1, 1);
+        assert!(press(click(x, y), AREA, &mut u, &mut b, &head, 0).is_none());
+        let got = press(click(x, y), AREA, &mut u, &mut b, &head, 0);
+        assert!(matches!(got, Some(Intent::Cmd(Cmd::Open))), "{got:?}");
+        // Two clicks on different rows are two selections.
+        let (x2, y2) = first_row(page(&b).machines, 1, 2);
+        assert!(press(click(x2, y2), AREA, &mut u, &mut b, &head, 0).is_none());
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_table_by_a_row() {
+        let (mut b, head) = (board(), head_of(&offline()));
+        let mut u = ui(ViewTab::Workloads);
+        let rows: Vec<ResourceRow> = (0..5).map(|i| pod(&format!("p-{i}"), "dgx")).collect();
+        let refs: Vec<&ResourceRow> = rows.iter().collect();
+        u.table.select(Some(0));
+        render(&mut u, &b, &offline(), &refs);
+        for want in [1, 2, 2] {
+            press(mouse(MouseEventKind::ScrollDown, 30, 12), AREA, &mut u, &mut b, &head, 5);
+            assert_eq!(u.table.selected(), Some(want.min(2).max(1).min(want)));
+        }
+        for _ in 0..9 {
+            press(mouse(MouseEventKind::ScrollDown, 30, 12), AREA, &mut u, &mut b, &head, 5);
+        }
+        assert_eq!(u.table.selected(), Some(4), "it stops at the last row");
+        press(mouse(MouseEventKind::ScrollUp, 30, 12), AREA, &mut u, &mut b, &head, 5);
+        assert_eq!(u.table.selected(), Some(3));
+    }
+
+    #[test]
+    fn the_help_is_generated_from_the_key_table() {
+        let b = board();
+        let mut u = ui(ViewTab::Machines);
+        u.mode = InputMode::Help { scroll: 0 };
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        for want in ["Move", "Panes and views", "Search and filter", "j Down", "move down", "keys"] {
+            assert!(t.contains(want), "{want}:\n{t}");
+        }
+        for row in keys::help() {
+            if let keys::HelpLine::Group(g) = row {
+                assert!(help_lines().iter().any(|l| l.to_string() == g), "{g}");
+            }
+        }
+        u.mode = InputMode::Help { scroll: u16::MAX };
+        let t = text(&render(&mut u, &b, &offline(), &[]));
+        assert!(t.contains("drag a border"), "the end of the table:\n{t}");
+        assert!(!t.contains("move down"), "and not its start");
+    }
+
+    fn entry(text: &str, hint: &str) -> Entry {
+        Entry {
+            text: text.into(),
+            also: String::new(),
+            hint: hint.into(),
+            what: Pal::Cmd(Cmd::Sort),
+        }
+    }
+
+    #[test]
+    fn the_palette_lists_the_best_matches_lights_them_and_a_click_chooses() {
+        let (mut b, head) = (board(), head_of(&offline()));
+        let mut p = Palette::new(
+            vec![
+                entry("restart gateway", "deployments · hanzo"),
+                entry("search this list", "/"),
+                entry("go nodes", "cluster"),
+            ],
+            Vec::new(),
+        );
+        for c in "re".chars() {
+            p.edit(&Resolved::Text(c));
+        }
+        let mut u = ui(ViewTab::Machines);
+        u.mode = InputMode::Palette(p.clone());
+        let buf = render(&mut u, &b, &offline(), &[]);
+        let ls = lines(&buf);
+        let first = ls.iter().position(|l| l.contains("restart gateway")).expect("the best match");
+        assert!(ls.iter().any(|l| l.contains(": re_")), "the query is typed on the first line");
+        assert!(ls[first].contains("deployments · hanzo") && ls[first].contains("▶"), "{}", ls[first]);
+        let x = col_of(&ls[first], "restart");
+        assert_eq!(buf[(x, first as u16)].fg, Color::Yellow, "r is lit");
+        assert!(!ls.iter().any(|l| l.contains("go nodes")), "what does not fit is not listed");
+        assert_eq!(buf[(x - 2, first as u16)].bg, SOFT, "the cursor row sits on the soft fill");
+        let r = palette_rect(AREA, &p);
+        assert_eq!(buf[(r.x, r.y)].bg, RAISED, "raised off the page");
+        // A click on a result sets the cursor there and asks for it to be run.
+        let mut p = p;
+        p.edit(&Resolved::Cmd(Cmd::EraseAll));
+        u.mode = InputMode::Palette(p.clone());
+        render(&mut u, &b, &offline(), &[]);
+        let line = palette_lines(AREA, &p)[2].0;
+        let got = press(click(line.x + 4, line.y), AREA, &mut u, &mut b, &head, 0);
+        assert!(matches!(got, Some(Intent::Cmd(Cmd::Accept))), "{got:?}");
+        assert!(matches!(&u.mode, InputMode::Palette(p) if p.at == 2));
+        // A click outside it closes it, and nothing underneath is pressed.
+        let got = press(click(2, AREA.height - 6), AREA, &mut u, &mut b, &head, 0);
+        assert!(got.is_none() && matches!(u.mode, InputMode::Normal));
+    }
+
+    #[test]
+    fn every_mode_draws_at_every_size_without_losing_the_footer() {
+        let b = board();
+        let p = pod("gateway-1", "dbc");
+        let palette = Palette::new(vec![entry("go nodes", "cluster")], Vec::new());
+        let pick = pick_for(Of::Namespace, &b, &Names::default(), Some("hanzo"), None);
+        let d = Detail::nothing();
+        for (w, h) in [(120u16, 40u16), (80, 24), (60, 18)] {
+            let area = Rect::new(0, 0, w, h);
+            for tab in ViewTab::ALL {
+                for mode in [
+                    InputMode::Normal,
+                    InputMode::Search,
+                    InputMode::Palette(palette.clone()),
+                    InputMode::Help { scroll: 0 },
+                    InputMode::Modal {
+                        title: "Logs".into(),
+                        body: "line".into(),
+                        scroll: 0,
+                    },
+                    InputMode::Pick(pick.clone()),
+                ] {
+                    for drawer_open in [false, true] {
+                        let mut u = ui(tab);
+                        u.mode = mode.clone();
+                        u.table.select(Some(0));
+                        u.drawer = drawer_open.then(Drawer::default);
+                        let buf = render_at(area, &mut u, &b, &offline(), &[&p], None, &[], drawer_open.then_some(&d));
+                        assert_eq!(buf.area, area);
+                        let foot = lines(&buf)[h as usize - 2].clone();
+                        assert!(foot.contains("? help") || foot.contains("back") || foot.contains("accept"),
+                            "{w}x{h} {tab:?} {mode:?}: {foot}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_colour_the_cursor_row_is_reversed_and_in_sixteen_colours_nothing_is_rgb() {
+        use super::super::theme::{finish, Depth};
+        let b = board();
+        let mut buf = render(&mut ui(ViewTab::Machines), &b, &offline(), &[]);
+        let mut sixteen = buf.clone();
+        finish(&mut sixteen, Depth::Ansi16);
+        assert!(
+            sixteen
+                .content()
+                .iter()
+                .all(|c| !matches!(c.fg, Color::Rgb(..)) && !matches!(c.bg, Color::Rgb(..))),
+            "sixteen colours"
+        );
+        finish(&mut buf, Depth::Mono);
+        assert!(buf.content().iter().any(|c| c.modifier.contains(Modifier::REVERSED)), "the cursor");
+        assert!(buf.content().iter().all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+        assert!(text(&buf).contains("isis"), "and nothing was lost");
     }
 
     #[test]
@@ -1816,32 +2523,8 @@ mod tests {
         for (w, h) in [(120, 30), (120, 40), (80, 24)] {
             let area = Rect::new(0, 0, w, h);
             let b = board();
-            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            let kube = offline();
-            let head = head_of(&kube);
-            let models = b.machine().map(|u| b.shown_models(&u)).unwrap_or_default();
-            let machine = b.machine();
             let mut u = ui(ViewTab::Machines);
-            term.draw(|f| {
-                draw(
-                    f,
-                    &mut u,
-                    &View {
-                        kind: ResourceKind::Pods,
-                        ns: Some("hanzo"),
-                        head: &head,
-                        kube: &kube,
-                        board: &b,
-                        rows: &[],
-                        svc: &[],
-                        models: &models,
-                        census: &census(),
-                        machine: machine.as_ref(),
-                    },
-                )
-            })
-            .unwrap();
-            let buf = term.backend().buffer().clone();
+            let buf = render_at(area, &mut u, &b, &offline(), &[], None, &[], None);
             let g = compute::page(frame(area)[1], &b, &b.units());
             for (name, r) in [
                 ("unit", g.unit),
