@@ -26,6 +26,16 @@ pub const STUDY_MODES: &[&str] = &[
     "monitoring",
 ];
 
+pub const DISPATCH_KINDS: &[&str] = &["build", "test", "train", "bench"];
+
+fn parse_non_empty_idempotency_key(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("idempotency_key must not be empty".to_string());
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[derive(Args, Debug, Clone)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct ScienceArgs {
@@ -73,6 +83,14 @@ pub enum ScienceCommand {
         action: Option<RunAction>,
         #[arg(long)]
         json: bool,
+    },
+    /// Dispatch or cancel narrowly authorized managed Science jobs (`POST /v1/research/dispatch`)
+    #[command(args_conflicts_with_subcommands = true)]
+    Dispatch {
+        #[command(subcommand)]
+        action: Option<DispatchAction>,
+        #[command(flatten)]
+        spec: DispatchJobArgs,
     },
     /// Compare baseline vs candidate runs or paired benchmark arms (`GET /v1/science/compare`)
     Compare {
@@ -285,46 +303,279 @@ pub enum RunAction {
         json: bool,
     },
     /// Pre-register, record, or Factory-dispatch a benchmark run
-    Create {
-        #[arg(long)]
-        id: Option<String>,
-        #[arg(long)]
-        study: String,
-        #[arg(long)]
-        benchmark: String,
-        #[arg(long)]
-        candidate: Option<String>,
-        #[arg(long, default_value = "confirmatory")]
-        mode: String,
-        #[arg(long, default_value = "all")]
-        split: String,
-        #[arg(long = "questions", default_value_t = 0)]
-        expected_questions: i64,
-        #[arg(long, default_value_t = 0)]
-        answered: i64,
-        #[arg(long = "agent-model")]
-        agent_model: Option<String>,
-        #[arg(long = "agent-harness")]
-        agent_harness: Option<String>,
-        #[arg(long = "mcp-client")]
-        mcp_client: Option<String>,
-        #[arg(long = "experiment-group")]
-        experiment_group: Option<String>,
-        /// Retry a previously dispatched run with a fresh idempotency key
-        #[arg(long)]
-        retry: bool,
-        /// Queue execution on Factory (/v1/task) after pre-registering in /v1/research/runs
-        #[arg(long)]
-        dispatch: bool,
-        #[arg(long)]
-        pool: Option<String>,
-        #[arg(long)]
-        command: Option<String>,
-        #[arg(long)]
-        notes: Option<String>,
+    Create(Box<RunCreateArgs>),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RunCreateArgs {
+    #[arg(long)]
+    pub id: Option<String>,
+    #[arg(long)]
+    pub study: String,
+    #[arg(long)]
+    pub benchmark: String,
+    #[arg(long)]
+    pub candidate: Option<String>,
+    #[arg(long, default_value = "confirmatory")]
+    pub mode: String,
+    #[arg(long, default_value = "all")]
+    pub split: String,
+    #[arg(long = "questions", default_value_t = 0)]
+    pub expected_questions: i64,
+    #[arg(long, default_value_t = 0)]
+    pub answered: i64,
+    #[arg(long = "agent-model")]
+    pub agent_model: Option<String>,
+    #[arg(long = "agent-harness")]
+    pub agent_harness: Option<String>,
+    #[arg(long = "mcp-client")]
+    pub mcp_client: Option<String>,
+    #[arg(long = "experiment-group")]
+    pub experiment_group: Option<String>,
+    /// Retry a previously dispatched run with a fresh idempotency key
+    #[arg(long)]
+    pub retry: bool,
+    /// Queue execution on Factory (/v1/task) or confined /v1/research/dispatch
+    #[arg(long)]
+    pub dispatch: bool,
+    /// Managed dispatch job kind when dispatching under a confined credential (`build|test|train|bench`)
+    #[arg(long, value_parser = ["build", "test", "train", "bench"])]
+    pub kind: Option<String>,
+    /// Repository for managed Science dispatch
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Git ref/branch/commit for managed Science dispatch
+    #[arg(long = "ref")]
+    pub git_ref: Option<String>,
+    /// Budget cap in micro-USD for managed Science dispatch (must be > 0)
+    #[arg(long = "budget-micro-usd", value_parser = clap::value_parser!(u64).range(1..))]
+    pub budget_micro_usd: Option<u64>,
+    /// Execution timeout in seconds for managed Science dispatch (must be > 0)
+    #[arg(long = "timeout-seconds", value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout_seconds: Option<u64>,
+    /// Client-supplied idempotency key for managed Science dispatch
+    #[arg(long = "idempotency-key", value_parser = parse_non_empty_idempotency_key)]
+    pub idempotency_key: Option<String>,
+    #[arg(long)]
+    pub pool: Option<String>,
+    #[arg(long)]
+    pub command: Option<String>,
+    #[arg(long)]
+    pub notes: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum DispatchAction {
+    /// Submit a managed Science build/test/train/bench job (`POST /v1/research/dispatch`)
+    #[command(visible_alias = "create", visible_alias = "run")]
+    Submit(DispatchJobArgs),
+    /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
+    Cancel {
+        /// Dispatched job ID to cancel
+        id: String,
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct DispatchJobArgs {
+    /// Workload kind (`build`, `test`, `train`, or `bench`)
+    #[arg(long, value_parser = ["build", "test", "train", "bench"])]
+    pub kind: Option<String>,
+    /// Target repository (e.g. `hanzoai/cli`)
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Git ref, branch, or commit SHA
+    #[arg(long = "ref")]
+    pub git_ref: Option<String>,
+    /// Command to execute inside the managed job
+    #[arg(long)]
+    pub command: Option<String>,
+    /// Study ID to associate with this dispatch
+    #[arg(long = "study", alias = "study-id")]
+    pub study_id: Option<String>,
+    /// Experiment ID to associate with this dispatch
+    #[arg(long = "experiment", alias = "experiment-id")]
+    pub experiment_id: Option<String>,
+    /// Maximum budget in micro-USD (must be > 0)
+    #[arg(long = "budget-micro-usd", value_parser = clap::value_parser!(u64).range(1..))]
+    pub budget_micro_usd: Option<u64>,
+    /// Maximum execution timeout in seconds (must be > 0)
+    #[arg(long = "timeout-seconds", value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout_seconds: Option<u64>,
+    /// Client-supplied idempotency key to prevent duplicate job launches
+    #[arg(long = "idempotency-key", value_parser = parse_non_empty_idempotency_key)]
+    pub idempotency_key: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResearchDispatchRequest {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResearchDispatchReceipt {
+    pub id: String,
+    pub scheduler_id: String,
+    pub ledger_receipt_id: String,
+    #[serde(default)]
+    pub ledger_receipt_sha256: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+fn non_empty_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+impl DispatchJobArgs {
+    pub fn into_request(self) -> Result<ResearchDispatchRequest> {
+        let kind = self
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("--kind is required (one of: {})", DISPATCH_KINDS.join(", "))
+            })?
+            .to_string();
+        let command = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
+            .to_string();
+        let req = ResearchDispatchRequest {
+            kind,
+            repo: non_empty_opt(self.repo),
+            git_ref: non_empty_opt(self.git_ref),
+            command,
+            study_id: non_empty_opt(self.study_id),
+            experiment_id: non_empty_opt(self.experiment_id),
+            budget_micro_usd: self.budget_micro_usd,
+            timeout_seconds: self.timeout_seconds,
+            idempotency_key: non_empty_opt(self.idempotency_key),
+        };
+        validate_dispatch_request(&req)?;
+        Ok(req)
+    }
+}
+
+pub fn validate_dispatch_request(req: &ResearchDispatchRequest) -> Result<()> {
+    let kind = req.kind.trim();
+    if !DISPATCH_KINDS.contains(&kind) {
+        bail!(
+            "invalid dispatch kind {kind:?}; must be one of: {}",
+            DISPATCH_KINDS.join(", ")
+        );
+    }
+    if req.command.trim().is_empty() {
+        bail!("dispatch command must not be empty");
+    }
+    if req.budget_micro_usd == Some(0) {
+        bail!("budget_micro_usd must be > 0");
+    }
+    if req.timeout_seconds == Some(0) {
+        bail!("timeout_seconds must be > 0");
+    }
+    if let Some(key) = &req.idempotency_key {
+        if key.trim().is_empty() {
+            bail!("idempotency_key must not be empty");
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_dispatch_id(id: &str) -> Result<&str> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        bail!("invalid dispatch id {id:?}");
+    }
+    Ok(trimmed)
+}
+
+pub fn parse_dispatch_receipt(val: &Value) -> Result<ResearchDispatchReceipt> {
+    let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(val);
+    let receipt: ResearchDispatchReceipt = serde_json::from_value(payload.clone())
+        .context("invalid /v1/research/dispatch response")?;
+    if receipt.id.trim().is_empty() {
+        bail!("research dispatch failed closed: response missing dispatch id");
+    }
+    if receipt.scheduler_id.trim().is_empty() {
+        bail!("research dispatch failed closed: response missing scheduler_id (job was not scheduled)");
+    }
+    if receipt.ledger_receipt_id.trim().is_empty() {
+        bail!("research dispatch failed closed: response missing ledger_receipt_id (no Science Ledger receipt recorded)");
+    }
+    Ok(receipt)
+}
+
+/// Dispatch a narrowly authorized managed Science job through `POST /v1/research/dispatch`.
+/// Always re-reads `HANZO_API_KEY_FILE` via `Seam::current_token()` (failing closed if
+/// missing/empty) and never claims success without both `scheduler_id` and `ledger_receipt_id`.
+pub(crate) async fn dispatch_research_job(
+    seam: &Seam,
+    req: &ResearchDispatchRequest,
+) -> Result<ResearchDispatchReceipt> {
+    validate_dispatch_request(req)?;
+    let body = serde_json::to_value(req).context("serializing research dispatch request")?;
+    let val = seam
+        .send_json(
+            Method::POST,
+            "/v1/research/dispatch",
+            &[],
+            Some(body),
+            "dispatch managed science job",
+        )
+        .await?;
+    parse_dispatch_receipt(&val)
+}
+
+/// Cancel a dispatched Science job via `POST /v1/research/dispatch/{id}/cancel`.
+pub(crate) async fn cancel_research_dispatch(seam: &Seam, id: &str) -> Result<Value> {
+    let id = validate_dispatch_id(id)?;
+    let path = format!("/v1/research/dispatch/{}/cancel", enc(id));
+    seam.send_json(
+        Method::POST,
+        &path,
+        &[],
+        None,
+        "cancel managed science dispatch",
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -418,7 +669,9 @@ pub fn reconcile_runs_locally(
             issues.push(LocalReviewIssue {
                 benchmark_id: b.to_string(),
                 code: "missing_run".to_string(),
-                detail: format!("expected run for benchmark {b:?} and candidate {candidate_id:?} not found"),
+                detail: format!(
+                    "expected run for benchmark {b:?} and candidate {candidate_id:?} not found"
+                ),
             });
             continue;
         };
@@ -449,14 +702,13 @@ pub fn reconcile_runs_locally(
             issues.push(LocalReviewIssue {
                 benchmark_id: b.to_string(),
                 code: "mode_violation".to_string(),
-                detail: format!("run {run_id:?} has mode {mode_str:?} which cannot satisfy {required_mode:?}"),
+                detail: format!(
+                    "run {run_id:?} has mode {mode_str:?} which cannot satisfy {required_mode:?}"
+                ),
             });
             continue;
         }
-        let completion = run
-            .get("completion")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let completion = run.get("completion").and_then(Value::as_str).unwrap_or("");
         let questions = run.get("questions").and_then(Value::as_i64).unwrap_or(0);
         let answered = run.get("answered").and_then(Value::as_i64).unwrap_or(0);
         if completion != "complete" || questions <= 0 || answered < questions {
@@ -515,16 +767,19 @@ fn encode_query(pairs: &[(String, String)]) -> Vec<String> {
 // The claim is an unverified routing hint only. Cloud verifies the actual bearer
 // and enforces the canonical route. Never retry a 401/403 with another identity.
 fn confined_science_route(token: &str, path: &str) -> bool {
-    if !path.starts_with("/v1/research/") {
+    if path != "/v1/research" && !path.starts_with("/v1/research/") {
         return false;
     }
-    token.split('.').nth(1)
+    token
+        .split('.')
+        .nth(1)
         .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
         .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
         .and_then(|p| p.get("scope").and_then(Value::as_str).map(str::to_owned))
         .is_some_and(|s| s.split_whitespace().any(|v| v == "ai:inference"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_with_fallback(
     seam: &Seam,
     method: Method,
@@ -538,8 +793,18 @@ async fn send_with_fallback(
 ) -> Result<Value> {
     // A confined caller must go straight to the existing bounded research
     // surface. The composition route is not permitted by the boundary.
-    if confined_science_route(&seam.token, fallback_path) {
-        return seam.send_json(method, fallback_path, &encode_query(fallback_query), fallback_body, label).await;
+    // Re-read the live token first so missing/empty HANZO_API_KEY_FILE fails closed.
+    let live_token = seam.current_token()?;
+    if confined_science_route(&live_token, fallback_path) {
+        return seam
+            .send_json(
+                method,
+                fallback_path,
+                &encode_query(fallback_query),
+                fallback_body,
+                label,
+            )
+            .await;
     }
     let sq = encode_query(science_query);
     match seam
@@ -646,7 +911,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     .await?;
                     emit(&val, as_json)
                 }
-                Some(StudyAction::List { id, program, json: j }) => {
+                Some(StudyAction::List {
+                    id,
+                    program,
+                    json: j,
+                }) => {
                     let mut q = Vec::new();
                     if let Some(id) = id {
                         q.push(("id".to_string(), id));
@@ -860,26 +1129,33 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     .await?;
                     emit(&val, as_json || j)
                 }
-                Some(RunAction::Create {
-                    id,
-                    study,
-                    benchmark,
-                    candidate,
-                    mode,
-                    split,
-                    expected_questions,
-                    answered,
-                    agent_model,
-                    agent_harness,
-                    mcp_client,
-                    experiment_group,
-                    retry,
-                    dispatch,
-                    pool,
-                    command,
-                    notes,
-                    json: j,
-                }) => {
+                Some(RunAction::Create(create_args)) => {
+                    let RunCreateArgs {
+                        id,
+                        study,
+                        benchmark,
+                        candidate,
+                        mode,
+                        split,
+                        expected_questions,
+                        answered,
+                        agent_model,
+                        agent_harness,
+                        mcp_client,
+                        experiment_group,
+                        retry,
+                        dispatch,
+                        kind,
+                        repo,
+                        git_ref,
+                        budget_micro_usd,
+                        timeout_seconds,
+                        idempotency_key,
+                        pool,
+                        command,
+                        notes,
+                        json: j,
+                    } = *create_args;
                     validate_run_identity(&study, &benchmark, &mode)?;
                     let env_or = |opt: Option<String>, keys: &[&str]| -> Option<String> {
                         opt.filter(|s| !s.trim().is_empty()).or_else(|| {
@@ -889,7 +1165,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         })
                     };
                     let agent_model = env_or(agent_model, &["HANZO_AGENT_MODEL", "AGENT_MODEL"]);
-                    let agent_harness = env_or(agent_harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
+                    let agent_harness =
+                        env_or(agent_harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
                     let mcp_client = env_or(mcp_client, &["HANZO_MCP_CLIENT"])
                         .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
                     let experiment_group = env_or(experiment_group, &["HANZO_EXPERIMENT_GROUP"]);
@@ -901,15 +1178,34 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                             .as_deref()
                             .map(|m| {
                                 m.chars()
-                                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                                    .map(|c| {
+                                        if c.is_ascii_alphanumeric() {
+                                            c.to_ascii_lowercase()
+                                        } else {
+                                            '-'
+                                        }
+                                    })
                                     .collect::<String>()
                                     .trim_matches('-')
                                     .to_string()
                             })
                             .filter(|s| !s.is_empty());
                         match model_slug {
-                            Some(ms) => format!("{}-{}-{}-{}-{}", study, benchmark.replace('.', "-"), ms, ts_ms, pid),
-                            None => format!("{}-{}-{}-{}", study, benchmark.replace('.', "-"), ts_ms, pid),
+                            Some(ms) => format!(
+                                "{}-{}-{}-{}-{}",
+                                study,
+                                benchmark.replace('.', "-"),
+                                ms,
+                                ts_ms,
+                                pid
+                            ),
+                            None => format!(
+                                "{}-{}-{}-{}",
+                                study,
+                                benchmark.replace('.', "-"),
+                                ts_ms,
+                                pid
+                            ),
                         }
                     });
                     let science_body = json!({
@@ -962,12 +1258,45 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         fb_run["experiment_group"] = json!(g);
                     }
                     // The canonical research fallback records rows; it does NOT
-                    // dispatch work. Never present a successful row as a queued job.
+                    // dispatch work. Confined science sessions dispatch through
+                    // narrowly authorized POST /v1/research/dispatch and never hit
+                    // /v1/science/runs or raw CI/train routes.
                     if dispatch {
-                        if confined_science_route(&seam.token, "/v1/research/runs") {
-                            bail!("a confined science run cannot dispatch through /v1/science/runs; pre-register without --dispatch and enqueue on the authorized GPU lane");
+                        let live_token = seam.current_token()?;
+                        if confined_science_route(&live_token, "/v1/research/dispatch") {
+                            let cmd = command
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "--command is required when dispatching a confined science run via /v1/research/dispatch"
+                                    )
+                                })?
+                                .to_string();
+                            let req = ResearchDispatchRequest {
+                                kind: kind.unwrap_or_else(|| "bench".to_string()),
+                                repo: non_empty_opt(repo),
+                                git_ref: non_empty_opt(git_ref),
+                                command: cmd,
+                                study_id: Some(study.clone()),
+                                experiment_id: Some(run_id.clone()),
+                                budget_micro_usd,
+                                timeout_seconds,
+                                idempotency_key: non_empty_opt(idempotency_key),
+                            };
+                            let receipt = dispatch_research_job(&seam, &req).await?;
+                            return emit(&serde_json::to_value(receipt)?, as_json || j);
                         }
-                        let val = seam.send_json(Method::POST, "/v1/science/runs", &[], Some(science_body), "dispatch science run").await?;
+                        let val = seam
+                            .send_json(
+                                Method::POST,
+                                "/v1/science/runs",
+                                &[],
+                                Some(science_body),
+                                "dispatch science run",
+                            )
+                            .await?;
                         return emit(&val, as_json || j);
                     }
                     let fallback_body = json!({ "runs": [fb_run] });
@@ -987,6 +1316,24 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 }
             }
         }
+        Some(ScienceCommand::Dispatch { action, spec }) => match action {
+            Some(DispatchAction::Cancel { id, json }) => {
+                let val = cancel_research_dispatch(&seam, &id).await?;
+                emit(&val, json || default_json)
+            }
+            Some(DispatchAction::Submit(args)) => {
+                let as_json = args.json || default_json;
+                let req = args.into_request()?;
+                let receipt = dispatch_research_job(&seam, &req).await?;
+                emit(&serde_json::to_value(receipt)?, as_json)
+            }
+            None => {
+                let as_json = spec.json || default_json;
+                let req = spec.into_request()?;
+                let receipt = dispatch_research_job(&seam, &req).await?;
+                emit(&serde_json::to_value(receipt)?, as_json)
+            }
+        },
         Some(ScienceCommand::Compare {
             study,
             baseline,
@@ -1015,18 +1362,19 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             if let Some(v) = &model_b {
                 q.push(("model_b".to_string(), v.clone()));
             }
-            let (fb_path, fb_q) = if let (Some(b), Some(a), Some(mb)) = (&benchmark, &model_a, &model_b) {
-                (
-                    "/v1/benchmark/compare",
-                    vec![
-                        ("benchmark".to_string(), b.clone()),
-                        ("a".to_string(), a.clone()),
-                        ("b".to_string(), mb.clone()),
-                    ],
-                )
-            } else {
-                ("/v1/research/compare", q.clone())
-            };
+            let (fb_path, fb_q) =
+                if let (Some(b), Some(a), Some(mb)) = (&benchmark, &model_a, &model_b) {
+                    (
+                        "/v1/benchmark/compare",
+                        vec![
+                            ("benchmark".to_string(), b.clone()),
+                            ("a".to_string(), a.clone()),
+                            ("b".to_string(), mb.clone()),
+                        ],
+                    )
+                } else {
+                    ("/v1/research/compare", q.clone())
+                };
             let val = send_with_fallback(
                 &seam,
                 Method::GET,
@@ -1130,37 +1478,58 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "expected_benchmarks": benchmarks,
                 "action": action,
             });
-            let val = match seam
-                .send_json(
-                    Method::POST,
-                    "/v1/science/review",
-                    &[],
-                    Some(body),
-                    "run fail-closed science qualification review",
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(e) if is_science_unavailable_error(&e) => {
-                    let raw = seam
-                        .send_json(
-                            Method::GET,
-                            "/v1/research/runs",
-                            &[format!("study={}", enc(&study))],
-                            None,
-                            "fetch study runs for local fail-closed reconciliation",
-                        )
-                        .await?;
-                    let runs = raw
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let verdict =
-                        reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
-                    serde_json::to_value(verdict)?
+            let live_token = seam.current_token()?;
+            let val = if confined_science_route(&live_token, "/v1/research/runs") {
+                let raw = seam
+                    .send_json(
+                        Method::GET,
+                        "/v1/research/runs",
+                        &[format!("study={}", enc(&study))],
+                        None,
+                        "fetch study runs for local fail-closed reconciliation",
+                    )
+                    .await?;
+                let runs = raw
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let verdict =
+                    reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
+                serde_json::to_value(verdict)?
+            } else {
+                match seam
+                    .send_json(
+                        Method::POST,
+                        "/v1/science/review",
+                        &[],
+                        Some(body),
+                        "run fail-closed science qualification review",
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) if is_science_unavailable_error(&e) => {
+                        let raw = seam
+                            .send_json(
+                                Method::GET,
+                                "/v1/research/runs",
+                                &[format!("study={}", enc(&study))],
+                                None,
+                                "fetch study runs for local fail-closed reconciliation",
+                            )
+                            .await?;
+                        let runs = raw
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let verdict =
+                            reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
+                        serde_json::to_value(verdict)?
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             };
             emit(&val, json || default_json)
         }
@@ -1214,20 +1583,172 @@ mod tests {
     fn parses_all_nine_science_subcommands() {
         let cases: &[&[&str]] = &[
             &["hanzo", "program", "list"],
-            &["hanzo", "study", "create", "--id", "s1", "--title", "T", "--question", "Q", "--mode", "confirmatory"],
+            &[
+                "hanzo",
+                "study",
+                "create",
+                "--id",
+                "s1",
+                "--title",
+                "T",
+                "--question",
+                "Q",
+                "--mode",
+                "confirmatory",
+            ],
             &["hanzo", "hypothesis", "list"],
-            &["hanzo", "protocol", "validate", "--study", "s1", "--benchmark", "zen.aime_2025", "--mode", "qualification"],
-            &["hanzo", "run", "create", "--study", "s1", "--benchmark", "zen.aime_2025", "--mode", "qualification", "--agent-model", "gpt6.3-astra", "--agent-harness", "codex", "--experiment-group", "arena-q4", "--retry", "--dispatch"],
-            &["hanzo", "compare", "--study", "s1", "--benchmark", "aime_2025", "--model-a", "v2f", "--model-b", "v2g"],
-            &["hanzo", "correlate", "--experiment-group", "arena-q4", "--benchmark", "swe_bench_verified", "--baseline-model", "zen7"],
-            &["hanzo", "replicate", "--claim", "sha256:abc", "--run", "r1", "--value", "90.0"],
-            &["hanzo", "review", "--study", "s1", "--candidate", "sha256:cand", "--benchmarks", "zen.aime_2025,enso.gpqa_diamond"],
+            &[
+                "hanzo",
+                "protocol",
+                "validate",
+                "--study",
+                "s1",
+                "--benchmark",
+                "zen.aime_2025",
+                "--mode",
+                "qualification",
+            ],
+            &[
+                "hanzo",
+                "run",
+                "create",
+                "--study",
+                "s1",
+                "--benchmark",
+                "zen.aime_2025",
+                "--mode",
+                "qualification",
+                "--agent-model",
+                "gpt6.3-astra",
+                "--agent-harness",
+                "codex",
+                "--experiment-group",
+                "arena-q4",
+                "--retry",
+                "--dispatch",
+            ],
+            &[
+                "hanzo",
+                "compare",
+                "--study",
+                "s1",
+                "--benchmark",
+                "aime_2025",
+                "--model-a",
+                "v2f",
+                "--model-b",
+                "v2g",
+            ],
+            &[
+                "hanzo",
+                "correlate",
+                "--experiment-group",
+                "arena-q4",
+                "--benchmark",
+                "swe_bench_verified",
+                "--baseline-model",
+                "zen7",
+            ],
+            &[
+                "hanzo",
+                "replicate",
+                "--claim",
+                "sha256:abc",
+                "--run",
+                "r1",
+                "--value",
+                "90.0",
+            ],
+            &[
+                "hanzo",
+                "review",
+                "--study",
+                "s1",
+                "--candidate",
+                "sha256:cand",
+                "--benchmarks",
+                "zen.aime_2025,enso.gpqa_diamond",
+            ],
             &["hanzo", "publish", "--run", "r1", "--visibility", "public"],
+            &[
+                "hanzo",
+                "dispatch",
+                "--kind",
+                "bench",
+                "--repo",
+                "hanzoai/cli",
+                "--ref",
+                "main",
+                "--command",
+                "cargo test",
+                "--study",
+                "s1",
+                "--experiment",
+                "e1",
+                "--budget-micro-usd",
+                "500000",
+                "--timeout-seconds",
+                "900",
+                "--idempotency-key",
+                "idem-1",
+            ],
+            &[
+                "hanzo",
+                "dispatch",
+                "submit",
+                "--kind",
+                "build",
+                "--command",
+                "cargo build",
+                "--budget-micro-usd",
+                "100000",
+            ],
+            &["hanzo", "dispatch", "cancel", "disp-123"],
         ];
         for argv in cases {
             if let Err(err) = TestCli::try_parse_from(*argv) {
                 panic!("failed to parse {:?}: {err}", argv);
             }
+        }
+
+        // Invalid dispatch flags fail closed at CLI parse time
+        for bad in [
+            vec!["hanzo", "dispatch", "--kind", "yolo", "--command", "true"],
+            vec![
+                "hanzo",
+                "dispatch",
+                "--kind",
+                "test",
+                "--command",
+                "true",
+                "--budget-micro-usd",
+                "0",
+            ],
+            vec![
+                "hanzo",
+                "dispatch",
+                "--kind",
+                "test",
+                "--command",
+                "true",
+                "--timeout-seconds",
+                "0",
+            ],
+            vec![
+                "hanzo",
+                "dispatch",
+                "--kind",
+                "test",
+                "--command",
+                "true",
+                "--idempotency-key",
+                "",
+            ],
+        ] {
+            assert!(
+                TestCli::try_parse_from(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
     }
 
@@ -1264,27 +1785,382 @@ mod tests {
 
     #[test]
     fn detects_science_fallback_http_errors() {
-        let error = |status| anyhow::Error::new(HttpStatusError {
-            path: "/v1/science/runs".into(),
-            status,
-            detail: "404 not found".into(),
-            hint: None,
-        });
+        let error = |status| {
+            anyhow::Error::new(HttpStatusError {
+                path: "/v1/science/runs".into(),
+                status,
+                detail: "404 not found".into(),
+                hint: None,
+            })
+        };
         for status in [404, 405, 501] {
             assert!(is_science_unavailable_error(&error(status)));
         }
         for status in [401, 403, 422, 500] {
             assert!(!is_science_unavailable_error(&error(status)));
         }
-        assert!(!is_science_unavailable_error(&anyhow::anyhow!("404 not found")));
+        assert!(!is_science_unavailable_error(&anyhow::anyhow!(
+            "404 not found"
+        )));
     }
 
     #[test]
     fn confined_routes_use_only_canonical_research_addresses() {
-        let bearer = format!("header.{}.sig", URL_SAFE_NO_PAD.encode(
-            br#"{"scope":"ai:inference research workflow:gpu"}"#));
+        let bearer = format!(
+            "header.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research workflow:gpu"}"#)
+        );
+        assert!(confined_science_route(&bearer, "/v1/research"));
         assert!(confined_science_route(&bearer, "/v1/research/runs"));
+        assert!(confined_science_route(&bearer, "/v1/research/dispatch"));
         assert!(!confined_science_route(&bearer, "/v1/benchmark/compare"));
         assert!(!confined_science_route("sk-key", "/v1/research/runs"));
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+        body: Value,
+    }
+
+    async fn spawn_mock_dispatch_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+    )
+    where
+        F: Fn(&RecordedRequest) -> (u16, Value) + Send + Sync + 'static,
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded_bg);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(header_end) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let authorization = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    });
+                    let body_bytes = &raw[header_end..raw.len().min(header_end + content_len)];
+                    let body = if body_bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(body_bytes).unwrap_or(Value::Null)
+                    };
+                    let rec = RecordedRequest {
+                        method,
+                        path,
+                        authorization,
+                        body,
+                    };
+                    let (status, resp_body) = handler(&rec);
+                    recorded.lock().unwrap().push(rec);
+                    let text = resp_body.to_string();
+                    let reason = match status {
+                        200 => "OK",
+                        202 => "Accepted",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        text.len(),
+                        text
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), recorded)
+    }
+
+    #[tokio::test]
+    async fn research_dispatch_sends_wire_contract_rotates_credential_fails_closed_dedupes_and_cancels(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_file = dir.path().join("run.cred");
+        let confined_jwt_v1 = format!(
+            "hdr.{}.sig1",
+            URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research","gen":1}"#)
+        );
+        let confined_jwt_v2 = format!(
+            "hdr.{}.sig2",
+            URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research","gen":2}"#)
+        );
+        std::fs::write(&cred_file, &confined_jwt_v1).unwrap();
+
+        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_bg = std::sync::Arc::clone(&call_count);
+        let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
+            if req.method == "POST" && req.path == "/v1/research/dispatch" {
+                let n = count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if req.body.get("idempotency_key").and_then(Value::as_str)
+                    == Some("idem-missing-sched")
+                {
+                    return (
+                        200,
+                        json!({
+                            "id": "disp-bad",
+                            "scheduler_id": "",
+                            "ledger_receipt_id": "rcpt-1",
+                            "ledger_receipt_sha256": "sha256:abc",
+                            "status": "queued",
+                            "deduplicated": false
+                        }),
+                    );
+                }
+                if req.body.get("idempotency_key").and_then(Value::as_str)
+                    == Some("idem-missing-rcpt")
+                {
+                    return (
+                        200,
+                        json!({
+                            "id": "disp-bad2",
+                            "scheduler_id": "sched-1",
+                            "ledger_receipt_id": "",
+                            "status": "queued",
+                            "deduplicated": false
+                        }),
+                    );
+                }
+                let dedup = n >= 1
+                    && req.body.get("idempotency_key").and_then(Value::as_str)
+                        == Some("idem-bench-1");
+                return (
+                    200,
+                    json!({
+                        "id": "disp-001",
+                        "scheduler_id": "sched-gpu-42",
+                        "ledger_receipt_id": "rcpt-999",
+                        "ledger_receipt_sha256": "sha256:deadbeefcafebabe",
+                        "status": "queued",
+                        "budget_micro_usd": 500000,
+                        "timeout_seconds": 900,
+                        "deduplicated": dedup
+                    }),
+                );
+            }
+            if req.method == "POST" && req.path == "/v1/research/dispatch/disp-001/cancel" {
+                return (
+                    200,
+                    json!({
+                        "id": "disp-001",
+                        "status": "cancelled"
+                    }),
+                );
+            }
+            (404, json!({"error": "unexpected route"}))
+        })
+        .await;
+
+        let seam = Seam::for_http_test(&base_url, "stale-should-never-be-sent", None)
+            .with_credential_file(&cred_file);
+
+        // 1. Dispatch sends exact JSON contract and reads fresh HANZO_API_KEY_FILE
+        let req = ResearchDispatchRequest {
+            kind: "bench".to_string(),
+            repo: Some("hanzoai/cli".to_string()),
+            git_ref: Some("main".to_string()),
+            command: "cargo test -j 4".to_string(),
+            study_id: Some("study-zen7".to_string()),
+            experiment_id: Some("exp-001".to_string()),
+            budget_micro_usd: Some(500_000),
+            timeout_seconds: Some(900),
+            idempotency_key: Some("idem-bench-1".to_string()),
+        };
+        let receipt = dispatch_research_job(&seam, &req).await.unwrap();
+        assert_eq!(receipt.id, "disp-001");
+        assert_eq!(receipt.scheduler_id, "sched-gpu-42");
+        assert_eq!(receipt.ledger_receipt_id, "rcpt-999");
+        assert_eq!(receipt.ledger_receipt_sha256, "sha256:deadbeefcafebabe");
+        assert_eq!(receipt.budget_micro_usd, Some(500_000));
+        assert_eq!(receipt.timeout_seconds, Some(900));
+        assert!(!receipt.deduplicated);
+
+        {
+            let log = reqs.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].method, "POST");
+            assert_eq!(log[0].path, "/v1/research/dispatch");
+            assert_eq!(
+                log[0].authorization.as_deref(),
+                Some(format!("Bearer {confined_jwt_v1}").as_str())
+            );
+            assert_eq!(log[0].body["kind"], json!("bench"));
+            assert_eq!(log[0].body["repo"], json!("hanzoai/cli"));
+            assert_eq!(log[0].body["ref"], json!("main"));
+            assert_eq!(log[0].body["command"], json!("cargo test -j 4"));
+            assert_eq!(log[0].body["study_id"], json!("study-zen7"));
+            assert_eq!(log[0].body["experiment_id"], json!("exp-001"));
+            assert_eq!(log[0].body["budget_micro_usd"], json!(500_000));
+            assert_eq!(log[0].body["timeout_seconds"], json!(900));
+            assert_eq!(log[0].body["idempotency_key"], json!("idem-bench-1"));
+        }
+
+        // 2. Atomic rotation + duplicate idempotency_key returns deduplicated: true in 1 request
+        let tmp_cred = dir.path().join("run.cred.next");
+        std::fs::write(&tmp_cred, format!("{confined_jwt_v2}\n")).unwrap();
+        std::fs::rename(&tmp_cred, &cred_file).unwrap();
+
+        let before_dedup = reqs.lock().unwrap().len();
+        let dedup_receipt = dispatch_research_job(&seam, &req).await.unwrap();
+        assert!(dedup_receipt.deduplicated);
+        assert_eq!(dedup_receipt.id, "disp-001");
+        assert_eq!(dedup_receipt.scheduler_id, "sched-gpu-42");
+        assert_eq!(dedup_receipt.ledger_receipt_id, "rcpt-999");
+        {
+            let log = reqs.lock().unwrap();
+            // Exactly 1 HTTP call for the deduplicated submit (never launches a second job)
+            assert_eq!(log.len(), before_dedup + 1);
+            assert_eq!(
+                log.last().unwrap().authorization.as_deref(),
+                Some(format!("Bearer {confined_jwt_v2}").as_str())
+            );
+        }
+
+        // 3. Fail closed when response omits scheduler_id or ledger_receipt_id
+        let mut bad_sched = req.clone();
+        bad_sched.idempotency_key = Some("idem-missing-sched".to_string());
+        let err = dispatch_research_job(&seam, &bad_sched).await.unwrap_err();
+        assert!(err.to_string().contains("scheduler_id"), "{err}");
+
+        let mut bad_rcpt = req.clone();
+        bad_rcpt.idempotency_key = Some("idem-missing-rcpt".to_string());
+        let err = dispatch_research_job(&seam, &bad_rcpt).await.unwrap_err();
+        assert!(err.to_string().contains("ledger_receipt_id"), "{err}");
+
+        // 4. Cancel command posts to /v1/research/dispatch/{id}/cancel with fresh rotated token
+        let cancelled = cancel_research_dispatch(&seam, "disp-001").await.unwrap();
+        assert_eq!(cancelled["status"], json!("cancelled"));
+        {
+            let log = reqs.lock().unwrap();
+            let last = log.last().unwrap();
+            assert_eq!(last.method, "POST");
+            assert_eq!(last.path, "/v1/research/dispatch/disp-001/cancel");
+            assert_eq!(
+                last.authorization.as_deref(),
+                Some(format!("Bearer {confined_jwt_v2}").as_str())
+            );
+        }
+
+        // 5. Fails closed when HANZO_API_KEY_FILE disappears — zero HTTP requests sent
+        let count_before_remove = reqs.lock().unwrap().len();
+        std::fs::remove_file(&cred_file).unwrap();
+        assert!(dispatch_research_job(&seam, &req).await.is_err());
+        assert!(cancel_research_dispatch(&seam, "disp-001").await.is_err());
+        assert_eq!(reqs.lock().unwrap().len(), count_before_remove);
+    }
+
+    #[tokio::test]
+    async fn send_with_fallback_routes_confined_to_research_and_never_treats_403_as_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_file = dir.path().join("confined.cred");
+        let confined_jwt = format!(
+            "hdr.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research"}"#)
+        );
+        std::fs::write(&cred_file, &confined_jwt).unwrap();
+
+        let (base_url, reqs) = spawn_mock_dispatch_server(|req| match req.path.as_str() {
+            "/v1/research/runs" => (200, json!({"data": [{"id": "r1"}]})),
+            "/v1/science/runs" => (403, json!({"error": "forbidden: not a 404"})),
+            _ => (404, json!({"error": "not found"})),
+        })
+        .await;
+
+        // Confined token skips /v1/science/runs and goes straight to /v1/research/runs
+        let confined_seam =
+            Seam::for_http_test(&base_url, "unused", None).with_credential_file(&cred_file);
+        let val = send_with_fallback(
+            &confined_seam,
+            Method::GET,
+            "/v1/science/runs",
+            &[],
+            None,
+            "/v1/research/runs",
+            &[],
+            None,
+            "list runs",
+        )
+        .await
+        .unwrap();
+        assert_eq!(val["data"][0]["id"], json!("r1"));
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/research/runs");
+
+        // Non-confined token hitting 403 on /v1/science/runs MUST NOT fall back to /v1/research/runs
+        reqs.lock().unwrap().clear();
+        let normal_seam = Seam::for_http_test(&base_url, "normal-personal-token", None);
+        let err = send_with_fallback(
+            &normal_seam,
+            Method::GET,
+            "/v1/science/runs",
+            &[],
+            None,
+            "/v1/research/runs",
+            &[],
+            None,
+            "list runs",
+        )
+        .await
+        .unwrap_err();
+        let http = err
+            .downcast_ref::<HttpStatusError>()
+            .expect("expected typed HttpStatusError");
+        assert_eq!(http.status, 403);
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/runs");
     }
 }
