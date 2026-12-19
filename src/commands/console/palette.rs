@@ -258,7 +258,7 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     fn pod(ns: &str, name: &str) -> ResourceRow {
         ResourceRow {
             kind: ResourceKind::Pods,
@@ -329,23 +329,41 @@ mod tests {
         let mut p = palette(Vec::new());
         type_in(&mut p, "go nodes");
         assert_eq!(top(&p), "go nodes");
-        assert!(matches!(p.chosen().unwrap().what, Pal::Kind(ResourceKind::Nodes)));
+        assert!(matches!(
+            p.chosen().unwrap().what,
+            Pal::Kind(ResourceKind::Nodes)
+        ));
         let mut p = palette(Vec::new());
         type_in(&mut p, "go isis");
-        assert!(matches!(p.chosen().unwrap().what, Pal::Go(Subject::Machine(_))));
+        assert!(matches!(
+            p.chosen().unwrap().what,
+            Pal::Go(Subject::Machine(_))
+        ));
         let mut p = palette(Vec::new());
         type_in(&mut p, "go machines");
-        assert!(matches!(p.chosen().unwrap().what, Pal::Tab(ViewTab::Machines)), "{}", top(&p));
+        assert!(
+            matches!(p.chosen().unwrap().what, Pal::Tab(ViewTab::Machines)),
+            "{}",
+            top(&p)
+        );
     }
 
     #[test]
     fn a_synonym_finds_the_action_and_word_order_does_not_matter() {
         let mut p = palette(Vec::new());
         type_in(&mut p, "kill gateway-1");
-        assert!(matches!(p.chosen().unwrap().what, Pal::Do(Act::Delete, _)), "{}", top(&p));
+        assert!(
+            matches!(p.chosen().unwrap().what, Pal::Do(Act::Delete, _)),
+            "{}",
+            top(&p)
+        );
         let mut p = palette(Vec::new());
         type_in(&mut p, "sandbox restart");
-        assert!(matches!(p.chosen().unwrap().what, Pal::Do(Act::Restart, _)), "{}", top(&p));
+        assert!(
+            matches!(p.chosen().unwrap().what, Pal::Do(Act::Restart, _)),
+            "{}",
+            top(&p)
+        );
     }
 
     #[test]

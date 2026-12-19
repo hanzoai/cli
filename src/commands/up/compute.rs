@@ -1030,13 +1030,21 @@ impl Board {
             .split_whitespace()
             .partition(|w| w.starts_with("gpu:") || w.starts_with("mem:"));
         let keep: Vec<usize> = (0..units.len())
-            .filter(|&i| special.iter().all(|w| units[i].special(&w.to_ascii_lowercase())))
+            .filter(|&i| {
+                special
+                    .iter()
+                    .all(|w| units[i].special(&w.to_ascii_lowercase()))
+            })
             .collect();
         let narrowed = Lens {
             query: plain.join(" "),
             ..lens.clone()
         };
-        let s = narrow(keep.iter().map(|&i| (&units[i], None)), &narrowed, self.now());
+        let s = narrow(
+            keep.iter().map(|&i| (&units[i], None)),
+            &narrowed,
+            self.now(),
+        );
         Slice {
             ids: s.ids.iter().map(|&k| keep[k]).collect(),
             ..s

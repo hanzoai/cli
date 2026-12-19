@@ -128,87 +128,735 @@ const OVERLAYS: &[Scope] = &[List, Drawer, Pick, Modal, Help];
 /// Every key of the console, in the order the help and the footer list them.
 pub static BINDINGS: &[Bind] = &[
     // Move
-    bind(MOVING, &["j", "Down"], Cmd::Down, "Move", "move down", "j/k", "move", ""),
+    bind(
+        MOVING,
+        &["j", "Down"],
+        Cmd::Down,
+        "Move",
+        "move down",
+        "j/k",
+        "move",
+        "",
+    ),
     bind(MOVING, &["k", "Up"], Cmd::Up, "Move", "move up", "", "", ""),
-    bind(MOVING, &["gg", "Home"], Cmd::Top, "Move", "jump to the top", "", "", ""),
-    bind(MOVING, &["G", "End"], Cmd::Bottom, "Move", "jump to the bottom", "", "", ""),
-    bind(MOVING, &["ctrl-d", "PageDown"], Cmd::HalfDown, "Move", "half a page down", "", "", ""),
-    bind(MOVING, &["ctrl-u", "PageUp"], Cmd::HalfUp, "Move", "half a page up", "", "", ""),
-    bind(&[List], &["n"], Cmd::Next, "Move", "next match, wrapping", "", "", ""),
-    bind(&[List], &["N"], Cmd::Prev, "Move", "previous match, wrapping", "", "", ""),
+    bind(
+        MOVING,
+        &["gg", "Home"],
+        Cmd::Top,
+        "Move",
+        "jump to the top",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        MOVING,
+        &["G", "End"],
+        Cmd::Bottom,
+        "Move",
+        "jump to the bottom",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        MOVING,
+        &["ctrl-d", "PageDown"],
+        Cmd::HalfDown,
+        "Move",
+        "half a page down",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        MOVING,
+        &["ctrl-u", "PageUp"],
+        Cmd::HalfUp,
+        "Move",
+        "half a page up",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["n"],
+        Cmd::Next,
+        "Move",
+        "next match, wrapping",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["N"],
+        Cmd::Prev,
+        "Move",
+        "previous match, wrapping",
+        "",
+        "",
+        "",
+    ),
     // Panes and views
-    bind(ROWS, &["h", "Left"], Cmd::Left, "Panes and views", "pane to the left, or back from the detail", "", "", ""),
-    bind(ROWS, &["l", "Right"], Cmd::Right, "Panes and views", "pane to the right, or into the detail", "", "", ""),
-    bind(ROWS, &["Tab"], Cmd::PaneNext, "Panes and views", "next pane", "", "", ""),
-    bind(ROWS, &["Shift-Tab"], Cmd::PanePrev, "Panes and views", "previous pane", "", "", ""),
-    bind(ROWS, &["1"], Cmd::Tab(1), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["2"], Cmd::Tab(2), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["3"], Cmd::Tab(3), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["4"], Cmd::Tab(4), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["5"], Cmd::Tab(5), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["6"], Cmd::Tab(6), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["7"], Cmd::Tab(7), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["8"], Cmd::Tab(8), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["9"], Cmd::Tab(9), "Panes and views", "jump to a view", "", "", ""),
-    bind(ROWS, &["["], Cmd::TabPrev, "Panes and views", "previous view", "", "", ""),
-    bind(ROWS, &["]"], Cmd::TabNext, "Panes and views", "next view", "", "", ""),
+    bind(
+        ROWS,
+        &["h", "Left"],
+        Cmd::Left,
+        "Panes and views",
+        "pane to the left, or back from the detail",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["l", "Right"],
+        Cmd::Right,
+        "Panes and views",
+        "pane to the right, or into the detail",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["Tab"],
+        Cmd::PaneNext,
+        "Panes and views",
+        "next pane",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["Shift-Tab"],
+        Cmd::PanePrev,
+        "Panes and views",
+        "previous pane",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["1"],
+        Cmd::Tab(1),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["2"],
+        Cmd::Tab(2),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["3"],
+        Cmd::Tab(3),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["4"],
+        Cmd::Tab(4),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["5"],
+        Cmd::Tab(5),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["6"],
+        Cmd::Tab(6),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["7"],
+        Cmd::Tab(7),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["8"],
+        Cmd::Tab(8),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["9"],
+        Cmd::Tab(9),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["["],
+        Cmd::TabPrev,
+        "Panes and views",
+        "previous view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["]"],
+        Cmd::TabNext,
+        "Panes and views",
+        "next view",
+        "",
+        "",
+        "",
+    ),
     // Search and filter
-    bind(&[List], &["Enter"], Cmd::Open, "Search and filter", "open the detail drawer", "Enter", "open", ""),
-    bind(&[List], &["/"], Cmd::Search, "Search and filter", "search this list, fuzzy; Enter keeps it, Esc clears it", "", "search", "search this list"),
-    bind(&[List], &["f"], Cmd::Facets, "Search and filter", "filter by status, org, node or model", "", "facets", "filter by facet"),
-    bind(&[List], &["s"], Cmd::Sort, "Search and filter", "cycle the sort: natural, name, state", "", "sort", "cycle the sort"),
-    bind(&[List], &["t"], Cmd::Done, "Search and filter", "show or hide finished items", "", "done", "show or hide finished items"),
+    bind(
+        &[List],
+        &["Enter"],
+        Cmd::Open,
+        "Search and filter",
+        "open the detail drawer",
+        "Enter",
+        "open",
+        "",
+    ),
+    bind(
+        &[List],
+        &["/"],
+        Cmd::Search,
+        "Search and filter",
+        "search this list, fuzzy; Enter keeps it, Esc clears it",
+        "",
+        "search",
+        "search this list",
+    ),
+    bind(
+        &[List],
+        &["f"],
+        Cmd::Facets,
+        "Search and filter",
+        "filter by status, org, node or model",
+        "",
+        "facets",
+        "filter by facet",
+    ),
+    bind(
+        &[List],
+        &["s"],
+        Cmd::Sort,
+        "Search and filter",
+        "cycle the sort: natural, name, state",
+        "",
+        "sort",
+        "cycle the sort",
+    ),
+    bind(
+        &[List],
+        &["t"],
+        Cmd::Done,
+        "Search and filter",
+        "show or hide finished items",
+        "",
+        "done",
+        "show or hide finished items",
+    ),
     // Go
-    bind(ROWS, &[":", "ctrl-k"], Cmd::Palette, "Go", "command palette over every action and resource", "", "palette", ""),
-    bind(ROWS, &["gn"], Cmd::Namespace, "Go", "namespace menu", "", "", "switch namespace"),
-    bind(ROWS, &["gm"], Cmd::Machine, "Go", "machine menu", "", "", "switch machine"),
-    bind(ROWS, &["gu"], Cmd::Account, "Go", "account menu", "", "", "switch account"),
-    bind(ROWS, &["0"], Cmd::AllNamespaces, "Go", "all namespaces", "", "", "all namespaces"),
-    bind(ROWS, &["?"], Cmd::Help, "Go", "this help", "", "help", "show the keys"),
-    bind(OVERLAYS, &["Esc"], Cmd::Back, "Go", "close what is open, or clear the search", "", "back", ""),
-    bind(OVERLAYS, &["q"], Cmd::Quit, "Go", "close what is open, then leave", "", "quit", "quit"),
+    bind(
+        ROWS,
+        &[":", "ctrl-k"],
+        Cmd::Palette,
+        "Go",
+        "command palette over every action and resource",
+        "",
+        "palette",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["gn"],
+        Cmd::Namespace,
+        "Go",
+        "namespace menu",
+        "",
+        "",
+        "switch namespace",
+    ),
+    bind(
+        ROWS,
+        &["gm"],
+        Cmd::Machine,
+        "Go",
+        "machine menu",
+        "",
+        "",
+        "switch machine",
+    ),
+    bind(
+        ROWS,
+        &["gu"],
+        Cmd::Account,
+        "Go",
+        "account menu",
+        "",
+        "",
+        "switch account",
+    ),
+    bind(
+        ROWS,
+        &["0"],
+        Cmd::AllNamespaces,
+        "Go",
+        "all namespaces",
+        "",
+        "",
+        "all namespaces",
+    ),
+    bind(
+        ROWS,
+        &["?"],
+        Cmd::Help,
+        "Go",
+        "this help",
+        "",
+        "help",
+        "show the keys",
+    ),
+    bind(
+        OVERLAYS,
+        &["Esc"],
+        Cmd::Back,
+        "Go",
+        "close what is open, or clear the search",
+        "",
+        "back",
+        "",
+    ),
+    bind(
+        OVERLAYS,
+        &["q"],
+        Cmd::Quit,
+        "Go",
+        "close what is open, then leave",
+        "",
+        "quit",
+        "quit",
+    ),
     // Row actions: the footer lists only those the selected row has
-    bind(ROWS, &["d"], Cmd::Act(Act::Describe), "Row actions", "describe", "", "describe", ""),
-    bind(ROWS, &["Y"], Cmd::Act(Act::Yaml), "Row actions", "yaml, secrets redacted", "", "yaml", ""),
-    bind(ROWS, &["L"], Cmd::Act(Act::Logs), "Row actions", "logs", "", "logs", ""),
-    bind(ROWS, &["P"], Cmd::Act(Act::PreviousLogs), "Row actions", "previous logs", "", "prev logs", ""),
-    bind(ROWS, &["S"], Cmd::Act(Act::Shell), "Row actions", "shell into the pod", "", "shell", ""),
-    bind(ROWS, &["F"], Cmd::Act(Act::Forward), "Row actions", "port-forward command", "", "", ""),
-    bind(ROWS, &["r"], Cmd::Act(Act::Restart), "Row actions", "restart; asks first", "", "restart", ""),
-    bind(ROWS, &["x"], Cmd::Act(Act::Delete), "Row actions", "delete, which stops a pod; asks first", "", "delete", ""),
-    bind(ROWS, &["ctrl-g"], Cmd::Act(Act::Gpu), "Row actions", "turn the machine's GPU on or off; asks first", "", "gpu", ""),
-    bind(ROWS, &["y"], Cmd::Act(Act::CopyId), "Row actions", "copy the id to the terminal's clipboard", "", "copy id", ""),
-    bind(ROWS, &["o"], Cmd::Act(Act::Browse), "Row actions", "open in the browser", "", "browser", ""),
-    bind(ROWS, &["a"], Cmd::Menu, "Row actions", "every action the row has, in a menu", "", "actions", ""),
+    bind(
+        ROWS,
+        &["d"],
+        Cmd::Act(Act::Describe),
+        "Row actions",
+        "describe",
+        "",
+        "describe",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["Y"],
+        Cmd::Act(Act::Yaml),
+        "Row actions",
+        "yaml, secrets redacted",
+        "",
+        "yaml",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["L"],
+        Cmd::Act(Act::Logs),
+        "Row actions",
+        "logs",
+        "",
+        "logs",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["P"],
+        Cmd::Act(Act::PreviousLogs),
+        "Row actions",
+        "previous logs",
+        "",
+        "prev logs",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["S"],
+        Cmd::Act(Act::Shell),
+        "Row actions",
+        "shell into the pod",
+        "",
+        "shell",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["F"],
+        Cmd::Act(Act::Forward),
+        "Row actions",
+        "port-forward command",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["r"],
+        Cmd::Act(Act::Restart),
+        "Row actions",
+        "restart; asks first",
+        "",
+        "restart",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["x"],
+        Cmd::Act(Act::Delete),
+        "Row actions",
+        "delete, which stops a pod; asks first",
+        "",
+        "delete",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["ctrl-g"],
+        Cmd::Act(Act::Gpu),
+        "Row actions",
+        "turn the machine's GPU on or off; asks first",
+        "",
+        "gpu",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["y"],
+        Cmd::Act(Act::CopyId),
+        "Row actions",
+        "copy the id to the terminal's clipboard",
+        "",
+        "copy id",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["o"],
+        Cmd::Act(Act::Browse),
+        "Row actions",
+        "open in the browser",
+        "",
+        "browser",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["a"],
+        Cmd::Menu,
+        "Row actions",
+        "every action the row has, in a menu",
+        "",
+        "actions",
+        "",
+    ),
     // Layout of the machines page
-    bind(&[List], &["<", "ctrl-Left"], Cmd::Narrower, "Layout", "narrow the focused list", "", "", ""),
-    bind(&[List], &[">", "ctrl-Right"], Cmd::Wider, "Layout", "widen the focused list", "", "", ""),
-    bind(&[List], &["+", "ctrl-Up"], Cmd::Taller, "Layout", "make the focused list taller", "", "", ""),
-    bind(&[List], &["-", "ctrl-Down"], Cmd::Shorter, "Layout", "make the focused list shorter", "", "", ""),
-    bind(&[List], &["="], Cmd::Reset, "Layout", "reset the split", "", "", "reset the layout"),
+    bind(
+        &[List],
+        &["<", "ctrl-Left"],
+        Cmd::Narrower,
+        "Layout",
+        "narrow the focused list",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &[">", "ctrl-Right"],
+        Cmd::Wider,
+        "Layout",
+        "widen the focused list",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["+", "ctrl-Up"],
+        Cmd::Taller,
+        "Layout",
+        "make the focused list taller",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["-", "ctrl-Down"],
+        Cmd::Shorter,
+        "Layout",
+        "make the focused list shorter",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["="],
+        Cmd::Reset,
+        "Layout",
+        "reset the split",
+        "",
+        "",
+        "reset the layout",
+    ),
     // While typing
-    bind(&[Type], &["Enter"], Cmd::Accept, "Typing", "keep the search, or run the palette's choice", "", "accept", ""),
-    bind(&[Type], &["Esc", "ctrl-k"], Cmd::Cancel, "Typing", "clear what was typed and leave", "", "cancel", ""),
-    bind(&[Type], &["Down", "ctrl-n"], Cmd::Down, "Typing", "next result", "↑/↓", "move", ""),
-    bind(&[Type], &["Up", "ctrl-p"], Cmd::Up, "Typing", "previous result", "", "", ""),
-    bind(&[Type], &["PageDown"], Cmd::HalfDown, "Typing", "half a page down", "", "", ""),
-    bind(&[Type], &["PageUp"], Cmd::HalfUp, "Typing", "half a page up", "", "", ""),
-    bind(&[Type], &["Backspace"], Cmd::Erase, "Typing", "erase a character", "", "", ""),
-    bind(&[Type], &["ctrl-w"], Cmd::EraseWord, "Typing", "erase a word", "", "", ""),
-    bind(&[Type], &["ctrl-u"], Cmd::EraseAll, "Typing", "erase it all", "", "", ""),
+    bind(
+        &[Type],
+        &["Enter"],
+        Cmd::Accept,
+        "Typing",
+        "keep the search, or run the palette's choice",
+        "",
+        "accept",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["Esc", "ctrl-k"],
+        Cmd::Cancel,
+        "Typing",
+        "clear what was typed and leave",
+        "",
+        "cancel",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["Down", "ctrl-n"],
+        Cmd::Down,
+        "Typing",
+        "next result",
+        "↑/↓",
+        "move",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["Up", "ctrl-p"],
+        Cmd::Up,
+        "Typing",
+        "previous result",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["PageDown"],
+        Cmd::HalfDown,
+        "Typing",
+        "half a page down",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["PageUp"],
+        Cmd::HalfUp,
+        "Typing",
+        "half a page up",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["Backspace"],
+        Cmd::Erase,
+        "Typing",
+        "erase a character",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["ctrl-w"],
+        Cmd::EraseWord,
+        "Typing",
+        "erase a word",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[Type],
+        &["ctrl-u"],
+        Cmd::EraseAll,
+        "Typing",
+        "erase it all",
+        "",
+        "",
+        "",
+    ),
     // Dialogs
-    bind(&[Pick], &["Enter"], Cmd::Accept, "Dialogs", "choose the item", "", "choose", ""),
-    bind(&[Pick], &["/"], Cmd::Search, "Dialogs", "filter the items", "", "filter", ""),
-    bind(&[Help], &["?"], Cmd::Back, "Dialogs", "close the help", "", "", ""),
-    bind(&[Confirm], &["y", "Y"], Cmd::Yes, "Dialogs", "confirm the action", "", "yes", ""),
-    bind(&[Confirm], &["n", "N", "Esc"], Cmd::No, "Dialogs", "cancel the action", "", "no", ""),
+    bind(
+        &[Pick],
+        &["Enter"],
+        Cmd::Accept,
+        "Dialogs",
+        "choose the item",
+        "",
+        "choose",
+        "",
+    ),
+    bind(
+        &[Pick],
+        &["/"],
+        Cmd::Search,
+        "Dialogs",
+        "filter the items",
+        "",
+        "filter",
+        "",
+    ),
+    bind(
+        &[Help],
+        &["?"],
+        Cmd::Back,
+        "Dialogs",
+        "close the help",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[Confirm],
+        &["y", "Y"],
+        Cmd::Yes,
+        "Dialogs",
+        "confirm the action",
+        "",
+        "yes",
+        "",
+    ),
+    bind(
+        &[Confirm],
+        &["n", "N", "Esc"],
+        Cmd::No,
+        "Dialogs",
+        "cancel the action",
+        "",
+        "no",
+        "",
+    ),
     // The pointer
-    bind(&[List], &["click"], Cmd::Pointer, "Mouse", "select a row, a view or a header item", "", "", ""),
-    bind(&[List], &["double-click"], Cmd::Pointer, "Mouse", "open the detail drawer", "", "", ""),
-    bind(&[List], &["right-click"], Cmd::Pointer, "Mouse", "the actions of the row", "", "", ""),
-    bind(&[List], &["wheel"], Cmd::Pointer, "Mouse", "scroll the list under the pointer", "", "", ""),
-    bind(&[List], &["click a hint"], Cmd::Pointer, "Mouse", "do what the key in the footer does", "", "", ""),
-    bind(&[List], &["drag a border"], Cmd::Pointer, "Mouse", "resize the lists of the machines page", "", "", ""),
+    bind(
+        &[List],
+        &["click"],
+        Cmd::Pointer,
+        "Mouse",
+        "select a row, a view or a header item",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["double-click"],
+        Cmd::Pointer,
+        "Mouse",
+        "open the detail drawer",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["right-click"],
+        Cmd::Pointer,
+        "Mouse",
+        "the actions of the row",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["wheel"],
+        Cmd::Pointer,
+        "Mouse",
+        "scroll the list under the pointer",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["click a hint"],
+        Cmd::Pointer,
+        "Mouse",
+        "do what the key in the footer does",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        &[List],
+        &["drag a border"],
+        Cmd::Pointer,
+        "Mouse",
+        "resize the lists of the machines page",
+        "",
+        "",
+        "",
+    ),
 ];
 
 /// What a key came to.
@@ -326,7 +974,10 @@ pub fn edit(text: &mut String, key: &Resolved) -> bool {
             }
         }
         Resolved::Cmd(Cmd::EraseWord) => {
-            let kept = text.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
+            let kept = text
+                .trim_end()
+                .rfind(char::is_whitespace)
+                .map_or(0, |i| i + 1);
             if text.len() == kept {
                 return false;
             }
@@ -398,7 +1049,11 @@ pub enum HelpLine {
 
 /// `1 2 3 … 9` as `1-9`: runs of digits collapse.
 fn squeeze(keys: Vec<&str>) -> String {
-    let digit = |k: &str| k.chars().next().filter(|c| k.len() == 1 && c.is_ascii_digit());
+    let digit = |k: &str| {
+        k.chars()
+            .next()
+            .filter(|c| k.len() == 1 && c.is_ascii_digit())
+    };
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < keys.len() {
@@ -434,7 +1089,9 @@ pub fn help() -> Vec<HelpLine> {
         for b in BINDINGS.iter().filter(|b| b.group == g) {
             let keys = b.keys.iter().copied();
             match lines.iter_mut().find(|l| l.0 == b.help) {
-                Some(l) => l.1.extend(keys.filter(|k| !l.1.contains(k)).collect::<Vec<_>>()),
+                Some(l) => {
+                    l.1.extend(keys.filter(|k| !l.1.contains(k)).collect::<Vec<_>>())
+                }
                 None => lines.push((b.help, keys.collect())),
             }
         }
@@ -455,21 +1112,24 @@ pub fn commands() -> Vec<(&'static str, Cmd, String)> {
         .collect()
 }
 
-/// A press on a row that is the second of a double click.
+/// A press on a row that is the second of a double click. A row is known by its
+/// list and its place in it, not by where it was drawn: the first press can move
+/// the page (a machine's heading is as tall as its readings), and the second still
+/// lands on the same row.
 #[derive(Debug, Default)]
 pub struct Clicks {
-    last: Option<(Instant, u16, u16)>,
+    last: Option<(Instant, u8, usize)>,
 }
 
 impl Clicks {
     const WITHIN: Duration = Duration::from_millis(400);
 
     /// Records a press; whether it completes a double click.
-    pub fn press(&mut self, now: Instant, x: u16, y: u16) -> bool {
-        let double = self
-            .last
-            .is_some_and(|(t, px, py)| (px, py) == (x, y) && now.saturating_duration_since(t) <= Self::WITHIN);
-        self.last = (!double).then_some((now, x, y));
+    pub fn press(&mut self, now: Instant, list: u8, row: usize) -> bool {
+        let double = self.last.is_some_and(|(t, l, r)| {
+            (l, r) == (list, row) && now.saturating_duration_since(t) <= Self::WITHIN
+        });
+        self.last = (!double).then_some((now, list, row));
         double
     }
 }
@@ -492,7 +1152,9 @@ mod tests {
 
     fn go(scope: Scope, keys: &[KeyEvent]) -> Vec<Resolved> {
         let mut pending = None;
-        keys.iter().map(|k| lookup(scope, &mut pending, *k)).collect()
+        keys.iter()
+            .map(|k| lookup(scope, &mut pending, *k))
+            .collect()
     }
 
     #[test]
@@ -542,7 +1204,16 @@ mod tests {
 
     #[test]
     fn vim_motions_move_the_cursor() {
-        let got = go(List, &[ch('j'), ch('k'), key(KeyCode::Down), ch('G'), key(KeyCode::End)]);
+        let got = go(
+            List,
+            &[
+                ch('j'),
+                ch('k'),
+                key(KeyCode::Down),
+                ch('G'),
+                key(KeyCode::End),
+            ],
+        );
         assert_eq!(
             got,
             [
@@ -567,18 +1238,33 @@ mod tests {
 
     #[test]
     fn a_chord_ends_on_its_second_key_and_a_wrong_one_drops_it() {
-        let got = go(List, &[ch('g'), ch('n'), ch('g'), ch('m'), ch('g'), ch('u')]);
+        let got = go(
+            List,
+            &[ch('g'), ch('n'), ch('g'), ch('m'), ch('g'), ch('u')],
+        );
         assert_eq!(
-            got.iter().filter_map(|r| match r {
-                Resolved::Cmd(c) => Some(*c),
-                _ => None,
-            }).collect::<Vec<_>>(),
+            got.iter()
+                .filter_map(|r| match r {
+                    Resolved::Cmd(c) => Some(*c),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
             [Cmd::Namespace, Cmd::Machine, Cmd::Account]
         );
         // `gx` is nothing, and `x` is not run on the way: the chord is dropped whole.
-        assert_eq!(go(List, &[ch('g'), ch('x'), ch('x')]), [Resolved::Pending, Resolved::Miss, Resolved::Cmd(Cmd::Act(Act::Delete))]);
+        assert_eq!(
+            go(List, &[ch('g'), ch('x'), ch('x')]),
+            [
+                Resolved::Pending,
+                Resolved::Miss,
+                Resolved::Cmd(Cmd::Act(Act::Delete))
+            ]
+        );
         // Esc is not a second key; it ends the chord and is lost with it.
-        assert_eq!(go(List, &[ch('g'), key(KeyCode::Esc)]), [Resolved::Pending, Resolved::Miss]);
+        assert_eq!(
+            go(List, &[ch('g'), key(KeyCode::Esc)]),
+            [Resolved::Pending, Resolved::Miss]
+        );
     }
 
     #[test]
@@ -621,7 +1307,18 @@ mod tests {
 
     #[test]
     fn typing_takes_letters_and_keeps_the_arrows_for_the_results() {
-        let got = go(Type, &[ch('j'), ch('g'), ch('/'), key(KeyCode::Down), ctrl('p'), key(KeyCode::Enter), key(KeyCode::Esc)]);
+        let got = go(
+            Type,
+            &[
+                ch('j'),
+                ch('g'),
+                ch('/'),
+                key(KeyCode::Down),
+                ctrl('p'),
+                key(KeyCode::Enter),
+                key(KeyCode::Esc),
+            ],
+        );
         assert_eq!(
             got,
             [
@@ -648,25 +1345,31 @@ mod tests {
 
     #[test]
     fn dialogs_answer_to_their_own_keys() {
-        assert_eq!(go(Confirm, &[ch('y'), ch('N'), key(KeyCode::Esc), ch('j')]), [
-            Resolved::Cmd(Cmd::Yes),
-            Resolved::Cmd(Cmd::No),
-            Resolved::Cmd(Cmd::No),
-            Resolved::Miss,
-        ]);
-        assert_eq!(go(Help, &[ch('?'), ch('q'), ch('j')]), [
-            Resolved::Cmd(Cmd::Back),
-            Resolved::Cmd(Cmd::Quit),
-            Resolved::Cmd(Cmd::Down),
-        ]);
-        assert_eq!(go(Pick, &[ch('/'), key(KeyCode::Enter)]), [
-            Resolved::Cmd(Cmd::Search),
-            Resolved::Cmd(Cmd::Accept),
-        ]);
-        assert_eq!(go(Drawer, &[ch('j'), ch('h')]), [
-            Resolved::Cmd(Cmd::Down),
-            Resolved::Cmd(Cmd::Left),
-        ]);
+        assert_eq!(
+            go(Confirm, &[ch('y'), ch('N'), key(KeyCode::Esc), ch('j')]),
+            [
+                Resolved::Cmd(Cmd::Yes),
+                Resolved::Cmd(Cmd::No),
+                Resolved::Cmd(Cmd::No),
+                Resolved::Miss,
+            ]
+        );
+        assert_eq!(
+            go(Help, &[ch('?'), ch('q'), ch('j')]),
+            [
+                Resolved::Cmd(Cmd::Back),
+                Resolved::Cmd(Cmd::Quit),
+                Resolved::Cmd(Cmd::Down),
+            ]
+        );
+        assert_eq!(
+            go(Pick, &[ch('/'), key(KeyCode::Enter)]),
+            [Resolved::Cmd(Cmd::Search), Resolved::Cmd(Cmd::Accept),]
+        );
+        assert_eq!(
+            go(Drawer, &[ch('j'), ch('h')]),
+            [Resolved::Cmd(Cmd::Down), Resolved::Cmd(Cmd::Left),]
+        );
     }
 
     #[test]
@@ -679,12 +1382,23 @@ mod tests {
         assert!(!pod.contains(&"restart") && !pod.contains(&"gpu"));
         let machine = has(&[Act::Gpu]);
         assert!(machine.contains(&"gpu") && !machine.contains(&"logs"));
-        for always in ["move", "search", "facets", "sort", "done", "palette", "help", "quit"] {
-            assert!(pod.contains(&always) && machine.contains(&always), "{always}");
+        for always in [
+            "move", "search", "facets", "sort", "done", "palette", "help", "quit",
+        ] {
+            assert!(
+                pod.contains(&always) && machine.contains(&always),
+                "{always}"
+            );
         }
-        let logs = hints(List, &[Act::Logs]).into_iter().find(|h| h.label == "logs").unwrap();
+        let logs = hints(List, &[Act::Logs])
+            .into_iter()
+            .find(|h| h.label == "logs")
+            .unwrap();
         assert_eq!((logs.keys.as_str(), logs.cmd), ("L", Cmd::Act(Act::Logs)));
-        let mv = hints(List, &[]).into_iter().find(|h| h.label == "move").unwrap();
+        let mv = hints(List, &[])
+            .into_iter()
+            .find(|h| h.label == "move")
+            .unwrap();
         assert_eq!(mv.keys, "j/k");
         // A scrolling drawer lists the keys it answers to, and a confirm only yes and no.
         let confirm: Vec<_> = hints(Confirm, &[]).iter().map(|h| h.label).collect();
@@ -702,18 +1416,27 @@ mod tests {
             })
             .collect();
         for b in BINDINGS {
-            assert!(rows.iter().any(|(_, h)| *h == b.help), "{} is not in the help", b.help);
+            assert!(
+                rows.iter().any(|(_, h)| *h == b.help),
+                "{} is not in the help",
+                b.help
+            );
             for k in b.keys {
                 let squeezed = k.len() == 1 && k.chars().all(|c| c.is_ascii_digit());
                 if !squeezed {
                     assert!(
-                        rows.iter().any(|(keys, _)| keys.split(' ').any(|x| x == *k) || keys.contains(k)),
+                        rows.iter()
+                            .any(|(keys, _)| keys.split(' ').any(|x| x == *k) || keys.contains(k)),
                         "`{k}` is not in the help"
                     );
                 }
             }
         }
-        assert!(rows.iter().any(|(k, h)| k == "1-9" && *h == "jump to a view"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|(k, h)| k == "1-9" && *h == "jump to a view"),
+            "{rows:?}"
+        );
         assert!(lines.contains(&HelpLine::Group("Mouse")));
         assert_eq!(squeeze(vec!["1", "2", "3", "x"]), "1-3 x");
         assert_eq!(squeeze(vec!["1", "2"]), "1 2");
@@ -730,19 +1453,32 @@ mod tests {
             ("switch namespace", Cmd::Namespace),
             ("quit", Cmd::Quit),
         ] {
-            assert!(cmds.iter().any(|(l, c, _)| *l == label && *c == cmd), "{label}");
+            assert!(
+                cmds.iter().any(|(l, c, _)| *l == label && *c == cmd),
+                "{label}"
+            );
         }
     }
 
     #[test]
-    fn a_double_click_is_two_presses_on_one_cell_close_together() {
+    fn a_double_click_is_two_presses_on_one_row_close_together() {
         let mut c = Clicks::default();
         let t = Instant::now();
-        assert!(!c.press(t, 4, 5));
-        assert!(c.press(t + Duration::from_millis(200), 4, 5));
-        assert!(!c.press(t + Duration::from_millis(250), 4, 5), "the pair is spent");
-        assert!(!c.press(t + Duration::from_millis(300), 4, 6), "another cell");
-        assert!(!c.press(t + Duration::from_millis(900), 4, 6), "too late");
+        assert!(!c.press(t, 0, 5));
+        assert!(c.press(t + Duration::from_millis(200), 0, 5));
+        assert!(
+            !c.press(t + Duration::from_millis(250), 0, 5),
+            "the pair is spent"
+        );
+        assert!(
+            !c.press(t + Duration::from_millis(300), 0, 6),
+            "another row"
+        );
+        assert!(
+            !c.press(t + Duration::from_millis(350), 1, 6),
+            "another list"
+        );
+        assert!(!c.press(t + Duration::from_millis(900), 1, 6), "too late");
     }
 
     #[test]

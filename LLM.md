@@ -301,7 +301,7 @@ supervise`. Three things are worth knowing:
 - local cloud: `hanzo host start|status|stop` (see "Where cloud RUNS")
 - the whole cloud, one screen: `hanzo status` (see below)
 
-**`hanzo console` opens on Machines** (`commands/console/{app,screen}.rs`, panels in
+**`hanzo console` opens on Machines** (`commands/console/{app,screen,input,keys,...}.rs`, panels in
 `commands/up/compute.rs`): the machine is the FIRST selector and everything follows it.
 The page is the focused machine's readings as a compact heading (sized to its content,
 never blank rows), then MACHINES over MODELS in the left column (50/50 by default) and the
@@ -337,7 +337,7 @@ GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs ar
 power.limit,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks_throttle_reasons.active`
 (`[N/A]` is unknown, a PCIe link under x16 and a throttle reason are marked); a sibling's
 heartbeat carries one scalar set, so with several GPUs each one's figures read `—`. A
-click on the GPU line (or Enter on the machine) opens the per-GPU list. Driver/CUDA
+click on the GPU line (or `Ctrl-g`, or the `a` menu) opens the per-GPU list. Driver/CUDA
 versions print only when they are version numbers. Filter words: plain text, `gpu:5090`,
 `mem:discrete|unified`, all of them must match. Header items are dropdowns by ONE mechanism
 (`Pick`/`Target`): namespace, machine, account (`n`, `m`, `u`, click; arrows, Enter, `/`
@@ -352,12 +352,52 @@ bearer: hanzod answers it without one, and the address is an unsigned card's): m
 loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
 heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
 also a panic hook): tabs (the whole label, digit included), header items, every list row,
-right-click for the actions menu, the wheel for the focused list. Every border is a drag
+right-click for the actions menu, the wheel for the list under the pointer, a double-click
+opens the row. Every border is a drag
 handle; the split is kept as two percentages in `config.toml` `[layout]` (`cols`, `rows`),
 `=` restores 50/50, Ctrl+arrows and `< > + -` resize the focused list, and a terminal
 under 90 columns shows one list at a time under a strip. Borders are a dim grey, a dropdown
 is raised on its own background, the selection is a soft grey fill, nothing is underlined
-or reversed. `screen.rs` holds the rectangles for drawing AND hit-testing. The older
+or reversed (but under `NO_COLOR` `theme::finish` maps the frame to
+reverse/dim/underline; a terminal that does not say truecolor gets the nearest of the 16, never RGB).
+`screen.rs` holds the rectangles for drawing AND hit-testing.
+
+**The console is keyboard-first, vim-style, and ONE table drives all of it.** `keys.rs`
+`BINDINGS` is the only place a key is bound: the handler (`lookup`), the `?` help overlay
+(`keys::help`), the footer hint bar (`keys::hints`, which changes with the focused scope and
+the row's actions, and whose cells are clickable) and the palette's command entries
+(`keys::commands`) all read it, so they cannot drift. `input.rs` is the pure state machine
+(`InputMode` Normal / Search / Palette / Help / Modal / Confirm / Pick; `key` and `apply`
+return an `Intent` for what needs the network or the process, never doing it) and is tested
+without a terminal. `g` is the only chord prefix (`gg` top; `gn gm gu` namespace, machine,
+account). `lens.rs` is what a list shows: `Lens{query, sort, facets, history}` and a
+`Ledger<T>` that keeps a row that vanished or finished as DONE (shown for `GRACE` = 60 s,
+then only with `t`, kept for `KEEP` = 1 h and `KEEP_MAX` = 200) so nothing silently
+disappears; the pane title carries `/query x/y` and `N done hidden (t)`. `fuzzy.rs` is the
+matcher (smartcase, word-start and consecutive bonuses; `Query::marks` lights the matched
+letters). `palette.rs` (`:` or `Ctrl-k`) is fuzzy over every action, every view, kind,
+namespace, context and every subject on screen, recent-first. `drawer.rs` is the detail
+drawer (Enter): real fields from the row, a body fetched on its own task with a spinner
+(`describe`, logs), a `read Ns ago` stamp, `—` for what is not there; it is a column beside
+the list from 100 columns and the whole body under that. In `app.rs` nothing blocks the
+frame: reads, describes and acts run in `tokio::spawn`, land on one channel as `Landed`,
+a stale `epoch` is dropped, failures back off (`3<<n` s, max 30) and keep the last good
+rows with `cluster unreachable - last read Ns ago`. `o` opens only a real URL (a loaded
+model's local port, an http(s) URL in the row), `y` copies the id over OSC 52. No console
+row carries an image today, so the in-tree `hanzo-lens` preview is not wired to it.
+
+Console keymap (the `BINDINGS` table in `keys.rs` is the source; `?` prints it live):
+
+| Group | Keys |
+|---|---|
+| Move | `j`/`k` or arrows; `gg`/`Home` top, `G`/`End` bottom; `ctrl-d`/`ctrl-u` half page; `n`/`N` next/previous match (wraps) |
+| Panes and views | `h`/`l` or arrows, `Tab`/`Shift-Tab` between panes; `1`-`9` jump to a view; `[` `]` previous/next view; `Enter` opens the detail drawer, `h` or `Esc` leaves it |
+| Search and filter | `/` fuzzy search the focused list (live; `Enter` keeps, `Esc` clears; the title shows `/query x/y`); `f` facets (status, org, node, model); `s` cycles sort (natural, name, state); `t` shows or hides finished items |
+| Go | `:` or `ctrl-k` palette over every action and resource, recent first; `gn` namespace, `gm` machine, `gu` account; `0` all namespaces; `?` help; `Esc` closes the top layer; `q` closes, then quits |
+| Row actions | `d` describe, `Y` yaml (secrets redacted), `L` logs, `P` previous logs, `S` shell, `F` port-forward, `r` restart, `x` delete/stop (both ask `y`/`n`), `ctrl-g` GPU on/off, `y` copy id, `o` open URL, `a` menu of what the row has |
+| Layout | `<` `>` `+` `-` or `ctrl-arrows` resize, `=` resets the split |
+| Typing (search, palette, dropdown filter) | `Enter` accept, `Esc` or `ctrl-k` cancel, `ctrl-n`/`ctrl-p` or arrows move, `ctrl-w` erase word, `ctrl-u` erase all |
+| Mouse | click selects a row, view or header item; double-click opens the drawer; right-click the row's actions; wheel scrolls the list under the pointer; click a footer hint to press it; drag a border to resize | The older
 `hanzo up` board uses the same panels in its own layout (`grid()`).
 ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally

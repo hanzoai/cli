@@ -161,7 +161,10 @@ impl<T: Item> Ledger<T> {
             gone.done_since.get_or_insert(now);
             next.push(gone);
         }
-        next.retain(|e| e.done_since.is_none_or(|t| now.saturating_duration_since(t) < KEEP));
+        next.retain(|e| {
+            e.done_since
+                .is_none_or(|t| now.saturating_duration_since(t) < KEEP)
+        });
         let finished = next.iter().filter(|e| e.done_since.is_some()).count();
         if finished > KEEP_MAX {
             let mut drop = finished - KEEP_MAX;
@@ -178,10 +181,6 @@ impl<T: Item> Ledger<T> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
-    }
-
-    pub fn rows(&self) -> impl Iterator<Item = (&T, Option<Instant>)> {
-        self.entries.iter().map(|e| (&e.row, e.done_since))
     }
 }
 
@@ -268,7 +267,10 @@ pub fn narrow<'a, T: Item + 'a>(
 }
 
 /// The distinct values a facet takes over `rows`, sorted.
-pub fn values<'a, T: Item + 'a>(rows: impl IntoIterator<Item = &'a T>, facet: Facet) -> Vec<String> {
+pub fn values<'a, T: Item + 'a>(
+    rows: impl IntoIterator<Item = &'a T>,
+    facet: Facet,
+) -> Vec<String> {
     let mut out: Vec<String> = rows.into_iter().filter_map(|r| r.facet(facet)).collect();
     out.sort_by_key(|v| v.to_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -349,9 +351,15 @@ impl Item for ResourceRow {
         &self.name
     }
     fn fields(&self) -> Vec<String> {
-        [&self.name, &self.namespace, &self.status, &self.node, &self.detail]
-            .map(String::clone)
-            .to_vec()
+        [
+            &self.name,
+            &self.namespace,
+            &self.status,
+            &self.node,
+            &self.detail,
+        ]
+        .map(String::clone)
+        .to_vec()
     }
     fn rank(&self) -> u8 {
         u8::from(!self.unhealthy)
@@ -479,7 +487,14 @@ impl Item for Unit {
     }
     fn facet(&self, facet: Facet) -> Option<String> {
         match facet {
-            Facet::Status => Some(if self.local || self.online { "online" } else { "offline" }.to_string()),
+            Facet::Status => Some(
+                if self.local || self.online {
+                    "online"
+                } else {
+                    "offline"
+                }
+                .to_string(),
+            ),
             Facet::Node => Some(self.label.clone()),
             Facet::Model => self.metrics.model.clone(),
             Facet::Org => None,
@@ -527,7 +542,7 @@ mod tests {
         }
     }
 
-    fn plain<'a>(rows: &'a [Row]) -> impl Iterator<Item = (&'a Row, Option<Instant>)> {
+    fn plain(rows: &[Row]) -> impl Iterator<Item = (&Row, Option<Instant>)> {
         rows.iter().map(|r| (r, None))
     }
 
@@ -558,7 +573,11 @@ mod tests {
 
     #[test]
     fn no_search_keeps_the_sources_order_and_the_sorts_reorder_it() {
-        let mut rows = [row("b", "Running"), row("C", "Running"), row("a", "Pending")];
+        let mut rows = [
+            row("b", "Running"),
+            row("C", "Running"),
+            row("a", "Pending"),
+        ];
         rows[1].bad = true;
         let now = Instant::now();
         let natural = narrow(plain(&rows), &Lens::default(), now);
@@ -580,13 +599,21 @@ mod tests {
             },
             now,
         );
-        assert_eq!(names(&rows, &by_state), ["C", "b", "a"], "unhealthy first, then the source's order");
+        assert_eq!(
+            names(&rows, &by_state),
+            ["C", "b", "a"],
+            "unhealthy first, then the source's order"
+        );
         assert_eq!(Sort::Natural.next().next().next(), Sort::Natural);
     }
 
     #[test]
     fn a_facet_keeps_the_rows_that_have_that_value_and_drops_those_without_it() {
-        let rows = [row("a", "Running"), row("b", "Pending"), row("c", "running")];
+        let rows = [
+            row("a", "Running"),
+            row("b", "Pending"),
+            row("c", "running"),
+        ];
         let mut l = Lens::default();
         l.set_facet(Facet::Status, Some("Running".into()));
         let s = narrow(plain(&rows), &l, Instant::now());
@@ -605,21 +632,43 @@ mod tests {
         let t0 = Instant::now();
         let mut ledger: Ledger<Row> = Ledger::default();
         ledger.observe(t0, vec![row("job", "Running"), row("web", "Running")]);
-        ledger.observe(t0 + Duration::from_secs(5), vec![row("job", "Completed"), row("web", "Running")]);
+        ledger.observe(
+            t0 + Duration::from_secs(5),
+            vec![row("job", "Completed"), row("web", "Running")],
+        );
         let soon = t0 + Duration::from_secs(30);
-        let s = narrow(ledger.rows(), &Lens::default(), soon);
+        let s = narrow(
+            ledger.entries.iter().map(|e| (&e.row, e.done_since)),
+            &Lens::default(),
+            soon,
+        );
         assert_eq!(s.ids.len(), 2);
-        assert_eq!(s.done, [false, true], "the finished row sinks and is marked");
+        assert_eq!(
+            s.done,
+            [false, true],
+            "the finished row sinks and is marked"
+        );
         let later = t0 + Duration::from_secs(5) + GRACE + Duration::from_secs(1);
-        let s = narrow(ledger.rows(), &Lens::default(), later);
+        let s = narrow(
+            ledger.entries.iter().map(|e| (&e.row, e.done_since)),
+            &Lens::default(),
+            later,
+        );
         assert_eq!(s.ids.len(), 1);
-        assert_eq!(s.hidden, 1, "it left the active view, and the title says so");
+        assert_eq!(
+            s.hidden, 1,
+            "it left the active view, and the title says so"
+        );
         assert_eq!(tag(&Lens::default(), &s), " · 1 done hidden (t)");
         let history = Lens {
             history: true,
             ..Lens::default()
         };
-        let s = narrow(ledger.rows(), &history, later);
+        let s = narrow(
+            ledger.entries.iter().map(|e| (&e.row, e.done_since)),
+            &history,
+            later,
+        );
         assert_eq!(s.ids.len(), 2);
         assert_eq!((s.hidden, tag(&history, &s).as_str()), (0, " · history"));
     }
@@ -632,7 +681,11 @@ mod tests {
         let t1 = t0 + Duration::from_secs(10);
         ledger.observe(t1, vec![row("a", "Running")]);
         assert_eq!(ledger.entries.len(), 2, "b did not vanish");
-        let s = narrow(ledger.rows(), &Lens::default(), t1);
+        let s = narrow(
+            ledger.entries.iter().map(|e| (&e.row, e.done_since)),
+            &Lens::default(),
+            t1,
+        );
         assert_eq!((s.ids.len(), s.done.clone()), (2, vec![false, true]));
         // The time it went missing is when it began to count as finished, not each refresh.
         ledger.observe(t1 + Duration::from_secs(20), vec![row("a", "Running")]);
@@ -650,7 +703,10 @@ mod tests {
         // Gone for longer than the history keeps: only then does it leave.
         ledger.observe(t0 + Duration::from_secs(2), vec![]);
         assert_eq!(ledger.entries.len(), 1);
-        ledger.observe(t0 + Duration::from_secs(2) + KEEP + Duration::from_secs(1), vec![]);
+        ledger.observe(
+            t0 + Duration::from_secs(2) + KEEP + Duration::from_secs(1),
+            vec![],
+        );
         assert!(ledger.entries.is_empty());
         let many: Vec<Row> = (0..300)
             .map(|i| Row {
@@ -679,7 +735,14 @@ mod tests {
         for s in ["Completed", "succeeded", "Terminated", "Stopped", "exited"] {
             assert!(finished(s), "{s}");
         }
-        for s in ["Running", "Error", "Failed", "CrashLoopBackOff", "Pending", ""] {
+        for s in [
+            "Running",
+            "Error",
+            "Failed",
+            "CrashLoopBackOff",
+            "Pending",
+            "",
+        ] {
             assert!(!finished(s), "{s}");
         }
     }
