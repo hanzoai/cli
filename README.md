@@ -292,12 +292,38 @@ One build, two names, so the two can never be different versions.
 ### Build & ship
 
 ```bash
-hanzo init [template]           # scaffold a new project
+hanzo init NAME --template rust # scaffold a new project
+hanzo init --learn .            # enable Gen memory in an existing trusted project
 hanzo build [path] -t <ref> --push  # an image built by BuildKit in its own microVM; -o <file> for an OCI archive
 hanzo share <port|host:port|url># public https://<token>.share.hanzo.ai URL on the zero-trust fabric
 hanzo scan <path>               # find exposed secrets before you commit (non-zero on a find)
 hanzo mcp                       # every tool your org can call, in one list
 ```
+
+### Local project memory for Zen 7
+
+From a trusted checkout, run `hanzo init --learn .`. This enables project learning
+and extracts source facts into `.hanzo/memory/facts.jsonl`. Repeating the command
+adds new facts and skips identical ones. Deleted or changed declarations can leave
+older facts behind. Review memory before compiling.
+
+```sh
+hanzo init --learn . --all-sources --dependency vendor/widget
+hanzo init --learn . --compile
+hanzo weights status
+```
+
+The default scan covers up to 500 files and 512 facts per root. `--all-sources`
+removes those two limits. The scanner extracts selected declarations and invariants
+from supported Rust, Python, Go, JS/TS and C/C++ sources up to 512 KiB. It skips
+symlinks and standard dependency and build directories. Use repeated `--dependency`
+flags for trusted local dependency trees inside the project. No packages are fetched.
+The scanner uses its own exclusions and secret filters. Git ignore patterns alone
+do not protect sensitive code.
+
+`--compile` requests a single resident Engine compilation. A pending revision
+means there is no qualified update yet. Check the revision and evaluate it before
+activation. Indexing alone does not change the base model.
 
 ## Configuration
 

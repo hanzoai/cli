@@ -704,11 +704,13 @@ enum Commands {
         name: Option<String>,
     },
 
-    /// Initialize a new Hanzo project
+    /// Scaffold a project or index an existing folder with --learn
     Init {
-        #[arg(short, long, default_value = "default")]
+        #[arg(short, long, default_value = "default", conflicts_with = "learn")]
         template: String,
         name: Option<String>,
+        #[command(flatten)]
+        memory: commands::init::MemoryArgs,
     },
 
     /// Manage SSH keys via Hanzo IAM and `api.hanzo.ai/v1/git/keys` (`list`, `add`, `delete`)
