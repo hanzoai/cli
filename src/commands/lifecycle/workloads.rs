@@ -374,6 +374,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
                 no_mcp: false,
                 no_tools: false,
                 limits: Default::default(),
+                inference_policy: Default::default(),
                 output_schema: None,
                 project_mcp: false,
                 ask: false,

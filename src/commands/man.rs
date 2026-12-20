@@ -287,4 +287,25 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hanzo_link_is_the_only_link_command() {
+        let hand = crate::Cli::command();
+        assert!(
+            hand.find_subcommand("link").is_some(),
+            "`hanzo link` must be present"
+        );
+        let devices = hand
+            .find_subcommand("devices")
+            .expect("`hanzo devices` must be present");
+        assert!(
+            devices.find_subcommand("link").is_none(),
+            "`hanzo devices link` must not exist"
+        );
+        let rendered = super::page(&hand);
+        assert!(
+            !rendered.contains("hanzo devices link"),
+            "root man page must not mention removed `hanzo devices link`"
+        );
+    }
 }
