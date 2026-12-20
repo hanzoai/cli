@@ -9,6 +9,7 @@ use clap::{Args, ValueEnum};
 use hanzo_client::Method;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use sha3::Keccak256;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,37 @@ pub const HANZO_CHAIN_RPC_PATH: &str = "/v1/chain/hanzo/rpc";
 pub const DEFAULT_GPU_QUEUE_NAMESPACE: &str = "gpu-jobs";
 const DECONTAM_POLICY: &str = "dual-13gram-embedding:gpqa-exclusion-manifest-v1";
 
+/// Canonical `Market.sol` ABI selectors (`hanzoai/contracts` `src/Market.sol`).
+pub mod market_abi {
+    use super::*;
+    pub const SEL_REGISTER_ASSET: &str = "0x7f342310";
+    pub const SEL_BUY_ASSET: &str = "0x110d35b8";
+    pub const SEL_PURCHASE_LICENSE: &str = "0xc8a028a8";
+    pub const SEL_DEPOSIT_CREDIT: &str = "0x61f5151d";
+    pub const SEL_WITHDRAW_UNUSED_CREDIT: &str = "0x0804da9c";
+    pub const SEL_WITHDRAW: &str = "0x3ccfd60b";
+    pub const SEL_HAS_ACCESS: &str = "0xced14198";
+    pub const SEL_CREDIT_BALANCE: &str = "0x18b127fd";
+    pub const SEL_CLAIMABLE: &str = "0x402914f5";
+    pub const SEL_GET_ASSET: &str = "0xeac8f5b8";
+
+    pub fn keccak256_hex(data: &[u8]) -> String {
+        let mut out = String::with_capacity(64);
+        for b in Keccak256::digest(data) {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    pub fn selector(sig: &str) -> String {
+        format!("0x{}", &keccak256_hex(sig.as_bytes())[..8])
+    }
+
+    pub fn hmem_asset_kind() -> String {
+        format!("0x{}", keccak256_hex(b"hmem"))
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum MemoryQuant { Int4, Int8, F32 }
 
@@ -46,6 +78,9 @@ pub enum PurchaseMode { Metered, License }
 impl PurchaseMode {
     pub const fn as_str(self) -> &'static str {
         match self { Self::Metered => "metered", Self::License => "license" }
+    }
+    pub const fn market_selector(self) -> &'static str {
+        match self { Self::Metered => market_abi::SEL_DEPOSIT_CREDIT, Self::License => market_abi::SEL_PURCHASE_LICENSE }
     }
 }
 
@@ -430,6 +465,8 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
     let mut body = Map::from_iter([
         ("name".into(), json!(name)),
         ("domain".into(), json!(domain)),
+        ("asset_kind".into(), json!(market_abi::hmem_asset_kind())),
+        ("parent_sha256".into(), json!(format!("0x{base_model_sha256}"))),
         ("base_model_sha256".into(), json!(base_model_sha256)),
         ("license".into(), json!(license)),
         ("sha256".into(), json!(validated.sha256)),
@@ -447,6 +484,7 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
         ("chain_tx", chain_tx),
         ("chain_block_number", chain_block),
         ("chain_rpc", has_chain.then(|| HANZO_CHAIN_RPC_PATH.to_string())),
+        ("market_selector", has_chain.then(|| market_abi::SEL_REGISTER_ASSET.to_string())),
     ] {
         if let Some(val) = v {
             body.insert(k.into(), json!(val));
@@ -493,7 +531,10 @@ pub(crate) async fn buy_bank(seam: &Seam, args: &BuyArgs) -> Result<Value> {
         Some(tx) => verify_chain_tx(seam, tx).await?,
         None => None,
     };
-    let mut body = Map::from_iter([("mode".into(), json!(args.mode.as_str()))]);
+    let mut body = Map::from_iter([
+        ("mode".into(), json!(args.mode.as_str())),
+        ("market_selector".into(), json!(args.mode.market_selector())),
+    ]);
     if let Some(tx) = tx_hash {
         body.insert("tx_hash".into(), json!(tx));
         body.insert("chain_rpc".into(), json!(HANZO_CHAIN_RPC_PATH));
@@ -510,44 +551,22 @@ fn is_local_hmem_ref(raw: &str) -> bool {
 }
 
 fn default_bank_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("HANZO_MEMORY_BANK_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir.trim());
-        }
+    if let Some(dir) = std::env::var("HANZO_MEMORY_BANK_DIR").ok().filter(|d| !d.trim().is_empty()) {
+        return PathBuf::from(dir.trim());
     }
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("hanzo")
-        .join("memory-banks")
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("hanzo").join("memory-banks")
 }
 
 async fn download_verified_hmem(url: &str, expected_sha256: &str, dest: &Path) -> Result<ValidatedHmem> {
-    let loopback = url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-        || url.starts_with("http://[::1]");
-    let mut builder = reqwest::Client::builder();
-    if loopback {
-        builder = builder.no_proxy();
-    }
-    let resp = builder
-        .build()
-        .context("building download HTTP client")?
-        .get(url)
-        .send()
-        .await
+    let loopback = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]");
+    let builder = if loopback { reqwest::Client::builder().no_proxy() } else { reqwest::Client::builder() };
+    let resp = builder.build().context("building download HTTP client")?.get(url).send().await
         .with_context(|| format!("downloading .hmem artifact from {url}"))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(HttpStatusError {
-            path: url.to_string(),
-            status,
-            detail: resp.text().await.unwrap_or_default(),
-            hint: None,
-        }
-        .into());
+        return Err(HttpStatusError { path: url.to_string(), status, detail: resp.text().await.unwrap_or_default(), hint: None }.into());
     }
-    let bytes = resp.bytes().await.context("reading downloaded .hmem bytes")?.to_vec();
-    let validated = validate_hmem_bytes(bytes, url)?;
+    let validated = validate_hmem_bytes(resp.bytes().await.context("reading downloaded .hmem bytes")?.to_vec(), url)?;
     if validated.sha256 != expected_sha256 {
         bail!("downloaded .hmem SHA-256 mismatch: expected {expected_sha256}, got {}", validated.sha256);
     }
@@ -560,68 +579,40 @@ async fn download_verified_hmem(url: &str, expected_sha256: &str, dest: &Path) -
 
 async fn send_engine_json(seam: &Seam, engine_url: &str, path: &str, body: Value, action: &str) -> Result<Value> {
     let base = engine_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        bail!("--engine-url must not be empty");
-    }
-    let reply = seam
-        .send_at(base, Method::POST, path, &[], Some(body))
-        .await
-        .with_context(|| format!("{action} via {base}{path}"))?;
-    if (200..300).contains(&reply.status) {
-        return Ok(reply.body);
-    }
-    let detail = reply
-        .body
-        .get("error")
-        .and_then(|e| e.get("message").or(Some(e)))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| reply.body.to_string());
+    if base.is_empty() { bail!("--engine-url must not be empty"); }
+    let reply = seam.send_at(base, Method::POST, path, &[], Some(body)).await.with_context(|| format!("{action} via {base}{path}"))?;
+    if (200..300).contains(&reply.status) { return Ok(reply.body); }
+    let detail = reply.body.get("error").and_then(|e| e.get("message").or(Some(e))).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| reply.body.to_string());
     Err(HttpStatusError { path: format!("{base}{path}"), status: reply.status, detail, hint: None }.into())
 }
 
 /// Mount a marketplace `bank_id` (signed `/download` + SHA-256 check) or local `.hmem` on an engine.
 pub(crate) async fn mount_bank(seam: &Seam, args: &MountArgs, cache_dir: &Path) -> Result<Value> {
     let raw_ref = args.bank_id.trim();
-    if raw_ref.is_empty() {
-        bail!("bank_id or .hmem path is required");
-    }
+    if raw_ref.is_empty() { bail!("bank_id or .hmem path is required"); }
     let (mount_path, sha256, resolved_bank_id, download_url) = if is_local_hmem_ref(raw_ref) {
         let local = Path::new(raw_ref);
         let validated = validate_hmem_file(local)?;
-        let canon = std::fs::canonicalize(local)
-            .with_context(|| format!("canonicalizing '{}'", local.display()))?;
-        (
-            canon.display().to_string(),
-            validated.sha256,
-            validated.metadata.get("bank_id").and_then(Value::as_str).map(str::to_string),
-            None,
-        )
+        let canon = std::fs::canonicalize(local).with_context(|| format!("canonicalizing '{}'", local.display()))?;
+        (canon.display().to_string(), validated.sha256, validated.metadata.get("bank_id").and_then(Value::as_str).map(str::to_string), None)
     } else {
         let bank_id = validate_bank_id(raw_ref)?;
-        let dl_path = format!("{MEMORY_BANKS_PATH}/{}/download", enc(&bank_id));
-        let dl_resp = seam
-            .send_json(Method::GET, &dl_path, &[], None, "fetch memory bank download URL")
-            .await?;
+        let dl_resp = seam.send_json(Method::GET, &format!("{MEMORY_BANKS_PATH}/{}/download", enc(&bank_id)), &[], None, "fetch memory bank download URL").await?;
         let payload = dl_resp.get("data").filter(|v| v.is_object()).unwrap_or(&dl_resp);
         let url = non_empty_opt(str_field(payload, &["download_url", "url"]))
             .ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing download_url"))?;
-        let expected_sha = payload
-            .get("sha256")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing sha256"))?;
-        let expected_sha = normalize_sha256(expected_sha, "download sha256")?;
+        let expected_sha = normalize_sha256(
+            payload.get("sha256").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing sha256"))?,
+            "download sha256",
+        )?;
         let dest = cache_dir.join(format!("{bank_id}-{}.hmem", &expected_sha[..12]));
         download_verified_hmem(&url, &expected_sha, &dest).await?;
-        let canon = std::fs::canonicalize(&dest).unwrap_or(dest);
-        (canon.display().to_string(), expected_sha, Some(bank_id), Some(url))
+        (std::fs::canonicalize(&dest).unwrap_or(dest).display().to_string(), expected_sha, Some(bank_id), Some(url))
     };
 
     let mut body = Map::from_iter([("path".into(), json!(mount_path)), ("sha256".into(), json!(sha256))]);
     for (k, v) in [("bank_id", resolved_bank_id), ("download_url", download_url), ("namespace", non_empty_opt(args.namespace.as_deref()))] {
-        if let Some(val) = v {
-            body.insert(k.into(), json!(val));
-        }
+        if let Some(val) = v { body.insert(k.into(), json!(val)); }
     }
     send_engine_json(seam, &args.engine_url, "/v1/memory/banks/mount", Value::Object(body), "mount memory bank").await
 }
@@ -651,25 +642,14 @@ fn emit(val: &Value, as_json: bool, summary: impl FnOnce(&Value) -> String) -> R
 }
 
 fn format_list(val: &Value) -> String {
-    let Some(rows) = val
-        .get("data")
-        .or_else(|| val.get("banks"))
-        .and_then(Value::as_array)
-        .or_else(|| val.as_array())
-    else {
+    let Some(rows) = val.get("data").or_else(|| val.get("banks")).and_then(Value::as_array).or_else(|| val.as_array()) else {
         return serde_json::to_string_pretty(val).unwrap_or_default();
     };
-    if rows.is_empty() {
-        return "No memory banks found.".to_string();
-    }
+    if rows.is_empty() { return "No memory banks found.".to_string(); }
     let mut out = String::from("ID\tNAME\tDOMAIN\tLICENSE\tBASE_MODEL\n");
     for r in rows {
-        let id = str_field(r, &["id", "bank_id"]).unwrap_or("-");
-        let name = str_field(r, &["name"]).unwrap_or("-");
-        let domain = str_field(r, &["domain"]).unwrap_or("-");
-        let lic = str_field(r, &["license"]).unwrap_or("-");
-        let bm = str_field(r, &["base_model_sha256", "base_model"]).map(|s| &s[..s.len().min(12)]).unwrap_or("-");
-        let _ = writeln!(out, "{id}\t{name}\t{domain}\t{lic}\t{bm}");
+        let bm = str_field(r, &["base_model_sha256", "base_model"]).map_or("-", |s| &s[..s.len().min(12)]);
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{bm}", str_field(r, &["id", "bank_id"]).unwrap_or("-"), str_field(r, &["name"]).unwrap_or("-"), str_field(r, &["domain"]).unwrap_or("-"), str_field(r, &["license"]).unwrap_or("-"));
     }
     out.trim_end().to_string()
 }
@@ -929,6 +909,29 @@ mod tests {
         let post = log.last().unwrap();
         assert_eq!((post.method.as_str(), post.path.as_str(), post.authorization.as_deref()), ("POST", "/v1/memory/banks", Some("Bearer tok-pub")));
         assert_eq!((&post.body["sha256"], &post.body["chain_rpc"], &post.body["chain_block_number"]), (&json!(expected_sha), &json!(HANZO_CHAIN_RPC_PATH), &json!("0x2a")));
+        assert_eq!((&post.body["asset_kind"], &post.body["parent_sha256"], &post.body["market_selector"]), (&json!(market_abi::hmem_asset_kind()), &json!(format!("0x{MODEL_SHA}")), &json!(market_abi::SEL_REGISTER_ASSET)));
+    }
+
+    #[test]
+    fn market_sol_selectors_match_keccak256() {
+        for (sig, want) in [
+            ("registerAsset(bytes32,bytes32,bytes32,string,string,uint256,uint256,uint256,uint16,uint16,uint16)", market_abi::SEL_REGISTER_ASSET),
+            ("buyAsset(uint256)", market_abi::SEL_BUY_ASSET),
+            ("purchaseLicense(uint256)", market_abi::SEL_PURCHASE_LICENSE),
+            ("depositCredit(uint256)", market_abi::SEL_DEPOSIT_CREDIT),
+            ("withdrawUnusedCredit(uint256,uint256)", market_abi::SEL_WITHDRAW_UNUSED_CREDIT),
+            ("withdraw()", market_abi::SEL_WITHDRAW),
+            ("hasAccess(uint256,address)", market_abi::SEL_HAS_ACCESS),
+            ("creditBalance(uint256,address)", market_abi::SEL_CREDIT_BALANCE),
+            ("claimable(address)", market_abi::SEL_CLAIMABLE),
+            ("getAsset(uint256)", market_abi::SEL_GET_ASSET),
+        ] {
+            assert_eq!(market_abi::selector(sig), want, "selector mismatch for {sig}");
+        }
+        let kind = market_abi::hmem_asset_kind();
+        assert!(kind.starts_with("0x") && kind.len() == 66, "{kind}");
+        assert_eq!(PurchaseMode::License.market_selector(), market_abi::SEL_PURCHASE_LICENSE);
+        assert_eq!(PurchaseMode::Metered.market_selector(), market_abi::SEL_DEPOSIT_CREDIT);
     }
 
     #[tokio::test]
