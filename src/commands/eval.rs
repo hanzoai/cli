@@ -83,6 +83,18 @@ pub enum EvalSubcommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Verify a run receipt: `hanzo eval verify <receipt.json | run id | sha256:...>` recomputes every hash and the eleven checks and answers INVALID, INCONCLUSIVE, SMOKE-ONLY or VERIFIED@L1|L2 (exit 12, 11, 10, 0)
+    #[command(disable_help_flag = true)]
+    Verify {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Register a report design before its first sample: `hanzo eval register <design.json>` writes `design.lock.json`
+    #[command(disable_help_flag = true)]
+    Register {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Generate a Lux BFV keypair for blind FHE cohort submissions
     #[command(name = "fhe-keygen", disable_help_flag = true)]
     FheKeygen {
@@ -1848,7 +1860,7 @@ pub fn format_report(report: &EvalReport) -> String {
     out
 }
 
-/// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>` and
+/// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|verify|register|fhe-keygen>` and
 /// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
 pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
     if let Some(sub) = args.subcommand {
@@ -1858,6 +1870,8 @@ pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
             EvalSubcommand::Results { args } => ("results", args),
             EvalSubcommand::Inspect { args } => ("inspect", args),
             EvalSubcommand::Bench { args } => ("bench", args),
+            EvalSubcommand::Verify { args } => ("verify", args),
+            EvalSubcommand::Register { args } => ("register", args),
             EvalSubcommand::FheKeygen { args } => ("fhe-keygen", args),
         };
         let mut forwarded = Vec::with_capacity(rest.len() + 1);

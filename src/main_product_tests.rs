@@ -364,6 +364,34 @@ fn rsi_wsp_autopilot_and_eval_run_hand_their_arguments_to_gen_untouched() {
 }
 
 #[test]
+fn eval_verify_and_register_reach_gen_unparsed() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
+    for (verb, typed) in [
+        ("verify", vec!["receipt.json", "--offline", "--chain", "c.json", "--json"]),
+        ("register", vec!["design.json", "--out", "design.lock.json"]),
+    ] {
+        let mut argv = vec!["hanzo", "eval", verb];
+        argv.extend(&typed);
+        let m = merged
+            .clone()
+            .try_get_matches_from(&argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        assert!(commands::product::resolve(&hand, &m).is_none(), "{argv:?}");
+        let Some(Commands::Eval(args)) = Cli::from_arg_matches(&m).unwrap().command else {
+            panic!("{argv:?}: expected local Eval")
+        };
+        match (verb, args.subcommand) {
+            ("verify", Some(commands::eval::EvalSubcommand::Verify { args }))
+            | ("register", Some(commands::eval::EvalSubcommand::Register { args })) => {
+                assert_eq!(args, typed, "{argv:?}")
+            }
+            (_, other) => panic!("{argv:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn the_turn_limits_reach_a_coding_session() {
     let m = commands::product::augment(Cli::command())
         .try_get_matches_from([
