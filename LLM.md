@@ -308,7 +308,7 @@ supervise`. Three things are worth knowing:
   OUTSIDE the measurement: per-cluster state in a register would make identical
   software measure differently every boot. `vm-measure` (crates.io, from
   hanzoai/vm) owns the fold — the CLI does not have a second copy of it.
-- identity/money: `hanzo auth login|logout|show|list|use|token` (multi-identity, like `gh auth switch`), `hanzo usage`
+- identity/money: `hanzo auth login|logout|whoami|list|switch|token` (multi-identity, like `gh auth switch`), `hanzo usage`
 - cloud: `hanzo up` (+ `--attest`); network/wallet: `hanzo network`, `hanzo wallet` (PQ cloud custody KMS/MPC or local)
 - fabric/fleet: `hanzo link` (below), `hanzo k8s` (`kubectl` / `kube`, below), `hanzo fabric|runner`; ship: `hanzo init|share`, `hanzo scan`; tooling: `hanzo config`, `hanzo version`, `hanzo doctor` (paths, versions, auth, GPU runtime; `--verify` re-downloads current releases and checks provenance, `--offline` skips the network)
 - local cloud: `hanzo host start|status|stop` (see "Where cloud RUNS")
@@ -508,9 +508,9 @@ reported by this cloud" rather than a zero. Console page 6 also scans kai-gatewa
 default ports 8787-8793 every 2s for `GET /dashboard/savings?format=json&from=` and
 keeps its MEASURED columns apart from its ESTIMATED counterfactual (own colour).
 `t` steps the range (24h, 7d, 30d), `r` reads again. `hanzo usage summary` is a generated
-command: it prints a table on a terminal and JSON on a pipe, or what `-o table|json|yaml` names.
+command: it prints a table on a terminal and JSON on a pipe, or JSON with `--json`.
 
-**Every generated command takes `-o table|json|yaml`** (`commands/product` `Output`, `render`): one formatter. A list
+**Every generated command takes `--json`** (`commands/product` `Output`, `render`): one formatter, one flag; `-o` and `--output` are not flags. A body field named `json` is spelled `body-json`/`query-json`. A list
 (an array, or the one array an object carries) is a table on a terminal and JSON on a pipe; columns are the scalar keys,
 `id` and `name` first, as many as fit the terminal. `--data` on an operation that types its body is refused with the flags
 it takes. The HTTP wire (`crates/client` `Http`) makes a request again on a 429 (`Retry-After`, at most a minute, else a
@@ -1348,7 +1348,7 @@ client the credential was issued to — its `azp`, else its one `aud` — never 
 constant: IAM refuses a refresh token from any other client and revokes only the
 caller's grants. A refresh IAM refuses ends that identity's session with its own
 command (`sign in again: hanzo --as admin auth login`), never another identity.
-`auth show` under `--as <org>` with no identity held there refuses rather than
+`auth whoami` under `--as <org>` with no identity held there refuses rather than
 name the default.
 
 **Issuers** (`iam/paths.rs`, `crates/identity/src/discovery.rs`). hanzo signs in at
@@ -1369,12 +1369,31 @@ that org: its own choice, else the default when that lives there, else the only
 one held there; several held and none chosen refuses by name (only an index
 written before this existed). `auth.active` is the default identity, what a
 command with no `--as` speaks as. A sign-in always makes its identity its org's
-active one (`store::file`), whether or not it moves the default. `auth use
+active one (`store::file`), whether or not it moves the default. `auth switch
 <owner/name>` sets the default and that org's choice and leaves every other
 org's alone; `auth logout` drops the pointers at the identity it removes and
 never slides onto a survivor. `auth list` marks `*` the default and `+` what
 `--as <org>` speaks as. Generated commands fill their `{org}` path param from the
 same acting identity (`store::acting`), not the default.
+
+**One verb per operation, on every surface.** `hanzo`, `hanzo-research` and the hanzo-mcp
+`research` and `hanzo` tools spell an operation one way, and `--json` is the one flag spelling
+(`auth list|whoami --json`, `science <verb> --json`, every generated product command). There are
+no aliases and no second spelling. `auth` has `login logout whoami list switch token` (a bare
+`hanzo login|logout|whoami|switch` is refused with the path, `commands::verb::moved`; `auth show`,
+`auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status
+ledger machines jobs start dispatch cancel compare correlate protocol replicate review publish`:
+plural nouns list, `start program|study|hypothesis|run` creates, `jobs cancel ID` and `cancel ID`
+are the only actions. `dispatch` is the managed Science job (`POST /v1/research/dispatch`) on every
+surface; `ledger` is the cloud evidence (`/v1/research/evidence`) on every surface; the local
+write-ahead log is `hanzo-research sync`. A word that is no verb of its group is refused in one
+line by `commands::verb::refuse`
+(``hanzo auth: no verb `show`; use `whoami`. Verbs: login, logout, whoami, list, switch, token, link``),
+which reads the verbs from the clap tree, so the list cannot drift from the commands; `MEANT` there
+maps a retired word to its verb. `science status ID` resolves a run, then a study, then a job and
+answers `{kind, id, data}`; `--limit N` takes the first N items of a list. Release coupling:
+hanzo-mcp and python-sdk `hanzo-login` call `auth list --json`, so they ship with this CLI, not
+before it.
 
 **Other tools take their login from here** (hanzo-mcp, Python tools, Dev). The
 contract they rely on, which the Go control CLI in `hanzo-inc/cloud` (`cli/auth.go`)
@@ -1382,12 +1401,12 @@ implements identically: `hanzo auth token` prints the active identity's live tok
 `hanzo auth token --as <owner|owner/name>` prints another held identity's without
 moving the active one (`--as owner/name` is exactly that identity, `store::pin`, in
 memory only; `--as owner` is the org's active one as everywhere); `hanzo auth list
--o json` prints `[{key, owner, subject, expiry, active, live}]` (`store::identities_json`, no
+--json` prints `[{key, owner, subject, expiry, active, live}]` (`store::identities_json`, no
 network; `live` is `store::alive`: the vault holds a credential whose access token has not
 run out or whose refresh token IAM has not refused (a refused refresh is recorded beside the
 credential, so the first process to learn a session ended signs it out for every reader);
 every account list shows only those);
-`hanzo auth switch <identity>` is `auth use`, the one change that is global to every
+`hanzo auth switch <identity>` is the one change that is global to every
 tool on the machine. A 401 for an identity is said once, `signed out — sign in`
 (`hanzo_gen::SIGNED_OUT`, with `hanzo auth login` as the action), never the status or the
 gateway's body; a signed-out `hanzo tool skills list` reads the public `/v1/tool/catalog`.
@@ -1408,7 +1427,7 @@ sends `login_hint` instead: an address as given, a held `owner/name` by its toke
 beside the active identity (`store::file(.., activate: false)`, still its org's
 active one), and `report` prints `active:` either way. The loopback page is static
 and `oauth::finish` closes the port when the command returns; there is no detached
-menu process and no browser-side switch, `hanzo auth use` is the one way. Its
+menu process and no browser-side switch, `hanzo auth switch` is the one way. Its
 top-right chip is a `<details>` that opens a panel: who signed in, which identity
 the terminal uses (and what `--as <org>` uses when that differs), and "Use a
 different account", which copies `hanzo [--as org] auth login`

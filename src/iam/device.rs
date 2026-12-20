@@ -159,7 +159,7 @@ fn classify(tr: DeviceTokenResp) -> Poll {
         "authorization_pending" => Poll::Pending,
         "slow_down" => Poll::SlowDown,
         "expired_token" => {
-            Poll::Fail("device code expired before approval — run `hanzo login` again".into())
+            Poll::Fail("device code expired before approval — run `hanzo auth login` again".into())
         }
         other => Poll::Fail(format!(
             "iam device token: {}: {}",
@@ -181,7 +181,7 @@ async fn poll_loop(
         tokio::time::sleep(interval).await;
         if Instant::now() > deadline {
             return Err(anyhow!(
-                "device code expired before approval — run `hanzo login` again"
+                "device code expired before approval — run `hanzo auth login` again"
             ));
         }
         match classify(request_token(origin, client_id, device_code).await?) {

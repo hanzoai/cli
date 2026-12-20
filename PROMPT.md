@@ -14,7 +14,7 @@ Windows: native PowerShell, `.exe`/`.cmd`/`.ps1`, drive letters, spaces, long pa
 ## Hanzo Setup
 - Skills: `https://hanzoskills.com`; onboarding: `/hanzo.md`; discovery: `/llms.txt`.
 - CLI: `npm i -g hanzo` (all platforms); `hanzo.sh` alternative on Unix.
-- Check: `hanzo doctor`; login: `hanzo auth login`; identity: `hanzo auth show`; agent: `hanzo dev`.
+- Check: `hanzo doctor`; login: `hanzo auth login`; identity: `hanzo auth whoami`; agent: `hanzo dev`.
 - MCP: **`npx -y hanzo mcp`**, portable default, Node/npm required. Installed native alternative: `hanzo mcp` when supported.
 - Default transport: stdio; remote: authenticated supported transport. Attach one MCP server, not duplicates.
 - Discover current CLI flags, tools, schemas, versions. Never assume installed releases match source.

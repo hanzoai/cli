@@ -191,11 +191,11 @@ pub async fn run(
                 println!("OK   Authentication: API accepted the active account")
             }
             Ok(Ok(reply)) => println!(
-                "WARN Authentication: API returned {}; check hanzo auth show",
+                "WARN Authentication: API returned {}; check hanzo auth whoami",
                 reply.status
             ),
             Ok(Err(_)) => println!(
-                "WARN Authentication unavailable; check hanzo auth show or hanzo auth login"
+                "WARN Authentication unavailable; check hanzo auth whoami or hanzo auth login"
             ),
             Err(_) => println!("WARN Authentication check timed out"),
         }

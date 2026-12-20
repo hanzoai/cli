@@ -112,9 +112,6 @@ pub fn label(command: &Commands) -> &'static str {
     match command {
         Commands::Auth { .. } => "auth",
         Commands::Bot { .. } => "bot",
-        // `hanzo login` and `hanzo auth login` are one command reached two ways,
-        // so they report as one label — a split here would read as two products.
-        Commands::Login { .. } | Commands::Whoami { .. } | Commands::Switch { .. } => "auth",
         // The coding session reports as `dev` (a bare `hanzo` too, because it IS
         // that command); `code` is the code index.
         Commands::Code => "code",

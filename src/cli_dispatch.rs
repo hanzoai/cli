@@ -36,23 +36,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Release { command } => commands::release::run(&config, command).await?,
         Commands::Learn { args } => commands::learn::run(&mut config, args).await?,
         Commands::Run { target, args } => resources::run_target(&mut config, target, args).await?,
-        Commands::Login {
-            brand,
-            provider,
-            token,
-            account,
-        } => commands::auth::login(&mut config, &brand, provider, token, account).await?,
-        Commands::Whoami {
-            brand,
-            output,
-            json,
-        } => commands::auth::show(&mut config, &brand, output, json).await?,
-        Commands::Switch {
-            target,
-            context_org,
-            clear_org,
-            brand,
-        } => commands::auth::switch_context(&mut config, &brand, target, context_org, clear_org)?,
         Commands::Auth { command } => match command {
             AuthCommands::Login {
                 brand,
@@ -65,17 +48,13 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 brand,
                 all,
             } => commands::auth::logout(&mut config, &brand, identity, all).await?,
-            AuthCommands::Show {
-                brand,
-                output,
-                json,
-            } => commands::auth::show(&mut config, &brand, output, json).await?,
-            AuthCommands::List {
-                brand,
-                output,
-                json,
-            } => commands::auth::list(&mut config, &brand, output, json).await?,
-            AuthCommands::Use {
+            AuthCommands::Whoami { brand, json } => {
+                commands::auth::whoami(&mut config, &brand, json).await?
+            }
+            AuthCommands::List { brand, json } => {
+                commands::auth::list(&mut config, &brand, json).await?
+            }
+            AuthCommands::Switch {
                 identity,
                 context_org,
                 clear_org,
@@ -93,6 +72,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 }
                 commands::auth::token(&mut config, &brand).await?
             }
+            AuthCommands::Other(words) => return Err(commands::verb::refuse("auth", &words)),
         },
         Commands::Pull { model, node } => commands::engine::pull(&model, &node).await?,
         Commands::Engine { command } => match command {

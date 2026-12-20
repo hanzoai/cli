@@ -1008,8 +1008,8 @@ pub(super) fn print_body_for_path(path: &str, resp: &Value, output: Option<Outpu
 }
 
 /// Print the response. The cloud `/v1` envelope is `{status,msg,data}` and what is shown is `data`. A list
-/// prints as a table on a terminal and as JSON anywhere else, so a pipe still gets what it can parse; `-o`
-/// names the format outright.
+/// prints as a table on a terminal and as JSON anywhere else, so a pipe still gets what it can parse; `--json`
+/// asks for JSON outright.
 pub(super) fn print_body(resp: &Value, output: Option<Output>) {
     let shown = resp.get("data").unwrap_or(resp);
     let output = output.unwrap_or_else(|| {
@@ -1030,12 +1030,6 @@ pub(super) fn render(v: &Value, output: Output, width: usize) -> Option<String> 
         (Value::Null, _) => None,
         (Value::String(s), _) => Some(s.clone()),
         (v, Output::Table) => Some(table(v, width)),
-        (v, Output::Yaml) => Some(
-            serde_norway::to_string(v)
-                .unwrap_or_else(|_| v.to_string())
-                .trim_end()
-                .to_string(),
-        ),
         (v, Output::Json) => Some(pretty(v)),
     }
 }
@@ -1071,7 +1065,7 @@ pub(super) fn cell(v: &Value) -> Option<String> {
 
 /// An answer as a table: a list is one row per item, a single object one row per field. The columns are the
 /// scalar keys (an object's keys are sorted, so they are), the identifying ones first, as many as fit `width`,
-/// the first always; nested values are left to `-o json`.
+/// the first always; nested values are left to `--json`.
 pub(super) fn table(v: &Value, width: usize) -> String {
     let (header, grid) = match (rows(v), v) {
         (Some(list), _) => match columns(list) {
