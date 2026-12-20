@@ -9,10 +9,13 @@
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::Utc;
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 
 use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::config::Config;
@@ -27,6 +30,7 @@ pub const STUDY_MODES: &[&str] = &[
 ];
 
 pub const DISPATCH_KINDS: &[&str] = &["build", "test", "train", "bench"];
+pub const GPU_BACKENDS: &[&str] = &["CUDA", "METAL", "ROCM", "VULKAN", "CPU"];
 
 fn parse_non_empty_idempotency_key(raw: &str) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
@@ -47,6 +51,29 @@ fn parse_positive_usize(raw: &str) -> std::result::Result<usize, String> {
     Ok(n)
 }
 
+pub(crate) fn parse_backend_name(raw: &str) -> std::result::Result<String, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    if GPU_BACKENDS.contains(&upper.as_str()) {
+        Ok(upper)
+    } else {
+        Err(format!(
+            "invalid backend {raw:?}; must be one of: {}",
+            GPU_BACKENDS.join(", ")
+        ))
+    }
+}
+
+pub(crate) fn parse_positive_f64(raw: &str) -> std::result::Result<f64, String> {
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid positive number {raw:?}"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err("min_memory_gb must be > 0".to_string());
+    }
+    Ok(v)
+}
+
 #[derive(Args, Debug, Clone)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct ScienceArgs {
@@ -59,15 +86,37 @@ pub struct ScienceArgs {
 }
 
 const DEFAULT_JOBS_NAMESPACE: &str = "gpu-jobs";
+const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
+const MAX_IDEMPOTENT_SLOTS: usize = 64;
 const FLEET_WORKERS_PATH: &str = "/v1/compute/fleet/workers";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
+const WORKFLOW_EVENTS_PATH: &str = "/v1/workflow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
 const TERMINAL_ACTIVITY_STATES: &[&str] = &[
     "ACTIVITY_TASK_STATE_COMPLETED",
     "ACTIVITY_TASK_STATE_FAILED",
     "ACTIVITY_TASK_STATE_CANCELED",
     "ACTIVITY_TASK_STATE_TIMED_OUT",
+];
+const TERMINAL_SSE_EVENTS: &[&str] = &[
+    "activity.completed",
+    "activity.failed",
+    "activity.canceled",
+    "activity.timedout",
+];
+const VOLATILE_DEDUP_KEYS: &[&str] = &[
+    "_attempt",
+    "_dedup_key",
+    "submitted_at",
+    "created_at",
+    "request_id",
+    "requestId",
+    "trace_id",
+    "traceId",
+    "client_wait_timeout_seconds",
+    "nonce",
 ];
 const GPU_BUSY_GATES: &[&str] = &["gpu_utilization_high", "local_gpu_lock_held"];
 
@@ -259,14 +308,9 @@ pub enum ScienceCommand {
     Jobs(JobsArgs),
     /// Inspect status of a run, study, or job by ID (resolves run -> study -> job)
     Status(StatusArgs),
-    /// Dispatch or cancel narrowly authorized managed Science jobs (`POST /v1/research/dispatch`)
-    #[command(args_conflicts_with_subcommands = true)]
-    Dispatch {
-        #[command(subcommand)]
-        action: Option<DispatchAction>,
-        #[command(flatten)]
-        spec: DispatchJobArgs,
-    },
+    /// Dispatch or cancel managed Science jobs (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    #[command(visible_alias = "queue")]
+    Dispatch(Box<DispatchArgs>),
     /// Compare baseline vs candidate runs or paired benchmark arms (`GET /v1/science/compare`)
     Compare {
         #[arg(long)]
@@ -547,11 +591,20 @@ pub struct RunCreateArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug, Clone, Default)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct DispatchArgs {
+    #[command(subcommand)]
+    pub action: Option<DispatchAction>,
+    #[command(flatten)]
+    pub spec: DispatchJobArgs,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum DispatchAction {
-    /// Submit a managed Science build/test/train/bench job (`POST /v1/research/dispatch`)
+    /// Submit a managed Science job or shared cloud GPU queue job
     #[command(visible_alias = "create", visible_alias = "run")]
-    Submit(DispatchJobArgs),
+    Submit(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel {
         /// Dispatched job ID to cancel
@@ -563,13 +616,13 @@ pub enum DispatchAction {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DispatchJobArgs {
-    /// Workload kind (`build`, `test`, `train`, or `bench`)
+    /// Workload kind (`build`, `test`, `train`, or `bench`) for `/v1/research/dispatch`
     #[arg(long, value_parser = ["build", "test", "train", "bench"])]
     pub kind: Option<String>,
-    /// Target repository (e.g. `hanzoai/cli`)
+    /// Target repository (e.g. `hanzoai/cli`) for `/v1/research/dispatch`
     #[arg(long)]
     pub repo: Option<String>,
-    /// Git ref, branch, or commit SHA
+    /// Git ref, branch, or commit SHA for `/v1/research/dispatch`
     #[arg(long = "ref")]
     pub git_ref: Option<String>,
     /// Command to execute inside the managed job
@@ -584,14 +637,67 @@ pub struct DispatchJobArgs {
     /// Maximum budget in micro-USD (must be > 0)
     #[arg(long = "budget-micro-usd", value_parser = clap::value_parser!(u64).range(1..))]
     pub budget_micro_usd: Option<u64>,
-    /// Maximum execution timeout in seconds (must be > 0)
+    /// Maximum execution or wait timeout in seconds (must be > 0)
     #[arg(long = "timeout-seconds", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout_seconds: Option<u64>,
     /// Client-supplied idempotency key to prevent duplicate job launches
     #[arg(long = "idempotency-key", value_parser = parse_non_empty_idempotency_key)]
     pub idempotency_key: Option<String>,
+    /// Target cluster machine (`dgx`, `evo`, `isis`, `ra`, `van`, `any`, or comma-separated list)
+    #[arg(long, alias = "gpu")]
+    pub target: Option<String>,
+    /// Required execution backend (`CUDA`, `METAL`, `ROCM`, `VULKAN`, `CPU`)
+    #[arg(long, value_parser = parse_backend_name)]
+    pub backend: Option<String>,
+    /// Minimum machine memory in GiB for busy-aware GPU selection
+    #[arg(long = "min-memory-gb", value_parser = parse_positive_f64)]
+    pub min_memory_gb: Option<f64>,
+    /// Fan out across all matching online cluster machines
+    #[arg(long)]
+    pub fanout: bool,
+    /// Allow dispatching to machines currently reporting busy
+    #[arg(long = "allow-when-busy")]
+    pub allow_when_busy: bool,
+    /// Maximum worker compute budget in seconds (must be > 0)
+    #[arg(long = "max-compute-seconds", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_compute_seconds: Option<u64>,
+    /// Workflow activity type for shared GPU queue dispatch (defaults to `research.bench`)
+    #[arg(long = "type")]
+    pub activity_type: Option<String>,
+    /// Workflow namespace for shared GPU queue dispatch (defaults to `gpu-jobs`)
+    #[arg(long)]
+    pub namespace: Option<String>,
+    /// Bypass duplicate detection and launch a fresh job
+    #[arg(long = "force-new")]
+    pub force_new: bool,
+    /// Resolve target selection and duplicate checks without submitting a job
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Subscribe to live SSE stream (`/v1/workflow/events`) until terminal completion
+    #[arg(long)]
+    pub wait: bool,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuQueueDispatchOptions {
+    pub command: String,
+    pub target: Option<String>,
+    pub backend: Option<String>,
+    pub min_memory_gb: Option<f64>,
+    pub fanout: bool,
+    pub allow_when_busy: bool,
+    pub max_compute_seconds: Option<u64>,
+    pub activity_type: Option<String>,
+    pub namespace: Option<String>,
+    pub study_id: Option<String>,
+    pub experiment_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub force_new: bool,
+    pub dry_run: bool,
+    pub wait: bool,
+    pub wait_timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -636,6 +742,66 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 }
 
 impl DispatchJobArgs {
+    /// Returns true when this invocation targets the shared cloud GPU queue
+    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    pub fn uses_gpu_queue(&self) -> bool {
+        let has_queue_flags = self.target.is_some()
+            || self.backend.is_some()
+            || self.min_memory_gb.is_some()
+            || self.fanout
+            || self.allow_when_busy
+            || self.max_compute_seconds.is_some()
+            || self.activity_type.is_some()
+            || self.namespace.is_some()
+            || self.force_new
+            || self.dry_run
+            || self.wait;
+        if has_queue_flags {
+            return true;
+        }
+        self.repo.is_none() && self.kind.is_none()
+    }
+
+    pub fn into_gpu_queue_options(self) -> Result<GpuQueueDispatchOptions> {
+        let command = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
+            .to_string();
+        if let Some(gb) = self.min_memory_gb {
+            if !gb.is_finite() || gb <= 0.0 {
+                bail!("min_memory_gb must be > 0");
+            }
+        }
+        if self.max_compute_seconds == Some(0) {
+            bail!("max_compute_seconds must be > 0");
+        }
+        let backend = match non_empty_opt(self.backend) {
+            Some(b) => Some(parse_backend_name(&b).map_err(|e| anyhow::anyhow!(e))?),
+            None => None,
+        };
+        Ok(GpuQueueDispatchOptions {
+            command,
+            target: non_empty_opt(self.target),
+            backend,
+            min_memory_gb: self.min_memory_gb,
+            fanout: self.fanout,
+            allow_when_busy: self.allow_when_busy,
+            max_compute_seconds: self.max_compute_seconds,
+            activity_type: non_empty_opt(self.activity_type),
+            namespace: non_empty_opt(self.namespace),
+            study_id: non_empty_opt(self.study_id),
+            experiment_id: non_empty_opt(self.experiment_id),
+            idempotency_key: non_empty_opt(self.idempotency_key),
+            force_new: self.force_new,
+            dry_run: self.dry_run,
+            wait: self.wait,
+            wait_timeout_seconds: self.timeout_seconds,
+        })
+    }
+
     pub fn into_request(self) -> Result<ResearchDispatchRequest> {
         let kind = self
             .kind
@@ -1240,6 +1406,206 @@ fn infer_backends(obj: &serde_json::Map<String, Value>) -> Vec<String> {
     out
 }
 
+fn parse_mem_bytes(val: &Value) -> u64 {
+    match val {
+        Value::Null | Value::Bool(_) => 0,
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f as u64)
+            })
+            .unwrap_or(0),
+        Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() {
+                return 0;
+            }
+            let num_end = text
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(text.len());
+            if num_end == 0 {
+                return 0;
+            }
+            let Ok(num) = text[..num_end].parse::<f64>() else {
+                return 0;
+            };
+            if !num.is_finite() || num <= 0.0 {
+                return 0;
+            }
+            let unit = text[num_end..].trim().to_ascii_lowercase();
+            let mult = match unit.as_str() {
+                "tib" | "tb" => 1024.0_f64.powi(4),
+                "gib" | "gb" | "g" => 1024.0_f64.powi(3),
+                "mib" | "mb" | "m" => 1024.0_f64.powi(2),
+                "kib" | "kb" | "k" => 1024.0,
+                "" | "b" | "bytes" => 1.0,
+                _ => return 0,
+            };
+            (num * mult) as u64
+        }
+        _ => 0,
+    }
+}
+
+fn parse_capacity_hint(capacity: &str) -> (u64, u64) {
+    let mut cpus: u64 = 0;
+    let mut mem_bytes: u64 = 0;
+    let tokens: Vec<&str> = capacity
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '·' | '|'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        let num_end = lower
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(lower.len());
+        if num_end > 0 && num_end < lower.len() {
+            let num_part = &lower[..num_end];
+            let unit_part = &lower[num_end..];
+            if cpus == 0
+                && matches!(
+                    unit_part,
+                    "vcpu" | "vcpus" | "cpu" | "cpus" | "core" | "cores"
+                )
+            {
+                if let Ok(n) = num_part.parse::<u64>() {
+                    cpus = n;
+                }
+            } else if mem_bytes == 0
+                && matches!(unit_part, "tib" | "tb" | "gib" | "gb" | "mib" | "mb")
+            {
+                mem_bytes = parse_mem_bytes(&Value::String(lower.clone()));
+            }
+        } else if num_end == lower.len() && idx + 1 < tokens.len() {
+            let next = tokens[idx + 1].to_ascii_lowercase();
+            if cpus == 0
+                && matches!(
+                    next.as_str(),
+                    "vcpu" | "vcpus" | "cpu" | "cpus" | "core" | "cores"
+                )
+            {
+                if let Ok(n) = lower.parse::<u64>() {
+                    cpus = n;
+                }
+            } else if mem_bytes == 0
+                && matches!(next.as_str(), "tib" | "tb" | "gib" | "gb" | "mib" | "mb")
+            {
+                mem_bytes = parse_mem_bytes(&Value::String(format!("{lower} {next}")));
+            }
+        }
+    }
+    (cpus, mem_bytes)
+}
+
+fn gpu_entry_memory_bytes(gpu: &Map<String, Value>) -> u64 {
+    for key in [
+        "memoryTotal",
+        "memory_total",
+        "memoryBytes",
+        "memory_bytes",
+        "memoryTotalBytes",
+    ] {
+        if let Some(val) = gpu.get(key) {
+            let bytes = parse_mem_bytes(val);
+            if bytes > 0 {
+                return bytes;
+            }
+        }
+    }
+    for key in ["memory_gb", "memoryGb", "vram_gb", "vramGb"] {
+        if let Some(gb) = gpu
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            return (gb * 1024.0_f64.powi(3)) as u64;
+        }
+    }
+    0
+}
+
+fn extract_machine_memory(obj: &Map<String, Value>) -> (u64, f64) {
+    let spec = obj.get("spec").and_then(Value::as_object);
+    for source in [Some(obj), spec].into_iter().flatten() {
+        for key in ["memory_gb", "memoryGb"] {
+            if let Some(gb) = source
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                let bytes = (gb * 1024.0_f64.powi(3)) as u64;
+                let rounded = (gb * 100.0).round() / 100.0;
+                return (bytes, rounded);
+            }
+        }
+    }
+    let mut mem_bytes: u64 = 0;
+    for source in [Some(obj), spec].into_iter().flatten() {
+        for key in ["memory_bytes", "memoryBytes", "memory"] {
+            if let Some(val) = source.get(key) {
+                let bytes = parse_mem_bytes(val);
+                if bytes > 0 {
+                    mem_bytes = bytes;
+                    break;
+                }
+            }
+        }
+        if mem_bytes > 0 {
+            break;
+        }
+    }
+    if mem_bytes == 0 {
+        if let Some(cap) = obj.get("capacity").and_then(Value::as_str) {
+            mem_bytes = parse_capacity_hint(cap).1;
+        }
+    }
+    if mem_bytes == 0 {
+        let gpus = obj
+            .get("gpus")
+            .or_else(|| spec.and_then(|s| s.get("gpus")))
+            .and_then(Value::as_array);
+        if let Some(gpus) = gpus {
+            mem_bytes = gpus
+                .iter()
+                .filter_map(Value::as_object)
+                .map(gpu_entry_memory_bytes)
+                .max()
+                .unwrap_or(0);
+        }
+    }
+    let mem_gb = if mem_bytes > 0 {
+        ((mem_bytes as f64) / 1024.0_f64.powi(3) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    (mem_bytes, mem_gb)
+}
+
+fn extract_machine_cpus(obj: &Map<String, Value>) -> u64 {
+    let spec = obj.get("spec").and_then(Value::as_object);
+    if let Some(c) = obj
+        .get("cpus")
+        .or_else(|| spec.and_then(|s| s.get("cpus")))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+    {
+        return c;
+    }
+    obj.get("capacity")
+        .and_then(Value::as_str)
+        .map(|cap| parse_capacity_hint(cap).0)
+        .unwrap_or(0)
+}
+
+fn machine_memory_gb(row: &Value) -> f64 {
+    row.get("memory_gb")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
 fn extract_rows<'a>(val: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
     if let Some(arr) = val.as_array() {
         return arr.iter().collect();
@@ -1298,6 +1664,8 @@ fn normalize_machines(
                 .unwrap_or("unknown");
             let (busy, busy_reason) = extract_busy(obj);
             let backends = infer_backends(obj);
+            let (mem_bytes, mem_gb) = extract_machine_memory(obj);
+            let cpus = extract_machine_cpus(obj);
             let queue = obj
                 .get("jobQueue")
                 .or_else(|| obj.get("taskQueue"))
@@ -1314,6 +1682,15 @@ fn normalize_machines(
             row.insert("busy".into(), json!(busy));
             if !busy_reason.is_empty() {
                 row.insert("busy_reason".into(), json!(busy_reason));
+            }
+            if cpus > 0 {
+                row.insert("cpus".into(), json!(cpus));
+            }
+            if mem_bytes > 0 {
+                row.insert("memory_bytes".into(), json!(mem_bytes));
+            }
+            if mem_gb > 0.0 {
+                row.insert("memory_gb".into(), json!(mem_gb));
             }
             row.insert("backends".into(), json!(backends));
             row.entry("task_queue".to_string()).or_insert_with(|| json!(queue));
@@ -1370,6 +1747,15 @@ fn normalize_machines(
             }
             let (t_busy, t_reason) = extract_busy(obj);
             let t_backends = infer_backends(obj);
+            let (t_mem_bytes, t_mem_gb) = extract_machine_memory(obj);
+            let t_cpus = extract_machine_cpus(obj);
+            let t_gpus = obj
+                .get("spec")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("gpus"))
+                .or_else(|| obj.get("gpus"))
+                .and_then(Value::as_array)
+                .cloned();
             let existing = alias_to_key
                 .get(&handle.to_ascii_lowercase())
                 .or_else(|| alias_to_key.get(&host.to_ascii_lowercase()))
@@ -1385,6 +1771,25 @@ fn normalize_machines(
                         m.insert("busy".into(), json!(true));
                         if !t_reason.is_empty() {
                             m.insert("busy_reason".into(), json!(t_reason));
+                        }
+                    }
+                    if m.get("cpus").and_then(Value::as_u64).unwrap_or(0) == 0 && t_cpus > 0 {
+                        m.insert("cpus".into(), json!(t_cpus));
+                    }
+                    if m.get("memory_gb").and_then(Value::as_f64).unwrap_or(0.0) <= 0.0
+                        && t_mem_gb > 0.0
+                    {
+                        m.insert("memory_bytes".into(), json!(t_mem_bytes));
+                        m.insert("memory_gb".into(), json!(t_mem_gb));
+                    }
+                    if m.get("gpus")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                    {
+                        if let Some(gpus) = t_gpus {
+                            if !gpus.is_empty() {
+                                m.insert("gpus".into(), Value::Array(gpus));
+                            }
                         }
                     }
                     if let Some(arr) = m.get_mut("backends").and_then(Value::as_array_mut) {
@@ -1413,6 +1818,21 @@ fn normalize_machines(
             row.insert("busy".into(), json!(t_busy));
             if !t_reason.is_empty() {
                 row.insert("busy_reason".into(), json!(t_reason));
+            }
+            if t_cpus > 0 {
+                row.insert("cpus".into(), json!(t_cpus));
+            }
+            if t_mem_bytes > 0 {
+                row.insert("memory_bytes".into(), json!(t_mem_bytes));
+            }
+            if t_mem_gb > 0.0 {
+                row.insert("memory_gb".into(), json!(t_mem_gb));
+            }
+            if let Some(gpus) = t_gpus {
+                if !gpus.is_empty() {
+                    row.entry("gpus".to_string())
+                        .or_insert_with(|| Value::Array(gpus));
+                }
             }
             row.insert("backends".into(), json!(t_backends));
             row.entry("task_queue".to_string())
@@ -1919,6 +2339,1133 @@ async fn cancel_job(
         "cancel science job",
     )
     .await
+}
+
+/// Parse single or comma-separated target names (e.g. `"evo,dgx"` -> `["evo", "dgx"]`).
+pub fn parse_targets(target: Option<&str>) -> Vec<String> {
+    let Some(raw) = target else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Map `None`, `"any"`, or `"gpu-jobs"` to shared `"gpu-jobs"`, and `<machine>` to `"gpu:<machine>"`.
+pub fn resolve_task_queue(target: Option<&str>) -> String {
+    let cleaned = target.map(str::trim).unwrap_or("");
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("any") || cleaned == DEFAULT_JOBS_NAMESPACE
+    {
+        return DEFAULT_JOBS_NAMESPACE.to_string();
+    }
+    if cleaned.starts_with("gpu:") {
+        return cleaned.to_string();
+    }
+    format!("gpu:{cleaned}")
+}
+
+fn write_canonical_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    out.push('0');
+                } else if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
+                    out.push_str(&(f as i64).to_string());
+                } else {
+                    out.push_str(&serde_json::to_string(n).unwrap_or_else(|_| f.to_string()));
+                }
+            }
+        }
+        Value::String(s) => write_canonical_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_string(k, out);
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// RFC 8785 (JCS) canonical JSON serialization matching `hanzo_research.canonical.canonicalize`.
+pub fn canonicalize_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn normalize_command_for_dedup(val: &Value) -> Value {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let lines: Vec<&str> = trimmed.lines().map(str::trim_end).collect();
+            if lines.len() <= 1 {
+                let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                Value::String(collapsed)
+            } else {
+                Value::String(lines.join("\n").trim().to_string())
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::String(s) => Value::String(s.trim().to_string()),
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn normalize_input_for_dedup(payload: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    for (k, v) in payload {
+        if VOLATILE_DEDUP_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "command" {
+            out.insert(k.clone(), normalize_command_for_dedup(v));
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Compute a deterministic SHA-256 deduplication key matching `hanzo_research.tasks.compute_dedup_key`.
+pub fn compute_dedup_key(
+    namespace: &str,
+    task_queue: &str,
+    activity_type: &str,
+    payload: &Map<String, Value>,
+    idempotency_key: Option<&str>,
+) -> String {
+    let explicit = idempotency_key.map(str::trim).filter(|s| !s.is_empty());
+    let seed = if let Some(key) = explicit {
+        json!({
+            "namespace": namespace,
+            "taskQueue": task_queue,
+            "activityType": activity_type,
+            "idempotencyKey": key,
+        })
+    } else {
+        json!({
+            "namespace": namespace,
+            "taskQueue": task_queue,
+            "activityType": activity_type,
+            "input": normalize_input_for_dedup(payload),
+        })
+    };
+    let canonical = canonicalize_json(&seed);
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn activity_state(val: &Value) -> &str {
+    val.get("status")
+        .or_else(|| val.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn is_terminal_activity(val: &Value) -> bool {
+    TERMINAL_ACTIVITY_STATES.contains(&activity_state(val))
+}
+
+async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
+    let path = format!(
+        "/v1/workflow/namespaces/{}/activities/{}/{}",
+        enc(ns),
+        enc(job_id),
+        enc(run_id)
+    );
+    let mut val = seam
+        .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
+        .await?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("id".to_string()).or_insert_with(|| json!(job_id));
+        let st = obj
+            .get("status")
+            .or_else(|| obj.get("state"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        if !st.is_empty() {
+            obj.entry("status".to_string()).or_insert_with(|| json!(st));
+            obj.entry("state".to_string()).or_insert_with(|| json!(st));
+        }
+    }
+    Ok(val)
+}
+
+async fn probe_activity_if_exists(
+    seam: &Seam,
+    ns: &str,
+    job_id: &str,
+    run_id: &str,
+) -> Result<Option<Value>> {
+    match describe_activity(seam, ns, job_id, run_id).await {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if is_science_unavailable_error(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_idempotent_slot(
+    seam: &Seam,
+    ns: &str,
+    base_id: &str,
+    strict_idempotent: bool,
+    suffix_prefix: &str,
+) -> Result<(String, Option<Value>, &'static str)> {
+    for slot_num in 1..=MAX_IDEMPOTENT_SLOTS {
+        let slot = if slot_num == 1 {
+            base_id.to_string()
+        } else {
+            format!("{base_id}-{suffix_prefix}{slot_num}")
+        };
+        let Some(existing) = probe_activity_if_exists(seam, ns, &slot, &slot).await? else {
+            return Ok((slot, None, ""));
+        };
+        let st = activity_state(&existing);
+        if !TERMINAL_ACTIVITY_STATES.contains(&st) {
+            return Ok((slot, Some(existing), "attached_to_inflight_activity"));
+        }
+        if strict_idempotent && st == "ACTIVITY_TASK_STATE_COMPLETED" {
+            return Ok((slot, Some(existing), "reused_completed_idempotent_result"));
+        }
+    }
+    Ok((
+        format!("{base_id}-{}", Utc::now().timestamp_millis()),
+        None,
+        "",
+    ))
+}
+
+async fn find_active_duplicate_in_namespace(
+    seam: &Seam,
+    ns: &str,
+    queue: &str,
+    act_type: &str,
+    dedup_key: &str,
+    explicit_idem: Option<&str>,
+) -> Result<Option<Value>> {
+    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let resp = match seam
+        .send_json(
+            Method::GET,
+            &path,
+            &["pageSize=100".to_string()],
+            None,
+            "scan active gpu queue jobs for duplicates",
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) if is_science_unavailable_error(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
+        let Some(row) = normalize_job_row(raw) else {
+            continue;
+        };
+        if is_terminal_activity(&row) {
+            continue;
+        }
+        let row_queue = row
+            .get("taskQueue")
+            .or_else(|| row.get("task_queue"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let row_type = row
+            .get("type")
+            .and_then(|t| {
+                t.as_str()
+                    .or_else(|| t.get("name").and_then(Value::as_str))
+            })
+            .or_else(|| row.pointer("/activityType/name").and_then(Value::as_str))
+            .unwrap_or("");
+        let row_input = row.get("input").and_then(Value::as_object);
+
+        if let Some(inp) = row_input {
+            if inp.get("_dedup_key").and_then(Value::as_str) == Some(dedup_key) {
+                return Ok(Some(row));
+            }
+            if let Some(idem) = explicit_idem {
+                if row_queue == queue
+                    && (row_type.is_empty() || row_type == act_type)
+                    && inp.get("idempotency_key").and_then(Value::as_str) == Some(idem)
+                {
+                    return Ok(Some(row));
+                }
+            }
+            if row_queue == queue
+                && (row_type.is_empty() || row_type == act_type)
+                && compute_dedup_key(ns, row_queue, act_type, inp, None) == dedup_key
+            {
+                return Ok(Some(row));
+            }
+        }
+    }
+    Ok(None)
+}
+
+struct DedupAttachmentMeta<'a> {
+    queue: &'a str,
+    machine_name: &'a str,
+    machine_status: &'a str,
+    sched_to_close: &'a str,
+    dedup_key: &'a str,
+    dedup_reason: &'a str,
+    worker_budget_secs: Option<u64>,
+    client_wait_timeout_seconds: Option<f64>,
+}
+
+fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> Value {
+    let mut obj = match existing {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let exec_ref = obj.get("execution").and_then(Value::as_object);
+    let resolved_id = exec_ref
+        .and_then(|e| e.get("workflowId"))
+        .or_else(|| obj.get("activityId"))
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let resolved_run = exec_ref
+        .and_then(|e| e.get("runId"))
+        .or_else(|| obj.get("runId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| resolved_id.clone());
+
+    obj.insert("id".into(), json!(resolved_id));
+    obj.insert("activityId".into(), json!(resolved_id));
+    obj.insert("activity_id".into(), json!(resolved_id));
+    obj.insert("runId".into(), json!(resolved_run));
+    obj.insert("run_id".into(), json!(resolved_run));
+    obj.entry("taskQueue".to_string())
+        .or_insert_with(|| json!(meta.queue));
+    obj.entry("task_queue".to_string())
+        .or_insert_with(|| json!(meta.queue));
+    obj.entry("machine".to_string())
+        .or_insert_with(|| json!(meta.machine_name));
+    obj.entry("machine_status".to_string())
+        .or_insert_with(|| json!(meta.machine_status));
+    obj.entry("scheduleToCloseTimeout".to_string())
+        .or_insert_with(|| json!(meta.sched_to_close));
+    obj.insert("deduplicated".into(), json!(true));
+    obj.insert("existing".into(), json!(true));
+    obj.insert("dedup_key".into(), json!(meta.dedup_key));
+    obj.insert("dedup_reason".into(), json!(meta.dedup_reason));
+    obj.insert(
+        "worker_budget_seconds".into(),
+        match meta.worker_budget_secs {
+            Some(s) => json!(s),
+            None => Value::Null,
+        },
+    );
+    obj.insert(
+        "client_wait_timeout_seconds".into(),
+        match meta.client_wait_timeout_seconds {
+            Some(s) => json!(s),
+            None => Value::Null,
+        },
+    );
+    let next_action = if meta.dedup_reason == "reused_completed_idempotent_result" {
+        "idempotency key already completed — reusing cached result (pass --force-new to intentionally rerun)"
+    } else {
+        "identical job is already in flight — attached to existing job (pass --wait to await completion, or --force-new to spawn a parallel copy)"
+    };
+    obj.insert("next_action".into(), json!(next_action));
+    Value::Object(obj)
+}
+
+async fn dispatch_single_gpu_activity(
+    seam: &Seam,
+    opts: &GpuQueueDispatchOptions,
+    ns: &str,
+    act_type: &str,
+    target: &str,
+    machine_status: &str,
+) -> Result<Value> {
+    let raw_target = target.trim();
+    let is_targeted = !raw_target.is_empty()
+        && !raw_target.eq_ignore_ascii_case("any")
+        && raw_target != DEFAULT_JOBS_NAMESPACE;
+    let machine_name = if is_targeted {
+        raw_target.strip_prefix("gpu:").unwrap_or(raw_target)
+    } else {
+        "any"
+    };
+    let queue = resolve_task_queue(Some(raw_target));
+    let sched_to_close = if is_targeted { "72h" } else { "24h" };
+    let when_idle_only = !opts.allow_when_busy;
+
+    let mut enriched_input = Map::new();
+    enriched_input.insert("command".into(), json!(opts.command));
+    enriched_input.insert("when_idle_only".into(), json!(when_idle_only));
+    enriched_input.insert("allow_when_busy".into(), json!(opts.allow_when_busy));
+    if is_targeted {
+        enriched_input.insert("target_machine".into(), json!(machine_name));
+    }
+    if let Some(ref backend) = opts.backend {
+        let upper = backend.trim().to_ascii_uppercase();
+        if !upper.is_empty() {
+            enriched_input.insert("required_backend".into(), json!(upper));
+        }
+    }
+    if let Some(min_gb) = opts.min_memory_gb {
+        enriched_input.insert("min_memory_gb".into(), json!(min_gb));
+    }
+    if let Some(ref study) = opts.study_id {
+        if !study.trim().is_empty() {
+            enriched_input.insert("study_id".into(), json!(study.trim()));
+        }
+    }
+    if let Some(ref exp) = opts.experiment_id {
+        if !exp.trim().is_empty() {
+            enriched_input.insert("experiment_id".into(), json!(exp.trim()));
+        }
+    }
+    if let Some(secs) = opts.max_compute_seconds {
+        if secs == 0 {
+            bail!("max_compute_seconds must be > 0");
+        }
+        enriched_input.insert("max_compute_seconds".into(), json!(secs));
+    }
+    let resolved_start_to_close = match opts.max_compute_seconds {
+        Some(secs) => format!("{}s", secs.max(60)),
+        None => "1800s".to_string(),
+    };
+    let client_wait_timeout_seconds = opts
+        .wait
+        .then(|| opts.wait_timeout_seconds.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS) as f64);
+
+    let explicit_idem = opts
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dedup_key = compute_dedup_key(ns, &queue, act_type, &enriched_input, explicit_idem);
+    enriched_input.insert("_dedup_key".into(), json!(dedup_key));
+
+    let (jid, rid, req_id) = if opts.force_new {
+        let jid = format!("job-{}-{}", Utc::now().timestamp_millis(), &dedup_key[..12]);
+        let rid = jid.clone();
+        let req_id = format!("req-{jid}");
+        if opts.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "would_dispatch": true,
+                "deduplicated": false,
+                "existing": false,
+                "id": jid,
+                "activityId": jid,
+                "runId": rid,
+                "taskQueue": queue,
+                "machine": machine_name,
+                "machine_status": machine_status,
+                "dedup_key": dedup_key,
+                "worker_budget_seconds": opts.max_compute_seconds,
+                "input": Value::Object(enriched_input),
+            }));
+        }
+        (jid, rid, req_id)
+    } else {
+        let strict = explicit_idem.is_some();
+        let base_id = if strict {
+            format!("idem-{}", &dedup_key[..16])
+        } else {
+            format!("job-{}", &dedup_key[..16])
+        };
+        let suffix_prefix = if strict { "r" } else { "g" };
+
+        let (resolved_slot, mut existing, mut reason) =
+            resolve_idempotent_slot(seam, ns, &base_id, strict, suffix_prefix).await?;
+        if existing.is_none() {
+            if let Some(found) = find_active_duplicate_in_namespace(
+                seam,
+                ns,
+                &queue,
+                act_type,
+                &dedup_key,
+                explicit_idem,
+            )
+            .await?
+            {
+                existing = Some(found);
+                reason = "attached_to_inflight_activity";
+            }
+        }
+        if let Some(existing_job) = existing {
+            let attached = format_dedup_attachment(
+                existing_job,
+                &DedupAttachmentMeta {
+                    queue: &queue,
+                    machine_name,
+                    machine_status,
+                    sched_to_close,
+                    dedup_key: &dedup_key,
+                    dedup_reason: reason,
+                    worker_budget_secs: opts.max_compute_seconds,
+                    client_wait_timeout_seconds,
+                },
+            );
+            if opts.dry_run {
+                return Ok(json!({
+                    "dry_run": true,
+                    "would_dispatch": false,
+                    "deduplicated": true,
+                    "existing": true,
+                    "dedup_key": dedup_key,
+                    "dedup_reason": reason,
+                    "id": attached.get("id").cloned().unwrap_or(Value::Null),
+                    "runId": attached.get("runId").cloned().unwrap_or(Value::Null),
+                    "status": attached.get("status").cloned().unwrap_or(Value::Null),
+                    "taskQueue": queue,
+                    "machine": machine_name,
+                    "existing_job": attached,
+                }));
+            }
+            return Ok(attached);
+        }
+
+        let jid = resolved_slot;
+        let rid = jid.clone();
+        let req_id = format!("req-{jid}");
+        if opts.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "would_dispatch": true,
+                "deduplicated": false,
+                "existing": false,
+                "id": jid,
+                "activityId": jid,
+                "runId": rid,
+                "taskQueue": queue,
+                "machine": machine_name,
+                "machine_status": machine_status,
+                "dedup_key": dedup_key,
+                "worker_budget_seconds": opts.max_compute_seconds,
+                "input": Value::Object(enriched_input),
+            }));
+        }
+        (jid, rid, req_id)
+    };
+
+    let body = json!({
+        "id": jid,
+        "activityId": jid,
+        "runId": rid,
+        "type": act_type,
+        "activityType": { "name": act_type },
+        "taskQueue": queue,
+        "input": Value::Object(enriched_input.clone()),
+        "retryPolicy": {
+            "initialInterval": "5s",
+            "backoffCoefficient": 2.0,
+            "maximumInterval": "60s",
+            "maximumAttempts": 8,
+        },
+        "heartbeatTimeout": "60s",
+        "startToCloseTimeout": resolved_start_to_close,
+        "scheduleToCloseTimeout": sched_to_close,
+        "requestId": req_id,
+    });
+
+    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let resp = seam
+        .send_json(
+            Method::POST,
+            &path,
+            &[],
+            Some(body),
+            "dispatch shared gpu queue activity",
+        )
+        .await?;
+
+    let mut out = match resp {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let exec_ref = out.get("execution").and_then(Value::as_object);
+    let resolved_id = exec_ref
+        .and_then(|e| e.get("workflowId"))
+        .or_else(|| out.get("activityId"))
+        .or_else(|| out.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| jid.clone());
+    let resolved_run = exec_ref
+        .and_then(|e| e.get("runId"))
+        .or_else(|| out.get("runId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| rid.clone());
+
+    out.entry("id".to_string())
+        .or_insert_with(|| json!(resolved_id));
+    out.entry("activityId".to_string())
+        .or_insert_with(|| json!(resolved_id));
+    out.entry("activity_id".to_string())
+        .or_insert_with(|| json!(resolved_id));
+    out.entry("runId".to_string())
+        .or_insert_with(|| json!(resolved_run));
+    out.entry("run_id".to_string())
+        .or_insert_with(|| json!(resolved_run));
+    out.entry("taskQueue".to_string())
+        .or_insert_with(|| json!(queue));
+    out.entry("task_queue".to_string())
+        .or_insert_with(|| json!(queue));
+    out.entry("machine".to_string())
+        .or_insert_with(|| json!(machine_name));
+    out.entry("machine_status".to_string())
+        .or_insert_with(|| json!(machine_status));
+    out.entry("scheduleToCloseTimeout".to_string())
+        .or_insert_with(|| json!(sched_to_close));
+    out.entry("requestId".to_string())
+        .or_insert_with(|| json!(req_id));
+    out.entry("input".to_string())
+        .or_insert_with(|| Value::Object(enriched_input));
+    out.entry("deduplicated".to_string())
+        .or_insert_with(|| json!(false));
+    out.entry("existing".to_string())
+        .or_insert_with(|| json!(false));
+    out.insert("dedup_key".into(), json!(dedup_key));
+    out.insert(
+        "worker_budget_seconds".into(),
+        match opts.max_compute_seconds {
+            Some(s) => json!(s),
+            None => Value::Null,
+        },
+    );
+    out.insert(
+        "client_wait_timeout_seconds".into(),
+        match client_wait_timeout_seconds {
+            Some(s) => json!(s),
+            None => Value::Null,
+        },
+    );
+    Ok(Value::Object(out))
+}
+
+struct SseWaitState<'a> {
+    ns: &'a str,
+    job_id: &'a str,
+    run_id: &'a str,
+    event_kind: String,
+    data_lines: Vec<String>,
+    seen_defers: i64,
+    deadline: Instant,
+    hard_deadline: Instant,
+    base_budget: Duration,
+}
+
+impl<'a> SseWaitState<'a> {
+    fn note_defer(&mut self, defer_count: i64) {
+        if defer_count > self.seen_defers {
+            let delta = (defer_count - self.seen_defers) as u32;
+            let per_defer = (self.base_budget / 4)
+                .max(Duration::from_millis(50))
+                .min(Duration::from_secs(30));
+            let next = self.deadline + per_defer.saturating_mul(delta);
+            self.deadline = next.min(self.hard_deadline);
+            self.seen_defers = defer_count;
+        }
+    }
+
+    fn feed_line(&mut self, line: &str) -> Option<String> {
+        if line.starts_with(':') {
+            return None;
+        }
+        if line.is_empty() {
+            let result = if !self.data_lines.is_empty() {
+                let payload = self.data_lines.join("\n");
+                self.data_lines.clear();
+                self.handle_event(&payload)
+            } else {
+                None
+            };
+            self.event_kind.clear();
+            return result;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            self.event_kind = ev.trim().to_string();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            self.data_lines.push(data.trim_start().to_string());
+        }
+        None
+    }
+
+    fn handle_event(&mut self, payload: &str) -> Option<String> {
+        let ev: Value = serde_json::from_str(payload).ok()?;
+        let obj = ev.as_object()?;
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.event_kind);
+        let ev_ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+        let ev_wf = obj
+            .get("workflow_id")
+            .or_else(|| obj.get("activityId"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ev_run = obj
+            .get("run_id")
+            .or_else(|| obj.get("runId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ns_ok = ev_ns.is_empty() || ev_ns == self.ns;
+        let run_ok = ev_run.is_empty() || ev_run == self.run_id;
+        if !(ns_ok && ev_wf == self.job_id && run_ok) {
+            return None;
+        }
+        if kind == "activity.deferred" {
+            let dc = obj
+                .get("data")
+                .and_then(Value::as_object)
+                .and_then(|d| d.get("deferCount"))
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            self.note_defer(dc);
+            return None;
+        }
+        if TERMINAL_SSE_EVENTS.contains(&kind) {
+            return Some(kind.to_string());
+        }
+        None
+    }
+}
+
+/// Wait for a GPU queue activity via immediate status pre-check + live SSE stream
+/// (`GET /v1/workflow/events?namespace=<ns>`), then fetch final activity details.
+async fn wait_gpu_job(
+    seam: &Seam,
+    ns: &str,
+    job_id: &str,
+    run_id: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let base_budget = timeout.max(Duration::from_millis(50));
+    let start = Instant::now();
+    let mut state = SseWaitState {
+        ns,
+        job_id,
+        run_id,
+        event_kind: String::new(),
+        data_lines: Vec::new(),
+        seen_defers: 0,
+        deadline: start + base_budget,
+        hard_deadline: start
+            + std::cmp::max(
+                base_budget.saturating_mul(3),
+                base_budget + Duration::from_secs(120),
+            ),
+        base_budget,
+    };
+    let mut reconnect_attempt: u32 = 0;
+
+    loop {
+        let snap0 = describe_activity(seam, ns, job_id, run_id).await?;
+        if is_terminal_activity(&snap0) {
+            return Ok(snap0);
+        }
+        if let Some(dc) = snap0.get("deferCount").and_then(Value::as_i64) {
+            state.note_defer(dc);
+        }
+
+        let remaining = state.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let mut slice = [snap0];
+            annotate_waiting_jobs(seam, &mut slice).await;
+            let last = &slice[0];
+            let st = activity_state(last);
+            let dc = last
+                .get("deferCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(state.seen_defers);
+            let busy = last
+                .get("lastBusyReason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let why = last.get("waiting_on").and_then(Value::as_str).unwrap_or("");
+            let mut suffix = String::new();
+            if dc > 0 || !busy.is_empty() {
+                suffix.push_str(&format!(", deferCount={dc}, lastBusyReason={busy:?}"));
+            }
+            if !why.is_empty() {
+                suffix.push_str(&format!(", waiting_on={why:?}"));
+            }
+            bail!("timed out waiting for gpu job {job_id:?} (last state: {st:?}{suffix})");
+        }
+
+        let query = vec![format!("namespace={ns}")];
+        let connect_timeout = remaining.min(Duration::from_secs(30));
+        let mut resp = match seam
+            .open_sse(WORKFLOW_EVENTS_PATH, &query, connect_timeout)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(http) = err.downcast_ref::<HttpStatusError>() {
+                    if matches!(http.status, 401 | 403 | 404 | 405 | 501) {
+                        return Err(err);
+                    }
+                }
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                let rem = state.deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    continue;
+                }
+                let backoff = Duration::from_millis(250 * (1_u64 << reconnect_attempt.min(5)))
+                    .min(Duration::from_secs(5))
+                    .min(rem);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+
+        let mut buf = String::new();
+        let mut terminal_event: Option<String> = None;
+        loop {
+            let rem = state.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, resp.chunk()).await {
+                Ok(Ok(Some(bytes))) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(nl) = buf.find('\n') {
+                        let line = buf[..nl].trim_end_matches('\r').to_string();
+                        buf.drain(..=nl);
+                        if let Some(ev) = state.feed_line(&line) {
+                            terminal_event = Some(ev);
+                            break;
+                        }
+                    }
+                    if terminal_event.is_some() {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    if !buf.is_empty() {
+                        let line = buf.trim_end_matches('\r').to_string();
+                        buf.clear();
+                        if let Some(ev) = state.feed_line(&line) {
+                            terminal_event = Some(ev);
+                        }
+                    }
+                    if terminal_event.is_none() && !state.data_lines.is_empty() {
+                        if let Some(ev) = state.feed_line("") {
+                            terminal_event = Some(ev);
+                        }
+                    }
+                    break;
+                }
+                Ok(Err(_)) => {
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if let Some(ev_kind) = terminal_event {
+            let mut final_snap = describe_activity(seam, ns, job_id, run_id).await?;
+            if let Some(obj) = final_snap.as_object_mut() {
+                obj.insert("terminal_event".into(), json!(ev_kind));
+            }
+            return Ok(final_snap);
+        }
+
+        let snap = describe_activity(seam, ns, job_id, run_id).await?;
+        if is_terminal_activity(&snap) {
+            return Ok(snap);
+        }
+
+        let rem = state.deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            reconnect_attempt = reconnect_attempt.saturating_add(1);
+            let backoff = Duration::from_millis(250 * (1_u64 << reconnect_attempt.min(5)))
+                .min(Duration::from_secs(5))
+                .min(rem);
+            tokio::time::sleep(backoff).await;
+        }
+    }
+}
+
+/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
+pub(crate) async fn dispatch_gpu_queue(
+    seam: &Seam,
+    opts: &GpuQueueDispatchOptions,
+) -> Result<Value> {
+    if opts.command.trim().is_empty() {
+        bail!("--command is required for science dispatch");
+    }
+    let ns = opts
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_JOBS_NAMESPACE);
+    let act_type = opts
+        .activity_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ACTIVITY_TYPE);
+
+    let explicit_targets: Vec<String> = parse_targets(opts.target.as_deref())
+        .into_iter()
+        .filter(|t| !t.eq_ignore_ascii_case("any") && t != DEFAULT_JOBS_NAMESPACE)
+        .collect();
+
+    let mut dispatched: Vec<Value> = Vec::new();
+    let multi_mode = opts.fanout || explicit_targets.len() > 1;
+
+    if !explicit_targets.is_empty() {
+        let mut status_map: std::collections::HashMap<String, &'static str> =
+            std::collections::HashMap::new();
+        if let Ok(machines) = fetch_machines(seam, false, true, None, None, None).await {
+            for m in machines {
+                let st = m
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let label = if ONLINE_MACHINE_STATES.contains(&st.as_str()) {
+                    "online"
+                } else {
+                    "queued_until_online"
+                };
+                for key in ["id", "hostname"] {
+                    if let Some(v) = m.get(key).and_then(Value::as_str) {
+                        let lower = v.to_ascii_lowercase();
+                        status_map.insert(lower.clone(), label);
+                        if let Some(stripped) = lower.strip_suffix("-hanzod") {
+                            status_map.insert(stripped.to_string(), label);
+                        }
+                    }
+                }
+            }
+        }
+        for raw_t in &explicit_targets {
+            let clean_t = raw_t.strip_prefix("gpu:").unwrap_or(raw_t);
+            let m_status = status_map
+                .get(&clean_t.to_ascii_lowercase())
+                .copied()
+                .unwrap_or("queued_until_online");
+            dispatched.push(
+                dispatch_single_gpu_activity(seam, opts, ns, act_type, clean_t, m_status).await?,
+            );
+        }
+    } else {
+        let mut machines = match fetch_machines(
+            seam,
+            !opts.allow_when_busy,
+            false,
+            None,
+            opts.backend.as_deref(),
+            None,
+        )
+        .await
+        {
+            Ok(list) => list,
+            Err(err) if is_science_unavailable_error(&err) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        if let Some(min_gb) = opts.min_memory_gb {
+            machines.retain(|m| {
+                let mem = machine_memory_gb(m);
+                mem <= 0.0 || mem >= min_gb
+            });
+        }
+        machines.sort_by(|a, b| {
+            let key = |m: &Value| {
+                let idle = !m.get("busy").and_then(Value::as_bool).unwrap_or(false);
+                let has_gpu = m
+                    .get("gpus")
+                    .and_then(Value::as_array)
+                    .is_some_and(|g| !g.is_empty());
+                let mem_centi = (machine_memory_gb(m) * 100.0).round() as u64;
+                let cpus = m.get("cpus").and_then(Value::as_u64).unwrap_or(0);
+                let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                (idle, has_gpu, mem_centi, cpus, id)
+            };
+            key(b).cmp(&key(a))
+        });
+
+        if opts.fanout {
+            let targets: Vec<String> = if machines.is_empty() {
+                vec!["any".to_string()]
+            } else {
+                machines
+                    .iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            };
+            for t in &targets {
+                let m_status = if t == "any" {
+                    "queued_until_online"
+                } else {
+                    "online"
+                };
+                dispatched.push(
+                    dispatch_single_gpu_activity(seam, opts, ns, act_type, t, m_status).await?,
+                );
+            }
+        } else {
+            let chosen = machines
+                .first()
+                .and_then(|m| m.get("id").and_then(Value::as_str))
+                .unwrap_or("any");
+            let m_status = if chosen != "any" {
+                "online"
+            } else {
+                "queued_until_online"
+            };
+            dispatched.push(
+                dispatch_single_gpu_activity(seam, opts, ns, act_type, chosen, m_status).await?,
+            );
+        }
+    }
+
+    if opts.wait && !opts.dry_run {
+        let wait_secs = opts.wait_timeout_seconds.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
+        let timeout = Duration::from_secs(wait_secs.max(1));
+        let mut completed = Vec::with_capacity(dispatched.len());
+        for d in dispatched {
+            if d.get("deduplicated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && is_terminal_activity(&d)
+            {
+                completed.push(d);
+                continue;
+            }
+            let job_id = d
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let run_id = d
+                .get("runId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&job_id)
+                .to_string();
+            let mut res = wait_gpu_job(seam, ns, &job_id, &run_id, timeout).await?;
+            if let Some(obj) = res.as_object_mut() {
+                for key in [
+                    "taskQueue",
+                    "task_queue",
+                    "machine",
+                    "machine_status",
+                    "worker_budget_seconds",
+                    "deduplicated",
+                    "existing",
+                    "dedup_key",
+                    "dedup_reason",
+                ] {
+                    if let Some(v) = d.get(key) {
+                        obj.entry(key.to_string()).or_insert_with(|| v.clone());
+                    }
+                }
+                obj.insert("client_wait_timeout_seconds".into(), json!(wait_secs as f64));
+            }
+            completed.push(res);
+        }
+        dispatched = completed;
+    }
+
+    if !multi_mode && dispatched.len() == 1 {
+        Ok(dispatched.into_iter().next().unwrap())
+    } else {
+        Ok(json!({
+            "namespace": ns,
+            "count": dispatched.len(),
+            "data": dispatched,
+        }))
+    }
+}
+
+async fn dispatch_science_command(
+    seam: &Seam,
+    args: DispatchJobArgs,
+    default_json: bool,
+) -> Result<()> {
+    let as_json = args.json || default_json;
+    if args.uses_gpu_queue() {
+        let opts = args.into_gpu_queue_options()?;
+        let val = dispatch_gpu_queue(seam, &opts).await?;
+        emit(&val, as_json)
+    } else {
+        let req = args.into_request()?;
+        let receipt = dispatch_research_job(seam, &req).await?;
+        emit(&serde_json::to_value(receipt)?, as_json)
+    }
 }
 
 async fn lookup_item_with_research_fallback(
@@ -2563,24 +4110,19 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             let val = lookup_status(&seam, &id, run_id.as_deref(), &namespace).await?;
             emit(&val, json || default_json)
         }
-        Some(ScienceCommand::Dispatch { action, spec }) => match action {
-            Some(DispatchAction::Cancel { id, json }) => {
-                let val = cancel_research_dispatch(&seam, &id).await?;
-                emit(&val, json || default_json)
+        Some(ScienceCommand::Dispatch(dispatch)) => {
+            let DispatchArgs { action, spec } = *dispatch;
+            match action {
+                Some(DispatchAction::Cancel { id, json }) => {
+                    let val = cancel_research_dispatch(&seam, &id).await?;
+                    emit(&val, json || default_json)
+                }
+                Some(DispatchAction::Submit(args)) => {
+                    dispatch_science_command(&seam, *args, default_json).await
+                }
+                None => dispatch_science_command(&seam, spec, default_json).await,
             }
-            Some(DispatchAction::Submit(args)) => {
-                let as_json = args.json || default_json;
-                let req = args.into_request()?;
-                let receipt = dispatch_research_job(&seam, &req).await?;
-                emit(&serde_json::to_value(receipt)?, as_json)
-            }
-            None => {
-                let as_json = spec.json || default_json;
-                let req = spec.into_request()?;
-                let receipt = dispatch_research_job(&seam, &req).await?;
-                emit(&serde_json::to_value(receipt)?, as_json)
-            }
-        },
+        }
         Some(ScienceCommand::Compare {
             study,
             baseline,
@@ -3623,5 +5165,712 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no run, study, or job found"), "{err}");
+    }
+
+    #[test]
+    fn parses_gpu_queue_dispatch_flags_alias_and_routing() {
+        // 1. Existing /v1/research/dispatch path stays selected when --kind/--repo given without queue flags
+        let legacy = TestCli::try_parse_from([
+            "hanzo",
+            "dispatch",
+            "--kind",
+            "bench",
+            "--repo",
+            "hanzoai/cli",
+            "--command",
+            "cargo test",
+        ])
+        .unwrap();
+        match legacy.science.command {
+            Some(ScienceCommand::Dispatch(d)) => {
+                assert!(!d.spec.uses_gpu_queue());
+            }
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
+
+        // 2. `hanzo science queue` alias and full GPU queue flags route to shared GPU queue
+        let queued = TestCli::try_parse_from([
+            "hanzo",
+            "queue",
+            "--target",
+            "any",
+            "--backend",
+            "cuda",
+            "--min-memory-gb",
+            "60",
+            "--fanout",
+            "--allow-when-busy",
+            "--max-compute-seconds",
+            "1800",
+            "--type",
+            "research.bench",
+            "--namespace",
+            "gpu-jobs",
+            "--idempotency-key",
+            "eval-gpqa-1",
+            "--force-new",
+            "--dry-run",
+            "--wait",
+            "--command",
+            "hanzo eval run --suite core",
+        ])
+        .unwrap();
+        match queued.science.command {
+            Some(ScienceCommand::Dispatch(d)) => {
+                assert!(d.spec.uses_gpu_queue());
+                let opts = d.spec.into_gpu_queue_options().unwrap();
+                assert_eq!(opts.target.as_deref(), Some("any"));
+                assert_eq!(opts.backend.as_deref(), Some("CUDA"));
+                assert_eq!(opts.min_memory_gb, Some(60.0));
+                assert!(opts.fanout);
+                assert!(opts.allow_when_busy);
+                assert_eq!(opts.max_compute_seconds, Some(1800));
+                assert_eq!(opts.activity_type.as_deref(), Some("research.bench"));
+                assert_eq!(opts.namespace.as_deref(), Some("gpu-jobs"));
+                assert_eq!(opts.idempotency_key.as_deref(), Some("eval-gpqa-1"));
+                assert!(opts.force_new);
+                assert!(opts.dry_run);
+                assert!(opts.wait);
+                assert_eq!(opts.command, "hanzo eval run --suite core");
+            }
+            other => panic!("expected Dispatch via queue alias, got {other:?}"),
+        }
+
+        // 3. Invalid backend or non-positive min-memory-gb / max-compute-seconds fail closed
+        for bad in [
+            &["hanzo", "queue", "--backend", "TPU", "--command", "true"][..],
+            &[
+                "hanzo",
+                "queue",
+                "--min-memory-gb",
+                "0",
+                "--command",
+                "true",
+            ],
+            &[
+                "hanzo",
+                "queue",
+                "--max-compute-seconds",
+                "0",
+                "--command",
+                "true",
+            ],
+        ] {
+            assert!(
+                TestCli::try_parse_from(bad).is_err(),
+                "expected parse error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
+        assert_eq!(resolve_task_queue(None), "gpu-jobs");
+        assert_eq!(resolve_task_queue(Some("any")), "gpu-jobs");
+        assert_eq!(resolve_task_queue(Some("gpu-jobs")), "gpu-jobs");
+        assert_eq!(resolve_task_queue(Some("dgx")), "gpu:dgx");
+        assert_eq!(resolve_task_queue(Some("gpu:evo")), "gpu:evo");
+
+        // Exact golden vectors from `hanzo_research.tasks.compute_dedup_key`
+        let mut p1 = Map::new();
+        p1.insert("command".into(), json!("echo hi"));
+        let k1 = compute_dedup_key("gpu-jobs", "gpu:dgx", "research.bench", &p1, Some("eval-gpqa-1"));
+        assert_eq!(
+            k1,
+            "dde2affc74506d187a4e82b7a3506cb65d454f5b6ef671e9fd0926dadf65c2e0"
+        );
+
+        let mut p2 = Map::new();
+        p2.insert("command".into(), json!("  hanzo   eval   run --suite core  "));
+        p2.insert("when_idle_only".into(), json!(true));
+        p2.insert("allow_when_busy".into(), json!(false));
+        p2.insert("_dedup_key".into(), json!("ignored"));
+        p2.insert("nonce".into(), json!("abc"));
+        let k2 = compute_dedup_key("gpu-jobs", "gpu-jobs", "research.bench", &p2, None);
+        assert_eq!(
+            k2,
+            "bb9409cbfc6e3a3842ef8c6a90dd2458799e5823493ce81160fd62a39d2cfd02"
+        );
+    }
+
+    #[tokio::test]
+    async fn gpu_queue_selects_best_idle_cuda_machine_and_supports_fanout_and_shared_fallback() {
+        let all_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let all_busy_bg = std::sync::Arc::clone(&all_busy);
+        let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
+            let busy_now = all_busy_bg.load(std::sync::atomic::Ordering::SeqCst);
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/compute/fleet/workers") => (
+                    200,
+                    json!({
+                        "workers": [
+                            {
+                                "id": "van",
+                                "hostname": "van",
+                                "status": "busy",
+                                "busy": true,
+                                "busyReason": "gpu_utilization_high",
+                                "memory": "128 GiB",
+                                "cpus": 20,
+                                "gpus": [{"name": "NVIDIA GB10", "memoryTotal": "128 GiB"}]
+                            },
+                            {
+                                "id": "mini-cuda",
+                                "hostname": "mini-cuda",
+                                "status": "online",
+                                "busy": busy_now,
+                                "memory": "24 GiB",
+                                "cpus": 8,
+                                "gpus": [{"name": "NVIDIA RTX 4090", "memoryTotal": "24 GiB"}]
+                            },
+                            {
+                                "id": "evo",
+                                "hostname": "evo",
+                                "status": "online",
+                                "busy": busy_now,
+                                "memory": "128 GiB",
+                                "cpus": 32,
+                                "gpus": [{"name": "AMD Strix Halo", "memoryTotal": "128 GiB"}]
+                            },
+                            {
+                                "id": "ra",
+                                "hostname": "ra",
+                                "status": "online",
+                                "busy": busy_now,
+                                "memory": "80 GiB",
+                                "cpus": 16,
+                                "gpus": [{"name": "NVIDIA H100", "memoryTotal": "80 GiB"}]
+                            },
+                            {
+                                "id": "dgx",
+                                "hostname": "dgx",
+                                "status": "online",
+                                "busy": busy_now,
+                                "memory": "128 GiB",
+                                "cpus": 20,
+                                "gpus": [{"name": "NVIDIA GB10", "memoryTotal": "128 GiB"}]
+                            }
+                        ]
+                    }),
+                ),
+                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                    (200, json!({"activities": []}))
+                }
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                    200,
+                    json!({
+                        "activityId": req.body["activityId"],
+                        "runId": req.body["runId"],
+                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                        "taskQueue": req.body["taskQueue"]
+                    }),
+                ),
+                _ => (404, json!({"error": "not found"})),
+            }
+        })
+        .await;
+
+        let seam = Seam::for_http_test(&base_url, "test-token", None);
+
+        // 1. Best-idle selection: --target any --backend CUDA --min-memory-gb 60 -> picks `dgx` (128 GiB > ra 80 GiB; skips busy van, 24 GiB mini-cuda, ROCM evo)
+        let opts = GpuQueueDispatchOptions {
+            command: "hanzo eval run --suite core".to_string(),
+            target: Some("any".to_string()),
+            backend: Some("CUDA".to_string()),
+            min_memory_gb: Some(60.0),
+            max_compute_seconds: Some(900),
+            ..Default::default()
+        };
+        let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
+        assert_eq!(dispatched["machine"], json!("dgx"));
+        assert_eq!(dispatched["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dispatched["deduplicated"], json!(false));
+        assert_eq!(dispatched["existing"], json!(false));
+        assert_eq!(dispatched["worker_budget_seconds"], json!(900));
+
+        let posts: Vec<RecordedRequest> = reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .cloned()
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
+        assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(posts[0].body["type"], json!("research.bench"));
+        assert_eq!(posts[0].body["activityType"]["name"], json!("research.bench"));
+        assert_eq!(posts[0].body["startToCloseTimeout"], json!("900s"));
+        assert_eq!(posts[0].body["input"]["required_backend"], json!("CUDA"));
+        assert_eq!(posts[0].body["input"]["min_memory_gb"], json!(60.0));
+        assert_eq!(posts[0].body["input"]["target_machine"], json!("dgx"));
+        assert_eq!(posts[0].body["input"]["when_idle_only"], json!(true));
+        assert_eq!(posts[0].body["input"]["allow_when_busy"], json!(false));
+
+        // 2. --fanout dispatches to both matching idle CUDA >= 60 GiB machines (`dgx`, `ra`)
+        reqs.lock().unwrap().clear();
+        let mut fanout_opts = opts.clone();
+        fanout_opts.fanout = true;
+        let fanned = dispatch_gpu_queue(&seam, &fanout_opts).await.unwrap();
+        assert_eq!(fanned["count"], json!(2));
+        let queues: Vec<&str> = fanned["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["taskQueue"].as_str())
+            .collect();
+        assert_eq!(queues, vec!["gpu:dgx", "gpu:ra"]);
+
+        // 3. When all matching machines are busy, falls back to shared `"gpu-jobs"` queue
+        reqs.lock().unwrap().clear();
+        all_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fallback = dispatch_gpu_queue(&seam, &opts).await.unwrap();
+        assert_eq!(fallback["machine"], json!("any"));
+        assert_eq!(fallback["taskQueue"], json!("gpu-jobs"));
+    }
+
+    #[tokio::test]
+    async fn gpu_queue_deduplicates_by_idempotency_key_and_supports_dry_run_and_force_new() {
+        use std::sync::{Arc, Mutex};
+        let store: Arc<Mutex<std::collections::HashMap<String, Value>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let store_bg = Arc::clone(&store);
+
+        let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
+            let path = req.path.as_str();
+            match (req.method.as_str(), path) {
+                ("GET", "/v1/compute/fleet/workers") => (
+                    200,
+                    json!({
+                        "workers": [{
+                            "id": "dgx",
+                            "hostname": "dgx",
+                            "status": "online",
+                            "busy": false,
+                            "memory": "128 GiB",
+                            "gpus": [{"name": "NVIDIA GB10"}]
+                        }]
+                    }),
+                ),
+                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                    let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
+                    (200, json!({"activities": vals}))
+                }
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                    let tail = p
+                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
+                        .unwrap_or("");
+                    let aid = tail.split('/').next().unwrap_or("");
+                    if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
+                        (200, existing)
+                    } else {
+                        (404, json!({"error": "not found"}))
+                    }
+                }
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                    let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
+                    let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
+                    let saved = json!({
+                        "id": aid,
+                        "activityId": aid,
+                        "runId": rid,
+                        "status": "ACTIVITY_TASK_STATE_RUNNING",
+                        "taskQueue": req.body["taskQueue"],
+                        "type": req.body["type"],
+                        "input": req.body["input"]
+                    });
+                    store_bg.lock().unwrap().insert(aid, saved.clone());
+                    (200, saved)
+                }
+                _ => (404, json!({"error": "not found"})),
+            }
+        })
+        .await;
+
+        let seam = Seam::for_http_test(&base_url, "test-token", None);
+
+        // 1. --dry-run before launch sends ZERO POSTs and reports would_dispatch: true
+        let dry_opts = GpuQueueDispatchOptions {
+            command: "hanzo eval run --suite gpqa_diamond".to_string(),
+            target: Some("dgx".to_string()),
+            idempotency_key: Some("eval-gpqa-1".to_string()),
+            dry_run: true,
+            ..Default::default()
+        };
+        let dry = dispatch_gpu_queue(&seam, &dry_opts).await.unwrap();
+        assert_eq!(dry["dry_run"], json!(true));
+        assert_eq!(dry["would_dispatch"], json!(true));
+        assert_eq!(dry["deduplicated"], json!(false));
+        assert_eq!(dry["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(
+            reqs.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            0
+        );
+
+        // 2. First real dispatch issues exactly 1 POST
+        let live_opts = GpuQueueDispatchOptions {
+            dry_run: false,
+            ..dry_opts.clone()
+        };
+        let first = dispatch_gpu_queue(&seam, &live_opts).await.unwrap();
+        assert_eq!(first["deduplicated"], json!(false));
+        assert_eq!(first["existing"], json!(false));
+        let first_id = first["id"].as_str().unwrap().to_string();
+        assert!(first_id.starts_with("idem-"), "expected idem- prefix: {first_id}");
+        assert_eq!(
+            reqs.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+
+        // 3. Second dispatch with same --idempotency-key attaches with ZERO additional POSTs
+        reqs.lock().unwrap().clear();
+        let dup = dispatch_gpu_queue(&seam, &live_opts).await.unwrap();
+        assert_eq!(dup["deduplicated"], json!(true));
+        assert_eq!(dup["existing"], json!(true));
+        assert_eq!(dup["id"], json!(first_id));
+        assert_eq!(dup["runId"], first["runId"]);
+        assert_eq!(
+            reqs.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            0,
+            "duplicate dispatch must never POST a second job"
+        );
+
+        // 4. --dry-run while active detects duplicate with ZERO POSTs
+        reqs.lock().unwrap().clear();
+        let dry_dup = dispatch_gpu_queue(&seam, &dry_opts).await.unwrap();
+        assert_eq!(dry_dup["dry_run"], json!(true));
+        assert_eq!(dry_dup["would_dispatch"], json!(false));
+        assert_eq!(dry_dup["deduplicated"], json!(true));
+        assert_eq!(dry_dup["existing"], json!(true));
+        assert_eq!(dry_dup["id"], json!(first_id));
+        assert_eq!(
+            reqs.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            0
+        );
+
+        // 5. --force-new bypasses dedup and issues a new POST
+        reqs.lock().unwrap().clear();
+        let force_opts = GpuQueueDispatchOptions {
+            force_new: true,
+            ..live_opts
+        };
+        let forced = dispatch_gpu_queue(&seam, &force_opts).await.unwrap();
+        assert_eq!(forced["deduplicated"], json!(false));
+        assert_ne!(forced["id"], json!(first_id));
+        assert_eq!(
+            reqs.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn gpu_queue_wait_consumes_live_sse_and_fetches_final_activity() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let completed = Arc::new(AtomicBool::new(false));
+        let sse_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let saved_id: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+        let completed_bg = Arc::clone(&completed);
+        let sse_paths_bg = Arc::clone(&sse_paths);
+        let saved_id_bg = Arc::clone(&saved_id);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let completed = Arc::clone(&completed_bg);
+                let sse_paths = Arc::clone(&sse_paths_bg);
+                let saved_id = Arc::clone(&saved_id_bg);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(header_end) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let body: Value =
+                        serde_json::from_slice(&raw[header_end..raw.len().min(header_end + content_len)])
+                            .unwrap_or(Value::Null);
+
+                    if method == "GET" && path.starts_with("/v1/workflow/events") {
+                        sse_paths.lock().unwrap().push(path.to_string());
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let jid = saved_id.lock().unwrap().clone();
+                        completed.store(true, Ordering::SeqCst);
+                        let ev = json!({
+                            "kind": "activity.completed",
+                            "namespace": "gpu-jobs",
+                            "workflow_id": jid,
+                            "run_id": jid,
+                        });
+                        let frame = format!("event: activity.completed\ndata: {ev}\n\n");
+                        let _ = stream.write_all(frame.as_bytes()).await;
+                        return;
+                    }
+
+                    let (status, resp_body) = match (method, path) {
+                        ("GET", "/v1/compute/fleet/workers") => (
+                            200,
+                            json!({"workers": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
+                        ),
+                        ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                            (200, json!({"activities": []}))
+                        }
+                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                            let jid = body["activityId"].as_str().unwrap_or("").to_string();
+                            *saved_id.lock().unwrap() = jid.clone();
+                            (
+                                200,
+                                json!({
+                                    "id": jid,
+                                    "activityId": jid,
+                                    "runId": jid,
+                                    "status": "ACTIVITY_TASK_STATE_RUNNING",
+                                    "taskQueue": body["taskQueue"]
+                                }),
+                            )
+                        }
+                        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                            let jid = saved_id.lock().unwrap().clone();
+                            if jid.is_empty() {
+                                (404, json!({"error": "not found"}))
+                            } else if completed.load(Ordering::SeqCst) {
+                                (
+                                    200,
+                                    json!({
+                                        "id": jid,
+                                        "activityId": jid,
+                                        "runId": jid,
+                                        "status": "ACTIVITY_TASK_STATE_COMPLETED",
+                                        "result": {"pass_rate": 0.94}
+                                    }),
+                                )
+                            } else {
+                                (
+                                    200,
+                                    json!({
+                                        "id": jid,
+                                        "activityId": jid,
+                                        "runId": jid,
+                                        "status": "ACTIVITY_TASK_STATE_RUNNING"
+                                    }),
+                                )
+                            }
+                        }
+                        _ => (404, json!({"error": "not found"})),
+                    };
+                    let text = resp_body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        text.len(),
+                        text
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let seam = Seam::for_http_test(&base_url, "test-token", None);
+        let opts = GpuQueueDispatchOptions {
+            command: "hanzo eval run --suite core".to_string(),
+            target: Some("dgx".to_string()),
+            wait: true,
+            wait_timeout_seconds: Some(10),
+            ..Default::default()
+        };
+        let done = dispatch_gpu_queue(&seam, &opts).await.unwrap();
+        assert_eq!(done["status"], json!("ACTIVITY_TASK_STATE_COMPLETED"));
+        assert_eq!(done["terminal_event"], json!("activity.completed"));
+        assert_eq!(done["result"]["pass_rate"], json!(0.94));
+        assert_eq!(
+            sse_paths.lock().unwrap().as_slice(),
+            &["/v1/workflow/events?namespace=gpu-jobs".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn eval_run_queue_strips_flags_reconstructs_command_and_dispatches() {
+        use crate::commands::eval::extract_eval_run_queue_options;
+
+        // 1. Without --queue, returns None so hanzo-gen receives args untouched
+        let plain: Vec<String> = ["--suite", "core", "--study", "s1", "--json"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(extract_eval_run_queue_options(&plain).unwrap().is_none());
+
+        // 2. --help bypasses queue interception even if --queue is present
+        let help: Vec<String> = ["--queue", "--help"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(extract_eval_run_queue_options(&help).unwrap().is_none());
+
+        // 3. Extracts all queue flags (both space and `=` forms), preserves eval flags & quoting
+        let argv: Vec<String> = [
+            "--queue",
+            "--target",
+            "any",
+            "--backend=cuda",
+            "--min-memory-gb",
+            "60",
+            "--idempotency-key=eval-gpqa-1",
+            "--max-compute-seconds",
+            "1800",
+            "--wait",
+            "--suite",
+            "gpqa_diamond",
+            "--study",
+            "zen7-qual",
+            "--model",
+            "zen7",
+            "--notes",
+            "two words",
+            "--json",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let opts = extract_eval_run_queue_options(&argv)
+            .unwrap()
+            .expect("expected queued eval options");
+        assert_eq!(opts.target.as_deref(), Some("any"));
+        assert_eq!(opts.backend.as_deref(), Some("CUDA"));
+        assert_eq!(opts.min_memory_gb, Some(60.0));
+        assert_eq!(opts.idempotency_key.as_deref(), Some("eval-gpqa-1"));
+        assert_eq!(opts.max_compute_seconds, Some(1800));
+        assert!(opts.wait);
+        assert_eq!(opts.study_id.as_deref(), Some("zen7-qual"));
+        assert_eq!(
+            opts.command,
+            "hanzo eval run --suite gpqa_diamond --study zen7-qual --model zen7 --notes 'two words' --json"
+        );
+
+        // 4. Invalid queue flag values fail closed
+        for bad in [
+            vec!["--queue", "--idempotency-key="],
+            vec!["--queue", "--max-compute-seconds", "0"],
+            vec!["--queue", "--backend", "invalid"],
+            vec!["--queue", "--target"],
+        ] {
+            let v: Vec<String> = bad.into_iter().map(str::to_string).collect();
+            assert!(extract_eval_run_queue_options(&v).is_err(), "{v:?}");
+        }
+
+        // 5. End-to-end mock-HTTP dispatch of extracted eval run options
+        let (base_url, reqs) = spawn_mock_dispatch_server(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/compute/fleet/workers") => (
+                200,
+                json!({
+                    "workers": [{
+                        "id": "dgx",
+                        "hostname": "dgx",
+                        "status": "online",
+                        "busy": false,
+                        "memory": "128 GiB",
+                        "gpus": [{"name": "NVIDIA GB10"}]
+                    }]
+                }),
+            ),
+            ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+            ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                (200, json!({"activities": []}))
+            }
+            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                200,
+                json!({
+                    "id": req.body["activityId"],
+                    "activityId": req.body["activityId"],
+                    "runId": req.body["runId"],
+                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                    "taskQueue": req.body["taskQueue"]
+                }),
+            ),
+            _ => (404, json!({"error": "not found"})),
+        })
+        .await;
+
+        let seam = Seam::for_http_test(&base_url, "test-token", None);
+        let mut dispatch_opts = opts;
+        dispatch_opts.wait = false;
+        let out = dispatch_gpu_queue(&seam, &dispatch_opts).await.unwrap();
+        assert_eq!(out["taskQueue"], json!("gpu:dgx"));
+        let post = reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.method == "POST")
+            .cloned()
+            .expect("expected POST activity");
+        assert_eq!(
+            post.body["input"]["command"],
+            json!("hanzo eval run --suite gpqa_diamond --study zen7-qual --model zen7 --notes 'two words' --json")
+        );
+        assert_eq!(post.body["input"]["study_id"], json!("zen7-qual"));
+        assert_eq!(post.body["input"]["required_backend"], json!("CUDA"));
+        assert_eq!(post.body["input"]["min_memory_gb"], json!(60.0));
+        assert_eq!(post.body["input"]["max_compute_seconds"], json!(1800));
     }
 }

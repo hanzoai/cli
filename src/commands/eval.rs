@@ -1848,10 +1848,229 @@ pub fn format_report(report: &EvalReport) -> String {
     out
 }
 
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'+' | b',' | b'@'
+                )
+        })
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Reconstruct the exact `hanzo eval run ...` shell command line from the
+/// non-queue arguments that remain after stripping cloud queue flags.
+pub fn reconstruct_eval_run_command(remaining: &[String]) -> String {
+    let mut parts = Vec::with_capacity(remaining.len() + 3);
+    parts.push("hanzo".to_string());
+    parts.push("eval".to_string());
+    parts.push("run".to_string());
+    for arg in remaining {
+        parts.push(shell_quote_arg(arg));
+    }
+    parts.join(" ")
+}
+
+fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
+    let next_idx = *idx + 1;
+    let Some(val) = args.get(next_idx) else {
+        bail!("{flag} requires a value");
+    };
+    *idx = next_idx;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        bail!("{flag} requires a non-empty value");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Intercept `--queue` (and cloud GPU queue flags) on `hanzo eval run` before
+/// handing off to `hanzo-gen`. Returns `Ok(None)` when `--queue` is absent.
+pub fn extract_eval_run_queue_options(
+    args: &[String],
+) -> Result<Option<crate::commands::science::GpuQueueDispatchOptions>> {
+    let mut has_queue = false;
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--help" || arg == "-h" {
+            return Ok(None);
+        }
+        if arg == "--queue" {
+            has_queue = true;
+        }
+    }
+    if !has_queue {
+        return Ok(None);
+    }
+
+    let mut opts = crate::commands::science::GpuQueueDispatchOptions::default();
+    let mut remaining: Vec<String> = Vec::with_capacity(args.len());
+    let mut after_dd = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if after_dd {
+            remaining.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_dd = true;
+            remaining.push(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        match arg.as_str() {
+            "--queue" => {}
+            "--wait" => opts.wait = true,
+            "--fanout" => opts.fanout = true,
+            "--allow-when-busy" => opts.allow_when_busy = true,
+            "--force-new" => opts.force_new = true,
+            "--dry-run" => opts.dry_run = true,
+            "--target" | "--gpu" => {
+                opts.target = Some(next_flag_value(args, &mut i, arg)?);
+            }
+            "--backend" => {
+                let raw = next_flag_value(args, &mut i, arg)?;
+                opts.backend = Some(
+                    crate::commands::science::parse_backend_name(&raw)
+                        .map_err(|e| anyhow!("{e}"))?,
+                );
+            }
+            "--min-memory-gb" => {
+                let raw = next_flag_value(args, &mut i, arg)?;
+                opts.min_memory_gb = Some(
+                    crate::commands::science::parse_positive_f64(&raw)
+                        .map_err(|e| anyhow!("{e}"))?,
+                );
+            }
+            "--idempotency-key" => {
+                opts.idempotency_key = Some(next_flag_value(args, &mut i, arg)?);
+            }
+            "--max-compute-seconds" => {
+                let raw = next_flag_value(args, &mut i, arg)?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|_| anyhow!("invalid --max-compute-seconds value {raw:?}"))?;
+                if secs == 0 {
+                    bail!("--max-compute-seconds must be > 0");
+                }
+                opts.max_compute_seconds = Some(secs);
+            }
+            "--namespace" => {
+                opts.namespace = Some(next_flag_value(args, &mut i, arg)?);
+            }
+            "--timeout-seconds" => {
+                let raw = next_flag_value(args, &mut i, arg)?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|_| anyhow!("invalid --timeout-seconds value {raw:?}"))?;
+                if secs == 0 {
+                    bail!("--timeout-seconds must be > 0");
+                }
+                opts.wait_timeout_seconds = Some(secs);
+            }
+            _ => {
+                if let Some(val) = arg
+                    .strip_prefix("--target=")
+                    .or_else(|| arg.strip_prefix("--gpu="))
+                {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        bail!("--target requires a non-empty value");
+                    }
+                    opts.target = Some(trimmed.to_string());
+                } else if let Some(val) = arg.strip_prefix("--backend=") {
+                    opts.backend = Some(
+                        crate::commands::science::parse_backend_name(val)
+                            .map_err(|e| anyhow!("{e}"))?,
+                    );
+                } else if let Some(val) = arg.strip_prefix("--min-memory-gb=") {
+                    opts.min_memory_gb = Some(
+                        crate::commands::science::parse_positive_f64(val)
+                            .map_err(|e| anyhow!("{e}"))?,
+                    );
+                } else if let Some(val) = arg.strip_prefix("--idempotency-key=") {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        bail!("--idempotency-key must not be empty");
+                    }
+                    opts.idempotency_key = Some(trimmed.to_string());
+                } else if let Some(val) = arg.strip_prefix("--max-compute-seconds=") {
+                    let secs: u64 = val
+                        .trim()
+                        .parse()
+                        .map_err(|_| anyhow!("invalid --max-compute-seconds value {val:?}"))?;
+                    if secs == 0 {
+                        bail!("--max-compute-seconds must be > 0");
+                    }
+                    opts.max_compute_seconds = Some(secs);
+                } else if let Some(val) = arg.strip_prefix("--namespace=") {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        bail!("--namespace requires a non-empty value");
+                    }
+                    opts.namespace = Some(trimmed.to_string());
+                } else if let Some(val) = arg.strip_prefix("--timeout-seconds=") {
+                    let secs: u64 = val
+                        .trim()
+                        .parse()
+                        .map_err(|_| anyhow!("invalid --timeout-seconds value {val:?}"))?;
+                    if secs == 0 {
+                        bail!("--timeout-seconds must be > 0");
+                    }
+                    opts.wait_timeout_seconds = Some(secs);
+                } else {
+                    if arg == "--study" {
+                        if let Some(study) = args
+                            .get(i + 1)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            opts.study_id = Some(study.to_string());
+                        }
+                    } else if let Some(study) = arg.strip_prefix("--study=") {
+                        let trimmed = study.trim();
+                        if !trimmed.is_empty() {
+                            opts.study_id = Some(trimmed.to_string());
+                        }
+                    }
+                    remaining.push(arg.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    opts.command = reconstruct_eval_run_command(&remaining);
+    Ok(Some(opts))
+}
+
 /// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>` and
 /// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
 pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
     if let Some(sub) = args.subcommand {
+        if let EvalSubcommand::Run { ref args } = sub {
+            if let Some(queued) = extract_eval_run_queue_options(args)? {
+                let seam = crate::commands::product::Seam::open_with_token_fallback(
+                    cfg,
+                    paths::DEFAULT_BRAND,
+                )
+                .await?;
+                let val = crate::commands::science::dispatch_gpu_queue(&seam, &queued).await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+        }
         let (verb, rest) = match sub {
             EvalSubcommand::Run { args } => ("run", args),
             EvalSubcommand::Suites { args } => ("suites", args),
