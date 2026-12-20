@@ -9,7 +9,7 @@
 //! with ZERO mandatory Vite dependency in either path. Pass `--vite` or configure
 //! `dev.command` in `hanzo.yml` to proxy to an external dev server instead.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use colored::*;
 use hanzo_client::Method;
 use rand::RngCore;
@@ -1725,132 +1725,6 @@ async fn collect_stack_status(state: &ServerState) -> Value {
         },
         "latestBuild": latest_build
     })
-}
-
-/// Dispatch a remote `/v1/build` job (`hanzo build --cloud`), optionally polling `GET /v1/build/:id`.
-pub async fn run_cloud_build(
-    cfg: &mut Config,
-    context_dir: &Path,
-    dockerfile: Option<&Path>,
-    tags: &[String],
-    platforms: &[String],
-    wait: bool,
-) -> Result<()> {
-    let git_out = |args: &[&str]| -> Result<String> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(context_dir)
-            .output()
-            .context("running git")?;
-        if !out.status.success() {
-            bail!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8(out.stdout)?.trim().to_string())
-    };
-
-    let origin = git_out(&["remote", "get-url", "origin"])
-        .context("`hanzo build --cloud` needs a git `origin` remote (or use `hanzo build create --repo ...`)")?;
-    let repo = normalize_repo_url(&origin)?;
-    let branch =
-        git_out(&["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_else(|_| "main".into());
-    let sha = git_out(&["rev-parse", "HEAD"])?;
-    let image = tags
-        .first()
-        .cloned()
-        .ok_or_else(|| anyhow!("`hanzo build --cloud` needs `-t <registry/org/repo:tag>`"))?;
-    let df = dockerfile
-        .and_then(|p| p.to_str())
-        .unwrap_or("Dockerfile")
-        .to_string();
-
-    let mut body = json!({
-        "repo": repo,
-        "branch": branch,
-        "sha": sha,
-        "dockerfile": df,
-        "image": image,
-    });
-    if tags.len() > 1 {
-        body["tags"] = json!(tags);
-    }
-    if !platforms.is_empty() {
-        body["platforms"] = json!(platforms);
-    }
-
-    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
-    let reply = seam
-        .send(Method::POST, "/v1/build", &[], Some(body))
-        .await?;
-    if !(200..300).contains(&reply.status) {
-        bail!(
-            "POST /v1/build returned HTTP {}: {}",
-            reply.status,
-            reply.body
-        );
-    }
-    let id = reply
-        .body
-        .get("buildJobId")
-        .or_else(|| reply.body.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    println!(
-        "{} Enqueued cloud `/v1/build` job `{}` → `{}`",
-        "✓".green().bold(),
-        id.bold(),
-        image
-    );
-    if !wait || id.is_empty() {
-        println!("  Inspect: `hanzo build get {id}`");
-        return Ok(());
-    }
-
-    loop {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let poll = seam
-            .send(Method::GET, &format!("/v1/build/{id}"), &[], None)
-            .await?;
-        let st = poll
-            .body
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        println!("  • [{id}] status = {st}");
-        match st {
-            "succeeded" | "done" | "complete" => {
-                println!("{} Cloud build `{id}` succeeded!", "✓".green().bold());
-                return Ok(());
-            }
-            "failed" | "error" => {
-                bail!("cloud build `{id}` failed: {}", poll.body);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn normalize_repo_url(remote: &str) -> Result<String> {
-    if let Some(rest) = remote.strip_prefix("git@github.com:") {
-        return Ok(format!(
-            "https://github.com/{}",
-            rest.trim_end_matches(".git")
-        ));
-    }
-    if let Some(rest) = remote.strip_prefix("git@git.hanzo.ai:") {
-        return Ok(format!(
-            "https://git.hanzo.ai/{}",
-            rest.trim_end_matches(".git")
-        ));
-    }
-    if remote.starts_with("https://") {
-        return Ok(remote.trim_end_matches(".git").to_string());
-    }
-    bail!("unsupported git remote `{remote}` for `/v1/build`")
 }
 
 #[cfg(test)]

@@ -232,6 +232,12 @@ enum Commands {
         command: commands::graph::GraphCommands,
     },
 
+    /// The Hanzo Factory: runners, the queue, runs, and builds
+    Factory {
+        #[command(subcommand)]
+        command: commands::factory::FactoryCommands,
+    },
+
     /// Provide this machine as a CI runner
     Runner {
         #[command(subcommand)]

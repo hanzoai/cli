@@ -1868,3 +1868,17 @@ depends on the crate by path or pinned git rev and calls the same four things.
   local html file (scripts and DNS off); a caller that browsed hands over a
   `Shot`.
 - Ported from just-every/code (Apache-2.0); attribution in `crates/lens/NOTICE`.
+
+## `hanzo factory` is the one noun for the Factory
+
+`status`, `runs`, `cancel`, `rerun` and `build` are hand-written verbs over routes cloud already serves
+(`src/commands/factory.rs`); every one is sent as the person signed in, so there is nothing to configure. `status` is a view and keeps `hanzo status`'s law: a
+surface that did not answer is `unavailable (<reason>)`, never zero, and a pool with queued jobs and no
+runner online is named first. `build` is `POST /v1/build` followed to its end: it prints `image@digest` and
+fails if the door succeeded without one. Every verb takes `--json` and nothing else for output.
+
+`/v1/git` and `/v1/ci` are curated under it (`src/curation.rs`): their generated operations are
+`hanzo factory git …` and `hanzo factory ci …`, with their paths unchanged. `hanzo build --cloud` is gone;
+`hanzo build` is the local BuildKit build alone, and the build door's own operations (`hanzo build get ID`)
+stay where they were. `cancel` and `rerun` call `POST /v1/git/runs/{id}/cancel|rerun`, so they answer 404
+until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud.json` to it.

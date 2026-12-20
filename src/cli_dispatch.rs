@@ -181,7 +181,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 .await?
             }
         }
-        Commands::Build(args) => commands::build::run(&mut config, args).await?,
+        Commands::Build(args) => commands::build::run(args).await?,
         Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
         Commands::K8s { args } => commands::k8s::run(args).await?,
         Commands::Link {
@@ -722,6 +722,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             name,
         } => commands::share::run(&mut config, target, backend_mode, name).await?,
         Commands::Graph { command } => commands::graph::run(command, &mut config).await?,
+        Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
         Commands::Init { template, name, memory } => {
             if memory.learn {
                 commands::init::index(name.as_deref().unwrap_or("."), memory).await?;

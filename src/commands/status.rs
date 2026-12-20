@@ -242,7 +242,7 @@ pub(crate) fn opened(e: &anyhow::Error) -> String {
 /// The server's own words for a refusal, behind its status: `403 not authorized
 /// for this deploy console`. Never a bare code, and never silence. A 401 is the
 /// one exception: it is [`SIGNED_OUT`], not the gateway's body.
-fn reason(status: u16, body: &Value) -> String {
+pub(crate) fn reason(status: u16, body: &Value) -> String {
     if status == 401 {
         return SIGNED_OUT.to_string();
     }
