@@ -518,7 +518,7 @@ fn choice_letter(raw: &str) -> Option<char> {
 fn answer_line(line: &str) -> Option<Option<char>> {
     let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '*' || c == '#');
     let rest = line.strip_prefix("ANSWER:")?;
-    let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '\t' || c == '*');
+    let rest = rest.trim_start_matches([' ', '\t', '*']);
     let rest = rest.strip_prefix('(').unwrap_or(rest);
     let mut chars = rest.chars();
     let letter = chars
@@ -532,7 +532,7 @@ fn answer_line(line: &str) -> Option<Option<char>> {
 /// is graded on where it ended. If that line names no letter there is no answer: an
 /// earlier line never stands in for it.
 pub fn last_choice(response: &str) -> Option<char> {
-    response.lines().filter_map(answer_line).last().flatten()
+    response.lines().filter_map(answer_line).next_back().flatten()
 }
 
 /// A `choice_last` item whose response gives no readable answer.

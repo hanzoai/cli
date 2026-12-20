@@ -385,6 +385,8 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and pure SSE orchestration
+    Curve(crate::commands::science_curve::CurveArgs),
     #[command(external_subcommand)]
     Other(Vec<String>),
 }
@@ -4028,6 +4030,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Cancel(CancelArgs { id, json })) => {
             let val = cancel_research_dispatch(&seam, &id).await?;
             emit(&val, json || default_json)
+        }
+        Some(ScienceCommand::Curve(opts)) => {
+            crate::commands::science_curve::run(&seam, opts, default_json).await
         }
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {

@@ -224,14 +224,104 @@ async fn start_ttyd(port: u16, shell: &Shell, writable: bool) -> Result<Ttyd> {
     Ok(t)
 }
 
-/// `hanzo link [--shell S] [--read-only] [--title T]`.
-pub async fn run(
-    cfg: &mut Config,
-    shell: Option<String>,
-    read_only: bool,
-    title: Option<String>,
-) -> Result<()> {
-    let sh_kind = Shell::from_flag(shell.as_deref());
+/// Flags for `hanzo link` — the single canonical command to link this machine:
+/// Hanzo ZT network join, `/v1/devices` Ed25519 registration (with revoked-key
+/// auto-rotation, default `share_scope: "org"` + `--private` opt-out, local
+/// `hanzod :3690/v1/node/worker` SSE sync, and signed heartbeats), run-target,
+/// and console shell.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct LinkOpts {
+    /// Shell command ttyd serves (defaults to multiplexed tmux)
+    #[arg(long)]
+    pub shell: Option<String>,
+    /// Serve the browser terminal read-only
+    #[arg(long)]
+    pub read_only: bool,
+    /// Session title shown in the console
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Display name for this host in `/v1/devices` (defaults to hostname)
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Reachable ZAP endpoint (`https://...` or `wss://...`)
+    #[arg(long)]
+    pub zap: Option<String>,
+    /// Mark discovered local provider logins as shared with your other surfaces
+    #[arg(long)]
+    pub share_providers: bool,
+    /// Keep this device private to your personal account instead of sharing with the active org
+    #[arg(long)]
+    pub private: bool,
+    /// Link this host and send one signed heartbeat, then exit (for cron/tests)
+    #[arg(long)]
+    pub once: bool,
+    /// Emit raw JSON for the device link response
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl LinkOpts {
+    fn host_opts(&self) -> crate::commands::devices::host::HostLinkOpts {
+        crate::commands::devices::host::HostLinkOpts {
+            name: self.name.clone(),
+            zap: self.zap.clone(),
+            share_providers: self.share_providers,
+            private: self.private,
+            once: self.once,
+            json: self.json,
+        }
+    }
+
+    fn has_explicit_device_flags(&self) -> bool {
+        self.name.is_some()
+            || self.zap.is_some()
+            || self.share_providers
+            || self.private
+            || self.once
+            || self.json
+    }
+}
+
+async fn join_zt(caller: &Caller, quiet: bool) {
+    let joined = async {
+        let session = zt::Session::open(&caller.token).await?;
+        let name = join(caller, session.as_ref()).await;
+        if let Some(s) = session {
+            s.close().await;
+        }
+        name
+    };
+    match joined.await {
+        Ok(name) if !quiet => println!(
+            "{} on {}'s network as {name}",
+            "→".green(),
+            caller.org.cyan()
+        ),
+        Ok(_) => {}
+        Err(e) if !quiet => crate::warn(&format!(
+            "could not put this machine on {}'s network ({e})",
+            caller.org
+        )),
+        Err(e) => tracing::debug!(
+            "could not put this machine on {}'s network ({e})",
+            caller.org
+        ),
+    }
+}
+
+/// `hanzo link [OPTIONS]`.
+pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
+    if opts.once {
+        // Best-effort ZT join when an OAuth session is active (cron/CI using
+        // `HANZO_API_KEY` still links `/v1/devices` cleanly without OAuth).
+        if let Ok(caller) = Caller::sign_in(cfg, None).await {
+            join_zt(&caller, opts.json).await;
+        }
+        crate::commands::devices::host::link(cfg, opts.host_opts()).await?;
+        return Ok(());
+    }
+
+    let sh_kind = Shell::from_flag(opts.shell.as_deref());
 
     // Refreshing accessor, not the raw one: a link holds a shell for hours, and
     // the access token lives one.
@@ -242,25 +332,19 @@ pub async fn run(
     // org's services and be made the host of one. Best-effort, like the registry
     // row below — a network that cannot take the identity does not take the
     // shell with it.
-    let joined = async {
-        let session = zt::Session::open(&caller.token).await?;
-        let name = join(&caller, session.as_ref()).await;
-        if let Some(s) = session {
-            s.close().await;
+    join_zt(&caller, opts.json).await;
+
+    // Link this host in `/v1/devices` (auto-rotating a revoked device key,
+    // default `share_scope: "org"` with `--private` opt-out, local `hanzod`
+    // SSE worker sync, and background signed Ed25519 heartbeats).
+    let _device_beat = match crate::commands::devices::host::link(cfg, opts.host_opts()).await {
+        Ok(guard) => guard,
+        Err(e) if opts.has_explicit_device_flags() => return Err(e),
+        Err(e) => {
+            crate::warn(&format!("could not link machine in /v1/devices: {e:#}"));
+            None
         }
-        name
     };
-    match joined.await {
-        Ok(name) => println!(
-            "{} on {}'s network as {name}",
-            "→".green(),
-            caller.org.cyan()
-        ),
-        Err(e) => crate::warn(&format!(
-            "could not put this machine on {}'s network ({e})",
-            caller.org
-        )),
-    }
 
     // Hold this machine open as a run-target, so the fleet knows its CPU and GPUs
     // and the console has a machine to group the shell under. A BEAT, not a single
@@ -309,7 +393,7 @@ pub async fn run(
 
     // ttyd next: publishing a port nothing is serving would announce a URL that
     // 502s, which reads as "the fabric is broken" rather than "the shell died".
-    let ttyd = match start_ttyd(TTYD_PORT, &sh_kind, !read_only).await {
+    let ttyd = match start_ttyd(TTYD_PORT, &sh_kind, !opts.read_only).await {
         Ok(t) => t,
         Err(e) => {
             crate::warn(&format!(
@@ -377,7 +461,7 @@ pub async fn run(
     // Unlisted is said out loud, because a link the console cannot show is a
     // different thing from a link, and finding that out later is worse.
     let listing = match client
-        .register("tmux", title.as_deref().unwrap_or(&cwd), &host, &cwd)
+        .register("tmux", opts.title.as_deref().unwrap_or(&cwd), &host, &cwd)
         .await
     {
         Ok(reg) => Some(reg.id),

@@ -184,13 +184,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Build(args) => commands::build::run(args).await?,
         Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
         Commands::K8s { args } => commands::k8s::run(args).await?,
-        Commands::Link {
-            command,
-            shell,
-            read_only,
-            title,
-        } => match command {
-            None => commands::link::run(&mut config, shell, read_only, title).await?,
+        Commands::Link { command, opts } => match command {
+            None => commands::link::run(&mut config, opts).await?,
             Some(LinkCommands::Host {
                 name,
                 target,
