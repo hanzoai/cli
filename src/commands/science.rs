@@ -1050,6 +1050,11 @@ fn extract_matching_item(val: &Value, id: &str, keys: &[&str]) -> Option<Value> 
         return arr.iter().find(|item| item_matches_id(item, id)).cloned();
     }
     if let Some(obj) = val.as_object() {
+        if let Some(upstream) = obj.get("upstream") {
+            if let Some(found) = extract_matching_item(upstream, id, keys) {
+                return Some(found);
+            }
+        }
         for key in keys {
             if let Some(arr) = obj.get(*key).and_then(Value::as_array) {
                 return arr.iter().find(|item| item_matches_id(item, id)).cloned();
@@ -1916,6 +1921,68 @@ async fn cancel_job(
     .await
 }
 
+async fn lookup_item_with_research_fallback(
+    seam: &Seam,
+    science_path: &str,
+    research_path: &str,
+    id: &str,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<Value>> {
+    let q = vec![("id".to_string(), id.to_string())];
+    let confined = seam
+        .current_token()
+        .map(|tok| confined_science_route(&tok, research_path))
+        .unwrap_or(false);
+
+    match send_with_fallback(
+        seam,
+        Method::GET,
+        science_path,
+        &q,
+        None,
+        research_path,
+        &q,
+        None,
+        label,
+    )
+    .await
+    {
+        Ok(val) => {
+            if let Some(found) = extract_matching_item(&val, id, keys) {
+                return Ok(Some(found));
+            }
+            // `/v1/science/*` may return HTTP 200 for a separate store (e.g.
+            // science studies vs research studies) or omit query filtering;
+            // query `/v1/research/*` directly when not already confined to it.
+            if !confined {
+                let fq = encode_query(&q);
+                match seam
+                    .send_json(
+                        Method::GET,
+                        research_path,
+                        &fq,
+                        None,
+                        &format!("{label} (research {research_path})"),
+                    )
+                    .await
+                {
+                    Ok(rval) => {
+                        if let Some(found) = extract_matching_item(&rval, id, keys) {
+                            return Ok(Some(found));
+                        }
+                    }
+                    Err(err) if is_science_unavailable_error(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(None)
+        }
+        Err(err) if is_science_unavailable_error(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Resolve status by ID across `run` -> `study` -> `job` in order.
 pub(crate) async fn lookup_status(
     seam: &Seam,
@@ -1927,50 +1994,31 @@ pub(crate) async fn lookup_status(
     if id.is_empty() {
         bail!("status requires a non-empty id");
     }
-    let q = vec![("id".to_string(), id.to_string())];
 
-    match send_with_fallback(
+    if let Some(found) = lookup_item_with_research_fallback(
         seam,
-        Method::GET,
         "/v1/science/runs",
-        &q,
-        None,
         "/v1/research/runs",
-        &q,
-        None,
+        id,
+        &["data", "runs"],
         "lookup science run status",
     )
-    .await
+    .await?
     {
-        Ok(val) => {
-            if let Some(found) = extract_matching_item(&val, id, &["data", "runs"]) {
-                return Ok(json!({ "kind": "run", "id": id, "data": found }));
-            }
-        }
-        Err(err) if is_science_unavailable_error(&err) => {}
-        Err(err) => return Err(err),
+        return Ok(json!({ "kind": "run", "id": id, "data": found }));
     }
 
-    match send_with_fallback(
+    if let Some(found) = lookup_item_with_research_fallback(
         seam,
-        Method::GET,
         "/v1/science/studies",
-        &q,
-        None,
         "/v1/research/studies",
-        &q,
-        None,
+        id,
+        &["data", "studies"],
         "lookup science study status",
     )
-    .await
+    .await?
     {
-        Ok(val) => {
-            if let Some(found) = extract_matching_item(&val, id, &["data", "studies"]) {
-                return Ok(json!({ "kind": "study", "id": id, "data": found }));
-            }
-        }
-        Err(err) if is_science_unavailable_error(&err) => {}
-        Err(err) => return Err(err),
+        return Ok(json!({ "kind": "study", "id": id, "data": found }));
     }
 
     match get_job(seam, namespace, id, run_id).await {
@@ -3480,17 +3528,23 @@ mod tests {
                 ),
                 ("GET", "/v1/science/runs?id=run-hit") => (
                     200,
-                    json!({"data": [{"id": "run-hit", "status": "complete"}]}),
+                    json!({"source": "/v1/research/runs", "upstream": {"data": [{"id": "run-hit", "status": "complete"}]}}),
                 ),
                 ("GET", "/v1/science/runs?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=study-hit") => (
+                ("GET", "/v1/research/runs?id=study-hit") => (200, json!({"data": []})),
+                ("GET", "/v1/science/studies?id=study-hit") => (200, json!({"data": []})),
+                ("GET", "/v1/research/studies?id=study-hit") => (
                     200,
                     json!({"data": [{"id": "study-hit", "title": "Study Hit"}]}),
                 ),
                 ("GET", "/v1/science/runs?id=job-1") => (200, json!({"data": []})),
+                ("GET", "/v1/research/runs?id=job-1") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=job-1") => (200, json!({"data": []})),
+                ("GET", "/v1/research/studies?id=job-1") => (200, json!({"data": []})),
                 ("GET", "/v1/science/runs?id=missing-id") => (200, json!({"data": []})),
+                ("GET", "/v1/research/runs?id=missing-id") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=missing-id") => (200, json!({"data": []})),
+                ("GET", "/v1/research/studies?id=missing-id") => (200, json!({"data": []})),
                 _ => (404, json!({"error": "not found"})),
             }
         })
@@ -3542,7 +3596,7 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled["canceled"], json!(true));
 
-        // 4. status resolves run -> study -> job in exact order
+        // 4. status resolves run (including upstream-wrapped science envelope) -> study (with research fallback) -> job
         reqs.lock().unwrap().clear();
         let st_run = lookup_status(&seam, "run-hit", None, "gpu-jobs")
             .await
@@ -3555,7 +3609,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(st_study["kind"], json!("study"));
-        assert_eq!(reqs.lock().unwrap().len(), 2);
+        assert_eq!(reqs.lock().unwrap().len(), 4);
 
         reqs.lock().unwrap().clear();
         let st_job = lookup_status(&seam, "job-1", None, "gpu-jobs")
