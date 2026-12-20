@@ -1,5 +1,5 @@
 //! `hanzo research` — the research ledger is the generated `/v1/research` tree;
-//! this local command owns `queue`, the fleet job queue, and `artifacts get`,
+//! this local command owns `artifacts get`,
 //! which writes an artifact's bytes exactly. The collision law mounts every
 //! other generated research operation beside them.
 
@@ -11,7 +11,6 @@ use clap::{Args, Subcommand};
 use sha2::{Digest, Sha256};
 
 use crate::commands::product::{enc, Seam};
-use crate::commands::queue::{self, QueueCommand};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
@@ -23,11 +22,6 @@ pub struct ResearchArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ResearchCommand {
-    /// Submit, list, inspect and cancel fleet jobs, and see which workers are online
-    Queue {
-        #[command(subcommand)]
-        command: QueueCommand,
-    },
     /// Recorded research artifacts
     Artifacts {
         #[command(subcommand)]
@@ -140,7 +134,6 @@ pub async fn fetch_artifact(seam: &Seam, sha256: &str) -> Result<Vec<u8>> {
 pub async fn run(cfg: &mut Config, args: ResearchArgs) -> Result<()> {
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     match args.command {
-        ResearchCommand::Queue { command } => queue::run(&seam, command).await,
         ResearchCommand::Artifacts {
             command: ArtifactsCommand::Get { sha256, out },
         } => {

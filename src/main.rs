@@ -105,7 +105,7 @@ enum Commands {
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
-    /// Research ledger and the fleet job queue (`queue submit|ls|get|cancel|fleet`)
+    /// Research ledger artifacts (`artifacts get`)
     Research(commands::research::ResearchArgs),
 
     /// Hanzo Science: `programs`, `studies`, `hypotheses`, `runs`, `status`, `ledger`, `machines`, `jobs`, `start`, `dispatch`, `cancel`, `compare`, `correlate`, `protocol`, `replicate`, `review`, `publish`
