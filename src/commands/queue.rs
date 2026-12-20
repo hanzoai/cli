@@ -10,7 +10,7 @@
 //!
 //! The raw activity repeats the command twice and lists oldest first, so the
 //! default views are projections: `get` a summary, `ls` newest first, `fleet`
-//! only the workers that answered in the last two minutes.
+//! only active workers with a heartbeat in the last 90 seconds.
 
 use std::collections::HashSet;
 
@@ -26,8 +26,8 @@ const JOBS: &str = "/v1/workflow/namespaces/gpu-jobs/activities";
 const FLEET: &str = "/v1/workflow/namespaces/fleet/activities";
 const PAGE_SIZE: &str = "pageSize=200";
 const MAX_PAGES: usize = 50;
-/// A worker that has not heartbeat inside this window is offline.
-const ONLINE_SECS: i64 = 120;
+/// Match Cloud and the single-worker MCP view, including subsecond boundaries.
+const ONLINE_SECS: i64 = 90;
 const STATE_PREFIX: &str = "ACTIVITY_TASK_STATE_";
 
 #[derive(Subcommand, Debug, Clone)]
@@ -72,7 +72,7 @@ pub struct SubmitArgs {
     /// Job name; the id is `<name>-<time>-<nonce>`
     #[arg(long, default_value = "job")]
     pub name: String,
-    /// Host to run on; omit for the shared pool (`any`)
+    /// Host label or host.local to run on. Omit for the shared pool (any).
     #[arg(long)]
     pub target: Option<String>,
     /// Org of the target host (`queue:<org>.<host>`)
@@ -194,6 +194,29 @@ fn slug(raw: &str) -> String {
     }
 }
 
+/// Normalize the same single host label as the worker. Reject ambiguous
+/// suffixes before slugging so a user-supplied host cannot become a shared pool.
+fn target_label(raw: &str) -> Result<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    let host = name
+        .strip_suffix(".local.")
+        .or_else(|| name.strip_suffix(".local"))
+        .unwrap_or(&name);
+    if host.len() > 63
+        || !host.bytes().any(|c| c.is_ascii_alphanumeric())
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        bail!("expected one host label with an optional .local suffix, use --org separately");
+    }
+    let label = slug(host);
+    if label == "any" && name != "any" {
+        bail!("a named host cannot target the shared pool");
+    }
+    Ok(label)
+}
+
 fn shq(a: &str) -> String {
     format!("'{}'", a.replace('\'', "'\\''"))
 }
@@ -273,7 +296,7 @@ pub fn build(a: &SubmitArgs, stamp: u64) -> Result<Submission> {
     let base = match (trimmed("target", &a.target)?, trimmed("org", &a.org)?) {
         (None, _) => "queue:any".to_string(),
         (Some(t), None) => {
-            let t = slug(&t);
+            let t = target_label(&t)?;
             input["target_machine"] = json!(t);
             format!("queue:{t}")
         }
@@ -281,7 +304,7 @@ pub fn build(a: &SubmitArgs, stamp: u64) -> Result<Submission> {
             if !o.chars().any(|c| c.is_ascii_alphanumeric()) {
                 bail!("--org cannot be empty");
             }
-            let (t, o) = (slug(&t), slug(&o));
+            let (t, o) = (target_label(&t)?, slug(&o));
             input["org"] = json!(o);
             input["target_machine"] = json!(t);
             format!("queue:{o}.{t}")
@@ -577,14 +600,25 @@ fn norm_status(s: &str) -> String {
     }
 }
 
-/// Hosts a queue name serves: `queue:<host>.pN` and `queue:<org>.<host>.pN`.
-fn queue_hosts(queue: &str) -> Vec<&str> {
+/// Only the host segment identifies a worker. In particular the first
+/// segment of an org-qualified queue does not identify a second host.
+fn queue_host(queue: &str) -> Option<&str> {
+    if let Some(path) = queue
+        .strip_prefix("gpu:")
+        .or_else(|| queue.strip_prefix("hanzod:"))
+    {
+        return Some(
+            path.strip_suffix(".high")
+                .or_else(|| path.strip_suffix(".low"))
+                .unwrap_or(path),
+        );
+    }
     let q = queue.strip_prefix("queue:").unwrap_or(queue);
-    let q = match q.rsplit_once('.') {
-        Some((head, class)) if class.len() == 2 && class.starts_with('p') => head,
-        _ => q,
-    };
-    q.split('.').collect()
+    let (path, class) = q.rsplit_once('.')?;
+    if !matches!(class, "p1" | "p2" | "p3" | "p4") {
+        return None;
+    }
+    path.rsplit('.').next()
 }
 
 fn matches(a: &Value, f: &Filter) -> bool {
@@ -600,9 +634,10 @@ fn matches(a: &Value, f: &Filter) -> bool {
             queue.strip_prefix("queue:").unwrap_or(queue) == want
         })
         && f.target.as_ref().is_none_or(|t| {
-            let t = slug(t);
-            queue_hosts(queue).contains(&t.as_str())
-                || a["input"]["target_machine"].as_str() == Some(t.as_str())
+            target_label(t).is_ok_and(|t| {
+                queue_host(queue).or_else(|| a["input"]["target_machine"].as_str())
+                    == Some(t.as_str())
+            })
         })
         && f.since
             .is_none_or(|s| time_of(a, "startTime").is_some_and(|t| t >= s))
@@ -693,12 +728,21 @@ pub fn worker(a: &Value, now: DateTime<Utc>) -> Value {
         backends.push("cpu".into());
     }
     let beat = time_of(a, "lastHeartbeatTime");
-    let online = beat.is_some_and(|t| (now - t).num_seconds() <= ONLINE_SECS);
+    let id = id_of(a);
+    let online = !id.is_empty()
+        && a["execution"]["runId"] == id
+        && a["type"]["name"] == "fleet.worker"
+        && a["taskQueue"] == "fleet"
+        && matches!(
+            a["status"].as_str(),
+            Some("ACTIVITY_TASK_STATE_SCHEDULED" | "ACTIVITY_TASK_STATE_STARTED")
+        )
+        && beat.is_some_and(|t| {
+            let age = now.signed_duration_since(t);
+            age >= Duration::zero() && age <= Duration::seconds(ONLINE_SECS)
+        });
     let mut m = Map::new();
-    m.insert(
-        "host".into(),
-        json!(input["hostname"].as_str().unwrap_or_else(|| id_of(a))),
-    );
+    m.insert("host".into(), json!(id));
     m.insert("online".into(), json!(online));
     m.insert("backends".into(), json!(backends));
     if let Some(b) = input["memory"].as_u64() {
@@ -707,14 +751,40 @@ pub fn worker(a: &Value, now: DateTime<Utc>) -> Value {
             json!((b as f64 / (1u64 << 30) as f64).round() as u64),
         );
     }
-    if let Some(t) = beat {
+    if let Some(t) = beat.filter(|t| *t <= now) {
         m.insert(
             "heartbeatAgeSecs".into(),
             json!((now - t).num_seconds().max(0)),
         );
     }
-    if let Some(r) = a.get("lastBusyReason").and_then(Value::as_str) {
-        m.insert("busyReason".into(), json!(r));
+    // Only the newest fresh details can establish occupancy. A missing
+    // field means unknown even if an earlier sample or registration says idle.
+    let details = ["lastHeartbeatDetails", "heartbeatDetails", "details"]
+        .iter()
+        .find_map(|&k| a.get(k).filter(|v| !v.is_null()))
+        .filter(|_| online)
+        .unwrap_or(&Value::Null);
+    let busy = details["busy"].as_bool();
+    m.insert("busy".into(), json!(busy));
+    m.insert(
+        "sseConnected".into(),
+        json!(details["sse_connected"].as_bool()),
+    );
+    if let Some(reason) = busy
+        .filter(|&v| v)
+        .and_then(|_| {
+            details["busy_reason"]
+                .as_str()
+                .or_else(|| details["busyReason"].as_str())
+        })
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        })
+    {
+        m.insert("busyReason".into(), json!(reason));
     }
     Value::Object(m)
 }
@@ -766,7 +836,12 @@ fn render_fleet(rows: &[Value]) -> String {
                     .as_u64()
                     .map_or("-".into(), |g| format!("{g}G")),
                 secs.map_or("-".into(), |s| format!("{s} ago")),
-                w["busyReason"].as_str().unwrap_or("").to_string(),
+                match w["busy"].as_bool() {
+                    Some(true) => w["busyReason"].as_str().unwrap_or("yes"),
+                    Some(false) => "no",
+                    None => "unknown",
+                }
+                .to_string(),
             ]
         })
         .collect();
@@ -940,7 +1015,7 @@ pub async fn run(seam: &Seam, cmd: QueueCommand) -> Result<()> {
                 status: a.status,
                 study: a.study,
                 queue: a.queue,
-                target: a.target,
+                target: a.target.as_deref().map(target_label).transpose()?,
                 since: a
                     .since
                     .as_deref()
@@ -985,7 +1060,7 @@ pub async fn run(seam: &Seam, cmd: QueueCommand) -> Result<()> {
         QueueCommand::Fleet { all, json } => {
             let listing = list_all(seam, FLEET).await?;
             listing.notice();
-            let rows = fleet_rows(&listing.rows, now, all);
+            let rows = fleet_rows(&listing.rows, Utc::now(), all);
             if json {
                 let out = json!({ "truncated": listing.truncated, "workers": rows });
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -1289,11 +1364,103 @@ mod tests {
         assert!(parse_since("", now()).is_err());
     }
 
+    fn presence(beat: &str) -> Value {
+        let mut row = act("node-a", "STARTED", "fleet", "2026-12-19T08:00:00Z");
+        row["type"]["name"] = json!("fleet.worker");
+        row["input"] = json!({"hostname":"node-a"});
+        row["lastHeartbeatTime"] = json!(beat);
+        row
+    }
+
     #[test]
-    fn fleet_shows_only_workers_that_answered_in_two_minutes() {
+    fn fleet_requires_active_identity_and_precise_heartbeat() {
+        let mut row = presence("2026-12-19T08:58:30Z");
+        assert_eq!(worker(&row, now())["online"], true);
+        for beat in [
+            "2026-12-19T08:58:29.999999999Z",
+            "2026-12-19T09:00:00.000000001Z",
+            "bad",
+        ] {
+            row["lastHeartbeatTime"] = json!(beat);
+            assert_eq!(worker(&row, now())["online"], false, "{beat}");
+        }
+        let mut row = presence("2026-12-19T09:00:00Z");
+        for status in [
+            "CANCELED",
+            "FAILED",
+            "TIMED_OUT",
+            "COMPLETED",
+            "NEW_STATE",
+            "",
+        ] {
+            row["status"] = json!(format!("{STATE_PREFIX}{status}"));
+            assert_eq!(worker(&row, now())["online"], false, "{status}");
+        }
+        row["status"] = json!("ACTIVITY_TASK_STATE_SCHEDULED");
+        assert_eq!(worker(&row, now())["online"], true);
+        row["execution"]["runId"] = json!("other");
+        assert_eq!(worker(&row, now())["online"], false);
+        row["execution"]["runId"] = json!("node-a");
+        row["type"]["name"] = json!("other");
+        assert_eq!(worker(&row, now())["online"], false);
+    }
+
+    #[test]
+    fn fleet_distinguishes_unknown_load_and_expires_telemetry() {
+        let mut row = presence("2026-12-19T08:59:30Z");
+        row["lastBusyReason"] = json!("old");
+        row["input"]["busy"] = json!(false);
+        let w = worker(&row, now());
+        assert!(w["busy"].is_null() && w["busyReason"].is_null());
+        row["lastHeartbeatDetails"] =
+            json!({"busy":true,"busy_reason":"gpu_lock","sse_connected":false});
+        let w = worker(&row, now());
+        assert_eq!(w["busy"], true);
+        assert_eq!(w["busyReason"], "gpu_lock");
+        assert_eq!(w["sseConnected"], false);
+        row["lastHeartbeatDetails"] = json!({"busy":false});
+        assert_eq!(worker(&row, now())["busy"], false);
+        row["details"] = json!({"busy":false});
+        row["lastHeartbeatDetails"] = json!({"busy":"false"});
+        assert!(worker(&row, now())["busy"].is_null());
+        row["lastHeartbeatDetails"] = json!({"busy":true,"busy_reason":"old","sse_connected":true});
+        row["lastHeartbeatTime"] = json!("2026-12-19T08:58:29Z");
+        let w = worker(&row, now());
+        assert!(w["busy"].is_null() && w["sseConnected"].is_null() && w["busyReason"].is_null());
+    }
+
+    #[test]
+    fn target_means_the_queue_host_not_its_organization() {
+        let f = Filter {
+            target: Some("Node_A.local.".into()),
+            ..Default::default()
+        };
+        let on = |q| matches(&act("sample", "SCHEDULED", q, "2026-12-19T08:00:00Z"), &f);
+        assert!(on("queue:lab.node-a.p3") && on("queue:node-a.p4"));
+        assert!(on("gpu:node-a") && on("hanzod:node-a.high") && on("gpu:node-a.low"));
+        assert!(!on("gpu:node-b.low") && !on("gpu:node-a.bad"));
+        assert!(!on("queue:node-a.other.p3") && !on("queue:node-b.p3"));
+        let mut a = submit(&["true"]);
+        for bad in [
+            "any.local",
+            "node-a.local.bad",
+            "node-a.local.local",
+            "node/a",
+            "...",
+        ] {
+            a.target = Some(bad.into());
+            assert!(build(&a, 1000).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fleet_shows_only_active_workers_inside_the_presence_window() {
         let w = |host: &str, beat: &str, gpus: Value| {
             json!({
                 "execution": {"workflowId": host, "runId": host},
+                "status": "ACTIVITY_TASK_STATE_STARTED",
+                "type": {"name":"fleet.worker"},
+                "taskQueue": "fleet",
                 "lastHeartbeatTime": beat,
                 "input": {"hostname": host, "memory": 137_438_953_472u64, "gpus": gpus},
             })
