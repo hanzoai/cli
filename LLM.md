@@ -176,6 +176,16 @@ interface to cloud; no `hanzo api` verb, no raw-path escape). Bare `hanzo [flags
 is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when signed in).
 Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
 
+**`hanzo research queue submit|ls|get|cancel|fleet`** is the fleet job queue, same flags as `hanzod queue`
+(hanzoai/node `daemon/src/queue.rs`). The engine's `/v1/workflow/namespaces/{gpu-jobs,fleet}` routes are a
+passthrough the contract carries only as a door, so `commands/queue.rs` speaks them through the one `Seam` and the
+local `research` command (`commands/research.rs`) holds the name; the collision law mounts every generated
+`/v1/research` operation beside it. Default views are projections, not the raw record: `get` is a summary (the
+command only with `--full`), `ls` is newest first with `--status/--study/--queue/--target/--since/--limit 20`
+(pages are followed; the API sorts by id), `fleet` shows workers whose `lastHeartbeatTime` is under two minutes
+old (`--all` adds the rest, offline). A first-offer job with no `lastBusyReason` says "not yet offered to a
+worker" and its age; the engine exposes nothing more, and a worker's busy reason is not on the fleet record.
+
 **THE ROOT PAGE IS A PROJECTION OF THE PARSER, and it may not keep a list.**
 `commands/man.rs` held two hand-written tables of commands beside the generated
 half it already read off `cmd`, and nothing held them against the tree. All four
@@ -1813,7 +1823,7 @@ PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `u
 
 ## Engine evidence receipt
 
-`src/commands/receipt.rs` reads the Engine's `hanzo.verification-receipt/1` (integer us, null when unmeasured, canonical-JSON digest) and migrates the legacy `hanzo.open_science.receipt.v1` as unverified. It is a mirror of hanzoai/engine `hanzo-receipt`; `tests/fixtures/receipt/` is that crate's fixture set, pinned by the manifest sha256 in the test. `eval` qualifies only on a verified receipt. `EvalReport.schema_version` still labels the CLI's own run report with the legacy id; renaming it touches what `--submit` publishes, so it is a separate decision.
+`src/commands/receipt.rs` reads the Engine's `hanzo.verification-receipt/1` (integer us, null when unmeasured, canonical-JSON digest) and migrates the legacy `hanzo.open_science.receipt.v1` as unverified. It is a mirror of hanzoai/engine `hanzo-receipt`; `tests/fixtures/receipt/` is that crate's fixture set, pinned by the manifest sha256 in the test. `eval` qualifies only on a verified receipt. A harness manifest may set `timeout_secs` (per item, default 60), `temperature` (default 0) and `seed`; the grader `choice_last` takes the last line that starts with `ANSWER:` and an uppercase A-J (markdown `*`/`#`/`( )` allowed) and compares it to `expected_answer`; a last answer line with no letter means no answer (graded wrong, `unparsed`). With `--out` a run writes `<run_id>.raw.jsonl` (one line per item) and then `<run_id>.report.json`; without it nothing is written, and a failed write is reported without losing the run. `--submit --share-raw` uploads the JSONL to `/v1/research/artifacts` with `run_id` set; a failed upload after the run was posted is recorded in the receipt (`raw_artifact_error`), not raised. The run payload carries `seed`. `EvalReport.schema_version` still labels the CLI's own run report with the legacy id; renaming it touches what `--submit` publishes, so it is a separate decision.
 
 ## preview: `crates/lens` (hanzo-lens), one terminal-preview crate for every CLI
 

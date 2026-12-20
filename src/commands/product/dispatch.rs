@@ -825,6 +825,32 @@ impl Seam {
         }
     }
 
+    /// GET `path` and hand back the body's exact bytes with the status: for an
+    /// answer that is data, not text. Over the local socket the frame's body is
+    /// the bytes; over HTTP it is the response body.
+    pub(crate) async fn fetch_bytes(&self, path: &str) -> Result<(u16, Vec<u8>)> {
+        let target = target(path, &[])?;
+        let override_base = std::env::var("HANZO_API_URL")
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        let base = match (&override_base, &self.origin) {
+            (Some(base), _) => base.clone(),
+            #[cfg(unix)]
+            (None, Origin::Local(sock)) => {
+                return zap::send_bytes(sock, &Method::GET, &target, &self.token, None).await;
+            }
+            #[cfg(not(unix))]
+            (None, Origin::Local(base)) => base.clone(),
+            (None, Origin::Http(base)) => base.clone(),
+        };
+        let mut request = Request::new(Method::GET, &format!("{base}{target}")).token(&self.token);
+        if let Some(org) = &self.org {
+            request = request.org(org);
+        }
+        Ok(self.wire.bytes(&request).await?)
+    }
+
     async fn over_http(&self, url: &str, method: Method, body: Option<Value>) -> Result<Reply> {
         let token = self.current_token()?;
         let mut request = Request::new(method, url).token(&token);
