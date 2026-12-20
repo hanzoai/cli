@@ -24,7 +24,7 @@ fn bare_hanzo_carries_top_level_code_flags() {
     assert_eq!(cli.code.model.as_deref(), Some("enso"));
     assert_eq!(cli.code.positional.as_deref(), Some("fix the bug"));
 
-    let cli = Cli::try_parse_from(["hanzo", "--safe"]).expect("parses");
+    let cli = Cli::try_parse_from(["hanzo", "--ask"]).expect("parses");
     assert!(cli.code.ask);
     assert!(Cli::try_parse_from(["hanzo", "--ask", "--no-sandbox"]).is_err());
 }
@@ -72,7 +72,6 @@ fn every_entry_spelling_resolves_to_one_session() {
         ("--codex", BackendKind::Codex),
         ("--agy", BackendKind::parse("agy").unwrap()),
         ("--cursor", BackendKind::parse("cursor").unwrap()),
-        ("--agent", BackendKind::parse("cursor").unwrap()),
     ] {
         assert_eq!(resolved(&["hanzo", "dev", flag]), kind, "{flag}");
         assert_eq!(
@@ -605,8 +604,8 @@ fn expanded_reasoning_effort_flag_parses_on_all_coding_entry_points() {
         assert_eq!(cloud.code.effort, Some(want), "--cloud --effort {raw}");
     }
 
-    let dev = Cli::try_parse_from(["hanzo", "dev", "--reasoning-effort", "xhigh", "audit"])
-        .expect("dev --reasoning-effort");
+    let dev = Cli::try_parse_from(["hanzo", "dev", "--effort", "xhigh", "audit"])
+        .expect("dev --effort");
     let Some(Commands::Dev(args)) = dev.command else {
         panic!("expected dev");
     };
@@ -645,16 +644,13 @@ fn bare_hanzo_and_hanzo_dev_keep_tui_while_explicit_daemon_routes_to_hanzod() {
     // rather than `daemon::run_interactive`, even when `hanzod` is running.
     assert!(!routes(&["hanzo"], true));
     assert!(!routes(&["hanzo", "--model", "zen6"], true));
-    assert!(!routes(&["hanzo", "gen"], true));
-    assert!(!routes(&["hanzo", "gen", "--skip-project-memory", "inspect"], true));
-    assert!(!routes(&["hanzo", "gen", "--model", "zen6"], true));
+    assert!(!routes(&["hanzo", "dev", "--no-learn", "inspect"], true));
     assert!(!routes(&["hanzo", "dev"], true));
     assert!(!routes(&["hanzo", "dev", "--model", "zen6"], true));
 
     // Explicit `--daemon` always routes to `hanzod`.
     assert!(routes(&["hanzo", "--daemon"], true));
     assert!(routes(&["hanzo", "--daemon"], false));
-    assert!(routes(&["hanzo", "gen", "--daemon"], true));
     assert!(routes(&["hanzo", "dev", "--daemon"], true));
     assert!(routes(&["hanzo", "dev", "--daemon"], false));
 
