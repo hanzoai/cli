@@ -324,10 +324,8 @@ fn rsi_wsp_autopilot_and_eval_run_hand_their_arguments_to_gen_untouched() {
     let eval = vec![
         "--suite",
         "core",
-        "--engine-url",
-        "http://127.0.0.1:9",
-        "--checkpoint-sha256",
-        sha.as_str(),
+        "--model",
+        "zenlm/zen7@main",
         "--max-steps",
         "5",
         "--run-max-cost-usd",

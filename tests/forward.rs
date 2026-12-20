@@ -71,11 +71,10 @@ fn wsp_and_autopilot_print_gens_schemas() {
 }
 
 #[test]
-fn eval_run_states_the_engine_requirement_and_forwards_the_limits() {
+fn eval_run_has_no_engine_flags_and_forwards_the_limits() {
     let help = out(&hanzo(&["eval", "run", "--help"]));
     for flag in [
-        "--engine-url",
-        "--checkpoint-sha256",
+        "--model",
         "--max-steps",
         "--run-max-cost-usd",
         "--run-max-tokens",
@@ -84,6 +83,12 @@ fn eval_run_states_the_engine_requirement_and_forwards_the_limits() {
         assert!(
             help.contains(flag),
             "`hanzo eval run --help` leaves out {flag}:\n{help}"
+        );
+    }
+    for gone in ["--engine-url", "--checkpoint-sha256"] {
+        assert!(
+            !help.contains(gone),
+            "`hanzo eval run --help` still offers {gone}:\n{help}"
         );
     }
     let err = refused(&hanzo(&["eval", "run", "--mock", "--max-steps", "0"]));
