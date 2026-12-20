@@ -45,9 +45,10 @@ unparsed, to `hanzo_gen::{rsi,wsp,autopilot}::cli::run_argv` and
 `hanzo_gen::embedded::minimal::cli::run`. Parsing, `--help` and every refusal are Gen's; the
 CLI decides nothing (`tests/forward.rs`, `main_product_tests.rs`). A measured run (`eval run`,
 `rsi run`) names the engine's own URL and the base model it must serve, `--engine-url` with
-`--checkpoint-sha256`, never a gateway alias; limits are `--max-steps` and `--run-max-cost-usd`,
-`--run-max-tokens`, `--run-max-wall-secs` for a run. The per-turn limits (`--max-steps`,
-`--max-wall-secs`, `--max-cost-usd`, `--max-tokens`) are Gen's `Limits`, flattened into
+`--checkpoint-sha256`, never a gateway alias. There is no default limit on steps, wall clock, cost or tokens, and no
+ceiling on one you set; `--max-steps` and, for a whole run, `--run-max-cost-usd`,
+`--run-max-tokens`, `--run-max-wall-secs` are opt-in, and unset is unlimited. The per-turn limits
+(`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`) are Gen's `Limits`, flattened into
 `hanzo dev` with `hanzo_gen::Args`; a new field in that struct breaks its one literal in
 `commands/lifecycle/workloads.rs`, and the rev bump is where it shows.
 
