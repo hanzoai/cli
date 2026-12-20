@@ -414,7 +414,20 @@ fn auth_owns_the_identity_verbs() {
     assert!(Cli::try_parse_from(["hanzo", "auth", "login"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "logout"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "show"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "show", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "show", "-o", "json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "-o", "json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "status"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "status", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "status", "-o", "json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "whoami", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "whoami", "-o", "json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "list"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "list", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "list", "-o", "json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "ls", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "use", "admin/z"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "switch", "carbon-district"]).is_ok());
     assert!(
@@ -427,6 +440,22 @@ fn auth_owns_the_identity_verbs() {
     assert!(Cli::try_parse_from(["hanzo", "switch", "--org", "acme", "--clear-org"]).is_err());
     assert!(Cli::try_parse_from(["hanzo", "auth", "token"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "show", "--org", "x"]).is_err());
+
+    let cmd = Cli::command();
+    let auth = cmd.find_subcommand("auth").expect("auth subcommand");
+    for name in ["login", "logout", "show", "list", "use", "token"] {
+        let sub = auth
+            .find_subcommand(name)
+            .unwrap_or_else(|| panic!("missing auth subcommand {name}"));
+        let about = sub
+            .get_about()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            !about.trim().is_empty(),
+            "`hanzo auth {name}` must have a non-empty help description"
+        );
+    }
 }
 
 #[test]

@@ -466,6 +466,56 @@ pub async fn whoami(cfg: &mut Config, brand: &str, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// `hanzo auth show --json` / `-o json`: the active identity and org as JSON.
+/// Never includes raw access or refresh tokens.
+pub async fn whoami_json(cfg: &mut Config, brand: &str) -> Result<String> {
+    let brand: &str = &store::realm(cfg, brand)?;
+    oauth::server_url(brand)?;
+
+    if !super::context_switch::is_saved_org_override(cfg, brand) {
+        store::within(cfg, brand)?;
+    }
+    let Some((id, tokens)) = store::active_token(cfg, brand).await? else {
+        bail!(
+            "not signed in to {brand} — run `hanzo auth login{}`",
+            brand_flag(brand)
+        );
+    };
+
+    let context_org = cfg
+        .org
+        .as_deref()
+        .or(cfg.default_org.as_deref())
+        .filter(|o| *o != id.owner)
+        .map(str::to_owned);
+
+    let (sub, email, name) = if crate::commands::lifecycle::client::hermetic_test_mode() {
+        (
+            super::identity::subject(&tokens.access_token),
+            super::identity::email(&tokens.access_token),
+            super::identity::display(&tokens.access_token),
+        )
+    } else {
+        let who = oauth::userinfo(brand, &tokens.access_token).await?;
+        (Some(who.sub), who.email, who.name)
+    };
+
+    let payload = serde_json::json!({
+        "authenticated": true,
+        "brand": brand,
+        "identity": id.to_string(),
+        "owner": id.owner,
+        "username": id.name,
+        "org": context_org.as_deref().unwrap_or(id.owner.as_str()),
+        "billing_org": id.owner,
+        "context_org": context_org,
+        "sub": sub,
+        "email": email,
+        "name": name,
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
 /// Every identity for `brand`, the active one marked, each with the address
 /// its stored token claims: the same `owner/name` that `login` reports and
 /// `use` takes, and the address a person knows it by; one whose credential can
