@@ -393,13 +393,14 @@ fn read_existing_node_id() -> Option<String> {
     let dir = dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?
         .join("hanzo");
-    let key_path = dir.join("source-key.ed25519");
+    let key_path = dir.join("source-key.mldsa65");
     if !key_path.is_file() {
         return None;
     }
-    let pkcs8 = std::fs::read(&key_path).ok()?;
-    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
-    Some(devices::host::node_id(&kp))
+    let seed = <[u8; devices::host::SEED_LEN]>::try_from(std::fs::read(&key_path).ok()?).ok()?;
+    Some(devices::host::node_id(&devices::host::KeyPair::from_seed(
+        seed,
+    )))
 }
 
 fn read_local_participation() -> Option<participation::ParticipationRecord> {
@@ -1168,6 +1169,8 @@ pub(crate) fn create_session_body(
 pub(crate) const NODE_CONTRIBUTE: &str = "/v1/node/contribute";
 /// The mining worker (`hanzo mine start|stop|status`).
 pub(crate) const NODE_MINE: &str = "/v1/node/mine";
+/// The tasks worker: whether this machine takes work, and whose (`hanzo network join|leave`).
+pub(crate) const NODE_WORKER: &str = "/v1/node/worker";
 
 /// One request to hanzod; a non-2xx is an error carrying hanzod's own words.
 pub(crate) async fn node(method: Method, route: &str, body: Option<&Value>) -> Result<Value> {

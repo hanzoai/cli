@@ -568,17 +568,17 @@ enum Commands {
         command: Option<ContributeCommands>,
     },
 
-    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
+    /// Join a Hanzo decentralized cloud network: sign in, link this machine's ML-DSA-65 node key, and enable its worker
     Join {
         /// Target network name (defaults to the active network)
         network: Option<String>,
         /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu)
         #[arg(long = "class", value_name = "CLASS")]
         classes: Vec<String>,
-        /// Declared daily availability window in hours
+        /// Take only this machine's owner's jobs; accept nobody else's
         #[arg(long)]
-        hours_per_day: Option<f64>,
-        /// Build and sign the admission envelope locally without calling the network API
+        owner_only: bool,
+        /// Show what a join would do without signing in, linking, or enabling anything
         #[arg(long)]
         dry_run: bool,
         /// Emit structured JSON
@@ -593,7 +593,7 @@ enum Commands {
         /// Skip graceful mining drain on local `hanzod` before leaving
         #[arg(long)]
         no_drain: bool,
-        /// Revoke and remove this machine's local Ed25519 device keypair
+        /// Revoke this machine's device record and remove its local ML-DSA-65 key
         #[arg(long)]
         revoke_key: bool,
         /// Emit structured JSON
@@ -620,14 +620,14 @@ enum Commands {
         command: MineCommands,
     },
 
-    /// Generate, verify, and inspect Ed25519-signed verifiable workload receipts & proofs
+    /// Generate, verify, and inspect ML-DSA-65-signed verifiable workload receipts & proofs
     #[command(visible_alias = "proof")]
     Prove {
         #[command(subcommand)]
         command: ProofCommands,
     },
 
-    /// Inspect metered workload receipts, rewards, and payout balances
+    /// Inspect this machine's metered workload receipts
     Earnings {
         /// Filter metered workloads by network name
         #[arg(long)]
@@ -635,9 +635,6 @@ enum Commands {
         /// Maximum number of recent receipts to include
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// Inspect local metered receipts only without querying Hanzo Cloud
-        #[arg(long)]
-        local: bool,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,

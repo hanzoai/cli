@@ -1,5 +1,5 @@
 //! Hermetic integration tests for Genesis decentralized cloud participation,
-//! capability discovery, signed admission/revocation, mining wiring, proof
+//! capability discovery, ML-DSA-65 node identity, join/leave, mining wiring, proof
 //! generation/verification (fraud + replay protection), and rollback parity.
 
 use assert_cmd::Command;
@@ -30,8 +30,23 @@ fn isolated_hanzo(root: &Path) -> Command {
     cmd
 }
 
+/// The first file called `name` under `dir` (the config directory differs by OS).
+fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[test]
-fn network_discover_and_join_dry_run_emit_signed_identity() {
+fn network_discover_and_join_dry_run_plan_the_ml_dsa_identity() {
     let root = tempfile::tempdir().unwrap();
 
     let discover_out = isolated_hanzo(root.path())
@@ -67,13 +82,39 @@ fn network_discover_and_join_dry_run_emit_signed_identity() {
     );
     let join_json: Value = serde_json::from_slice(&join_out.stdout).unwrap();
     assert_eq!(join_json["dry_run"], Value::Bool(true));
-    assert_eq!(join_json["admission"]["node_id"].as_str(), Some(node_id));
-    assert_eq!(join_json["admission"]["network"].as_str(), Some("mainnet"));
-    assert_eq!(join_json["admission"]["network_id"].as_u64(), Some(36963));
-    assert!(!join_json["admission"]["signature_b64"]
-        .as_str()
-        .unwrap_or("")
-        .is_empty());
+    assert!(join_json.get("admission").is_none(), "no admission envelope");
+    assert_eq!(join_json["network"].as_str(), Some("mainnet"));
+    assert_eq!(join_json["network_id"].as_u64(), Some(36963));
+    assert_eq!(join_json["capabilities"]["node_id"].as_str(), Some(node_id));
+    assert_eq!(join_json["key"]["algorithm"].as_str(), Some("ML-DSA-65"));
+    let fingerprint = join_json["key"]["fingerprint"].as_str().unwrap();
+    assert_eq!(fingerprint.len(), 64, "hex sha-256 of the 1952-byte key");
+    assert_eq!(
+        join_json["worker"],
+        serde_json::json!({ "enabled": true, "accept_others": true })
+    );
+
+    // The key is the 32-byte ML-DSA-65 seed, 0600; it is made once and reused.
+    let seed = find_file(root.path(), "source-key.mldsa65")
+        .expect("the ML-DSA-65 seed file is written");
+    assert_eq!(std::fs::read(&seed).unwrap().len(), 32);
+    assert!(!seed.with_file_name("source-key.ed25519").exists());
+
+    let owner_only = isolated_hanzo(root.path())
+        .args(["network", "join", "--owner-only", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(owner_only.status.success());
+    let again: Value = serde_json::from_slice(&owner_only.stdout).unwrap();
+    assert_eq!(again["key"]["fingerprint"].as_str(), Some(fingerprint));
+    assert_eq!(again["worker"]["accept_others"], Value::Bool(false));
+
+    // The flags that fed the deleted admission envelope are gone.
+    let gone = isolated_hanzo(root.path())
+        .args(["network", "join", "--hours-per-day", "4", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!gone.status.success());
 }
 
 #[test]
@@ -212,7 +253,8 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
         String::from_utf8_lossy(&join_out.stderr)
     );
     let join_json: Value = serde_json::from_slice(&join_out.stdout).unwrap();
-    assert_eq!(join_json["admission"]["node_id"].as_str(), Some(node_id));
+    assert_eq!(join_json["capabilities"]["node_id"].as_str(), Some(node_id));
+    assert_eq!(join_json["key"]["algorithm"].as_str(), Some("ML-DSA-65"));
 
     // 3. Contribute requires explicit consent
     let no_consent = isolated_hanzo(root.path())
@@ -299,12 +341,12 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(ps_json["total_receipts"].as_u64(), Some(1));
 
     let earnings_out = isolated_hanzo(root.path())
-        .args(["earnings", "--local", "--json"])
+        .args(["earnings", "--json"])
         .output()
         .unwrap();
     assert!(earnings_out.status.success());
     let earn_json: Value = serde_json::from_slice(&earnings_out.stdout).unwrap();
-    assert_eq!(earn_json["source"].as_str(), Some("local"));
+    assert!(earn_json.get("cloud").is_none(), "earnings are read from this node's receipts");
     assert_eq!(earn_json["local"]["total_receipts"].as_u64(), Some(1));
     assert_eq!(
         earn_json["local"]["total_output_tokens"].as_u64(),
@@ -395,4 +437,27 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     let leave_json: Value = serde_json::from_slice(&leave_out.stdout).unwrap();
     assert_eq!(leave_json["node_id"].as_str(), Some(node_id));
     assert_eq!(leave_json["drained"], Value::Bool(false));
+    // No hanzod answers and nobody is signed in: nothing was disabled or revoked, and the key stays.
+    assert_eq!(leave_json["worker_disabled"], Value::Bool(false));
+    assert_eq!(leave_json["device_revoked"], Value::Bool(false));
+    assert_eq!(leave_json["key_revoked"], Value::Bool(false));
+
+    // --revoke-key retires the key file; the next command makes a new identity.
+    let revoke_out = isolated_hanzo(root.path())
+        .args(["leave", "mainnet", "--no-drain", "--revoke-key", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        revoke_out.status.success(),
+        "leave --revoke-key stderr: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+    let revoke_json: Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
+    assert_eq!(revoke_json["key_revoked"], Value::Bool(true));
+    let discover_again = isolated_hanzo(root.path())
+        .args(["discover", "--json"])
+        .output()
+        .unwrap();
+    let caps2: Value = serde_json::from_slice(&discover_again.stdout).unwrap();
+    assert_ne!(caps2["node_id"].as_str(), Some(node_id), "a new key, a new node id");
 }

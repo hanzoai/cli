@@ -342,6 +342,26 @@ key sent at link). A group that joins no record is `unregistered <host>`, so the
 shows; a record that nothing reported is a row of its own. Until the registry first
 answers, and while signed out (or the session ended), the page lists this machine
 alone, as `this machine`, and the machines list says `signed out — sign in`.
+
+**The machine key is ML-DSA-65** (`devices/host.rs`, FIPS 204 pure: deterministic signing, empty
+context, no prehash; `ml-dsa = "0.1"`, the crate hanzod uses). `<config>/hanzo/source-key.mldsa65`
+is the 32-byte seed, 0600, shared with hanzod (`daemon/src/machine.rs`), so both are one device
+row. On the wire the key is the 1952-byte public key and a signature 3309 bytes, both unpadded
+base64url; the fingerprint is the lowercase hex SHA-256 of the key; `node-` ids derive from it.
+A `source-key.ed25519` from an earlier build is never read and stays where it is: the host links
+again under a new key and the old row stays until revoked. `hanzo proof` receipts and the
+`contribute`/`validate stake` envelopes in `genesis.rs` are signed by the same key
+(`host::verify`); a KAT test pins the key and signature to Go's `crypto/mldsa`. Nothing in the
+CLI signs or verifies Ed25519 (a test greps for it); minisign in `kms/` (Tauri updater) and SSH
+key parsing read third-party formats and stay.
+
+**`hanzo network join`** is: IAM device login when signed out (`onboarding::run_login`), the
+node key bound with `POST /v1/devices` + a signed heartbeat (`host::bind`), `PUT /v1/node/worker`
+on the local hanzod (`{"enabled":true,"accept_others":true}`, `--owner-only` sends `false`), then
+`GET /v1/compute/fleet/workers` until the worker is listed online (30 s). `--dry-run` plans it
+offline. `leave` disables the worker and drains mining; `--revoke-key` also deletes the device
+record (`DELETE /v1/devices/{id}`, final: a revoked key never links again) and the key file.
+There is no `/v1/network/mesh/nodes` call and no admission envelope.
 `Unit.host` is the reported OS name that pods, k3s nodes, mesh cards and capacity are
 filed under, and `Unit::runs(host)` compares that only (pods, events, services,
 workloads); `--machine <name>` picks a row by `Unit::named`, its label or record id.

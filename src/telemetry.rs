@@ -322,7 +322,7 @@ mod tests {
         for msg in [
             "replay check failed: nonce 923f already verified for node node-4550",
             "fraud check failed: payload_sha256 mismatch (receipt tampered)",
-            "fraud check failed: invalid Ed25519 signature",
+            "fraud check failed: invalid ML-DSA-65 signature",
         ] {
             let err: anyhow::Error = ReceiptRejected(msg.to_string()).into();
             assert!(!should_capture_error(&err), "{msg}");

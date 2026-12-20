@@ -1,4 +1,4 @@
-//! This host as a device in `/v1/devices`: its persistent Ed25519 key, its link
+//! This host as a device in `/v1/devices`: its persistent ML-DSA-65 key, its link
 //! under the signed-in person, and its signed heartbeat. A heartbeat is a JSON
 //! document sent as a string and signed over `hanzo-source-heartbeat/2`, the id and
 //! the document's SHA-256 (cloud `apps/device/device.go beatMessage`), so every
@@ -11,8 +11,10 @@ use base64::Engine;
 use chrono::Utc;
 use colored::*;
 use hanzo_client::{Method, Reply};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, MlDsa65, Seed, Signature, SigningKey, VerifyingKey,
+};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -47,7 +49,7 @@ const MAX_MODEL_ID: usize = 128;
 
 struct LinkOutcome {
     seam: Seam,
-    kp: Ed25519KeyPair,
+    kp: KeyPair,
     id: String,
     host_name: String,
     version: String,
@@ -71,7 +73,7 @@ fn is_signed_in(cfg: &Config) -> bool {
 }
 
 /// Best-effort auto-link: if signed in, register/heartbeat this machine on
-/// `/v1/devices` using its persistent Ed25519 device keypair, renaming no record
+/// `/v1/devices` using its persistent ML-DSA-65 device keypair, renaming no record
 /// (see [`register`]). Never fails the caller; emits a non-fatal warning when
 /// offline or unreachable.
 pub async fn ensure_linked(cfg: &mut Config) {
@@ -113,6 +115,16 @@ async fn relink(cfg: &mut Config) -> Option<Result<LinkOutcome>> {
         .await
         .unwrap_or_else(|_| Err(anyhow!("timed out reaching cloud"))),
     )
+}
+
+/// Link this machine under the identity `seam` speaks as and beat once: the
+/// device record that binds `kp` to the signed-in owner. Answers its id, which
+/// is also kept in config `[device] id`.
+pub(crate) async fn bind(cfg: &mut Config, seam: &Seam, kp: &KeyPair) -> Result<String> {
+    let providers = discover_local_providers(false).await;
+    register(seam, kp, cfg, None, None, &providers)
+        .await
+        .map(|r| r.id)
 }
 
 /// Record `id` as this machine's own in config `[device] id`, writing only when
@@ -181,7 +193,7 @@ struct Registered {
 /// over a record found that way.
 async fn register(
     seam: &Seam,
-    kp: &Ed25519KeyPair,
+    kp: &KeyPair,
     cfg: &mut Config,
     name: Option<String>,
     zap: Option<String>,
@@ -216,7 +228,7 @@ async fn register(
         "os": canonical_os(),
         "arch": canonical_arch(),
         "version": VERSION,
-        "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
+        "key": URL_SAFE_NO_PAD.encode(kp.public()),
     });
     if let Some(z) = zap.as_deref().filter(|s| !s.trim().is_empty()) {
         link_body["zap"] = json!(z);
@@ -264,7 +276,7 @@ const NOT_NEWER: &str = "heartbeat is not newer than the last";
 /// Any other refusal ends the search with its error.
 async fn holder(
     seam: &Seam,
-    kp: &Ed25519KeyPair,
+    kp: &KeyPair,
     own: Option<&str>,
     zap: Option<&str>,
     providers: &[MachineProvider],
@@ -430,7 +442,7 @@ fn is_auth_failure(err: &anyhow::Error) -> bool {
 
 async fn send_heartbeat(
     seam: &Seam,
-    kp: &Ed25519KeyPair,
+    kp: &KeyPair,
     id: &str,
     version: &str,
     zap: &str,
@@ -448,7 +460,7 @@ async fn send_heartbeat(
 /// answer as it came.
 async fn beat(
     seam: &Seam,
-    kp: &Ed25519KeyPair,
+    kp: &KeyPair,
     id: &str,
     version: &str,
     zap: &str,
@@ -462,10 +474,7 @@ async fn beat(
         providers,
         busy,
     )?;
-    let sig = URL_SAFE_NO_PAD.encode(
-        kp.sign(heartbeat_signing_message(id, &doc).as_bytes())
-            .as_ref(),
-    );
+    let sig = URL_SAFE_NO_PAD.encode(kp.sign(heartbeat_signing_message(id, &doc).as_bytes())?);
     seam.send(
         Method::POST,
         &format!("/v1/devices/{id}/heartbeat"),
@@ -648,11 +657,74 @@ pub fn machine_key_path() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("cannot locate config directory"))?
         .join("hanzo");
     std::fs::create_dir_all(&dir)?;
-    // Keep existing on-disk filename so already-linked machines preserve their device key.
-    Ok(dir.join("source-key.ed25519"))
+    // A `source-key.ed25519` from an earlier build is never read; it stays where it is.
+    Ok(dir.join("source-key.mldsa65"))
 }
 
-/// Deterministic node identifier derived from the machine's Ed25519 public key.
+/// Bytes of the seed file, of a public key and of a signature (FIPS 204, ML-DSA-65).
+pub const SEED_LEN: usize = 32;
+pub const PUBLIC_LEN: usize = 1952;
+pub const SIGNATURE_LEN: usize = 3309;
+
+/// This machine's ML-DSA-65 key: the FIPS 204 seed and the public key it expands
+/// to, the same file hanzod links with. Signatures are pure, deterministic, with
+/// the empty context, so the cloud verifies exactly the bytes the machine signed.
+#[derive(Clone)]
+pub struct KeyPair {
+    seed: [u8; SEED_LEN],
+    public: Vec<u8>,
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair")
+            .field("node_id", &node_id_for_public_key(&self.public))
+            .finish()
+    }
+}
+
+impl KeyPair {
+    pub fn from_seed(seed: [u8; SEED_LEN]) -> KeyPair {
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
+        let public = sk
+            .expanded_key()
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .to_vec();
+        KeyPair { seed, public }
+    }
+
+    /// The 1952-byte public key.
+    pub fn public(&self) -> &[u8] {
+        &self.public
+    }
+
+    /// The 3309-byte signature over `message`.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        SigningKey::<MlDsa65>::from_seed(&Seed::from(self.seed))
+            .expanded_key()
+            .sign_deterministic(message, &[])
+            .map(|sig| sig.encode().as_slice().to_vec())
+            .map_err(|_| anyhow!("ML-DSA-65 signing failed"))
+    }
+}
+
+/// Whether `signature` is `public`'s ML-DSA-65 signature over `message`.
+pub fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let Ok(vk) = EncodedVerifyingKey::<MlDsa65>::try_from(public) else {
+        return false;
+    };
+    let Ok(sig) = EncodedSignature::<MlDsa65>::try_from(signature) else {
+        return false;
+    };
+    let Some(sig) = Signature::<MlDsa65>::decode(&sig) else {
+        return false;
+    };
+    VerifyingKey::<MlDsa65>::decode(&vk).verify_with_context(message, &[], &sig)
+}
+
+/// Deterministic node identifier derived from the machine's ML-DSA-65 public key.
 pub fn node_id_for_public_key(public_key: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(public_key);
@@ -660,51 +732,68 @@ pub fn node_id_for_public_key(public_key: &[u8]) -> String {
     format!("node-{hex}")
 }
 
-/// Deterministic node identifier for an active machine Ed25519 keypair.
-pub fn node_id(kp: &Ed25519KeyPair) -> String {
-    node_id_for_public_key(kp.public_key().as_ref())
+/// Deterministic node identifier for an active machine keypair.
+pub fn node_id(kp: &KeyPair) -> String {
+    node_id_for_public_key(kp.public())
 }
 
-pub fn load_or_create_keypair(path: &Path) -> Result<Ed25519KeyPair> {
+fn read_seed(path: &Path) -> Result<[u8; SEED_LEN]> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading machine device key {}", path.display()))?;
+    <[u8; SEED_LEN]>::try_from(bytes.as_slice()).map_err(|_| {
+        anyhow!(
+            "invalid ML-DSA-65 seed in {}: want {SEED_LEN} bytes, found {}",
+            path.display(),
+            bytes.len()
+        )
+    })
+}
+
+pub fn load_or_create_keypair(path: &Path) -> Result<KeyPair> {
     // Two first-time `hanzo devices link` processes must share one device key.
     // The lock lives beside the key, so it also guards a not-yet-created file.
     let _guard = crate::config::Lock::acquire(path)?;
     if path.is_file() {
-        let pkcs8 = std::fs::read(path)
-            .with_context(|| format!("reading machine device key {}", path.display()))?;
-        return Ed25519KeyPair::from_pkcs8(&pkcs8)
-            .map_err(|_| anyhow!("invalid Ed25519 keypair in {}", path.display()));
+        return read_seed(path).map(KeyPair::from_seed);
     }
-    let rng = SystemRandom::new();
-    let doc = Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| anyhow!("generating Ed25519 machine keypair"))?;
+    let mut seed = [0u8; SEED_LEN];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| anyhow!("no randomness for a machine key"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    write_private(path, doc.as_ref())?;
-    Ed25519KeyPair::from_pkcs8(doc.as_ref())
-        .map_err(|_| anyhow!("loading generated Ed25519 machine keypair"))
+    match write_new(path, &seed) {
+        Ok(()) => Ok(KeyPair::from_seed(seed)),
+        // hanzod makes the same file without this lock; whichever linked first wins.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_seed(path).map(KeyPair::from_seed)
+        }
+        Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
+    }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Write `bytes` to a private temporary file and link it to `path`: `path` is
+/// complete the moment it exists, and an existing one is never replaced.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // One name per call: threads of one process, and processes, never share a temporary.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{call}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        f.write_all(bytes)?;
-        Ok(())
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
-    }
+    let result = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// Standard binary locations missed by minimal launchd/systemd `PATH`.
@@ -924,7 +1013,6 @@ fn canonical_arch() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{UnparsedPublicKey, ED25519};
 
     /// One record of the fake registry: its id, name and device key, the status
     /// it answers a heartbeat its key verifies with, and whether a gateway in
@@ -1030,21 +1118,28 @@ mod tests {
                                         .decode(body["sig"].as_str().unwrap())
                                         .unwrap();
                                     let key = URL_SAFE_NO_PAD.decode(&h.key).unwrap();
-                                    match UnparsedPublicKey::new(&ED25519, key)
-                                        .verify(heartbeat_signing_message(id, doc).as_bytes(), &sig)
+                                    match verify(&key, heartbeat_signing_message(id, doc).as_bytes(), &sig)
                                     {
-                                        Ok(()) if h.beat == 200 => {
+                                        true if h.beat == 200 => {
                                             (200, json!({ "interval": 60, "level": "normal" }))
                                         }
-                                        Ok(()) if h.beat == 429 => (429, problem(429, TOO_SOON)),
-                                        Ok(()) => (h.beat, problem(h.beat, NOT_NEWER)),
-                                        Err(_) => {
+                                        true if h.beat == 429 => (429, problem(429, TOO_SOON)),
+                                        true => (h.beat, problem(h.beat, NOT_NEWER)),
+                                        false => {
                                             (401, problem(401, "heartbeat signature invalid"))
                                         }
                                     }
                                 }
                             }
                         }
+                        ("GET", "/v1/compute/fleet/workers") => (
+                            200,
+                            json!({ "workers": [
+                                { "id": "other", "hostname": "other", "status": "online" },
+                                { "id": "evo-test", "hostname": "evo-test", "status": "online", "provider": "byo" },
+                                { "id": "gone-test", "hostname": "gone-test", "status": "offline" },
+                            ] }),
+                        ),
                         other => panic!("unexpected request {other:?}"),
                     }
                 };
@@ -1070,16 +1165,17 @@ mod tests {
         (base, state, log)
     }
 
-    fn keypair() -> Ed25519KeyPair {
-        let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+    fn keypair() -> KeyPair {
+        let mut seed = [0u8; SEED_LEN];
+        SystemRandom::new().fill(&mut seed).unwrap();
+        KeyPair::from_seed(seed)
     }
 
-    fn key_of(kp: &Ed25519KeyPair) -> String {
-        URL_SAFE_NO_PAD.encode(kp.public_key().as_ref())
+    fn key_of(kp: &KeyPair) -> String {
+        URL_SAFE_NO_PAD.encode(kp.public())
     }
 
-    fn held(id: &str, name: &str, kp: &Ed25519KeyPair) -> Held {
+    fn held(id: &str, name: &str, kp: &KeyPair) -> Held {
         Held {
             id: id.into(),
             name: name.into(),
@@ -1320,6 +1416,161 @@ mod tests {
         assert_eq!(v["providers"][0]["shared"], true);
     }
 
+    /// `hanzo network join`: the node key is linked under the signed-in owner (the
+    /// fake registry verifies the ML-DSA-65 heartbeat against the key it was
+    /// linked with), the local worker is enabled through hanzod's own route, and
+    /// the fleet's list is what says it worked.
+    #[tokio::test]
+    async fn join_binds_the_ml_dsa_key_enables_the_worker_and_finds_it_in_the_fleet() {
+        use crate::commands::participation::enroll;
+        use std::sync::{Arc, Mutex};
+        let me = keypair();
+        let (base, records, log) = fake_registry(vec![]).await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("config.toml"));
+
+        let asked: Arc<Mutex<Vec<Value>>> = Default::default();
+        let sent = asked.clone();
+        let put_worker = move |patch: Value| async move {
+            sent.lock().unwrap().push(patch.clone());
+            Ok(json!({
+                "ok": true, "enabled": true, "worker_id": "evo-test",
+                "accept_others": patch["accept_others"],
+            }))
+        };
+        let got = enroll(
+            &mut cfg,
+            &seam,
+            &me,
+            false,
+            put_worker,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got.device_id, "dev_new");
+        assert_eq!(got.worker_id, "evo-test");
+        assert!(got.accept_others);
+        assert_eq!(got.key_algorithm, "ML-DSA-65");
+        assert_eq!(got.fleet["status"], "online");
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            [json!({ "enabled": true, "accept_others": true })]
+        );
+        // The registry holds the 1952-byte ML-DSA-65 key the machine signs with.
+        let held = records.lock().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&held[0].key).unwrap(), me.public());
+        assert_eq!(URL_SAFE_NO_PAD.decode(&held[0].key).unwrap().len(), PUBLIC_LEN);
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            [
+                "GET /v1/devices",
+                "POST /v1/devices",
+                "POST /v1/devices/dev_new/heartbeat",
+                "GET /v1/compute/fleet/workers",
+            ],
+            "no mesh route is touched"
+        );
+        assert_eq!(cfg.device.id.as_deref(), Some("dev_new"));
+    }
+
+    #[tokio::test]
+    async fn join_owner_only_accepts_nobody_else_and_a_worker_the_fleet_never_lists_fails() {
+        use crate::commands::participation::enroll;
+        let me = keypair();
+        let (base, _records, _log) = fake_registry(vec![]).await;
+        let seam = Seam::for_http_test(&base, "test-jwt", None);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.set_path_for_test(tmp.path().join("config.toml"));
+
+        // Owner only is what hanzod is asked for.
+        let got = enroll(
+            &mut cfg,
+            &seam,
+            &me,
+            true,
+            |patch: Value| async move {
+                assert_eq!(patch, json!({ "enabled": true, "accept_others": false }));
+                Ok(json!({ "enabled": true, "worker_id": "evo-test", "accept_others": false }))
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(!got.accept_others);
+
+        // Listed offline, or not listed at all: the join fails and says why.
+        for id in ["gone-test", "nobody"] {
+            let err = enroll(
+                &mut cfg,
+                &seam,
+                &me,
+                false,
+                |_| async move { Ok(json!({ "enabled": true, "worker_id": id })) },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("does not list it online"), "{err}");
+        }
+
+        // A hanzod that refuses, or answers not enabled, fails the join before the fleet is read.
+        let err = enroll(
+            &mut cfg,
+            &seam,
+            &me,
+            false,
+            |_| async { Err(anyhow!("hanzod is not running")) },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("hanzod is not running"), "{err}");
+        let err = enroll(
+            &mut cfg,
+            &seam,
+            &me,
+            false,
+            |_| async { Ok(json!({ "enabled": false })) },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("did not enable the worker"), "{err}");
+    }
+
+    /// The client holds no Ed25519: none of the files that make, link, sign or
+    /// verify the machine's identity names an Ed25519 key type.
+    #[test]
+    fn no_code_path_signs_or_verifies_ed25519() {
+        for (name, src) in [
+            ("devices/host.rs", include_str!("host.rs")),
+            ("participation.rs", include_str!("../participation.rs")),
+            ("genesis.rs", include_str!("../genesis.rs")),
+            ("daemon.rs", include_str!("../daemon.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for banned in [
+                "Ed25519KeyPair",
+                "ring::signature",
+                "UnparsedPublicKey",
+                "from_pkcs8",
+                "network/mesh",
+                "AdmissionEnvelope",
+            ] {
+                assert!(!code.contains(banned), "{name} still has {banned}");
+            }
+        }
+    }
+
     #[test]
     fn revoked_is_final_and_says_how_to_relink() {
         let e: anyhow::Error = Revoked.into();
@@ -1327,7 +1578,7 @@ mod tests {
         assert!(!is_auth_failure(&e));
         let msg = e.to_string();
         assert!(msg.contains("cannot link again"), "{msg}");
-        assert!(msg.contains("source-key.ed25519"), "{msg}");
+        assert!(msg.contains("source-key.mldsa65"), "{msg}");
     }
 
     #[test]
@@ -1335,7 +1586,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("source-key.ed25519");
+        let path = tmp.path().join("source-key.mldsa65");
         const WORKERS: usize = 12;
         let barrier = Arc::new(Barrier::new(WORKERS));
         let keys = std::thread::scope(|scope| {
@@ -1345,11 +1596,7 @@ mod tests {
                     let start = barrier.clone();
                     scope.spawn(move || {
                         start.wait();
-                        load_or_create_keypair(&path)
-                            .unwrap()
-                            .public_key()
-                            .as_ref()
-                            .to_vec()
+                        load_or_create_keypair(&path).unwrap().public().to_vec()
                     })
                 })
                 .collect();
@@ -1359,26 +1606,89 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         let persisted = load_or_create_keypair(&path).unwrap();
-        assert!(keys
-            .iter()
-            .all(|key| key.as_slice() == persisted.public_key().as_ref()));
+        assert!(keys.iter().all(|key| key.as_slice() == persisted.public()));
         assert_eq!(keys.len(), WORKERS);
     }
 
     #[test]
     fn keypair_persists_and_verifies_signed_heartbeat() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("source-key.ed25519");
+        let path = tmp.path().join("source-key.mldsa65");
         let kp1 = load_or_create_keypair(&path).unwrap();
         let kp2 = load_or_create_keypair(&path).unwrap();
-        assert_eq!(kp1.public_key().as_ref(), kp2.public_key().as_ref());
-        assert_eq!(kp1.public_key().as_ref().len(), 32);
+        assert_eq!(kp1.public(), kp2.public());
+        assert_eq!(kp1.public().len(), PUBLIC_LEN);
 
         let doc = beat_document("2026-11-22T05:00:00Z", "8.5.1336", "", &[], 0).unwrap();
         let msg = heartbeat_signing_message("dev_test", &doc);
-        let sig = kp1.sign(msg.as_bytes());
-        let pubkey = UnparsedPublicKey::new(&ED25519, kp2.public_key().as_ref());
-        pubkey.verify(msg.as_bytes(), sig.as_ref()).unwrap();
+        let sig = kp1.sign(msg.as_bytes()).unwrap();
+        assert_eq!(sig.len(), SIGNATURE_LEN);
+        assert!(verify(kp2.public(), msg.as_bytes(), &sig));
+        assert!(!verify(kp2.public(), b"other", &sig));
+    }
+
+    /// Go's `crypto/mldsa` and this crate agree byte for byte: the same seed gives
+    /// the same public key and the same deterministic signature, so the cloud
+    /// verifies what this machine signs. The vector comes from the Go standard
+    /// library; hanzod's `machine.rs` carries the same one.
+    #[test]
+    fn ml_dsa_65_matches_the_go_standard_library() {
+        use sha2::{Digest, Sha256};
+        let seed: [u8; SEED_LEN] = std::array::from_fn(|i| i as u8);
+        let kp = KeyPair::from_seed(seed);
+        let msg = b"hanzo-pq-kat/1\nthe message\n";
+        let sig = kp.sign(msg).unwrap();
+        assert_eq!((kp.public().len(), sig.len()), (PUBLIC_LEN, SIGNATURE_LEN));
+        assert_eq!(
+            crate::commands::participation::hex_lower(&Sha256::digest(kp.public())),
+            "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"
+        );
+        assert_eq!(
+            crate::commands::participation::hex_lower(&Sha256::digest(&sig)),
+            "a7d0af37f4cb69548ce89d4d9fc49372cf144befa3c2b4fefaed2c93521108e8"
+        );
+        assert!(verify(kp.public(), msg, &sig));
+    }
+
+    #[test]
+    fn a_signature_verifies_only_for_its_key_message_and_length() {
+        let a = KeyPair::from_seed([1; SEED_LEN]);
+        let b = KeyPair::from_seed([2; SEED_LEN]);
+        let sig = a.sign(b"m").unwrap();
+        assert!(verify(a.public(), b"m", &sig));
+        assert!(!verify(b.public(), b"m", &sig));
+        assert!(!verify(a.public(), b"n", &sig));
+        assert!(!verify(a.public(), b"m", &sig[1..]));
+        assert!(!verify(&a.public()[1..], b"m", &sig));
+        let mut flipped = sig.clone();
+        flipped[0] ^= 1;
+        assert!(!verify(a.public(), b"m", &flipped));
+        assert_eq!(a.sign(b"m").unwrap(), sig, "signing is deterministic");
+    }
+
+    #[test]
+    fn the_key_file_is_a_private_32_byte_seed_and_an_ed25519_key_is_never_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("source-key.ed25519");
+        std::fs::write(&old, b"pkcs8 bytes of an old key").unwrap();
+        let path = tmp.path().join("source-key.mldsa65");
+        let kp = load_or_create_keypair(&path).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"pkcs8 bytes of an old key");
+        let seed = std::fs::read(&path).unwrap();
+        assert_eq!(seed.len(), SEED_LEN);
+        assert_eq!(
+            KeyPair::from_seed(seed.try_into().unwrap()).public(),
+            kp.public()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::write(&path, [7u8; 31]).unwrap();
+        let err = load_or_create_keypair(&path).unwrap_err().to_string();
+        assert!(err.contains("want 32 bytes, found 31"), "{err}");
     }
 
     #[test]

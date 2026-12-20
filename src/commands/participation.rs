@@ -1,32 +1,36 @@
 //! Decentralized cloud participation, mining, and cryptographic receipts.
 //!
 //! Unifies the Genesis CLI participation lifecycle around the machine's single
-//! persistent Ed25519 device key (`commands::devices::host::machine_key_path`):
+//! persistent ML-DSA-65 device key (`commands::devices::host::machine_key_path`):
 //! - `hanzo network discover` — local hardware/accelerator/runtime capability probe
-//! - `hanzo network join` / `hanzo network leave` — signed admission & revocation
-//!   against `/v1/network/mesh/nodes/{nodeId}` (or local `hanzod` ZAP socket)
+//! - `hanzo network join` / `hanzo network leave` — IAM device login, the device
+//!   record that binds the node key to its owner (`/v1/devices`), the local
+//!   `hanzod` worker (`PUT /v1/node/worker`), and the fleet's own list of it
+//!   (`GET /v1/compute/fleet/workers`)
 //! - `hanzo mine <start|stop|status>` — AI workload mining via `hanzod` `/v1/node/mine`
-//! - `hanzo proof <generate|verify|receipts>` — Ed25519-signed metered compute
+//! - `hanzo proof <generate|verify|receipts>` — ML-DSA-65-signed metered compute
 //!   receipts with canonical SHA-256 preimage, freshness window, and replay ledger.
 
 use crate::commands::devices::host;
 use crate::commands::network;
+use crate::commands::product::Seam;
 use crate::config::Config;
-use crate::iam::{paths, store};
+use crate::iam::{onboarding, paths, store};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use colored::*;
 use hanzo_client::Method;
 use rand::RngCore;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const RECEIPT_VERSION: u32 = 1;
 const MAX_FUTURE_SKEW_SECS: i64 = 60;
@@ -41,22 +45,6 @@ pub struct NodeCapabilities {
     pub cpu_cores: usize,
     pub execution_classes: Vec<String>,
     pub hanzod_socket_present: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdmissionEnvelope {
-    pub action: String,
-    pub node_id: String,
-    pub public_key_b64: String,
-    pub network: String,
-    pub network_id: u64,
-    pub chain_id: u64,
-    pub execution_classes: Vec<String>,
-    pub available_hours_per_day: Option<f64>,
-    pub issued_at_unix: i64,
-    pub nonce: String,
-    pub payload_sha256: String,
-    pub signature_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,10 +191,10 @@ fn detect_execution_classes(extra: &[String]) -> Vec<String> {
 }
 
 pub fn discover_capabilities_with_key(
-    kp: &Ed25519KeyPair,
+    kp: &host::KeyPair,
     extra_classes: &[String],
 ) -> NodeCapabilities {
-    let pub_bytes = kp.public_key().as_ref();
+    let pub_bytes = kp.public();
     let node_id = host::node_id_for_public_key(pub_bytes);
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -255,90 +243,107 @@ pub fn discover(json_out: bool) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn sign_admission(
-    kp: &Ed25519KeyPair,
-    action: &str,
-    network_name: &str,
-    network_id: u64,
-    chain_id: u64,
-    execution_classes: Vec<String>,
-    available_hours_per_day: Option<f64>,
-    issued_at_unix: i64,
-    nonce: String,
-) -> AdmissionEnvelope {
-    let pub_bytes = kp.public_key().as_ref();
-    let node_id = host::node_id_for_public_key(pub_bytes);
-    let public_key_b64 = B64.encode(pub_bytes);
-    let preimage = format!(
-        "hanzo-admission-v1\n{action}\n{node_id}\n{network_name}\n{network_id}\n{chain_id}\n{}\n{}\n{issued_at_unix}\n{nonce}",
-        execution_classes.join(","),
-        available_hours_per_day
-            .map(|h| format!("{h:.2}"))
-            .unwrap_or_default()
-    );
-    let digest = Sha256::digest(preimage.as_bytes());
-    let payload_sha256 = hex_lower(&digest);
-    let sig = kp.sign(payload_sha256.as_bytes());
-    AdmissionEnvelope {
-        action: action.to_string(),
-        node_id,
-        public_key_b64,
-        network: network_name.to_string(),
-        network_id,
-        chain_id,
-        execution_classes,
-        available_hours_per_day,
-        issued_at_unix,
-        nonce,
-        payload_sha256,
-        signature_b64: B64.encode(sig.as_ref()),
-    }
+/// How long `join` waits for the fleet to list the worker it just enabled.
+const FLEET_WAIT: Duration = Duration::from_secs(30);
+const FLEET_POLL: Duration = Duration::from_secs(2);
+
+/// The patch `PUT /v1/node/worker` takes to start this machine taking work: its
+/// owner's jobs always, and other people's (VM-sandboxed only, which hanzod
+/// enforces) unless `owner_only`.
+fn worker_patch(owner_only: bool) -> Value {
+    json!({ "enabled": true, "accept_others": !owner_only })
 }
 
-pub fn verify_admission(env: &AdmissionEnvelope) -> Result<()> {
-    let pub_bytes = B64
-        .decode(&env.public_key_b64)
-        .context("invalid base64 public_key_b64")?;
-    let expected_node_id = host::node_id_for_public_key(&pub_bytes);
-    if expected_node_id != env.node_id {
-        bail!(
-            "node_id mismatch: envelope claims {}, public key hashes to {}",
-            env.node_id,
-            expected_node_id
-        );
+/// What a join settled.
+#[derive(Debug, Clone, Serialize)]
+pub struct Enrolled {
+    pub node_id: String,
+    pub key_algorithm: &'static str,
+    pub key_fingerprint: String,
+    pub device_id: String,
+    pub worker_id: String,
+    pub accept_others: bool,
+    pub fleet: Value,
+}
+
+fn key_fingerprint(kp: &host::KeyPair) -> String {
+    hex_lower(&Sha256::digest(kp.public()))
+}
+
+/// Link the node key to the identity `seam` speaks as, enable the local worker
+/// through `put_worker`, and wait for the fleet to list it online.
+pub(crate) async fn enroll<W, Fut>(
+    cfg: &mut Config,
+    seam: &Seam,
+    kp: &host::KeyPair,
+    owner_only: bool,
+    put_worker: W,
+    wait: Duration,
+) -> Result<Enrolled>
+where
+    W: FnOnce(Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let device_id = host::bind(cfg, seam, kp).await?;
+    let worker = put_worker(worker_patch(owner_only)).await?;
+    if worker.get("enabled").and_then(Value::as_bool) != Some(true) {
+        bail!("hanzod did not enable the worker: {worker}");
     }
-    let preimage = format!(
-        "hanzo-admission-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        env.action,
-        env.node_id,
-        env.network,
-        env.network_id,
-        env.chain_id,
-        env.execution_classes.join(","),
-        env.available_hours_per_day
-            .map(|h| format!("{h:.2}"))
-            .unwrap_or_default(),
-        env.issued_at_unix,
-        env.nonce
-    );
-    let expected_sha = hex_lower(&Sha256::digest(preimage.as_bytes()));
-    if expected_sha != env.payload_sha256 {
-        bail!("admission payload_sha256 mismatch (tampered envelope)");
+    let worker_id = worker
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("hanzod named no worker id: {worker}"))?
+        .to_string();
+    let fleet = await_fleet(seam, &worker_id, wait).await?;
+    Ok(Enrolled {
+        node_id: host::node_id(kp),
+        key_algorithm: "ML-DSA-65",
+        key_fingerprint: key_fingerprint(kp),
+        device_id,
+        worker_id,
+        accept_others: worker
+            .get("accept_others")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        fleet,
+    })
+}
+
+/// The fleet's own row for `worker_id`, once it reads `online`.
+async fn await_fleet(seam: &Seam, worker_id: &str, wait: Duration) -> Result<Value> {
+    let route = crate::commands::status::WORKERS_ROUTE;
+    let deadline = Instant::now() + wait;
+    loop {
+        let reply = seam.send(Method::GET, route, &[], None).await?;
+        if !(200..300).contains(&reply.status) {
+            bail!("GET {route} refused ({}): {}", reply.status, reply.body);
+        }
+        if let Ok(surface) = crate::commands::status::parse_surface(&reply.body, "workers") {
+            let mine = surface.rows.into_iter().find(|r| {
+                [&r["id"], &r["hostname"]]
+                    .iter()
+                    .any(|v| v.as_str() == Some(worker_id))
+            });
+            if let Some(row) = mine.filter(|r| r["status"] == "online") {
+                return Ok(row);
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "worker {worker_id} is enabled on this machine, but {route} does not list it online after {}s",
+                wait.as_secs()
+            );
+        }
+        tokio::time::sleep(FLEET_POLL).await;
     }
-    let sig_bytes = B64
-        .decode(&env.signature_b64)
-        .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(env.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("invalid Ed25519 signature on admission envelope"))
 }
 
 pub async fn join(
     cfg: &mut Config,
     network_name: Option<String>,
     classes: Vec<String>,
-    hours_per_day: Option<f64>,
+    owner_only: bool,
     dry_run: bool,
     json_out: bool,
 ) -> Result<()> {
@@ -350,99 +355,78 @@ pub async fn join(
     let key_path = host::machine_key_path()?;
     let kp = host::load_or_create_keypair(&key_path)?;
     let caps = discover_capabilities_with_key(&kp, &classes);
-    let envelope = sign_admission(
-        &kp,
-        "join",
-        &net.name,
-        net.network_id,
-        net.chain_id,
-        caps.execution_classes.clone(),
-        hours_per_day,
-        Utc::now().timestamp(),
-        random_nonce(),
-    );
-    verify_admission(&envelope)?;
 
     if dry_run {
+        let plan = json!({
+            "dry_run": true,
+            "network": net.name,
+            "network_id": net.network_id,
+            "chain_id": net.chain_id,
+            "capabilities": caps,
+            "key": { "algorithm": "ML-DSA-65", "fingerprint": key_fingerprint(&kp) },
+            "steps": [
+                "IAM device login, when signed out",
+                "POST /v1/devices: binds the node key to the signed-in owner",
+                "PUT /v1/node/worker on the local hanzod",
+                "GET /v1/compute/fleet/workers until the worker is listed online",
+            ],
+            "worker": worker_patch(owner_only),
+        });
         if json_out {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "dry_run": true,
-                    "capabilities": caps,
-                    "admission": envelope,
-                }))?
-            );
+            println!("{}", serde_json::to_string_pretty(&plan)?);
         } else {
             println!(
-                "{} dry-run join for {} on {} (node_id={}, classes={})",
+                "{} dry-run join for {} on {} (node_id={}, classes={}, accept_others={})",
                 "✓".green(),
                 caps.hostname,
                 net.name.cyan().bold(),
-                envelope.node_id.cyan(),
-                envelope.execution_classes.join(",")
+                caps.node_id.cyan(),
+                caps.execution_classes.join(","),
+                !owner_only
             );
         }
         return Ok(());
     }
 
-    let api = net.api.trim_end_matches('/');
-    if api.is_empty() {
-        bail!("active network {} has no API endpoint", net.name);
+    let signed_in = std::env::var("HANZO_API_KEY").is_ok_and(|k| !k.trim().is_empty())
+        || store::active_token(cfg, paths::DEFAULT_BRAND).await?.is_some();
+    if !signed_in {
+        onboarding::run_login(cfg, paths::DEFAULT_BRAND, None, None, None).await?;
     }
-    let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
-        .await?
-        .ok_or_else(|| {
-            anyhow!("not signed in — run `hanzo auth login` first (or pass `--dry-run`)")
-        })?;
-
-    let url = format!("{api}/v1/network/mesh/nodes/{}", envelope.node_id);
-    let mut body = json!({
-        "displayName": caps.hostname,
-        "platform": format!("{}/{}", caps.os, caps.arch),
-        "executionClasses": caps.execution_classes,
-        "publicKey": envelope.public_key_b64,
-        "admission": envelope,
-    });
-    if let Some(h) = hours_per_day {
-        body["availableHoursPerDay"] = json!(h);
-    }
-
-    let client = reqwest::Client::new();
-    let mut req = client.put(&url).bearer_auth(&tok.access_token).json(&body);
-    if let Some(org) = cfg.org.as_deref() {
-        req = req.header("X-Org-Id", org);
-    }
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("PUT {url} failed"))?;
-    let status = resp.status();
-    let resp_text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("network admission refused ({status}): {resp_text}");
-    }
+    let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
+    let enrolled = enroll(
+        cfg,
+        &seam,
+        &kp,
+        owner_only,
+        |patch| async move {
+            crate::commands::daemon::node(Method::PUT, crate::commands::daemon::NODE_WORKER, Some(&patch)).await
+        },
+        FLEET_WAIT,
+    )
+    .await?;
 
     let record = ParticipationRecord {
-        node_id: envelope.node_id.clone(),
+        node_id: enrolled.node_id.clone(),
         network: net.name.clone(),
         network_id: net.network_id,
         chain_id: net.chain_id,
         execution_classes: caps.execution_classes.clone(),
         joined_at: Utc::now().to_rfc3339(),
     };
-    let rec_path = participation_path()?;
-    std::fs::write(&rec_path, serde_json::to_vec_pretty(&record)?)?;
+    std::fs::write(participation_path()?, serde_json::to_vec_pretty(&record)?)?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&record)?);
+        println!("{}", serde_json::to_string_pretty(&enrolled)?);
     } else {
         println!(
-            "{} joined {} as {} (classes: {})",
+            "{} joined {} as {} (device {}, worker {}, accept_others={})",
             "✓".green(),
             net.name.cyan().bold(),
-            record.node_id.cyan(),
-            record.execution_classes.join(", ")
+            enrolled.node_id.cyan(),
+            enrolled.device_id,
+            enrolled.worker_id,
+            enrolled.accept_others
         );
     }
     Ok(())
@@ -472,27 +456,30 @@ pub async fn leave(
         }
     }
 
-    let mut remote_revoked = false;
-    let api = net.api.trim_end_matches('/');
-    if !api.is_empty() {
-        if let Some((_id, tok)) = store::active_token(cfg, paths::DEFAULT_BRAND).await? {
-            let url = format!("{api}/v1/network/mesh/nodes/{node_id}");
-            let client = reqwest::Client::new();
-            let mut req = client.delete(&url).bearer_auth(&tok.access_token);
-            if let Some(org) = cfg.org.as_deref() {
-                req = req.header("X-Org-Id", org);
+    let stop = json!({ "enabled": false, "accept_others": false });
+    let worker_disabled = crate::commands::daemon::node(
+        Method::PUT,
+        crate::commands::daemon::NODE_WORKER,
+        Some(&stop),
+    )
+    .await
+    .is_ok();
+
+    // The device record is revoked only with the key: a revoked key can never link again.
+    let mut device_revoked = false;
+    if revoke_key {
+        if let (Some(id), Some(_)) = (
+            cfg.device.id.clone(),
+            store::active_token(cfg, paths::DEFAULT_BRAND).await?,
+        ) {
+            let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
+            let reply = seam
+                .send(Method::DELETE, &format!("/v1/devices/{id}"), &[], None)
+                .await?;
+            if !(200..300).contains(&reply.status) && reply.status != 404 {
+                bail!("device revoke refused ({}): {}", reply.status, reply.body);
             }
-            let resp = req
-                .send()
-                .await
-                .with_context(|| format!("DELETE {url} failed"))?;
-            let status = resp.status();
-            if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
-                remote_revoked = true;
-            } else {
-                let body = resp.text().await.unwrap_or_default();
-                bail!("network leave refused ({status}): {body}");
-            }
+            device_revoked = true;
         }
     }
 
@@ -509,18 +496,20 @@ pub async fn leave(
         "node_id": node_id,
         "network": net.name,
         "drained": drained,
-        "remote_revoked": remote_revoked,
+        "worker_disabled": worker_disabled,
+        "device_revoked": device_revoked,
         "key_revoked": revoke_key,
     });
     if json_out {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "{} left {} (node_id={}, drained={}, key_revoked={})",
+            "{} left {} (node_id={}, drained={}, worker_disabled={}, key_revoked={})",
             "✓".green(),
             net.name.cyan().bold(),
             node_id.cyan(),
             drained,
+            worker_disabled,
             revoke_key
         );
     }
@@ -644,7 +633,7 @@ fn receipt_preimage(
 
 #[allow(clippy::too_many_arguments)]
 pub fn create_signed_receipt(
-    kp: &Ed25519KeyPair,
+    kp: &host::KeyPair,
     network: &str,
     workload_id: &str,
     model: &str,
@@ -653,8 +642,8 @@ pub fn create_signed_receipt(
     compute_ms: u64,
     issued_at_unix: i64,
     nonce: String,
-) -> ComputeReceipt {
-    let pub_bytes = kp.public_key().as_ref();
+) -> Result<ComputeReceipt> {
+    let pub_bytes = kp.public();
     let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let preimage = receipt_preimage(
@@ -671,8 +660,8 @@ pub fn create_signed_receipt(
     );
     let payload_sha256 = hex_lower(&Sha256::digest(preimage.as_bytes()));
     let receipt_id = format!("rcpt-{}", &payload_sha256[..16]);
-    let sig = kp.sign(payload_sha256.as_bytes());
-    ComputeReceipt {
+    let sig = kp.sign(payload_sha256.as_bytes())?;
+    Ok(ComputeReceipt {
         version: RECEIPT_VERSION,
         receipt_id,
         node_id,
@@ -686,8 +675,8 @@ pub fn create_signed_receipt(
         issued_at_unix,
         nonce,
         payload_sha256,
-        signature_b64: B64.encode(sig.as_ref()),
-    }
+        signature_b64: B64.encode(sig),
+    })
 }
 
 /// A receipt that failed verification: forged, tampered, stale, or replayed.
@@ -756,13 +745,9 @@ pub fn verify_receipt_at(
     let sig_bytes = B64
         .decode(&receipt.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(receipt.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| {
-            anyhow::Error::from(ReceiptRejected(
-                "fraud check failed: invalid Ed25519 signature".to_string(),
-            ))
-        })?;
+    if !host::verify(&pub_bytes, receipt.payload_sha256.as_bytes(), &sig_bytes) {
+        reject!("fraud check failed: invalid ML-DSA-65 signature");
+    }
 
     if receipt.issued_at_unix > now_unix + MAX_FUTURE_SKEW_SECS {
         reject!(
@@ -834,7 +819,7 @@ pub fn proof_generate(
         compute_ms,
         Utc::now().timestamp(),
         random_nonce(),
-    );
+    )?;
 
     if let Some(path) = out_file {
         std::fs::write(&path, serde_json::to_vec_pretty(&receipt)?)
@@ -1032,32 +1017,8 @@ pub fn proof_status(json_out: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_keypair(dir: &Path) -> Ed25519KeyPair {
-        host::load_or_create_keypair(&dir.join("source-key.ed25519")).unwrap()
-    }
-
-    #[test]
-    fn admission_envelope_signs_and_rejects_tampering() {
-        let dir = tempfile::tempdir().unwrap();
-        let kp = temp_keypair(dir.path());
-        let mut env = sign_admission(
-            &kp,
-            "join",
-            "mainnet",
-            36963,
-            36963,
-            vec!["cpu".into(), "inference".into()],
-            Some(12.0),
-            1_700_000_000,
-            "nonce-1".into(),
-        );
-        verify_admission(&env).expect("fresh admission envelope verifies");
-
-        env.network = "devnet".into();
-        assert!(
-            verify_admission(&env).is_err(),
-            "tampered network must fail verification"
-        );
+    fn temp_keypair(dir: &Path) -> host::KeyPair {
+        host::load_or_create_keypair(&dir.join("source-key.mldsa65")).unwrap()
     }
 
     #[test]
@@ -1077,7 +1038,8 @@ mod tests {
             450,
             now - 10,
             "unique-nonce-abc".into(),
-        );
+        )
+        .unwrap();
 
         // 1. Valid verification records nonce in replay ledger
         verify_receipt_at(&receipt, now, 300, Some(&ledger)).expect("valid receipt passes");

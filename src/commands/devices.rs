@@ -53,7 +53,7 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Link this host under your Hanzo account and send signed Ed25519 heartbeats
+    /// Link this host under your Hanzo account and send ML-DSA-65-signed heartbeats
     Link {
         /// Display name for this host (defaults to hostname)
         #[arg(long)]

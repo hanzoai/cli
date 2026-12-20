@@ -97,7 +97,8 @@ blake2 = "0.10"                                            # BLAKE2b-512 for min
 base64 = "0.22"                                            # base64url (no pad) & minisign framing
 percent-encoding = "2.3"                                   # URL path/query encoding for KMS key refs & OIDC
 zeroize = "1.8"                                            # Zeroize transient private key buffers on import
-ring = "0.17"                                              # Ed25519/ECDSA verification & ephemeral keygen
+ring = "0.17"                                              # minisign/SSH-key/ECDSA verification for third-party formats & randomness
+ml-dsa = "0.1"                                             # FIPS 204 ML-DSA-65: the machine key, the same crate hanzod uses
 rand = "0.8"                                               # OsRng for PKCE verifier + state + local wallet entropy
 # A scannable link, so signing a headless box in is a phone camera rather than
 # 40 characters typed by hand. Terminal half-blocks, no image, no C.

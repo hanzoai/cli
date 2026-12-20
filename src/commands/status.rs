@@ -179,7 +179,7 @@ async fn read_surface(seam: &Seam, path: &str, key: &str) -> SurfaceReading {
 /// `degraded: [{source, reason}]` list. When `rows` is empty ONLY because an
 /// upstream source failed, this returns `Err` rather than `Ok(empty)` so an
 /// upstream 403/502 folded into `[]` never renders as `"none reported"`.
-fn parse_surface(body: &Value, key: &str) -> SurfaceReading {
+pub(crate) fn parse_surface(body: &Value, key: &str) -> SurfaceReading {
     if let Some(msg) = envelope_error(body) {
         return Err(msg);
     }

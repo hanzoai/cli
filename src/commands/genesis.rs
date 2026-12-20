@@ -19,7 +19,6 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use colored::*;
 use hanzo_client::Method;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -97,7 +96,7 @@ fn contribution_preimage(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sign_contribution_policy(
-    kp: &Ed25519KeyPair,
+    kp: &host::KeyPair,
     network_name: &str,
     enabled: bool,
     consent_granted: bool,
@@ -109,8 +108,8 @@ pub fn sign_contribution_policy(
     schedule: Option<String>,
     issued_at_unix: i64,
     nonce: String,
-) -> ContributionPolicy {
-    let pub_bytes = kp.public_key().as_ref();
+) -> Result<ContributionPolicy> {
+    let pub_bytes = kp.public();
     let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let preimage = contribution_preimage(
@@ -129,8 +128,8 @@ pub fn sign_contribution_policy(
         &nonce,
     );
     let payload_sha256 = participation::hex_lower(&Sha256::digest(preimage.as_bytes()));
-    let sig = kp.sign(payload_sha256.as_bytes());
-    ContributionPolicy {
+    let sig = kp.sign(payload_sha256.as_bytes())?;
+    Ok(ContributionPolicy {
         version: 1,
         node_id,
         public_key_b64,
@@ -146,8 +145,8 @@ pub fn sign_contribution_policy(
         issued_at_unix,
         nonce,
         payload_sha256,
-        signature_b64: B64.encode(sig.as_ref()),
-    }
+        signature_b64: B64.encode(sig),
+    })
 }
 
 pub fn verify_contribution_policy(policy: &ContributionPolicy) -> Result<()> {
@@ -187,9 +186,10 @@ pub fn verify_contribution_policy(policy: &ContributionPolicy) -> Result<()> {
     let sig_bytes = B64
         .decode(&policy.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(policy.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("invalid Ed25519 signature on contribution policy"))
+    if !host::verify(&pub_bytes, policy.payload_sha256.as_bytes(), &sig_bytes) {
+        bail!("invalid ML-DSA-65 signature on contribution policy");
+    }
+    Ok(())
 }
 
 fn validate_contribution_bounds(
@@ -325,7 +325,7 @@ pub async fn contribute_enable(
         schedule,
         Utc::now().timestamp(),
         participation::random_nonce(),
-    );
+    )?;
     verify_contribution_policy(&policy)?;
 
     let path = contribution_path()?;
@@ -393,7 +393,7 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
         None,
         Utc::now().timestamp(),
         participation::random_nonce(),
-    );
+    )?;
     let path = contribution_path()?;
     std::fs::write(&path, serde_json::to_vec_pretty(&policy)?)
         .with_context(|| format!("writing contribution policy {}", path.display()))?;
@@ -465,7 +465,7 @@ fn validator_stake_preimage(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sign_validator_stake(
-    kp: &Ed25519KeyPair,
+    kp: &host::KeyPair,
     network_name: &str,
     chain_id: u64,
     amount: &str,
@@ -482,7 +482,7 @@ pub fn sign_validator_stake(
     if commission_bps > 10_000 {
         bail!("commission_bps must be <= 10000 (100%), got {commission_bps}");
     }
-    let pub_bytes = kp.public_key().as_ref();
+    let pub_bytes = kp.public();
     let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
     let norm_amount = amount.trim().to_string();
@@ -498,7 +498,7 @@ pub fn sign_validator_stake(
         &nonce,
     );
     let payload_sha256 = participation::hex_lower(&Sha256::digest(preimage.as_bytes()));
-    let sig = kp.sign(payload_sha256.as_bytes());
+    let sig = kp.sign(payload_sha256.as_bytes())?;
     Ok(ValidatorStakeEnvelope {
         version: 1,
         action: "stake".to_string(),
@@ -511,7 +511,7 @@ pub fn sign_validator_stake(
         issued_at_unix,
         nonce,
         payload_sha256,
-        signature_b64: B64.encode(sig.as_ref()),
+        signature_b64: B64.encode(sig),
     })
 }
 
@@ -551,9 +551,10 @@ pub fn verify_validator_stake(env: &ValidatorStakeEnvelope) -> Result<()> {
     let sig_bytes = B64
         .decode(&env.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(env.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("invalid Ed25519 signature on validator stake envelope"))
+    if !host::verify(&pub_bytes, env.payload_sha256.as_bytes(), &sig_bytes) {
+        bail!("invalid ML-DSA-65 signature on validator stake envelope");
+    }
+    Ok(())
 }
 
 pub async fn validate_start(
@@ -793,11 +794,10 @@ pub struct ModelEarningsSummary {
     pub compute_ms: u64,
 }
 
-pub async fn earnings(
-    cfg: &mut Config,
+pub fn earnings(
+    cfg: &Config,
     network_filter: Option<String>,
     limit: usize,
-    local_only: bool,
     json_out: bool,
 ) -> Result<()> {
     let key_path = host::machine_key_path()?;
@@ -838,37 +838,9 @@ pub async fn earnings(
     let by_model: Vec<ModelEarningsSummary> = by_model_map.into_values().collect();
     let recent: Vec<_> = receipts.into_iter().rev().take(limit).collect();
 
-    let mut remote_earnings: Option<Value> = None;
-    let mut source = "local";
-    if !local_only {
-        let api = net.api.trim_end_matches('/');
-        if !api.is_empty() {
-            if let Ok(Some((_id, tok))) = store::active_token(cfg, paths::DEFAULT_BRAND).await {
-                let url = format!("{api}/v1/network/mesh/nodes/{node_id}/earnings");
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .unwrap_or_default();
-                let mut req = client.get(&url).bearer_auth(&tok.access_token);
-                if let Some(org) = cfg.org.as_deref() {
-                    req = req.header("X-Org-Id", org);
-                }
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            remote_earnings = Some(val);
-                            source = "cloud+local";
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let out = json!({
         "node_id": node_id,
         "network": net.name,
-        "source": source,
         "local": {
             "total_receipts": total_receipts,
             "total_input_tokens": total_input_tokens,
@@ -877,7 +849,6 @@ pub async fn earnings(
             "by_model": by_model,
             "recent_receipts": recent,
         },
-        "cloud": remote_earnings,
     });
 
     if json_out {
@@ -886,10 +857,9 @@ pub async fn earnings(
     }
 
     println!(
-        "{} ({} · source={})",
+        "{} ({})",
         "Node Earnings & Metered Workloads".bold(),
-        net.name.cyan(),
-        source.dimmed()
+        net.name.cyan()
     );
     println!("  node_id        {}", node_id.cyan().bold());
     println!("  receipts       {}", total_receipts);
@@ -898,14 +868,6 @@ pub async fn earnings(
         total_input_tokens, total_output_tokens
     );
     println!("  compute_ms     {}", total_compute_ms);
-    if let Some(ref cloud) = remote_earnings {
-        if let Some(bal) = cloud.get("pending_payout").or_else(|| cloud.get("balance")) {
-            println!("  cloud_balance  {}", bal);
-        }
-        if let Some(paid) = cloud.get("total_paid") {
-            println!("  total_paid     {}", paid);
-        }
-    }
     if !by_model.is_empty() {
         println!("\n  {}", "Per-Model Breakdown".bold());
         for m in &by_model {
@@ -1211,16 +1173,16 @@ pub async fn verify(
 
     let mut checks: Vec<VerifyCheck> = Vec::new();
 
-    // 1. Machine Ed25519 identity binding
+    // 1. Machine ML-DSA-65 identity binding
     match host::machine_key_path().and_then(|p| host::load_or_create_keypair(&p)) {
         Ok(kp) => {
-            let pub_bytes = kp.public_key().as_ref();
+            let pub_bytes = kp.public();
             let nid = host::node_id_for_public_key(pub_bytes);
-            let ok = nid.starts_with("node-") && pub_bytes.len() == 32;
+            let ok = nid.starts_with("node-") && pub_bytes.len() == host::PUBLIC_LEN;
             checks.push(VerifyCheck {
                 name: "node_identity".into(),
                 passed: ok,
-                detail: format!("Ed25519 keypair valid ({nid})"),
+                detail: format!("ML-DSA-65 keypair valid ({nid})"),
             });
         }
         Err(err) => checks.push(VerifyCheck {
@@ -1345,8 +1307,8 @@ pub async fn verify(
 mod tests {
     use super::*;
 
-    fn temp_keypair(dir: &std::path::Path) -> Ed25519KeyPair {
-        host::load_or_create_keypair(&dir.join("source-key.ed25519")).unwrap()
+    fn temp_keypair(dir: &std::path::Path) -> host::KeyPair {
+        host::load_or_create_keypair(&dir.join("source-key.mldsa65")).unwrap()
     }
 
     #[test]
@@ -1366,7 +1328,8 @@ mod tests {
             Some("off-peak".into()),
             1_700_000_000,
             "nonce-contrib-1".into(),
-        );
+        )
+        .unwrap();
         verify_contribution_policy(&policy).expect("valid policy verifies");
 
         policy.max_gpu_percent = Some(100);

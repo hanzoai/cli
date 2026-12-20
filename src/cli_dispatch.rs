@@ -480,19 +480,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Join {
             network,
             classes,
-            hours_per_day,
+            owner_only,
             dry_run,
             json,
         } => {
-            commands::participation::join(
-                &mut config,
-                network,
-                classes,
-                hours_per_day,
-                dry_run,
-                json,
-            )
-            .await?
+            commands::participation::join(&mut config, network, classes, owner_only, dry_run, json)
+                .await?
         }
         Commands::Leave {
             network,
@@ -589,9 +582,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Earnings {
             network,
             limit,
-            local,
             json,
-        } => commands::genesis::earnings(&mut config, network, limit, local, json).await?,
+        } => commands::genesis::earnings(&config, network, limit, json)?,
         Commands::Host { command } => match command {
             HostCommands::Start => commands::host::start(&config).await?,
             HostCommands::Status => commands::host::status(&config).await?,
@@ -671,7 +663,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             NetworkCommands::Join {
                 network,
                 classes,
-                hours_per_day,
+                owner_only,
                 dry_run,
                 json,
             } => {
@@ -679,7 +671,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                     &mut config,
                     network,
                     classes,
-                    hours_per_day,
+                    owner_only,
                     dry_run,
                     json,
                 )

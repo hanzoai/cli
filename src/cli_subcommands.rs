@@ -515,30 +515,30 @@ pub(crate) enum NetworkCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
+    /// Join a Hanzo decentralized cloud network: sign in, link this machine's ML-DSA-65 node key, and enable its worker
     Join {
         /// Target network name (defaults to the active network)
         network: Option<String>,
         /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu)
         #[arg(long = "class", value_name = "CLASS")]
         classes: Vec<String>,
-        /// Declared daily availability window in hours
+        /// Take only this machine's owner's jobs; accept nobody else's
         #[arg(long)]
-        hours_per_day: Option<f64>,
-        /// Build and sign the admission envelope locally without calling the network API
+        owner_only: bool,
+        /// Show what a join would do without signing in, linking, or enabling anything
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Leave a Hanzo decentralized cloud network and optionally revoke this node's Ed25519 keypair
+    /// Leave a Hanzo decentralized cloud network and optionally revoke this node's ML-DSA-65 key
     Leave {
         /// Target network name (defaults to the active network)
         network: Option<String>,
         /// Skip graceful mining drain on local `hanzod` before leaving
         #[arg(long)]
         no_drain: bool,
-        /// Revoke and remove this machine's local Ed25519 device keypair
+        /// Revoke this machine's device record and remove its local ML-DSA-65 key
         #[arg(long)]
         revoke_key: bool,
         #[arg(long)]
@@ -627,7 +627,7 @@ pub(crate) enum ValidateCommands {
         /// Validator commission rate in basis points (0..=10000)
         #[arg(long, default_value_t = 500)]
         commission_bps: u16,
-        /// Build and verify the Ed25519-signed stake envelope locally without submitting
+        /// Build and verify the ML-DSA-65-signed stake envelope locally without submitting
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -665,7 +665,7 @@ pub(crate) enum MineCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ProofCommands {
-    /// Generate an Ed25519-signed, metered compute receipt with replay-protected nonce
+    /// Generate an ML-DSA-65-signed, metered compute receipt with replay-protected nonce
     Generate {
         #[arg(long)]
         workload_id: String,
@@ -685,7 +685,7 @@ pub(crate) enum ProofCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Verify a signed compute receipt's digest, Ed25519 signature, freshness, and replay ledger
+    /// Verify a signed compute receipt's digest, ML-DSA-65 signature, freshness, and replay ledger
     Verify {
         /// Path to the JSON receipt file
         file: PathBuf,
