@@ -138,35 +138,58 @@ pub(crate) enum ModelCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum AuthCommands {
-    /// Sign in (defaults to Hanzo IAM; pass `--provider <name>` for another provider)
+    /// Sign in through Hanzo IAM (OIDC) or a provider key (`--provider <name>`)
     Login {
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
         /// Provider to sign in with (defaults to `hanzo`; or `claude`, `chatgpt`, `agy`, `cursor`, `openai`, `anthropic`, `pick`)
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
+        /// Bearer token or API key (`-` to read from stdin)
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
+        /// Specific account (`owner/name` or email) to sign in as
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
     },
+    /// Sign out of the active identity, a named identity, or all identities (`--all`)
     Logout {
+        /// Specific identity (`owner/name`) or organization to sign out (defaults to active)
         #[arg(value_name = "IDENTITY")]
         identity: Option<String>,
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Sign out every identity for this brand and clear stored provider keys
         #[arg(long)]
         all: bool,
     },
+    /// Show the active identity, billing organization, and saved context organization
+    #[command(visible_aliases = ["whoami", "status"])]
     Show {
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
-    },
-    List {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
+        /// Output format (`text` or `json`)
         #[arg(short = 'o', long = "output", value_name = "FORMAT")]
         output: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every stored identity with the active one marked
+    #[command(visible_alias = "ls")]
+    List {
+        /// Target IAM brand/realm (defaults to `hanzo`)
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        /// Output format (`table` or `json`)
+        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
+        output: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Switch active identity (`owner/name`) and/or default organization context (`<org>`)
     #[command(visible_alias = "switch")]
@@ -180,12 +203,16 @@ pub(crate) enum AuthCommands {
         /// Clear persisted organization override back to the active identity's home org
         #[arg(long)]
         clear_org: bool,
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
     },
+    /// Print the active identity's short-lived access token for piping to other tools
     Token {
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Network name to bind before resolving the access token
         #[arg(long)]
         network: Option<String>,
     },

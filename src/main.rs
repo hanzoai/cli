@@ -105,7 +105,7 @@ enum Commands {
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
-    /// Hanzo Science composition CLI (`program`, `study`, `hypothesis`, `protocol`, `run`, `compare`, `replicate`, `review`, `publish`)
+    /// Hanzo Science CLI (`programs`, `studies`, `hypotheses`, `protocol`, `runs`, `machines`, `jobs`, `status`, `dispatch`, `compare`, `correlate`, `replicate`, `review`, `publish`)
     Science(commands::science::ScienceArgs),
 
     /// Run or configure the local Hanzo MCP server (`hanzo mcp`, `doctor`, `install`, `pair`)
@@ -121,7 +121,7 @@ enum Commands {
     /// Canonical unified Hanzo system prompt (`# Hanzo Rules`, `hanzoai/prompt`) & progressive `hanzoskills.com` discovery
     Prompt(commands::prompt::PromptArgs),
 
-    /// Manage identities and credentials
+    /// Manage Hanzo IAM identities, active org context, and credentials
     Auth {
         #[command(subcommand)]
         command: AuthCommands,
@@ -129,20 +129,31 @@ enum Commands {
 
     /// Sign in through Hanzo IAM (OIDC) — `hanzo auth login` at the top level
     Login {
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Provider to sign in with (defaults to `hanzo`; or `claude`, `chatgpt`, `agy`, `cursor`, `openai`, `anthropic`, `pick`)
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
+        /// Bearer token or API key (`-` to read from stdin)
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
+        /// Specific account (`owner/name` or email) to sign in as
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
     },
 
     /// Show who you are signed in as and in which org — `hanzo auth show` at the top level
     Whoami {
+        /// Target IAM brand/realm (defaults to `hanzo`)
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Output format (`text` or `json`)
+        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
+        output: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Switch active identity (`owner/name`) or persisted org context (`<org>`) — `hanzo auth switch` at the top level

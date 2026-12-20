@@ -466,6 +466,74 @@ pub async fn whoami(cfg: &mut Config, brand: &str, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// Build the structured JSON payload for `hanzo auth show --json` / `-o json`.
+/// Never includes access or refresh tokens.
+pub(crate) fn build_whoami_json(
+    brand: &str,
+    id: &Identity,
+    context_org: Option<&str>,
+    sub: Option<&str>,
+    email: Option<&str>,
+    name: Option<&str>,
+) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "authenticated": true,
+        "brand": brand,
+        "identity": id.to_string(),
+        "owner": id.owner,
+        "org": id.owner,
+        "user": id.name,
+    });
+    if let Some(org) = context_org.filter(|o| !o.is_empty() && *o != id.owner) {
+        out["context_org"] = serde_json::json!(org);
+    }
+    if let Some(sub) = sub.filter(|s| !s.is_empty()) {
+        out["sub"] = serde_json::json!(sub);
+    }
+    if let Some(email) = email.filter(|s| !s.is_empty()) {
+        out["email"] = serde_json::json!(email);
+    }
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
+        out["name"] = serde_json::json!(name);
+    }
+    out
+}
+
+/// `hanzo auth show --json` / `hanzo auth show -o json`: active identity as JSON.
+pub async fn whoami_json(cfg: &mut Config, brand: &str) -> Result<()> {
+    let brand: &str = &store::realm(cfg, brand)?;
+    oauth::server_url(brand)?; // reject unknown brands before touching the keychain
+
+    if !super::context_switch::is_saved_org_override(cfg, brand) {
+        store::within(cfg, brand)?;
+    }
+    let Some((id, tokens)) = store::active_token(cfg, brand).await? else {
+        bail!(
+            "not signed in to {brand} — run `hanzo auth login{}`",
+            brand_flag(brand)
+        );
+    };
+
+    let context_org = cfg.org.as_deref().or(cfg.default_org.as_deref());
+    let payload = if crate::commands::lifecycle::client::hermetic_test_mode() {
+        let sub = super::identity::subject(&tokens.access_token);
+        let email = super::identity::email(&tokens.access_token);
+        build_whoami_json(brand, &id, context_org, sub.as_deref(), email.as_deref(), None)
+    } else {
+        let who = oauth::userinfo(brand, &tokens.access_token).await?;
+        build_whoami_json(
+            brand,
+            &id,
+            context_org,
+            Some(who.sub.as_str()),
+            who.email.as_deref(),
+            who.name.as_deref(),
+        )
+    };
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
 /// Every identity for `brand`, the active one marked, each with the address
 /// its stored token claims: the same `owner/name` that `login` reports and
 /// `use` takes, and the address a person knows it by; one whose credential can
