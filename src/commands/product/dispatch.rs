@@ -779,6 +779,71 @@ impl Seam {
         matches!(self.origin, Origin::Http(_))
     }
 
+    /// Resolve the HTTP base URL for streaming endpoints (e.g. SSE `/v1/workflow/events`).
+    pub(crate) fn http_base_url(&self) -> String {
+        if let Ok(u) = std::env::var("HANZO_API_URL") {
+            let trimmed = u.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        match &self.origin {
+            Origin::Http(base) => base.trim_end_matches('/').to_string(),
+            #[cfg(unix)]
+            Origin::Local(_) => format!("http://{}", host::http_addr()),
+            #[cfg(not(unix))]
+            Origin::Local(base) => base.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// Open a live SSE response (`Accept: text/event-stream`) with the current
+    /// bearer credential and optional `X-Org-Id` header.
+    pub(crate) async fn open_sse(
+        &self,
+        path: &str,
+        query: &[String],
+        connect_timeout: std::time::Duration,
+    ) -> Result<reqwest::Response> {
+        let tgt = target(path, query)?;
+        let base = self.http_base_url();
+        let url = format!("{base}{tgt}");
+        let token = self.current_token()?;
+        let is_loopback = base.starts_with("http://127.0.0.1")
+            || base.starts_with("http://localhost")
+            || base.starts_with("http://[::1]");
+        let mut builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().context("building SSE HTTP client")?;
+        let mut req = client
+            .get(&url)
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache");
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+        if let Some(org) = &self.org {
+            req = req.header("X-Org-Id", org);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("opening SSE stream {path}"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(HttpStatusError {
+                path: path.to_string(),
+                status,
+                hint: auth_hint(status, &detail),
+                detail,
+            }
+            .into());
+        }
+        Ok(resp)
+    }
+
     /// Send one request to an explicit HTTP origin (e.g. `https://post.hanzo.ai`
     /// fallback while `/v1/channel` & `/v1/post` finish rolling onto `api.hanzo.ai`)
     /// carrying the exact same IAM bearer and `X-Org-Id` selection.
