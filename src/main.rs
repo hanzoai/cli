@@ -213,7 +213,7 @@ enum Commands {
     #[command(disable_help_flag = true)]
     Wsp(commands::forward::Forward),
 
-    /// Surgical autopilot (`autopilot decontam`, `autopilot cache-key`, `autopilot verify-budget`, `autopilot schema`); `hanzo autopilot --help` lists the flags
+    /// Surgical autopilot and the improvement loop (`autopilot propose`, `autopilot gate`, `autopilot decontam`, `autopilot cache-key`, `autopilot verify-budget`, `autopilot schema`); `hanzo autopilot --help` lists the flags
     #[command(disable_help_flag = true)]
     Autopilot(commands::forward::Forward),
 

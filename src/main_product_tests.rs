@@ -341,6 +341,11 @@ fn rsi_wsp_autopilot_and_eval_run_hand_their_arguments_to_gen_untouched() {
             vec!["cache-key", "--help"],
             vec!["cache-key", "--help"],
         ),
+        (
+            "autopilot",
+            vec!["gate", "--candidate", "sha256:c", "--study", "s", "--primary", "r.json", "--guard", "h.json"],
+            vec!["gate", "--candidate", "sha256:c", "--study", "s", "--primary", "r.json", "--guard", "h.json"],
+        ),
         ("eval", [vec!["run"], eval.clone()].concat(), eval),
     ];
     for (verb, typed, handed) in cases {
