@@ -1,9 +1,10 @@
 //! `hanzo learn` — RSI Alpha Continuous Learning CLI bridge.
 //!
 //! Delegates losslessly to the canonical `hanzo-learn` Python core
-//! (`status | skills | inspect | export | import | rollback | reset | budget`)
-//! so HMEM 2.0, Kai governance, `.hmempkg` AEAD checkpoints, rollback, and
-//! idle-compute budget enforcement share a single production implementation.
+//! (`status | consent | skills | inspect | export | import | rollback | reset | budget`)
+//! so local HMEM 2.0, Kai governance, `.hmempkg` AEAD checkpoints, rollback,
+//! idle-compute budgets, and remote Cloud `/v1/learning` control-plane calls
+//! share a single production implementation.
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
@@ -95,8 +96,14 @@ fn resolve_learn_launcher() -> Result<LearnLauncher> {
     )
 }
 
-/// Run `hanzo learn <status|skills|inspect|export|import|rollback|reset|budget> [flags...]`.
-pub fn run(args: Vec<String>) -> Result<()> {
+pub(crate) fn requests_remote_api(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--remote" || a == "--api-base" || a.starts_with("--api-base=")
+    })
+}
+
+/// Run `hanzo learn <status|consent|skills|inspect|export|import|rollback|reset|budget> [flags...]`.
+pub async fn run(config: &mut crate::config::Config, args: Vec<String>) -> Result<()> {
     let launcher = resolve_learn_launcher()?;
     let mut cmd = match &launcher {
         LearnLauncher::Binary(bin) => {
@@ -121,6 +128,24 @@ pub fn run(args: Vec<String>) -> Result<()> {
         }
     };
 
+    // When talking to Cloud `/v1/learning`, forward the active `hanzo` IAM bearer
+    // token via HANZO_API_TOKEN if the caller did not already provide one.
+    if requests_remote_api(&args)
+        && std::env::var("HANZO_API_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none()
+        && !args
+            .iter()
+            .any(|a| a == "--token" || a.starts_with("--token="))
+    {
+        if let Ok(Some((_identity, tokens))) = crate::iam::store::active_token(config, "hanzo").await {
+            if !tokens.access_token.trim().is_empty() {
+                cmd.env("HANZO_API_TOKEN", tokens.access_token);
+            }
+        }
+    }
+
     let status = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -141,7 +166,8 @@ mod tests {
     #[test]
     fn learn_subcommands_forward_flags_losslessly() {
         for sub in [
-            "status", "skills", "inspect", "export", "import", "rollback", "reset", "budget",
+            "status", "consent", "skills", "inspect", "export", "import", "rollback", "reset",
+            "budget",
         ] {
             let cli = crate::Cli::try_parse_from([
                 "hanzo",
@@ -176,6 +202,57 @@ mod tests {
                 _ => panic!("expected Commands::Learn for subcommand {sub}"),
             }
         }
+    }
+
+    #[test]
+    fn learn_remote_cloud_consent_and_reset_flags_survive_verbatim() {
+        let cli = crate::Cli::try_parse_from([
+            "hanzo",
+            "learn",
+            "--api-base",
+            "https://api.hanzo.ai",
+            "consent",
+            "--opt-in",
+            "--scope",
+            "project",
+            "--scope",
+            "semantic",
+            "--rsi-alpha",
+            "--json",
+        ])
+        .expect("hanzo learn remote consent should parse");
+
+        match cli.command {
+            Some(crate::Commands::Learn { args }) => {
+                assert!(super::requests_remote_api(&args));
+                assert_eq!(
+                    args,
+                    vec![
+                        "--api-base",
+                        "https://api.hanzo.ai",
+                        "consent",
+                        "--opt-in",
+                        "--scope",
+                        "project",
+                        "--scope",
+                        "semantic",
+                        "--rsi-alpha",
+                        "--json",
+                    ]
+                );
+            }
+            _ => panic!("expected Commands::Learn"),
+        }
+
+        assert!(!super::requests_remote_api(&[
+            "status".to_string(),
+            "--json".to_string()
+        ]));
+        assert!(super::requests_remote_api(&[
+            "--remote".to_string(),
+            "reset".to_string(),
+            "--confirm".to_string()
+        ]));
     }
 
     #[test]

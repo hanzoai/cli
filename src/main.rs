@@ -750,7 +750,7 @@ enum Commands {
         command: commands::release::ReleaseCommands,
     },
 
-    /// RSI Alpha Continuous Learning (`status|skills|inspect|export|import|rollback|reset|budget`)
+    /// RSI Alpha Continuous Learning (`status|consent|skills|inspect|export|import|rollback|reset|budget`)
     #[command(disable_help_flag = true)]
     Learn {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
