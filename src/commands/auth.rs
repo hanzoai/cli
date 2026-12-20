@@ -47,21 +47,44 @@ pub async fn logout(
     iam::logout(cfg, brand, identity, all).await
 }
 
-/// `hanzo auth show` — the active identity and org.
-pub async fn show(cfg: &mut Config, brand: &str) -> Result<()> {
-    iam::whoami(cfg, brand, false).await
+fn resolve_output_json(json: bool, output: Option<&str>) -> Result<bool> {
+    match (json, output) {
+        (_, None) => Ok(json),
+        (_, Some("json")) => Ok(true),
+        (false, Some("table")) => Ok(false),
+        (true, Some("table")) => bail!("--json and -o table cannot be used together"),
+        (_, Some(other)) => bail!("-o {other}: the formats are table and json"),
+    }
 }
 
-/// `hanzo auth list [-o json]` — every identity, the active one marked (the ONE
-/// listing). `-o json` is the same list as data, for a tool that reads it.
-pub async fn list(cfg: &mut Config, brand: &str, output: Option<String>) -> Result<()> {
-    match output.as_deref() {
-        None | Some("table") => iam::whoami(cfg, brand, true).await,
-        Some("json") => {
-            println!("{}", store::identities_json(cfg, brand)?);
-            Ok(())
-        }
-        Some(other) => bail!("-o {other}: the formats are table and json"),
+/// `hanzo auth show [--json|-o json]` — the active identity and org.
+pub async fn show(
+    cfg: &mut Config,
+    brand: &str,
+    json: bool,
+    output: Option<String>,
+) -> Result<()> {
+    if resolve_output_json(json, output.as_deref())? {
+        println!("{}", store::active_identity_json(cfg, brand)?);
+        Ok(())
+    } else {
+        iam::whoami(cfg, brand, false).await
+    }
+}
+
+/// `hanzo auth list [--json|-o json]` — every identity, the active one marked (the ONE
+/// listing). `--json` / `-o json` is the same list as data, for a tool that reads it.
+pub async fn list(
+    cfg: &mut Config,
+    brand: &str,
+    json: bool,
+    output: Option<String>,
+) -> Result<()> {
+    if resolve_output_json(json, output.as_deref())? {
+        println!("{}", store::identities_json(cfg, brand)?);
+        Ok(())
+    } else {
+        iam::whoami(cfg, brand, true).await
     }
 }
 

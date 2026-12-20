@@ -626,28 +626,102 @@ pub fn identities_json(cfg: &Config, brand: &str) -> Result<String> {
     identities_json_in(&*token::vault()?, credentials().as_deref(), cfg, brand)
 }
 
+fn identity_row(
+    v: &dyn Vault,
+    at: Option<&Path>,
+    cfg: &Config,
+    brand: &str,
+    id: &Identity,
+    default: Option<&Identity>,
+) -> serde_json::Value {
+    let held = token_for_in(v, cfg, brand, id).ok().flatten();
+    let mut row = serde_json::json!({
+        "key": id.to_string(),
+        "owner": id.owner,
+        "subject": held.as_ref().and_then(|t| identity::email(&t.access_token)).unwrap_or_default(),
+        "active": Some(id) == default,
+        "live": held.as_ref().is_some_and(|t| alive_at(at, brand, id, t)),
+    });
+    if let Some(exp) = held.as_ref().and_then(|t| jwt_exp(&t.access_token)) {
+        row["expiry"] = exp.into();
+    }
+    row
+}
+
 fn identities_json_in(v: &dyn Vault, at: Option<&Path>, cfg: &Config, brand: &str) -> Result<String> {
     let brand: &str = &realm(cfg, brand)?;
     oauth::server_url(brand)?; // reject unknown brands before touching the keychain
     let default = active(cfg, brand);
     let rows: Vec<serde_json::Value> = list(cfg, brand)
         .iter()
-        .map(|id| {
-            let held = token_for_in(v, cfg, brand, id).ok().flatten();
-            let mut row = serde_json::json!({
-                "key": id.to_string(),
-                "owner": id.owner,
-                "subject": held.as_ref().and_then(|t| identity::email(&t.access_token)).unwrap_or_default(),
-                "active": Some(id) == default.as_ref(),
-                "live": held.as_ref().is_some_and(|t| alive_at(at, brand, id, t)),
-            });
-            if let Some(exp) = held.as_ref().and_then(|t| jwt_exp(&t.access_token)) {
-                row["expiry"] = exp.into();
-            }
-            row
-        })
+        .map(|id| identity_row(v, at, cfg, brand, id, default.as_ref()))
         .collect();
     Ok(serde_json::to_string_pretty(&rows)?)
+}
+
+/// The active identity for `brand` as JSON, matching `hanzo auth list -o json`
+/// and MCP `auth whoami` (`authenticated`, `signed_in`, `brand`, `identity`,
+/// `key`, `owner`, `org`, `email`, `subject`, `active`, `live`, optional
+/// `expiry`). No token is in it and no network is asked.
+pub fn active_identity_json(cfg: &Config, brand: &str) -> Result<String> {
+    active_identity_json_in(&*token::vault()?, credentials().as_deref(), cfg, brand)
+}
+
+fn active_identity_json_in(
+    v: &dyn Vault,
+    at: Option<&Path>,
+    cfg: &Config,
+    brand: &str,
+) -> Result<String> {
+    let brand: &str = &realm(cfg, brand)?;
+    oauth::server_url(brand)?; // reject unknown brands before touching the keychain
+    let saved_org_override = super::context_switch::is_saved_org_override(cfg, brand);
+    if !saved_org_override {
+        within(cfg, brand)?;
+    }
+    let default = active(cfg, brand);
+    let current = if saved_org_override {
+        default.clone()
+    } else {
+        acting(cfg, brand)
+    };
+    let out = match current {
+        Some(id) => {
+            let mut row = identity_row(v, at, cfg, brand, &id, default.as_ref());
+            let live = row["live"].as_bool().unwrap_or(false);
+            let email = row["subject"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let org = cfg
+                .org
+                .as_deref()
+                .or(cfg.default_org.as_deref())
+                .unwrap_or(&id.owner);
+            let obj = row.as_object_mut().expect("identity_row returns an object");
+            obj.insert("authenticated".into(), serde_json::json!(live));
+            obj.insert("signed_in".into(), serde_json::json!(live));
+            obj.insert("brand".into(), serde_json::json!(brand));
+            obj.insert("identity".into(), serde_json::json!(id.to_string()));
+            obj.insert("org".into(), serde_json::json!(org));
+            obj.insert("email".into(), serde_json::json!(email));
+            row
+        }
+        None => serde_json::json!({
+            "authenticated": false,
+            "signed_in": false,
+            "brand": brand,
+            "identity": serde_json::Value::Null,
+            "key": serde_json::Value::Null,
+            "owner": serde_json::Value::Null,
+            "org": serde_json::Value::Null,
+            "email": serde_json::Value::Null,
+            "subject": "",
+            "active": false,
+            "live": false,
+        }),
+    };
+    Ok(serde_json::to_string_pretty(&out)?)
 }
 
 /// The active identity for `brand`, if one is set AND still indexed. A pointer
@@ -1589,6 +1663,39 @@ mod tests {
             ])
         );
         assert!(!out.contains("eyJ"), "no token in the list");
+    }
+
+    #[test]
+    fn active_identity_json_reports_signed_in_and_signed_out_without_tokens() {
+        let (v, mut cfg) = (MemVault::new(), cfg());
+        let unauth = active_identity_json_in(&v, None, &cfg, "hanzo").unwrap();
+        let unauth_v: serde_json::Value = serde_json::from_str(&unauth).unwrap();
+        assert_eq!(unauth_v["authenticated"], false);
+        assert_eq!(unauth_v["signed_in"], false);
+        assert_eq!(unauth_v["brand"], "hanzo");
+        assert!(unauth_v["identity"].is_null());
+
+        add_in(
+            &v,
+            &mut cfg,
+            "hanzo",
+            &tokens(&claims_jwt(
+                r#"{"owner":"hanzo","name":"z","email":"z@hanzo.ai","exp":2000000000}"#,
+            )),
+        )
+        .unwrap();
+        let out = active_identity_json_in(&v, None, &cfg, "hanzo").unwrap();
+        let v_out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v_out["authenticated"], true);
+        assert_eq!(v_out["signed_in"], true);
+        assert_eq!(v_out["brand"], "hanzo");
+        assert_eq!(v_out["identity"], "hanzo/z");
+        assert_eq!(v_out["key"], "hanzo/z");
+        assert_eq!(v_out["owner"], "hanzo");
+        assert_eq!(v_out["org"], "hanzo");
+        assert_eq!(v_out["email"], "z@hanzo.ai");
+        assert_eq!(v_out["expiry"], 2000000000);
+        assert!(!out.contains("eyJ"), "no token in active_identity_json");
     }
 
     /// Signed in is a fact about the vault, not the index: an identity the index

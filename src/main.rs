@@ -105,7 +105,7 @@ enum Commands {
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
-    /// Hanzo Science composition CLI (`program`, `study`, `hypothesis`, `protocol`, `run`, `compare`, `replicate`, `review`, `publish`)
+    /// Hanzo Science composition CLI (`program`, `study`, `hypothesis`, `protocol`, `run`, `dispatch`, `machines`, `jobs`, `status`, `compare`, `replicate`, `review`, `publish`)
     Science(commands::science::ScienceArgs),
 
     /// Run or configure the local Hanzo MCP server (`hanzo mcp`, `doctor`, `install`, `pair`)
@@ -143,6 +143,12 @@ enum Commands {
     Whoami {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (`table` or `json`)
+        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
+        output: Option<String>,
     },
 
     /// Switch active identity (`owner/name`) or persisted org context (`<org>`) — `hanzo auth switch` at the top level

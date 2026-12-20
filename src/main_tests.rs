@@ -838,3 +838,161 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     .expect_err("Pending revision MUST fail closed on promote");
     assert!(format!("{promote_err:#}").contains("pending/uncompiled"));
 }
+
+#[test]
+fn auth_and_science_cli_mcp_parity_parsing_and_help() {
+    use commands::science::{JobsAction, ScienceCommand};
+
+    // Every `hanzo auth` subcommand must have a non-empty description in help.
+    let root_cmd = Cli::command();
+    let auth_cmd = root_cmd
+        .find_subcommand("auth")
+        .expect("auth subcommand exists");
+    for name in ["login", "logout", "show", "list", "use", "token"] {
+        let sub = auth_cmd
+            .find_subcommand(name)
+            .unwrap_or_else(|| panic!("missing auth subcommand {name}"));
+        let about = sub
+            .get_about()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            !about.trim().is_empty(),
+            "`hanzo auth {name}` must have a non-empty doc description"
+        );
+    }
+
+    // `hanzo auth whoami --json` & `hanzo auth status` & `hanzo auth list --json`
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "auth", "whoami", "--json"])
+            .expect("auth whoami --json parses")
+            .command,
+        Some(Commands::Auth {
+            command: AuthCommands::Show {
+                json: true,
+                output: None,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "auth", "status"])
+            .expect("auth status parses")
+            .command,
+        Some(Commands::Auth {
+            command: AuthCommands::Show {
+                json: false,
+                output: None,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "auth", "show", "-o", "json"])
+            .expect("auth show -o json parses")
+            .command,
+        Some(Commands::Auth {
+            command: AuthCommands::Show {
+                json: false,
+                output: Some(ref fmt),
+                ..
+            }
+        }) if fmt == "json"
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "auth", "list", "--json"])
+            .expect("auth list --json parses")
+            .command,
+        Some(Commands::Auth {
+            command: AuthCommands::List {
+                json: true,
+                output: None,
+                ..
+            }
+        })
+    ));
+
+    // `hanzo science` plural aliases + `--limit` + `machines` + `jobs` + `status`
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "studies", "--limit", "5"])
+            .expect("science studies --limit 5 parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Study {
+                action: None,
+                limit: Some(5),
+                ..
+            }),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "runs", "--limit", "5"])
+            .expect("science runs --limit 5 parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Run {
+                action: None,
+                limit: Some(5),
+                ..
+            }),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "machines", "--json"])
+            .expect("science machines --json parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Machines { json: true }),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "jobs", "--active", "--limit", "10"])
+            .expect("science jobs --active --limit 10 parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Jobs {
+                action: None,
+                active: true,
+                limit: Some(10),
+                ..
+            }),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "jobs", "get", "job-42"])
+            .expect("science jobs get <id> parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Jobs {
+                action: Some(JobsAction::Get { ref id, .. }),
+                ..
+            }),
+            ..
+        })) if id == "job-42"
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "jobs", "cancel", "job-42"])
+            .expect("science jobs cancel <id> parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Jobs {
+                action: Some(JobsAction::Cancel { ref id, .. }),
+                ..
+            }),
+            ..
+        })) if id == "job-42"
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "science", "status", "run-99"])
+            .expect("science status <id> parses")
+            .command,
+        Some(Commands::Science(commands::science::ScienceArgs {
+            command: Some(ScienceCommand::Status { ref id, .. }),
+            ..
+        })) if id == "run-99"
+    ));
+}

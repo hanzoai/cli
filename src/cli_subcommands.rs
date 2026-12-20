@@ -150,6 +150,7 @@ pub(crate) enum AuthCommands {
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
     },
+    /// Sign out of one identity (or all identities with `--all`)
     Logout {
         #[arg(value_name = "IDENTITY")]
         identity: Option<String>,
@@ -158,13 +159,26 @@ pub(crate) enum AuthCommands {
         #[arg(long)]
         all: bool,
     },
+    /// Show the active signed-in identity and organization
+    #[command(visible_aliases = ["whoami", "status"])]
     Show {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (`table` or `json`)
+        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
+        output: Option<String>,
     },
+    /// List all signed-in identities (marking the active one)
     List {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Output format (`table` or `json`)
         #[arg(short = 'o', long = "output", value_name = "FORMAT")]
         output: Option<String>,
     },
@@ -183,6 +197,7 @@ pub(crate) enum AuthCommands {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
     },
+    /// Print the active identity's short-lived access token
     Token {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
