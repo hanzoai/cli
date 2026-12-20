@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-cli"
-version = "8.5.1537"
+version = "8.5.1538"
 dependencies = [
  "anyhow",
  "assert_cmd",
