@@ -199,7 +199,7 @@ enum Commands {
     #[command(args_conflicts_with_subcommands = true)]
     Eval(commands::eval::EvalArgs),
 
-    /// RecursiveSI v1 runner (`rsi matrix`, `rsi run`, `rsi verify-seal`). `rsi run` measures a live engine: it needs `--engine-url` (the engine's own URL, never a gateway alias) and `--checkpoint-sha256` (the base model it must serve), plus `--tasks`; limits are `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
+    /// RecursiveSI v1 runner (`rsi matrix`, `rsi run`, `rsi verify-seal`). `rsi run` measures a live engine: it needs `--engine-url` (the engine's own URL, never a gateway alias) and `--checkpoint-sha256` (the base model it must serve), plus `--tasks`; opt-in limits (none unless set): `--max-steps`, `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
     #[command(disable_help_flag = true)]
     Rsi(commands::forward::Forward),
 
