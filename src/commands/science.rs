@@ -3342,20 +3342,18 @@ pub(crate) async fn dispatch_gpu_queue(
                 mem <= 0.0 || mem >= min_gb
             });
         }
-        machines.sort_by(|a, b| {
-            let key = |m: &Value| {
-                let idle = !m.get("busy").and_then(Value::as_bool).unwrap_or(false);
-                let has_gpu = m
-                    .get("gpus")
-                    .and_then(Value::as_array)
-                    .is_some_and(|g| !g.is_empty());
-                let mem_centi = (machine_memory_gb(m) * 100.0).round() as u64;
-                let cpus = m.get("cpus").and_then(Value::as_u64).unwrap_or(0);
-                let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-                (idle, has_gpu, mem_centi, cpus, id)
-            };
-            key(b).cmp(&key(a))
-        });
+        fn machine_sort_key(m: &Value) -> (bool, bool, u64, u64, &str) {
+            let idle = !m.get("busy").and_then(Value::as_bool).unwrap_or(false);
+            let has_gpu = m
+                .get("gpus")
+                .and_then(Value::as_array)
+                .is_some_and(|g| !g.is_empty());
+            let mem_centi = (machine_memory_gb(m) * 100.0).round() as u64;
+            let cpus = m.get("cpus").and_then(Value::as_u64).unwrap_or(0);
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+            (idle, has_gpu, mem_centi, cpus, id)
+        }
+        machines.sort_by(|a, b| machine_sort_key(b).cmp(&machine_sort_key(a)));
 
         if opts.fanout {
             let targets: Vec<String> = if machines.is_empty() {
