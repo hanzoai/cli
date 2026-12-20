@@ -743,6 +743,13 @@ enum Commands {
         #[command(subcommand)]
         command: commands::release::ReleaseCommands,
     },
+
+    /// RSI Alpha Continuous Learning (`status|skills|inspect|export|import|rollback|reset|budget`)
+    #[command(disable_help_flag = true)]
+    Learn {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 pub(crate) fn is_broken_pipe(payload: &(dyn std::any::Any + Send)) -> bool {
