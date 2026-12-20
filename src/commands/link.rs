@@ -262,6 +262,10 @@ pub async fn run(
         )),
     }
 
+    // Link this host in `/v1/devices` (auto-rotating a revoked device key,
+    // sharing with the active org, and syncing local `hanzod`'s SSE worker).
+    crate::commands::devices::host::ensure_linked(cfg).await;
+
     // Hold this machine open as a run-target, so the fleet knows its CPU and GPUs
     // and the console has a machine to group the shell under. A BEAT, not a single
     // register: cloud decides liveness from when a machine last wrote, so a link

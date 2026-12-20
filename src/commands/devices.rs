@@ -64,6 +64,9 @@ pub enum DevicesCommand {
         /// Mark discovered local provider logins as shared with your other surfaces
         #[arg(long)]
         share_providers: bool,
+        /// Keep this device private to your personal account instead of sharing with the active org
+        #[arg(long)]
+        private: bool,
         /// Link and send one signed heartbeat, then exit (for cron/tests)
         #[arg(long)]
         once: bool,
@@ -200,9 +203,10 @@ pub async fn run(cfg: &mut Config, args: DevicesArgs) -> Result<()> {
             name,
             zap,
             share_providers,
+            private,
             once,
             json,
-        }) => host::link(cfg, name, zap, share_providers, once, json).await,
+        }) => host::link(cfg, name, zap, share_providers, !private, once, json).await,
         Some(DevicesCommand::Revoke { id }) => host::revoke(cfg, &id).await,
         Some(DevicesCommand::Accounts { command, json }) => match command {
             None => accounts(cfg, json).await,
