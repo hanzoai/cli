@@ -53,7 +53,7 @@ const STUDENT_T_95: [f64; 31] = [
 /// Built-in Hanzo Gen eval subcommands executed directly in-process via `hanzo_gen`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum EvalSubcommand {
-    /// Run a Hanzo Gen eval suite (`core`, `quick`, or custom JSON/JSONL)
+    /// Run a Hanzo Gen eval suite (`core`, `quick`, or a JSON/JSONL file). A measured run needs `--engine-url` and `--checkpoint-sha256` together (the engine's own URL, never a gateway alias, and the base model it must serve); a file suite is sealed and runs only that way. Opt-in limits (none unless set): `--max-steps`, `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
     #[command(disable_help_flag = true)]
     Run {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

@@ -129,7 +129,7 @@ fn the_listing_names_each_identity_by_owner_name_and_address() {
     assert!(list.contains("  hanzo/z  z@hanzo.ai"), "{list}");
 
     hanzo(&home)
-        .args(["auth", "use", "hanzo/z"])
+        .args(["auth", "switch", "hanzo/z"])
         .assert()
         .success();
     let list = listed(&home);
@@ -143,7 +143,7 @@ fn an_account_never_rides_a_handed_token() {
     let home = Home::new();
     for args in [
         vec!["auth", "login", "--token", "-", "--account", "hanzo/z"],
-        vec!["login", "--token", "-", "--account", "z@hanzo.ai"],
+        vec!["auth", "login", "--token", "-", "--account", "z@hanzo.ai"],
     ] {
         let out = hanzo(&home)
             .args(&args)
@@ -207,7 +207,7 @@ fn logout_without_a_browser_prints_the_end_session_link() {
 
 /// `--as admin` files the admin identity as admin's active one, beside the
 /// default, which stays the default, and `--as admin` then speaks as it. A token from another org is
-/// refused and filed nowhere, and `auth show` under an org with no identity
+/// refused and filed nowhere, and `auth whoami` under an org with no identity
 /// held says so instead of naming the default.
 #[test]
 fn as_an_org_files_its_identity_beside_the_default_and_speaks_as_it() {
@@ -230,7 +230,7 @@ fn as_an_org_files_its_identity_beside_the_default_and_speaks_as_it() {
     };
 
     let refused = hanzo(&home)
-        .args(["--as", "admin", "auth", "show"])
+        .args(["--as", "admin", "auth", "whoami"])
         .assert()
         .failure();
     let err = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
@@ -261,15 +261,15 @@ fn as_an_org_files_its_identity_beside_the_default_and_speaks_as_it() {
         "{list}"
     );
 
-    // `auth show` reads userinfo after naming the identity; the stand-in token is
+    // `auth whoami` reads userinfo after naming the identity; the stand-in token is
     // refused there, so only the identity line is asserted.
     let shown = hanzo(&home)
-        .args(["--as", "admin", "auth", "show"])
+        .args(["--as", "admin", "auth", "whoami"])
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&shown.stdout);
     assert!(out.contains("identity: admin/z"), "{out}");
-    let shown = hanzo(&home).args(["auth", "show"]).output().unwrap();
+    let shown = hanzo(&home).args(["auth", "whoami"]).output().unwrap();
     let out = String::from_utf8_lossy(&shown.stdout);
     assert!(out.contains("identity: hanzo/z"), "{out}");
 }
@@ -333,7 +333,7 @@ fn as_an_org_signs_out_and_hands_out_only_its_own_identity() {
 
 /// Each org has its own active identity. `hanzo --as hanzo auth login` among
 /// four hanzo identities and a default in admin made `--as hanzo` refuse ("none
-/// is active"), and `auth use admin/z` cleared hanzo's choice the same way.
+/// is active"), and `auth switch admin/z` cleared hanzo's choice the same way.
 #[test]
 fn each_org_keeps_its_own_active_identity() {
     let home = Home::new();
@@ -387,12 +387,12 @@ fn each_org_keeps_its_own_active_identity() {
 
     // `use` in one org moves the default and that org's choice, and no other's.
     hanzo(&home)
-        .args(["auth", "use", "hanzo/b"])
+        .args(["auth", "switch", "hanzo/b"])
         .assert()
         .success();
     assert_eq!(token(&["auth", "token"]), jwt("hanzo", "b", None));
     hanzo(&home)
-        .args(["auth", "use", "admin/z"])
+        .args(["auth", "switch", "admin/z"])
         .assert()
         .success();
     assert_eq!(token(&["auth", "token"]), jwt("admin", "z", None));
@@ -421,9 +421,9 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
     let home = Home::new();
     sign_in(&home, &jwt("hanzo", "james", Some("james@hanzo.ai")));
 
-    // Top-level `hanzo switch carbon-district` persists default_org in config.toml.
+    // Top-level `hanzo auth switch carbon-district` persists default_org in config.toml.
     let switched = hanzo(&home)
-        .args(["switch", "carbon-district"])
+        .args(["auth", "switch", "carbon-district"])
         .assert()
         .success();
     let out = String::from_utf8_lossy(&switched.get_output().stdout).into_owned();
@@ -441,7 +441,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         "carbon-district"
     );
 
-    // `hanzo auth list` and `hanzo whoami` surface the saved context org.
+    // `hanzo auth list` and `hanzo auth whoami` surface the saved context org.
     let list = listed(&home);
     assert!(
         list.contains("* hanzo/james")
@@ -450,7 +450,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
             ),
         "{list}"
     );
-    let shown = hanzo(&home).args(["whoami"]).output().unwrap();
+    let shown = hanzo(&home).args(["auth", "whoami"]).output().unwrap();
     let shown_out = String::from_utf8_lossy(&shown.stdout);
     assert!(shown_out.contains("identity: hanzo/james"), "{shown_out}");
     assert!(
@@ -546,13 +546,13 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         "null"
     );
 
-    // `hanzo auth switch --org carbon-district` then `hanzo switch --clear-org` clears X-Org-Id.
+    // `hanzo auth switch --org carbon-district` then `hanzo auth switch --clear-org` clears X-Org-Id.
     hanzo(&home)
         .args(["auth", "switch", "--org", "carbon-district"])
         .assert()
         .success();
     hanzo(&home)
-        .args(["switch", "--clear-org"])
+        .args(["auth", "switch", "--clear-org"])
         .assert()
         .success();
 
@@ -573,7 +573,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
 }
 
 /// Regression for #207: under `HANZO_HERMETIC_TEST=1`, `auth login --token -`,
-/// `auth show`, and `auth logout` must never dial the network (no auto-link, no
+/// `auth whoami`, and `auth logout` must never dial the network (no auto-link, no
 /// userinfo fetch, no token revocation, no OIDC discovery fetch).
 #[test]
 fn hermetic_auth_lifecycle_opens_zero_network_connections() {
@@ -614,12 +614,12 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
         .env("https_proxy", &proxy)
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
-        .args(["auth", "show"])
+        .args(["auth", "whoami"])
         .output()
         .unwrap();
     assert!(
         show.status.success(),
-        "auth show failed: {}",
+        "auth whoami failed: {}",
         String::from_utf8_lossy(&show.stderr)
     );
 

@@ -1,6 +1,6 @@
 //! The non-secret index: which identity is active. It lives in the CLI's
 //! `config.toml` under `[auth] active`, as `brand -> "owner/name"`. Read-only
-//! here: only `hanzo auth login` and `hanzo auth use` change it.
+//! here: only `hanzo auth login` and `hanzo auth switch` change it.
 
 use crate::identity::{Identity, Selector};
 use std::path::{Path, PathBuf};

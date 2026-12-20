@@ -394,33 +394,28 @@ fn is_agent_coding_create(op: &Op) -> bool {
     op.product == "agent" && op.nodes == ["coding"] && op.verb == "create" && op.method == "POST"
 }
 
-/// How an answer is printed (`-o`): a table, JSON or YAML. One formatter serves every generated command.
+/// How an answer is printed: a table or JSON. One formatter serves every generated command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
     Table,
     Json,
-    Yaml,
 }
 
 pub(super) fn output_arg() -> Arg {
-    Arg::new("output")
-        .short('o')
-        .long("output")
-        .value_name("FORMAT")
-        .value_parser(["table", "json", "yaml"])
-        .help("how to print the answer: table (the default for a list on a terminal), json or yaml")
+    Arg::new("json")
+        .long("json")
+        .action(ArgAction::SetTrue)
+        .help("print the answer as JSON (without it, a list on a terminal is a table and anything else is JSON)")
 }
 
-/// The `-o` a command line gave, if it gave one.
+/// `Some(Json)` when the command line gave `--json`; otherwise the printer chooses.
 fn output_of(m: &ArgMatches) -> Option<Output> {
-    m.try_get_one::<String>("output")
+    m.try_get_one::<bool>("json")
         .ok()
         .flatten()
-        .map(|name| match name.as_str() {
-            "table" => Output::Table,
-            "yaml" => Output::Yaml,
-            _ => Output::Json,
-        })
+        .copied()
+        .filter(|on| *on)
+        .map(|_| Output::Json)
 }
 
 /// The words a person types to run an operation: product, resource nodes, verb.
@@ -504,8 +499,8 @@ pub(super) fn field_flag(f: &'static Field) -> &'static str {
         ("config", true) => "query-config",
         ("verbose", false) => "body-verbose",
         ("verbose", true) => "query-verbose",
-        ("output", false) => "body-output",
-        ("output", true) => "query-output",
+        ("json", false) => "body-json",
+        ("json", true) => "query-json",
         ("help", false) => "body-help",
         ("help", true) => "query-help",
         ("version", false) => "body-version",

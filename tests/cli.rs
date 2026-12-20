@@ -701,12 +701,12 @@ fn network_add_sovereign_roundtrip() {
 
 // ── Identity + secrets law (hermetic) ────────────────────────────────────────
 
-/// `auth show` with no identity is an honest refusal naming `hanzo auth login`.
+/// `auth whoami` with no identity is an honest refusal naming `hanzo auth login`.
 #[test]
 fn auth_show_signed_out_refuses_with_login_hint() {
     let cfg = tmp();
     hanzo()
-        .args(["auth", "show"])
+        .args(["auth", "whoami"])
         .args(cfg_args(&cfg))
         .assert()
         .failure()
@@ -795,11 +795,11 @@ fn live_login_whoami_usage_with_env_token() {
         .success();
 
     hanzo()
-        .args(["auth", "show"])
+        .args(["auth", "whoami"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
-        // auth show prints the active identity as owner/name — never "not signed in".
+        // auth whoami prints the active identity as owner/name — never "not signed in".
         .stdout(predicate::str::contains("/"))
         .stdout(predicate::str::contains("not signed in").not());
 

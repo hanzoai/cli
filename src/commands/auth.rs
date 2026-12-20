@@ -3,17 +3,21 @@
 //! The resource-noun entry point for the identity model. Every verb delegates to
 //! the ONE identity seam (`iam`): sign-in is Hanzo IAM's OIDC PKCE flow (or a
 //! provider key), the session is stored in the portable credential vault, and the
-//! active identity changes ONLY by explicit `login`/`use`. There is exactly one
+//! active identity changes ONLY by explicit `login`/`switch`. There is exactly one
 //! implementation of each behavior — this module re-parents it, never re-writes.
 //!
 //! | verb     | does                                             |
 //! |----------|--------------------------------------------------|
 //! | `login`  | sign in through Hanzo IAM; store the session     |
 //! | `logout` | sign out one identity (or `--all`)               |
-//! | `show`   | the active identity + its org                    |
-//! | `list`   | every identity, the active one marked            |
-//! | `use`    | select the active identity (also `switch`)       |
+//! | `whoami` | the active identity + its org (`--json`)         |
+//! | `list`   | every identity, the active one marked (`--json`) |
+//! | `switch` | make an identity the active one, everywhere      |
 //! | `token`  | print the active (or `--as`) short-lived token   |
+//!
+//! `hanzo-mcp`'s `auth` tool answers `whoami`, `list` and `switch` with the same
+//! names; `login`, `logout` and `token` stay here, because a
+//! credential never reaches an agent.
 
 use anyhow::{anyhow, bail, Result};
 
@@ -47,26 +51,28 @@ pub async fn logout(
     iam::logout(cfg, brand, identity, all).await
 }
 
-/// `hanzo auth show` — the active identity and org.
-pub async fn show(cfg: &mut Config, brand: &str) -> Result<()> {
+/// `hanzo auth whoami [--json]` — the active identity and org.
+pub async fn whoami(cfg: &mut Config, brand: &str, json: bool) -> Result<()> {
+    if json {
+        let val = iam::whoami_json(cfg, brand).await?;
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
     iam::whoami(cfg, brand, false).await
 }
 
-/// `hanzo auth list [-o json]` — every identity, the active one marked (the ONE
-/// listing). `-o json` is the same list as data, for a tool that reads it.
-pub async fn list(cfg: &mut Config, brand: &str, output: Option<String>) -> Result<()> {
-    match output.as_deref() {
-        None | Some("table") => iam::whoami(cfg, brand, true).await,
-        Some("json") => {
-            println!("{}", store::identities_json(cfg, brand)?);
-            Ok(())
-        }
-        Some(other) => bail!("-o {other}: the formats are table and json"),
+/// `hanzo auth list [--json]` — every identity, the active one marked (the ONE
+/// listing). `--json` is the same list as data, for a tool that reads it.
+pub async fn list(cfg: &mut Config, brand: &str, json: bool) -> Result<()> {
+    if json {
+        println!("{}", store::identities_json(cfg, brand)?);
+        return Ok(());
     }
+    iam::whoami(cfg, brand, true).await
 }
 
-/// `hanzo auth use` / `hanzo auth switch` / `hanzo switch` — select the active
-/// identity and/or persist default organization context (`Config::default_org`).
+/// `hanzo auth switch` — select the active identity and/or persist default
+/// organization context (`Config::default_org`).
 pub fn switch_context(
     cfg: &mut Config,
     brand: &str,

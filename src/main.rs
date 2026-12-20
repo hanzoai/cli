@@ -108,7 +108,7 @@ enum Commands {
     /// Research ledger and the fleet job queue (`queue submit|ls|get|cancel|fleet`)
     Research(commands::research::ResearchArgs),
 
-    /// Hanzo Science composition CLI (`program`, `study`, `hypothesis`, `protocol`, `run`, `compare`, `replicate`, `review`, `publish`)
+    /// Hanzo Science: `programs`, `studies`, `hypotheses`, `runs`, `status`, `ledger`, `machines`, `jobs`, `start`, `dispatch`, `cancel`, `compare`, `correlate`, `protocol`, `replicate`, `review`, `publish`
     Science(commands::science::ScienceArgs),
 
     /// Run or configure the local Hanzo MCP server (`hanzo mcp`, `doctor`, `install`, `pair`)
@@ -124,43 +124,10 @@ enum Commands {
     /// Canonical unified Hanzo system prompt (`# Hanzo Rules`, `hanzoai/prompt`) & progressive `hanzoskills.com` discovery
     Prompt(commands::prompt::PromptArgs),
 
-    /// Manage identities and credentials
+    /// Manage Hanzo IAM identities, credentials, and active organization context
     Auth {
         #[command(subcommand)]
         command: AuthCommands,
-    },
-
-    /// Sign in through Hanzo IAM (OIDC) — `hanzo auth login` at the top level
-    Login {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long, value_name = "PROVIDER")]
-        provider: Option<String>,
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
-        #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
-        account: Option<String>,
-    },
-
-    /// Show who you are signed in as and in which org — `hanzo auth show` at the top level
-    Whoami {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-    },
-
-    /// Switch active identity (`owner/name`) or persisted org context (`<org>`) — `hanzo auth switch` at the top level
-    Switch {
-        /// Identity (`owner/name`) or organization (`<org>`) to switch to
-        #[arg(value_name = "TARGET")]
-        target: Option<String>,
-        /// Persist default organization context (`X-Org-Id`) for subsequent commands
-        #[arg(long = "org", value_name = "ORG", conflicts_with = "clear_org")]
-        context_org: Option<String>,
-        /// Clear persisted organization override back to the active identity's home org
-        #[arg(long)]
-        clear_org: bool,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
     },
 
     /// Link this machine to Hanzo cloud: on the org's network over Hanzo ZT, on
@@ -201,6 +168,18 @@ enum Commands {
     /// Run Hanzo Gen evals (`hanzo eval run|results|suites`), verify a model locally (`hanzo eval zen7`), or manage cloud `/v1/eval`
     #[command(args_conflicts_with_subcommands = true)]
     Eval(commands::eval::EvalArgs),
+
+    /// RecursiveSI v1 runner (`rsi matrix`, `rsi run`, `rsi verify-seal`). `rsi run` measures a live engine: it needs `--engine-url` (the engine's own URL, never a gateway alias) and `--checkpoint-sha256` (the base model it must serve), plus `--tasks`; opt-in limits (none unless set): `--max-steps`, `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
+    #[command(disable_help_flag = true)]
+    Rsi(commands::forward::Forward),
+
+    /// Weight-space programming (`wsp inspect`, `wsp diagnose`, `wsp edit`, `wsp rollback`, `wsp schema`); `hanzo wsp --help` lists the flags
+    #[command(disable_help_flag = true)]
+    Wsp(commands::forward::Forward),
+
+    /// Surgical autopilot (`autopilot decontam`, `autopilot cache-key`, `autopilot verify-budget`, `autopilot schema`); `hanzo autopilot --help` lists the flags
+    #[command(disable_help_flag = true)]
+    Autopilot(commands::forward::Forward),
 
     /// Manage local AI models (`model pull`, `model run`, `model list`)
     Model {
@@ -734,6 +713,13 @@ enum Commands {
         #[command(subcommand)]
         command: commands::release::ReleaseCommands,
     },
+
+    /// RSI Alpha Continuous Learning (`status|consent|skills|inspect|export|import|rollback|reset|budget`)
+    #[command(disable_help_flag = true)]
+    Learn {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 pub(crate) fn is_broken_pipe(payload: &(dyn std::any::Any + Send)) -> bool {
@@ -1036,10 +1022,10 @@ pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String>
         .map(|(_, name)| name.to_string());
     let mut found = Vec::new();
     nested(cmd, word, &mut Vec::new(), &mut found);
-    let exact = match found.as_slice() {
+    let exact = commands::verb::moved(word).map(str::to_string).or(match found.as_slice() {
         [only] => Some(only.clone()),
         _ => None,
-    };
+    });
     let mean = match (exact, near) {
         (Some(path), Some(name)) => format!("`hanzo {path}` or `hanzo {name}`"),
         (Some(only), None) | (None, Some(only)) => format!("`hanzo {only}`"),

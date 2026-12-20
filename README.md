@@ -63,16 +63,15 @@ hanzo
 hanzo "fix the failing test in api/handlers.go"
 
 # Who am I, and what's left in the tank
-hanzo auth show
+hanzo auth whoami
 hanzo usage summary
 hanzo billing balance
 ```
 
 A group name on its own is not a command — `hanzo usage` and `hanzo auth` print their
-subcommands and stop. A first word the CLI does not recognise is read as the task.
-`hanzo login` is the one top-level exception, from 8.5.157: it is `hanzo auth login`
-under the name people type first. Builds before it (npm 8.5.156, brew 1.9.57) read
-`hanzo login` as a task, so `hanzo auth login` is the form every channel answers.
+subcommands and stop. A first word the CLI does not recognise is read as the task. Sign
+in with `hanzo auth login`; there is no shorter spelling. A word that is no verb of its
+group is refused in one line that names the verb to use and lists the group's verbs.
 
 ## Coding — `hanzo dev`
 
@@ -153,9 +152,9 @@ between them; a second login never clobbers the first.
 
 ```bash
 hanzo auth login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email]
-hanzo auth show                 # the active identity
-hanzo auth list                 # every identity, active one marked
-hanzo auth use [owner/name]     # switch active identity
+hanzo auth whoami [--json]      # the active identity
+hanzo auth list [--json]        # every identity, active one marked
+hanzo auth switch [owner/name]  # make an identity the active one, everywhere
 hanzo auth token                # the active short-lived access token
 hanzo auth link list            # AI provider accounts signed in on your machines
 hanzo auth logout [identity] [--all]

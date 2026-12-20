@@ -56,7 +56,7 @@ pub struct Anomaly {
     pub remediation: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CensusSnapshot {
     pub hostname: String,
     pub workloads: Vec<UnifiedWorkload>,

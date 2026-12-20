@@ -52,7 +52,7 @@ impl Session {
 #[ignore = "uses a real production identity and network"]
 fn production_login_and_usage() {
     let s = Session::new();
-    s.cmd().args(["auth", "show"]).assert().success();
+    s.cmd().args(["auth", "whoami"]).assert().success();
     let out = s.cmd().args(["usage", "summary"]).assert().success();
     let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     assert!(v["scope"]["org"].as_str().is_some_and(|s| !s.is_empty()));
@@ -183,7 +183,7 @@ fn production_models_list_and_chat_completions_flags() {
 
     let json_out = s
         .cmd()
-        .args(["models", "list", "-o", "json"])
+        .args(["models", "list", "--json"])
         .assert()
         .success();
     let v: serde_json::Value = serde_json::from_slice(&json_out.get_output().stdout).unwrap();
@@ -218,8 +218,7 @@ fn production_models_list_and_chat_completions_flags() {
             r#"{"role":"user","content":"Reply with OK"}"#,
             "--max-tokens",
             "16",
-            "-o",
-            "json",
+            "--json",
         ])
         .assert()
         .success();

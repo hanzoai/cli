@@ -32,6 +32,28 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
+    pub const ALL: [ResourceKind; 19] = [
+        Self::Pods,
+        Self::Nodes,
+        Self::Deployments,
+        Self::StatefulSets,
+        Self::DaemonSets,
+        Self::ReplicaSets,
+        Self::Services,
+        Self::Ingresses,
+        Self::Jobs,
+        Self::CronJobs,
+        Self::Namespaces,
+        Self::PersistentVolumes,
+        Self::PersistentVolumeClaims,
+        Self::ConfigMaps,
+        Self::Secrets,
+        Self::Events,
+        Self::Crds,
+        Self::HelmReleases,
+        Self::Rbac,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Pods => "pods",
@@ -81,6 +103,16 @@ impl ResourceKind {
             "rbac" | "roles" | "clusterroles" => Some(Self::Rbac),
             _ => None,
         }
+    }
+
+    /// Whether the console deletes one of this kind. A namespace takes everything
+    /// in it, a node, a volume or a CRD takes what depends on it: those are done
+    /// with `kubectl` on purpose, not from a list.
+    pub fn deletable(self) -> bool {
+        !matches!(
+            self,
+            Self::Namespaces | Self::Nodes | Self::PersistentVolumes | Self::Crds
+        )
     }
 
     pub fn is_cluster_scoped(self) -> bool {
@@ -188,6 +220,7 @@ pub enum ClusterHealth {
     Offline(String),
 }
 
+#[derive(Clone)]
 pub struct KubeProvider {
     pub kubeconfig_path: Option<PathBuf>,
     pub context_name: String,
@@ -558,6 +591,9 @@ impl KubeProvider {
     ) -> Result<String> {
         if read_only {
             bail!("read-only mode is active; pass --allow-mutations to delete resources");
+        }
+        if !kind.deletable() {
+            bail!("the console does not delete {}; use kubectl", kind.title());
         }
         let client = self.client()?;
         let group = match kind {
@@ -992,5 +1028,26 @@ mod tests {
         assert!(secret["metadata"]["annotations"]
             .get("kubectl.kubernetes.io/last-applied-configuration")
             .is_none());
+    }
+
+    #[test]
+    fn what_takes_other_things_with_it_is_not_deleted_from_a_list() {
+        for kind in [
+            ResourceKind::Namespaces,
+            ResourceKind::Nodes,
+            ResourceKind::PersistentVolumes,
+            ResourceKind::Crds,
+        ] {
+            assert!(!kind.deletable(), "{}", kind.title());
+        }
+        for kind in [
+            ResourceKind::Pods,
+            ResourceKind::Deployments,
+            ResourceKind::Jobs,
+            ResourceKind::ConfigMaps,
+            ResourceKind::PersistentVolumeClaims,
+        ] {
+            assert!(kind.deletable(), "{}", kind.title());
+        }
     }
 }

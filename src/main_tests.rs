@@ -221,7 +221,6 @@ fn a_lone_near_miss_names_the_command_and_a_task_still_runs() {
     };
     let e = misspelled(&merged, &line(&["stauts"])).expect("a near miss");
     assert!(e.contains("`hanzo status`"), "{e}");
-    assert!(misspelled(&merged, &line(&["whoami"])).is_none());
     assert!(misspelled(&merged, &line(&["claude"])).is_none());
     assert!(misspelled(&merged, &line(&["fix the failing test"])).is_none());
     assert!(misspelled(&merged, &line(&["stauts", "--cloud"])).is_none());
@@ -383,8 +382,8 @@ fn old_top_level_verbs_are_removed_and_canonical_nouns_exist() {
         );
     }
     for present in [
-        "app", "auth", "build", "code", "config", "desktop", "dev", "engine", "login", "model",
-        "preview", "ps", "run", "runner", "scan", "service", "switch", "up", "whoami",
+        "app", "auth", "build", "code", "config", "desktop", "dev", "engine", "model", "preview",
+        "ps", "run", "runner", "scan", "service", "up",
     ] {
         assert!(
             names.iter().any(|n| n == present),
@@ -411,22 +410,69 @@ fn preview_takes_a_path_and_an_optional_viewer() {
 #[test]
 fn auth_owns_the_identity_verbs() {
     Cli::command().debug_assert();
-    assert!(Cli::try_parse_from(["hanzo", "auth", "login"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "logout"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "show"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "list"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "use", "admin/z"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "switch", "carbon-district"]).is_ok());
+    for line in [
+        &["hanzo", "auth", "login"][..],
+        &["hanzo", "auth", "logout"],
+        &["hanzo", "auth", "whoami"],
+        &["hanzo", "auth", "whoami", "--json"],
+        &["hanzo", "auth", "list"],
+        &["hanzo", "auth", "list", "--json"],
+        &["hanzo", "auth", "switch", "admin/z"],
+        &["hanzo", "auth", "switch", "carbon-district"],
+        &["hanzo", "auth", "switch", "hanzo/james", "--org", "acme"],
+        &["hanzo", "auth", "switch", "--clear-org"],
+        &["hanzo", "auth", "token"],
+    ] {
+        assert!(Cli::try_parse_from(line).is_ok(), "{line:?}");
+    }
     assert!(
-        Cli::try_parse_from(["hanzo", "auth", "switch", "hanzo/james", "--org", "acme"]).is_ok()
+        Cli::try_parse_from(["hanzo", "auth", "switch", "--org", "acme", "--clear-org"]).is_err()
     );
-    assert!(Cli::try_parse_from(["hanzo", "auth", "switch", "--clear-org"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "switch", "carbon-district"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "switch", "--org", "carbon-district"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "switch", "--clear-org"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "switch", "--org", "acme", "--clear-org"]).is_err());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "token"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "auth", "show", "--org", "x"]).is_err());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "--org", "x"]).is_err());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "list", "-o", "json"]).is_err());
+
+    // `hanzo auth` and every verb under it say what they do.
+    let root_cmd = Cli::command();
+    let auth_cmd = root_cmd.find_subcommand("auth").expect("auth subcommand");
+    assert!(
+        auth_cmd
+            .get_about()
+            .is_some_and(|a| !a.to_string().trim().is_empty()),
+        "auth command must have a description"
+    );
+    for sub in auth_cmd.get_subcommands() {
+        assert!(
+            sub.get_about()
+                .is_some_and(|a| !a.to_string().trim().is_empty()),
+            "auth subcommand `{}` must have a non-empty description",
+            sub.get_name()
+        );
+        assert_eq!(sub.get_visible_aliases().count(), 0, "`{}` has an alias", sub.get_name());
+    }
+}
+
+#[test]
+fn a_word_that_is_no_verb_is_refused_in_one_line_naming_the_verb() {
+    let said = |group: &str, word: &str| {
+        commands::verb::refuse(group, &[word.to_string()]).to_string()
+    };
+    for (word, verb) in [("show", "whoami"), ("status", "whoami"), ("use", "switch")] {
+        let e = said("auth", word);
+        assert!(!e.contains('\n'), "{e}");
+        assert!(e.contains(&format!("no verb `{word}`")), "{e}");
+        assert!(e.contains(&format!("use `{verb}`")), "{e}");
+        assert!(e.contains("Verbs: login, logout, whoami, list, switch, token"), "{e}");
+    }
+    let e = said("auth", "frobnicate");
+    assert!(!e.contains("use `"), "{e}");
+    assert!(e.contains("Verbs: login"), "{e}");
+
+    let merged = commands::product::augment(Cli::command());
+    for word in ["login", "logout", "whoami", "switch"] {
+        let e = misspelled(&merged, &["hanzo".to_string(), word.to_string()])
+            .unwrap_or_else(|| panic!("`hanzo {word}` must not start a coding task"));
+        assert!(e.contains(&format!("`hanzo auth {word}`")), "{e}");
+    }
 }
 
 #[test]

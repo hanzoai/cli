@@ -1,4 +1,4 @@
-//! Persistent user + organization context switching (`hanzo auth switch` / `hanzo switch`).
+//! Persistent user + organization context switching (`hanzo auth switch` / `hanzo auth switch`).
 //!
 //! `Config::default_org` persists the active Cloud organization context in
 //! `~/.config/hanzo/config.toml` so subsequent commands send `X-Org-Id: <org>`
@@ -64,7 +64,7 @@ fn brand_flag(brand: &str) -> String {
 /// True when `cfg.org` comes from the saved `cfg.default_org` override and names
 /// a Cloud tenant org in which no separate IAM identity is held locally.
 ///
-/// Commands like `hanzo whoami`, `hanzo auth show`, `hanzo auth token`, and bare
+/// Commands like `hanzo auth whoami`, `hanzo auth whoami`, `hanzo auth token`, and bare
 /// `hanzo auth logout` keep speaking with the active identity's token in this
 /// state, whereas an explicit `--as <org>` (or `admin`, the IAM SuperAdmin realm)
 /// still enforces `store::within`.
@@ -78,7 +78,7 @@ pub(crate) fn is_saved_org_override(cfg: &Config, brand: &str) -> bool {
     !store::list(cfg, brand).iter().any(|i| i.owner == org)
 }
 
-/// Format the saved/active context org line for `hanzo auth show` / `hanzo auth list`,
+/// Format the saved/active context org line for `hanzo auth whoami` / `hanzo auth list`,
 /// when the effective org differs from `id.owner`.
 pub(crate) fn context_org_note(cfg: &Config, id: &Identity) -> Option<String> {
     let org = cfg.org.as_deref().or(cfg.default_org.as_deref())?;
@@ -108,7 +108,7 @@ pub fn select(cfg: &mut Config, brand: &str, target: &str) -> Result<SwitchOutco
     )
 }
 
-/// `hanzo auth switch` / `hanzo auth use` / `hanzo switch` entrypoint.
+/// `hanzo auth switch` / `hanzo auth switch` / `hanzo auth switch` entrypoint.
 pub fn switch(
     cfg: &mut Config,
     brand: &str,
@@ -388,7 +388,7 @@ pub(crate) fn switch_in(
         });
     }
 
-    // 4. Bare `hanzo auth switch` / `hanzo switch`
+    // 4. Bare `hanzo auth switch` / `hanzo auth switch`
     if let Some(picker) = interactive_pick {
         let (opts, default_idx) = build_pick_options(seam, cfg, brand);
         if opts.len() >= 2 {
