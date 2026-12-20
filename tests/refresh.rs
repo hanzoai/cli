@@ -280,9 +280,9 @@ impl Rig {
         std::fs::write(&credentials, serde_json::to_vec(&map).unwrap()).unwrap();
     }
 
-    /// `auth list -o json`, as the tools that read the one store read it.
+    /// `auth list --json`, as the tools that read the one store read it.
     fn listed(&self) -> serde_json::Value {
-        let out = self.run(&["auth", "list", "-o", "json"], None);
+        let out = self.run(&["auth", "list", "--json"], None);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     }

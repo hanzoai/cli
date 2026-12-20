@@ -436,10 +436,7 @@ case ":$PATH:" in
   *":$PREFIX:"*) ;;
   *) printf '%s: %s is not on PATH — add it:\n  export PATH="%s:$PATH"\n' "$BIN" "$PREFIX" "$PREFIX" ;;
 esac
-# `hanzo auth login`, not `hanzo login`: the top-level alias arrived in 8.5.157,
-# and a build before it reads an unrecognised first word as a task for the coding
-# agent, so it would start a session about the word "login" instead of signing
-# anyone in. HANZO_VERSION can pin such a build.
+# `hanzo auth login` is the one way to sign in.
 if [ "$BIN" = hanzo ]; then printf 'hanzo: next → hanzo auth login\n'; fi
 
 group_exists() {

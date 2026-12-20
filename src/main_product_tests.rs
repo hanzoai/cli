@@ -301,6 +301,105 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
 }
 
 #[test]
+fn rsi_wsp_autopilot_and_eval_run_hand_their_arguments_to_gen_untouched() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
+    let sha = "ab".repeat(32);
+    let rsi = vec![
+        "run",
+        "--engine-url",
+        "http://127.0.0.1:9",
+        "--checkpoint-sha256",
+        sha.as_str(),
+        "--tasks",
+        "t.json",
+        "--run-max-cost-usd",
+        "5",
+        "--run-max-tokens",
+        "9",
+        "--run-max-wall-secs",
+        "60",
+        "--json",
+    ];
+    let eval = vec![
+        "--suite",
+        "core",
+        "--engine-url",
+        "http://127.0.0.1:9",
+        "--checkpoint-sha256",
+        sha.as_str(),
+        "--max-steps",
+        "5",
+        "--run-max-cost-usd",
+        "5",
+        "--run-max-tokens",
+        "9",
+        "--run-max-wall-secs",
+        "60",
+    ];
+    // What a person types after the command, and what Gen is handed: `hanzo eval run` takes `run`.
+    let cases = [
+        ("rsi", rsi.clone(), rsi),
+        ("rsi", vec!["--help"], vec!["--help"]),
+        (
+            "wsp",
+            vec!["inspect", "--patch", "p.json", "-h"],
+            vec!["inspect", "--patch", "p.json", "-h"],
+        ),
+        (
+            "autopilot",
+            vec!["cache-key", "--help"],
+            vec!["cache-key", "--help"],
+        ),
+        ("eval", [vec!["run"], eval.clone()].concat(), eval),
+    ];
+    for (verb, typed, handed) in cases {
+        let mut argv = vec!["hanzo", verb];
+        argv.extend(&typed);
+        let m = merged
+            .clone()
+            .try_get_matches_from(&argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        assert!(commands::product::resolve(&hand, &m).is_none(), "{argv:?}");
+        let got = match Cli::from_arg_matches(&m).unwrap().command {
+            Some(Commands::Rsi(f) | Commands::Wsp(f) | Commands::Autopilot(f)) => f.args,
+            Some(Commands::Eval(args)) => match args.subcommand {
+                Some(commands::eval::EvalSubcommand::Run { args }) => args,
+                other => panic!("{argv:?}: {other:?}"),
+            },
+            _ => panic!("{argv:?}: not a forwarded command"),
+        };
+        assert_eq!(got, handed, "{argv:?}");
+    }
+}
+
+#[test]
+fn the_turn_limits_reach_a_coding_session() {
+    let m = commands::product::augment(Cli::command())
+        .try_get_matches_from([
+            "hanzo",
+            "dev",
+            "--max-steps",
+            "7",
+            "--max-wall-secs",
+            "60",
+            "--max-cost-usd",
+            "1.5",
+            "--max-tokens",
+            "9000",
+        ])
+        .expect("the turn limits parse under `hanzo dev`");
+    let Some(Commands::Dev(args)) = Cli::from_arg_matches(&m).unwrap().command else {
+        panic!("expected Dev")
+    };
+    let l = args.limits;
+    assert_eq!(
+        (l.max_steps, l.max_wall_secs, l.max_cost_usd, l.max_tokens),
+        (Some(7), Some(60), Some(1.5), Some(9000))
+    );
+}
+
+#[test]
 fn hanzo_inbox_and_devices_parse_cleanly_without_conflicts() {
     let hand = Cli::command();
     let merged = commands::product::augment(hand.clone());

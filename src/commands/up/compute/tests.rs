@@ -1036,7 +1036,7 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
     let units = b.units();
     assert!(units.len() >= 3);
     assert_eq!(b.visible(&units).len(), units.len());
-    b.filters[0] = "evo".into();
+    b.lens[0].query = "evo".into();
     let vis = b.visible(&units);
     assert_eq!(vis.len(), 1);
     assert_eq!(units[vis[0]].label, "evo");
@@ -1047,7 +1047,7 @@ fn filter_narrows_machines_and_selection_skips_the_rest() {
         units[b.selected].label, "evo",
         "one match: the selection stays on it"
     );
-    b.filters[0].clear();
+    b.lens[0].query.clear();
     assert_eq!(b.visible(&units).len(), units.len());
 }
 
@@ -1590,7 +1590,7 @@ fn machines_filter_by_gpu_and_by_how_they_hold_memory() {
             local: b.local.clone(),
             ..Default::default()
         };
-        b2.filters[0] = q.into();
+        b2.lens[0].query = q.into();
         b2.visible(&units)
             .iter()
             .map(|&i| units[i].label.clone())
@@ -1872,6 +1872,41 @@ async fn review_g_never_sends_the_bearer_to_an_address_a_card_gave() {
         b.toggle_gpu(),
         "evo: GPU toggle is local only until hanzod signs its cards"
     );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rx.try_recv().is_err(), "no toggle was started");
+}
+
+#[tokio::test]
+async fn the_gpu_toggle_acts_on_the_machine_it_was_asked_about_not_the_one_selected() {
+    let (tx, rx) = channel();
+    let mut b = Board {
+        host: "dbc".into(),
+        device: Some("dev_isis".into()),
+        tx: Some(tx),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Fleet(Ok(vec![target(
+        "tgt_evo",
+        "evo",
+        "online",
+        "2026-12-15T00:00:00Z",
+    )])));
+    b.apply(registry(&["isis", "evo"]));
+    let units = b.units();
+    let (local, sibling) = (
+        units.iter().find(|u| u.local).unwrap().clone(),
+        units.iter().find(|u| u.label == "evo").unwrap().clone(),
+    );
+    // The cursor is on this machine; the dialog was about the other.
+    b.selected = units.iter().position(|u| u.local).unwrap();
+    assert_eq!(
+        b.toggle_gpu_of(&sibling),
+        "evo: GPU toggle is local only until hanzod signs its cards"
+    );
+    // And the other way round.
+    b.selected = units.iter().position(|u| u.label == "evo").unwrap();
+    assert_eq!(b.toggle_gpu_of(&local), "isis: not on the hanzod mesh");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(rx.try_recv().is_err(), "no toggle was started");
 }

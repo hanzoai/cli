@@ -17,8 +17,10 @@ pub mod console;
 pub mod doctor;
 pub mod engine;
 pub mod eval;
+pub mod forward;
 pub mod graph;
 pub mod kms;
+pub mod learn;
 pub mod lifecycle;
 pub mod man;
 pub mod mcp;
@@ -34,6 +36,7 @@ pub mod ssh_key;
 pub mod status;
 pub mod up;
 pub mod upgrade;
+pub mod verb;
 pub mod version;
 pub mod weights;
 

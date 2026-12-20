@@ -251,15 +251,14 @@ fn models_list_formats_table_json_and_yaml_anonymously() {
         .args([
             "models",
             "list",
-            "-o",
-            "json",
+            "--json",
             "--config",
             &home.config_arg(),
         ])
         .assert()
         .success();
     let parsed: Value = serde_json::from_slice(&json_out.get_output().stdout)
-        .expect("hanzo models list -o json must output valid JSON");
+        .expect("hanzo models list --json must output valid JSON");
     let items = parsed["data"]
         .as_array()
         .or_else(|| parsed.as_array())
@@ -269,49 +268,28 @@ fn models_list_formats_table_json_and_yaml_anonymously() {
     assert_eq!(items[1]["id"], "enso-auto");
     assert!(!items.iter().any(|it| it["id"] == "enso-free"));
 
-    // 2. Table output (human-readable rows with progressive Enso glyphs; `enso-free` hidden)
-    hanzo_in(&home)
-        .args([
-            "models",
-            "list",
-            "-o",
-            "table",
-            "--config",
-            &home.config_arg(),
-        ])
+    // 2. Off a terminal the answer is JSON without the flag (the table is for a person's terminal)
+    let piped = hanzo_in(&home)
+        .args(["models", "list", "--config", &home.config_arg()])
         .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("zen6-flash")
-                .and(predicate::str::contains("○ enso-auto"))
-                .and(predicate::str::contains("◕ enso-ultra"))
-                .and(predicate::str::contains("◑ enso-max"))
-                .and(predicate::str::contains("◔ enso-pro"))
-                .and(predicate::str::contains("◦ enso-flash"))
-                .and(predicate::str::contains("enso-free").not()),
-        );
+        .success();
+    let again: Value = serde_json::from_slice(&piped.get_output().stdout)
+        .expect("a piped `hanzo models list` is JSON");
+    assert_eq!(again, parsed);
 
-    // 3. YAML output (`enso-free` hidden)
-    hanzo_in(&home)
-        .args([
-            "models",
-            "list",
-            "-o",
-            "yaml",
-            "--config",
-            &home.config_arg(),
-        ])
-        .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("zen6-flash")
-                .and(predicate::str::contains("enso-auto"))
-                .and(predicate::str::contains("enso-free").not()),
-        );
+    // 3. The only format flag is `--json`
+    for old in [["-o", "json"], ["--output", "json"], ["-o", "yaml"], ["-o", "table"]] {
+        hanzo_in(&home)
+            .args(["models", "list"])
+            .args(old)
+            .args(["--config", &home.config_arg()])
+            .assert()
+            .failure();
+    }
 
     let reqs = captured.lock().unwrap();
     let model_reqs: Vec<_> = reqs.iter().filter(|r| r.path == "/v1/models").collect();
-    assert_eq!(model_reqs.len(), 3);
+    assert_eq!(model_reqs.len(), 2);
     for r in model_reqs {
         assert!(
             r.auth.is_none(),
@@ -375,8 +353,7 @@ fn chat_completions_typed_flags_and_data_refusal() {
             r#"{"role":"user","content":"Reply OK"}"#,
             "--max-tokens",
             "16",
-            "-o",
-            "json",
+            "--json",
             "--config",
             &home.config_arg(),
         ])
@@ -435,9 +412,9 @@ fn auth_flow_stdin_login_show_token_and_logout_isolated() {
         .assert()
         .success();
 
-    // 2. `auth show` reflects the signed-in identity
+    // 2. `auth whoami` reflects the signed-in identity
     hanzo_in(&home)
-        .args(["auth", "show", "--config", &home.config_arg()])
+        .args(["auth", "whoami", "--config", &home.config_arg()])
         .assert()
         .success()
         .stdout(predicate::str::contains("acme/alice"));

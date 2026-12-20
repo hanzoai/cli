@@ -7,7 +7,7 @@
 //! one answer in exactly one place.
 //!
 //! HARD INVARIANT — the active identity changes ONLY by explicit user action
-//! (choosing the account at `hanzo auth login`, `hanzo auth use`). There is no auto-switch, no fallback and no
+//! (choosing the account at `hanzo auth login`, `hanzo auth switch`). There is no auto-switch, no fallback and no
 //! cascade: if the active identity's credential is missing, the run is
 //! UNAUTHENTICATED. It never quietly becomes some other identity you happen to
 //! hold. Acting as the wrong principal is worse than not acting.
@@ -621,7 +621,7 @@ fn live_in(v: &dyn Vault, at: Option<&Path>, cfg: &Config, brand: &str) -> Vec<I
 /// Every identity for `brand` as JSON, the active one marked: `key`, `owner`,
 /// `subject` (the address its stored token claims), `expiry` (that token's, unix
 /// seconds), `active` and `live` (signed in: [`alive`]). The data behind `hanzo
-/// auth list -o json`; no token is in it and no network is asked.
+/// auth list --json`; no token is in it and no network is asked.
 pub fn identities_json(cfg: &Config, brand: &str) -> Result<String> {
     identities_json_in(&*token::vault()?, credentials().as_deref(), cfg, brand)
 }
@@ -726,7 +726,7 @@ pub fn within(cfg: &Config, brand: &str) -> Result<Option<Identity>> {
             brand_flag(brand)
         ),
         n => bail!(
-            "you hold {n} {brand} identities in {org}{from} and none is active; `hanzo auth use <owner/name>` \
+            "you hold {n} {brand} identities in {org}{from} and none is active; `hanzo auth switch <owner/name>` \
              picks one (without --as you are {id})"
         ),
     }
@@ -859,7 +859,7 @@ pub(crate) fn switch_in(
         // A membership check alone would be equivalent to this only for
         // `Selector::Exact`. For a bare owner or the toggle, membership is not
         // the only precondition — UNAMBIGUITY is too, and a concurrent login can
-        // change it: `hanzo auth use hanzo` would silently pick one where a fresh
+        // change it: `hanzo auth switch hanzo` would silently pick one where a fresh
         // resolve refuses as ambiguous. Re-resolving turns that silent divergence
         // into a fail-closed refusal, subsumes the membership check, and restores
         // parity with `remove_in`, which already re-resolves under the lock. Both
@@ -871,7 +871,7 @@ pub(crate) fn switch_in(
         if fresh != target {
             bail!(
                 "identities on {brand} changed while switching — verified {target}, now resolves \
-                 to {fresh}. Nothing changed; re-run `hanzo auth use`."
+                 to {fresh}. Nothing changed; re-run `hanzo auth switch`."
             );
         }
         set_active(c, brand, &fresh);
@@ -1169,7 +1169,7 @@ fn resolve_selector(cfg: &Config, brand: &str, sel: &Selector) -> Result<Identit
     }
 }
 
-/// `hanzo auth use` with no argument: toggle when the choice is unambiguous.
+/// `hanzo auth switch` with no argument: toggle when the choice is unambiguous.
 fn toggle_target(cfg: &Config, brand: &str) -> Result<Identity> {
     let ids = list(cfg, brand);
     match ids.len() {
@@ -1178,7 +1178,7 @@ fn toggle_target(cfg: &Config, brand: &str) -> Result<Identity> {
         2 => {
             let cur = active(cfg, brand).ok_or_else(|| {
                 anyhow!(
-                    "no active identity on {brand} — name one:\n{}\n\n  hanzo auth use <owner/name>",
+                    "no active identity on {brand} — name one:\n{}\n\n  hanzo auth switch <owner/name>",
                     render(cfg, brand)
                 )
             })?;
@@ -1187,7 +1187,7 @@ fn toggle_target(cfg: &Config, brand: &str) -> Result<Identity> {
                 .ok_or_else(|| anyhow!("nothing to switch to on {brand}"))
         }
         n => bail!(
-            "{n} identities on {brand} — name the one you want:\n{}\n\n  hanzo auth use <owner/name>",
+            "{n} identities on {brand} — name the one you want:\n{}\n\n  hanzo auth switch <owner/name>",
             render(cfg, brand)
         ),
     }
@@ -1568,7 +1568,7 @@ mod tests {
         assert_eq!(c.org.as_deref(), Some("admin"));
     }
 
-    /// `auth list -o json` is the held identities as data: key, owner, the address
+    /// `auth list --json` is the held identities as data: key, owner, the address
     /// and expiry their tokens claim, and which is the default. No token in it.
     #[test]
     fn the_list_as_json_names_every_identity_and_marks_the_default() {
@@ -1593,7 +1593,7 @@ mod tests {
 
     /// Signed in is a fact about the vault, not the index: an identity the index
     /// remembers whose credential is gone, or ran out with nothing to renew it,
-    /// is signed out, and `auth list -o json` says so.
+    /// is signed out, and `auth list --json` says so.
     #[test]
     fn an_identity_is_live_only_while_its_credential_can_speak() {
         let (v, mut c) = (MemVault::new(), cfg());
@@ -2507,7 +2507,7 @@ mod tests {
         );
     }
 
-    /// Bare `hanzo auth use` with exactly two identities toggles.
+    /// Bare `hanzo auth switch` with exactly two identities toggles.
     #[test]
     fn bare_switch_toggles_between_exactly_two() {
         let (v, mut c) = (MemVault::new(), cfg());
@@ -2523,7 +2523,7 @@ mod tests {
         );
     }
 
-    /// Bare `hanzo auth use` with more than two is ambiguous: list, do not guess.
+    /// Bare `hanzo auth switch` with more than two is ambiguous: list, do not guess.
     #[test]
     fn bare_switch_with_more_than_two_lists_and_refuses() {
         let (v, mut c) = (MemVault::new(), cfg());
@@ -2534,7 +2534,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("3 identities"), "{err}");
-        assert!(err.contains("hanzo auth use <owner/name>"), "{err}");
+        assert!(err.contains("hanzo auth switch <owner/name>"), "{err}");
         // The active identity is untouched by a refused switch.
         assert_eq!(active(&c, "hanzo").unwrap().to_string(), "zoo/z");
     }

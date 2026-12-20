@@ -39,6 +39,19 @@ brand a session runs as. Below,
 rev bump here; `[patch."https://github.com/hanzoai/cli"]` resolves Gen's `hanzo-client`
 to `crates/client`, so one copy links.
 
+`hanzo rsi`, `hanzo wsp`, `hanzo autopilot` and `hanzo eval run|suites|results|inspect|bench|fhe-keygen`
+are pass-throughs: `commands/forward.rs` and `commands/eval.rs` hand the argument list,
+unparsed, to `hanzo_gen::{rsi,wsp,autopilot}::cli::run_argv` and
+`hanzo_gen::embedded::minimal::cli::run`. Parsing, `--help` and every refusal are Gen's; the
+CLI decides nothing (`tests/forward.rs`, `main_product_tests.rs`). A measured run (`eval run`,
+`rsi run`) names the engine's own URL and the base model it must serve, `--engine-url` with
+`--checkpoint-sha256`, never a gateway alias. There is no default limit on steps, wall clock, cost or tokens, and no
+ceiling on one you set; `--max-steps` and, for a whole run, `--run-max-cost-usd`,
+`--run-max-tokens`, `--run-max-wall-secs` are opt-in, and unset is unlimited. The per-turn limits
+(`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`) are Gen's `Limits`, flattened into
+`hanzo dev` with `hanzo_gen::Args`; a new field in that struct breaks its one literal in
+`commands/lifecycle/workloads.rs`, and the rev bump is where it shows.
+
 **This binary answers to TWO names, and that is by design.** cloud's Go control
 binary (`hanzoai/cloud`, `cmd/hanzo`) owns a small set of control verbs and
 delegates every other verb to US, through `cloud/cli/link.go` `fabricCLI()`,
@@ -305,13 +318,13 @@ supervise`. Three things are worth knowing:
   OUTSIDE the measurement: per-cluster state in a register would make identical
   software measure differently every boot. `vm-measure` (crates.io, from
   hanzoai/vm) owns the fold — the CLI does not have a second copy of it.
-- identity/money: `hanzo auth login|logout|show|list|use|token` (multi-identity, like `gh auth switch`), `hanzo usage`
+- identity/money: `hanzo auth login|logout|whoami|list|switch|token` (multi-identity, like `gh auth switch`), `hanzo usage`
 - cloud: `hanzo up` (+ `--attest`); network/wallet: `hanzo network`, `hanzo wallet` (PQ cloud custody KMS/MPC or local)
 - fabric/fleet: `hanzo link` (below), `hanzo k8s` (`kubectl` / `kube`, below), `hanzo fabric|runner`; ship: `hanzo init|share`, `hanzo scan`; tooling: `hanzo config`, `hanzo version`, `hanzo doctor` (paths, versions, auth, GPU runtime; `--verify` re-downloads current releases and checks provenance, `--offline` skips the network)
 - local cloud: `hanzo host start|status|stop` (see "Where cloud RUNS")
 - the whole cloud, one screen: `hanzo status` (see below)
 
-**`hanzo console` opens on Machines** (`commands/console/{app,screen}.rs`, panels in
+**`hanzo console` opens on Machines** (`commands/console/{app,screen,input,keys,...}.rs`, panels in
 `commands/up/compute.rs`): the machine is the FIRST selector and everything follows it.
 The page is the focused machine's readings as a compact heading (sized to its content,
 never blank rows), then MACHINES over MODELS in the left column (50/50 by default) and the
@@ -347,7 +360,7 @@ GPU AND system RAM, two figures, never added; `64 GB VRAM + 62 GB RAM`). GPUs ar
 power.limit,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks_throttle_reasons.active`
 (`[N/A]` is unknown, a PCIe link under x16 and a throttle reason are marked); a sibling's
 heartbeat carries one scalar set, so with several GPUs each one's figures read `—`. A
-click on the GPU line (or Enter on the machine) opens the per-GPU list. Driver/CUDA
+click on the GPU line (or `gpu list` in the `a` menu) opens the per-GPU list; `Ctrl-g` turns the machine's GPU on or off, and asks first. Driver/CUDA
 versions print only when they are version numbers. Filter words: plain text, `gpu:5090`,
 `mem:discrete|unified`, all of them must match. Header items are dropdowns by ONE mechanism
 (`Pick`/`Target`): namespace, machine, account (`n`, `m`, `u`, click; arrows, Enter, `/`
@@ -362,13 +375,72 @@ bearer: hanzod answers it without one, and the address is an unsigned card's): m
 loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
 heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
 also a panic hook): tabs (the whole label, digit included), header items, every list row,
-right-click for the actions menu, the wheel for the focused list. Every border is a drag
+right-click for the actions menu, the wheel for the list under the pointer, a double-click
+opens the row. Every border is a drag
 handle; the split is kept as two percentages in `config.toml` `[layout]` (`cols`, `rows`),
 `=` restores 50/50, Ctrl+arrows and `< > + -` resize the focused list, and a terminal
 under 90 columns shows one list at a time under a strip. Borders are a dim grey, a dropdown
 is raised on its own background, the selection is a soft grey fill, nothing is underlined
-or reversed. `screen.rs` holds the rectangles for drawing AND hit-testing. The older
-`hanzo up` board uses the same panels in its own layout (`grid()`).
+or reversed (but under `NO_COLOR` `theme::finish` maps the frame to
+reverse/dim/underline; a terminal that does not say truecolor gets the nearest of the 16, never RGB).
+`screen.rs` holds the rectangles for drawing AND hit-testing.
+
+**The console is keyboard-first, vim-style, and ONE table drives all of it.** `keys.rs`
+`BINDINGS` is the only place a key is bound: the handler (`lookup`), the `?` help overlay
+(`keys::help`), the footer hint bar (`keys::hints`, which changes with the focused scope and
+the row's actions, and whose cells are clickable) and the palette's command entries
+(`keys::commands`) all read it, so they cannot drift. `input.rs` is the pure state machine
+(`InputMode` Normal / Search / Palette / Help / Modal / Confirm / Pick; `key` and `apply`
+return an `Intent` for what needs the network or the process, never doing it) and is tested
+without a terminal. `g` is the only chord prefix (`gg` top; `gn gm gu` namespace, machine,
+account). `lens.rs` is what a list shows: `Lens{query, sort, facets, history}` and a
+`Ledger<T>` that keeps a row that vanished or finished as DONE (shown for `GRACE` = 60 s,
+then only with `t`, kept for `KEEP` = 1 h and `KEEP_MAX` = 200) so nothing silently
+disappears; the pane title carries `/query x/y` and `N done hidden (t)`. `fuzzy.rs` is the
+matcher (smartcase, word-start and consecutive bonuses; `Query::marks` lights the matched
+letters). `palette.rs` (`:` or `Ctrl-k`) is fuzzy over every action, every view, kind,
+namespace, context and every subject on screen, recent-first. `drawer.rs` is the detail
+drawer (Enter): real fields from the row, a body fetched on its own task with a spinner
+(`describe`, logs), a `read Ns ago` stamp, `—` for what is not there; it is a column beside
+the list from 100 columns and the whole body under that. In `app.rs` nothing blocks the
+frame: reads, describes and acts run in `tokio::spawn`, land on one channel as `Landed`,
+a stale `epoch` is dropped, failures back off (`3<<n` s, max 30) and keep the last good
+rows with `cluster unreachable - last read Ns ago`. `o` opens only a real URL (a loaded
+model's local port, an http(s) URL in the row), after a dialog that shows it whole; `y`
+copies the id over OSC 52. No console row carries an image today, so the in-tree
+`hanzo-lens` preview is not wired to it.
+
+Console keymap (the `BINDINGS` table in `keys.rs` is the source; `?` prints it live):
+
+| Group | Keys |
+|---|---|
+| Move | `j`/`k` or arrows; `gg`/`Home` top, `G`/`End` bottom; `ctrl-d`/`ctrl-u` half page; `n`/`N` next/previous match (wraps) |
+| Panes and views | `h`/`l` or arrows, `Tab`/`Shift-Tab` between panes; `1`-`9` jump to a view; `[` `]` previous/next view; `Enter` opens the detail drawer, `h` or `Esc` leaves it |
+| Search and filter | `/` fuzzy search the focused list (live; `Enter` keeps, `Esc` clears; the title shows `/query x/y`); `f` facets (status, org, node, model); `s` cycles sort (natural, name, state); `t` shows or hides finished items |
+| Go | `:` or `ctrl-k` palette over every action and resource, recent first; `gn` namespace, `gm` machine, `gu` account; `0` all namespaces; `?` help; `Esc` closes the top layer; `q` closes, then quits |
+| Row actions | `d` describe, `Y` yaml (secrets redacted), `L` logs, `P` previous logs, `S` shell, `F` port-forward, `r` restart, `x` delete/stop, `ctrl-g` GPU on/off, `y` copy id, `o` open URL, `a` menu of what the row has. `S`, `r`, `x`, `ctrl-g` need `--allow-mutations` and a `y`; `o` asks `y` too |
+| Layout | `<` `>` `+` `-` or `ctrl-arrows` resize, `=` resets the split |
+| Typing (search, palette, dropdown filter) | `Enter` accept, `Esc` or `ctrl-k` cancel, `ctrl-n`/`ctrl-p` or arrows move, `ctrl-w` erase word, `ctrl-u` erase all |
+| Mouse | click selects a row, view or header item; double-click opens the drawer; right-click the row's actions; wheel scrolls the list under the pointer; click a footer hint to press it; drag a border to resize |
+
+What changed from the old console's keys: `Enter` on a machine opens its drawer (it used to
+toggle the GPU list: that is `a` then `gpu list`, or a click on the GPU line); the `:` text
+commands are palette entries (`:` then `ns <name>` goes to ANY namespace, listed or not;
+`report pulse`, `report diagnose`, ... are the old reports; `view <name>` and `go <kind>`
+are the views and kinds); `/` is a fuzzy match, no longer a substring; the wheel scrolls the
+list under the pointer, not the focused one; `S` (shell) now needs `--allow-mutations` and a
+`y`, like `r`, `x` and `ctrl-g`; `o` shows the address and asks; `x` is not offered for
+namespaces, nodes, PVs or CRDs, and its dialog names the kind, name, namespace and context
+and takes no `y` until all of it is on screen. The cursor follows its row when a list is read
+again, and an `a` menu does its act to the row it was opened on. The drawer reads a row only
+after the cursor has rested on it for 300 ms, one read at a time, and never a Secret or a
+Helm release until `d` or `Y` asks. Every text from the cluster, the cloud or a process is
+cleaned where it lands (`clean.rs`: control characters, C1 and bidirectional overrides go,
+tabs become spaces) and the finished frame is scrubbed again before it is flushed. A panic
+of a task beside the loop does not give the terminal back (`raw::panicked` says it on the
+status line), and SIGTERM or SIGHUP leave the loop so the terminal is restored.
+
+The older `hanzo up` board uses the same panels in its own layout (`grid()`).
 ONE data model on both surfaces: a machine's `spec` +
 `metrics` (`gen:src/context.rs`, cloud's `agent.Metrics`) — this machine read locally
 every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets` (the
@@ -446,9 +518,9 @@ reported by this cloud" rather than a zero. Console page 6 also scans kai-gatewa
 default ports 8787-8793 every 2s for `GET /dashboard/savings?format=json&from=` and
 keeps its MEASURED columns apart from its ESTIMATED counterfactual (own colour).
 `t` steps the range (24h, 7d, 30d), `r` reads again. `hanzo usage summary` is a generated
-command: it prints a table on a terminal and JSON on a pipe, or what `-o table|json|yaml` names.
+command: it prints a table on a terminal and JSON on a pipe, or JSON with `--json`.
 
-**Every generated command takes `-o table|json|yaml`** (`commands/product` `Output`, `render`): one formatter. A list
+**Every generated command takes `--json`** (`commands/product` `Output`, `render`): one formatter, one flag; `-o` and `--output` are not flags. A body field named `json` is spelled `body-json`/`query-json`. A list
 (an array, or the one array an object carries) is a table on a terminal and JSON on a pipe; columns are the scalar keys,
 `id` and `name` first, as many as fit the terminal. `--data` on an operation that types its body is refused with the flags
 it takes. The HTTP wire (`crates/client` `Http`) makes a request again on a 429 (`Retry-After`, at most a minute, else a
@@ -1286,7 +1358,7 @@ client the credential was issued to — its `azp`, else its one `aud` — never 
 constant: IAM refuses a refresh token from any other client and revokes only the
 caller's grants. A refresh IAM refuses ends that identity's session with its own
 command (`sign in again: hanzo --as admin auth login`), never another identity.
-`auth show` under `--as <org>` with no identity held there refuses rather than
+`auth whoami` under `--as <org>` with no identity held there refuses rather than
 name the default.
 
 **Issuers** (`iam/paths.rs`, `crates/identity/src/discovery.rs`). hanzo signs in at
@@ -1307,12 +1379,31 @@ that org: its own choice, else the default when that lives there, else the only
 one held there; several held and none chosen refuses by name (only an index
 written before this existed). `auth.active` is the default identity, what a
 command with no `--as` speaks as. A sign-in always makes its identity its org's
-active one (`store::file`), whether or not it moves the default. `auth use
+active one (`store::file`), whether or not it moves the default. `auth switch
 <owner/name>` sets the default and that org's choice and leaves every other
 org's alone; `auth logout` drops the pointers at the identity it removes and
 never slides onto a survivor. `auth list` marks `*` the default and `+` what
 `--as <org>` speaks as. Generated commands fill their `{org}` path param from the
 same acting identity (`store::acting`), not the default.
+
+**One verb per operation, on every surface.** `hanzo`, `hanzo-research` and the hanzo-mcp
+`research` and `hanzo` tools spell an operation one way, and `--json` is the one flag spelling
+(`auth list|whoami --json`, `science <verb> --json`, every generated product command). There are
+no aliases and no second spelling. `auth` has `login logout whoami list switch token` (a bare
+`hanzo login|logout|whoami|switch` is refused with the path, `commands::verb::moved`; `auth show`,
+`auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status
+ledger machines jobs start dispatch cancel compare correlate protocol replicate review publish`:
+plural nouns list, `start program|study|hypothesis|run` creates, `jobs cancel ID` and `cancel ID`
+are the only actions. `dispatch` is the managed Science job (`POST /v1/research/dispatch`) on every
+surface; `ledger` is the cloud evidence (`/v1/research/evidence`) on every surface; the local
+write-ahead log is `hanzo-research sync`. A word that is no verb of its group is refused in one
+line by `commands::verb::refuse`
+(``hanzo auth: no verb `show`; use `whoami`. Verbs: login, logout, whoami, list, switch, token, link``),
+which reads the verbs from the clap tree, so the list cannot drift from the commands; `MEANT` there
+maps a retired word to its verb. `science status ID` resolves a run, then a study, then a job and
+answers `{kind, id, data}`; `--limit N` takes the first N items of a list. Release coupling:
+hanzo-mcp and python-sdk `hanzo-login` call `auth list --json`, so they ship with this CLI, not
+before it.
 
 **Other tools take their login from here** (hanzo-mcp, Python tools, Dev). The
 contract they rely on, which the Go control CLI in `hanzo-inc/cloud` (`cli/auth.go`)
@@ -1320,12 +1411,12 @@ implements identically: `hanzo auth token` prints the active identity's live tok
 `hanzo auth token --as <owner|owner/name>` prints another held identity's without
 moving the active one (`--as owner/name` is exactly that identity, `store::pin`, in
 memory only; `--as owner` is the org's active one as everywhere); `hanzo auth list
--o json` prints `[{key, owner, subject, expiry, active, live}]` (`store::identities_json`, no
+--json` prints `[{key, owner, subject, expiry, active, live}]` (`store::identities_json`, no
 network; `live` is `store::alive`: the vault holds a credential whose access token has not
 run out or whose refresh token IAM has not refused (a refused refresh is recorded beside the
 credential, so the first process to learn a session ended signs it out for every reader);
 every account list shows only those);
-`hanzo auth switch <identity>` is `auth use`, the one change that is global to every
+`hanzo auth switch <identity>` is the one change that is global to every
 tool on the machine. A 401 for an identity is said once, `signed out — sign in`
 (`hanzo_gen::SIGNED_OUT`, with `hanzo auth login` as the action), never the status or the
 gateway's body; a signed-out `hanzo tool skills list` reads the public `/v1/tool/catalog`.
@@ -1346,7 +1437,7 @@ sends `login_hint` instead: an address as given, a held `owner/name` by its toke
 beside the active identity (`store::file(.., activate: false)`, still its org's
 active one), and `report` prints `active:` either way. The loopback page is static
 and `oauth::finish` closes the port when the command returns; there is no detached
-menu process and no browser-side switch, `hanzo auth use` is the one way. Its
+menu process and no browser-side switch, `hanzo auth switch` is the one way. Its
 top-right chip is a `<details>` that opens a panel: who signed in, which identity
 the terminal uses (and what `--as <org>` uses when that differs), and "Use a
 different account", which copies `hanzo [--as org] auth login`

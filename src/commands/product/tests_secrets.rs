@@ -274,7 +274,7 @@ fn a_machine_key_is_the_variable_trimmed_and_nothing_when_blank() {
     }
 }
 
-// ---- the answer: one formatter, `-o table|json|yaml` -------------------------
+// ---- the answer: one formatter, a table or `--json` --------------------------
 
 #[test]
 fn a_list_is_a_table_with_the_scalar_keys_as_columns() {
@@ -312,21 +312,19 @@ fn the_one_array_an_object_carries_is_its_list_and_an_object_is_field_rows() {
 }
 
 #[test]
-fn json_and_yaml_render_the_same_value() {
+fn a_value_renders_as_json_and_a_string_as_written() {
     let v = json!({"id": "a", "n": [1, 2]});
     assert_eq!(
         render(&v, Output::Json, 80).unwrap(),
         serde_json::to_string_pretty(&v).unwrap()
     );
-    let yaml = render(&v, Output::Yaml, 80).unwrap();
-    assert_eq!(serde_norway::from_str::<Value>(&yaml).unwrap(), v, "{yaml}");
     assert_eq!(render(&Value::Null, Output::Table, 80), None);
-    assert_eq!(render(&json!("plain"), Output::Yaml, 80).unwrap(), "plain");
+    assert_eq!(render(&json!("plain"), Output::Json, 80).unwrap(), "plain");
 }
 
-/// `-o` is on every generated command and names the format; without it the command line gives none.
+/// `--json` is on every generated command and is the only format flag; without it the command line gives none.
 #[test]
-fn the_output_flag_is_on_every_generated_command() {
+fn the_json_flag_is_on_every_generated_command() {
     let op = OPS
         .iter()
         .find(|o| o.method == "GET" && o.params.is_empty() && o.fields.is_empty())
@@ -339,24 +337,20 @@ fn the_output_flag_is_on_every_generated_command() {
         panic!("leaf")
     };
     assert_eq!(output, None);
-    for (flag, want) in [
-        ("table", Output::Table),
-        ("json", Output::Json),
-        ("yaml", Output::Yaml),
-    ] {
-        let mut given = bare.clone();
-        given.extend(["-o", flag]);
-        let Some(Resolved::Leaf { output, .. }) = resolve(&hand(), &matches_of(&given)) else {
-            panic!("leaf")
-        };
-        assert_eq!(output, Some(want));
+    let mut given = bare.clone();
+    given.push("--json");
+    let Some(Resolved::Leaf { output, .. }) = resolve(&hand(), &matches_of(&given)) else {
+        panic!("leaf")
+    };
+    assert_eq!(output, Some(Output::Json));
+    for old in [["-o", "json"], ["--output", "json"], ["-o", "yaml"]] {
+        let mut wrong = bare.clone();
+        wrong.extend(old);
+        assert!(
+            augment(hand()).try_get_matches_from(&wrong).is_err(),
+            "{old:?} is no format flag"
+        );
     }
-    let mut wrong = bare.clone();
-    wrong.extend(["--output", "xml"]);
-    assert!(
-        augment(hand()).try_get_matches_from(&wrong).is_err(),
-        "xml is not a format"
-    );
 }
 
 /// An operation that declares a `requestId` is given one per invocation, and keeps the one a caller gave.
