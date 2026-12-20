@@ -30,6 +30,7 @@ pub const DEFAULT_GPU_QUEUE_NAMESPACE: &str = "gpu-jobs";
 const DECONTAM_POLICY: &str = "dual-13gram-embedding:gpqa-exclusion-manifest-v1";
 
 /// Canonical `Market.sol` ABI selectors (`hanzoai/contracts` `src/Market.sol`).
+#[allow(dead_code)]
 pub mod market_abi {
     use super::*;
     pub const SEL_REGISTER_ASSET: &str = "0x7f342310";
@@ -842,7 +843,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/compute/fleet/workers") => MockResp::Json(200, json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]})),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
-            ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(200, json!({"activities": []})),
+            ("GET", p) if p == "/v1/workflow/namespaces/gpu-jobs/activities" || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => MockResp::Json(200, json!({"activities": []})),
             ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(200, json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"})),
             _ => MockResp::Json(404, json!({"error": "not found"})),
         }).await;
