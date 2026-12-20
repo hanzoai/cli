@@ -83,7 +83,7 @@ pub enum EvalSubcommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Verify a run receipt: `hanzo eval verify <receipt.json | run id | sha256:...>` recomputes every hash and the eleven checks and answers INVALID, INCONCLUSIVE, SMOKE-ONLY or VERIFIED@L1|L2 (exit 12, 11, 10, 0)
+    /// Verify a run receipt: `hanzo eval verify <receipt.json | run id | sha256:...>` recomputes every hash and the twelve checks and answers INVALID, INCONCLUSIVE, SMOKE-ONLY, CONSISTENT (unattested) or VERIFIED, which needs the cloud's record, the A-Chain's receipts and the grader run again, each read over the network (exit 12, 11, 10, 9, 0)
     #[command(disable_help_flag = true)]
     Verify {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
