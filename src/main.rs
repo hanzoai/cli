@@ -190,6 +190,12 @@ enum Commands {
         command: hanzo_gen::learning::cli::WeightsSubcommand,
     },
 
+    /// Train, publish, discover, purchase, and mount `.hmem` programmable memory banks
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommands,
+    },
+
     /// Start, stop, restart, and inspect local Hanzo platform services (`cloud`, `engine`, `analytics`, `insights`)
     #[command(visible_alias = "services", alias = "svc")]
     Service {

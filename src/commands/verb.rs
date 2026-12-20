@@ -30,6 +30,13 @@ const MEANT: &[(&str, &str, &str)] = &[
     ("science", "workers", "machines"),
     ("science", "create", "start"),
     ("science", "new", "start"),
+    ("memory", "ls", "list"),
+    ("memory", "compile", "train"),
+    ("memory", "upload", "publish"),
+    ("memory", "purchase", "buy"),
+    ("memory", "load", "mount"),
+    ("memory", "unload", "unmount"),
+    ("memory", "revenue", "earnings"),
 ];
 
 /// One line: the word is no verb; the verb to use when it names one; every verb the group has.

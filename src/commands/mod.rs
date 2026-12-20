@@ -24,6 +24,7 @@ pub mod learn;
 pub mod lifecycle;
 pub mod man;
 pub mod mcp;
+pub mod memory;
 pub mod monitor;
 pub mod preview;
 pub mod raw;
