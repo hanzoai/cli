@@ -909,7 +909,7 @@ impl Seam {
             (None, Origin::Local(base)) => base.clone(),
             (None, Origin::Http(base)) => base.clone(),
         };
-        let mut request = Request::new(Method::GET, &format!("{base}{target}")).token(&self.token);
+        let mut request = Request::new(Method::GET, format!("{base}{target}")).token(&self.token);
         if let Some(org) = &self.org {
             request = request.org(org);
         }
