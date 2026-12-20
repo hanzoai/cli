@@ -236,7 +236,8 @@ pub mod testjwt {
 
     /// Mint an unsigned-but-well-formed JWT carrying `owner`/`name`. The CLI
     /// never verifies the signature (that is the server's job), so a fixed
-    /// placeholder is faithful to what the decode path actually sees.
+    /// placeholder is faithful to what the decode path actually sees. The header
+    /// is the one IAM signs: ML-DSA-65.
     pub fn jwt(owner: &str, name: &str) -> String {
         claims_jwt(&format!(
             r#"{{"owner":"{owner}","name":"{name}","sub":"u-1"}}"#
@@ -247,17 +248,40 @@ pub mod testjwt {
         let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
         format!(
             "{}.{}.{}",
-            b64(br#"{"alg":"RS256","typ":"JWT"}"#),
+            b64(br#"{"alg":"ML-DSA-65","kid":"k","typ":"JWT"}"#),
             b64(claims_json.as_bytes()),
             "c2ln" // signature bytes are irrelevant to a labeling decode
+        )
+    }
+
+    /// A JWT whose signature has the FIPS 204 ML-DSA-65 length (3309 bytes, 4412
+    /// base64url characters): the size every real IAM token has or exceeds.
+    pub fn sized_jwt(owner: &str, name: &str) -> String {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let claims = format!(r#"{{"owner":"{owner}","name":"{name}","sub":"u-1"}}"#);
+        format!(
+            "{}.{}.{}",
+            b64(br#"{"alg":"ML-DSA-65","kid":"k","typ":"JWT"}"#),
+            b64(claims.as_bytes()),
+            b64(&[0u8; 3309])
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testjwt::{claims_jwt, jwt};
+    use super::testjwt::{claims_jwt, jwt, sized_jwt};
     use super::*;
+
+    #[test]
+    fn an_ml_dsa_65_sized_token_names_its_identity() {
+        let token = sized_jwt("hanzo", "z");
+        assert!(token.len() > 4412, "{}", token.len());
+        assert_eq!(
+            Identity::from_access_token(&token).unwrap().to_string(),
+            "hanzo/z"
+        );
+    }
 
     // `hanzo link` publishes a shell FOR an address, so an address that is not
     // there has to be absent rather than empty: the frontend reads it as a glob,

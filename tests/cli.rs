@@ -549,7 +549,7 @@ fn issued(iss: &str, owner: &str, name: &str) -> String {
     let claims = format!(r#"{{"iss":"{iss}","owner":"{owner}","name":"{name}","sub":"u-1"}}"#);
     format!(
         "{}.{}.c2ln",
-        b64(br#"{"alg":"RS256","typ":"JWT"}"#),
+        b64(br#"{"alg":"ML-DSA-65","kid":"k","typ":"JWT"}"#),
         b64(claims.as_bytes())
     )
 }

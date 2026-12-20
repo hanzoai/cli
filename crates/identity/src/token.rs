@@ -313,7 +313,7 @@ pub mod memvault {
 mod tests {
     use super::memvault::MemVault;
     use super::*;
-    use crate::identity::testjwt::jwt;
+    use crate::identity::testjwt::{jwt, sized_jwt};
 
     fn tokens(access: &str) -> TokenSet {
         TokenSet {
@@ -516,6 +516,18 @@ mod tests {
             load(&v, "hanzo", &org).unwrap().unwrap().access_token,
             "ORG_AT"
         );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// An ML-DSA-65 access token is over 4.4 KB. The file store has no size limit
+    /// to trip over; this holds it to that.
+    #[test]
+    fn file_vault_holds_an_ml_dsa_65_sized_token() {
+        let (v, p) = scratch_vault("sized");
+        let token = sized_jwt("hanzo", "z");
+        let id = Identity::from_access_token(&token).unwrap();
+        store(&v, "hanzo", &id, &tokens(&token)).unwrap();
+        assert_eq!(load(&v, "hanzo", &id).unwrap().unwrap().access_token, token);
         let _ = std::fs::remove_file(&p);
     }
 
