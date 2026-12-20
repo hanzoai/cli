@@ -176,15 +176,10 @@ interface to cloud; no `hanzo api` verb, no raw-path escape). Bare `hanzo [flags
 is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when signed in).
 Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
 
-**`hanzo research queue submit|ls|get|cancel|fleet`** is the fleet job queue, same flags as `hanzod queue`
-(hanzoai/node `daemon/src/queue.rs`). The engine's `/v1/workflow/namespaces/{gpu-jobs,fleet}` routes are a
-passthrough the contract carries only as a door, so `commands/queue.rs` speaks them through the one `Seam` and the
-local `research` command (`commands/research.rs`) holds the name; the collision law mounts every generated
-`/v1/research` operation beside it. Default views are projections, not the raw record: `get` is a summary (the
-command only with `--full`), `ls` is newest first with `--status/--study/--queue/--target/--since/--limit 20`
-(pages are followed; the API sorts by id), `fleet` shows workers whose `lastHeartbeatTime` is under two minutes
-old (`--all` adds the rest, offline). A first-offer job with no `lastBusyReason` says "not yet offered to a
-worker" and its age; the engine exposes nothing more, and a worker's busy reason is not on the fleet record.
+**The fleet job queue is `hanzo science jobs|machines|dispatch`** (and `science cancel`): the engine's
+`/v1/workflow/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
+artifacts get <sha256>` (`commands/research.rs`) writes a recorded artifact's bytes exactly, checked against the
+hash that named them; the collision law mounts every generated `/v1/research` operation beside it.
 
 **THE ROOT PAGE IS A PROJECTION OF THE PARSER, and it may not keep a list.**
 `commands/man.rs` held two hand-written tables of commands beside the generated
