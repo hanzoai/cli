@@ -1882,3 +1882,7 @@ fails if the door succeeded without one. Every verb takes `--json` and nothing e
 `hanzo build` is the local BuildKit build alone, and the build door's own operations (`hanzo build get ID`)
 stay where they were. `cancel` and `rerun` call `POST /v1/git/runs/{id}/cancel|rerun`, so they answer 404
 until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud.json` to it.
+
+## Eval receipts
+
+`feat/run-receipt` is superseded by `POST /v1/eval/runs` (the cloud picks the items, grades, and files the run) and must not merge. Clients here read the run; they never post a score.
