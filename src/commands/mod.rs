@@ -17,6 +17,7 @@ pub mod console;
 pub mod doctor;
 pub mod engine;
 pub mod eval;
+pub mod factory;
 pub mod forward;
 pub mod graph;
 pub mod kms;
