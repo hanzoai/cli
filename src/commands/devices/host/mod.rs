@@ -475,15 +475,29 @@ fn interval(reply: &Value) -> u64 {
         .max(5)
 }
 
-pub async fn link(
-    cfg: &mut Config,
-    name: Option<String>,
-    zap: Option<String>,
-    share_providers: bool,
-    share_org: bool,
-    once: bool,
-    as_json: bool,
-) -> Result<()> {
+/// Guard holding the background signed Ed25519 `/v1/devices/{id}/heartbeat`
+/// task while `hanzo link` stays alive. Aborted on drop.
+pub struct HeartbeatGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Options passed from `hanzo link` for `/v1/devices` registration and
+/// signed Ed25519 heartbeats.
+#[derive(Debug, Clone, Default)]
+pub struct HostLinkOpts {
+    pub name: Option<String>,
+    pub zap: Option<String>,
+    pub share_providers: bool,
+    pub private: bool,
+    pub once: bool,
+    pub json: bool,
+}
+
+pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<HeartbeatGuard>> {
     let LinkOutcome {
         mut seam,
         kp,
@@ -498,9 +512,16 @@ pub async fn link(
         rotated,
         shared_with_org,
         worker_synced,
-    } = register_and_heartbeat(cfg, name, zap, share_providers, share_org).await?;
+    } = register_and_heartbeat(
+        cfg,
+        opts.name,
+        opts.zap,
+        opts.share_providers,
+        !opts.private,
+    )
+    .await?;
 
-    if as_json {
+    if opts.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -544,54 +565,71 @@ pub async fn link(
         }
     }
 
-    if once {
-        return Ok(());
+    if opts.once {
+        return Ok(None);
     }
 
-    eprintln!("  heartbeating every {interval_secs}s (Ctrl-C to stop)...");
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-    ticker.tick().await; // consume immediate tick
-    let mut last_auth_refresh = tokio::time::Instant::now();
-    // OAuth access tokens typically live 45–60m; refresh proactively every 35m and on any 401.
-    const PROACTIVE_REFRESH: Duration = Duration::from_secs(35 * 60);
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("  stopped heartbeating {id}");
-                return Ok(());
-            }
-            _ = ticker.tick() => {
-                if last_auth_refresh.elapsed() >= PROACTIVE_REFRESH {
-                    if let Ok(fresh) = Seam::open(cfg, DEFAULT_BRAND).await {
-                        seam = fresh;
-                        last_auth_refresh = tokio::time::Instant::now();
-                    }
+    let mut bg_cfg = cfg.clone();
+    let share_providers = opts.share_providers;
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.tick().await; // consume immediate tick
+        let mut last_auth_refresh = tokio::time::Instant::now();
+        // OAuth access tokens typically live 45–60m; refresh proactively every 35m and on any 401.
+        const PROACTIVE_REFRESH: Duration = Duration::from_secs(35 * 60);
+        loop {
+            ticker.tick().await;
+            if last_auth_refresh.elapsed() >= PROACTIVE_REFRESH {
+                if let Ok(fresh) = Seam::open(&mut bg_cfg, DEFAULT_BRAND).await {
+                    seam = fresh;
+                    last_auth_refresh = tokio::time::Instant::now();
                 }
-                let provs = discover_local_providers(share_providers).await;
-                match send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
-                    Ok(_) => {}
-                    Err(e) if e.is::<Revoked>() => return Err(e),
-                    Err(e) if is_auth_failure(&e) => {
-                        match Seam::open(cfg, DEFAULT_BRAND).await {
-                            Ok(fresh) => {
-                                seam = fresh;
-                                last_auth_refresh = tokio::time::Instant::now();
-                                match send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
-                                    Ok(_) => {}
-                                    Err(retry_err) if retry_err.is::<Revoked>() => return Err(retry_err),
-                                    Err(retry_err) => eprintln!("  {} heartbeat failed after token refresh: {retry_err:#}", "!".yellow()),
+            }
+            let provs = discover_local_providers(share_providers).await;
+            match send_heartbeat(&seam, &kp, &id, &version, &effective_zap, &provs, 0).await {
+                Ok(_) => {}
+                Err(e) if e.is::<Revoked>() => {
+                    tracing::warn!(device_id = %id, "{e}");
+                    break;
+                }
+                Err(e) if is_auth_failure(&e) => {
+                    match Seam::open(&mut bg_cfg, DEFAULT_BRAND).await {
+                        Ok(fresh) => {
+                            seam = fresh;
+                            last_auth_refresh = tokio::time::Instant::now();
+                            match send_heartbeat(
+                                &seam,
+                                &kp,
+                                &id,
+                                &version,
+                                &effective_zap,
+                                &provs,
+                                0,
+                            )
+                            .await
+                            {
+                                Ok(_) => {}
+                                Err(retry_err) if retry_err.is::<Revoked>() => {
+                                    tracing::warn!(device_id = %id, "{retry_err}");
+                                    break;
                                 }
-                            }
-                            Err(refresh_err) => {
-                                eprintln!("  {} heartbeat auth refresh failed: {refresh_err:#}", "!".yellow());
+                                Err(retry_err) => tracing::warn!(
+                                    device_id = %id,
+                                    "heartbeat failed after token refresh: {retry_err:#}"
+                                ),
                             }
                         }
+                        Err(refresh_err) => tracing::warn!(
+                            device_id = %id,
+                            "heartbeat auth refresh failed: {refresh_err:#}"
+                        ),
                     }
-                    Err(e) => eprintln!("  {} heartbeat failed: {e:#}", "!".yellow()),
                 }
+                Err(e) => tracing::warn!(device_id = %id, "heartbeat failed: {e:#}"),
             }
         }
-    }
+    });
+    Ok(Some(HeartbeatGuard(handle)))
 }
 
 fn is_auth_failure(err: &anyhow::Error) -> bool {
@@ -840,7 +878,7 @@ pub fn node_id(kp: &Ed25519KeyPair) -> String {
 }
 
 pub fn load_or_create_keypair(path: &Path) -> Result<Ed25519KeyPair> {
-    // Two first-time `hanzo devices link` processes must share one device key.
+    // Two first-time `hanzo link` processes must share one device key.
     // The lock lives beside the key, so it also guards a not-yet-created file.
     let _guard = crate::config::Lock::acquire(path)?;
     if path.is_file() {

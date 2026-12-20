@@ -325,3 +325,64 @@ fn the_wrapper_strips_a_name_down_to_something_safe() {
         "extra arguments are ignored, never used"
     );
 }
+
+#[test]
+fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
+    use clap::Parser;
+
+    let parsed = crate::Cli::try_parse_from([
+        "hanzo",
+        "link",
+        "--name",
+        "evo",
+        "--zap",
+        "https://zap.hanzo.ai/v1/dev/zap/evo",
+        "--share-providers",
+        "--private",
+        "--once",
+        "--json",
+    ])
+    .expect("hanzo link accepts moved device-host flags");
+
+    let Some(crate::Commands::Link { command, opts }) = parsed.command else {
+        panic!("expected Commands::Link");
+    };
+    assert!(command.is_none());
+    assert_eq!(opts.name.as_deref(), Some("evo"));
+    assert_eq!(
+        opts.zap.as_deref(),
+        Some("https://zap.hanzo.ai/v1/dev/zap/evo")
+    );
+    assert!(opts.share_providers);
+    assert!(opts.private);
+    assert!(opts.once);
+    assert!(opts.json);
+    assert!(opts.has_explicit_device_flags());
+
+    let host = opts.host_opts();
+    assert_eq!(host.name.as_deref(), Some("evo"));
+    assert!(host.private);
+    assert!(host.once);
+    assert!(host.json);
+    assert!(host.share_providers);
+
+    // Bare `hanzo link` defaults to org share (`private == false`) and no explicit device flags.
+    let bare = crate::Cli::try_parse_from(["hanzo", "link"]).expect("bare hanzo link parses");
+    let Some(crate::Commands::Link {
+        command: None,
+        opts: bare_opts,
+    }) = bare.command
+    else {
+        panic!("expected bare Commands::Link");
+    };
+    assert!(!bare_opts.private);
+    assert!(!bare_opts.once);
+    assert!(!bare_opts.has_explicit_device_flags());
+
+    // Flags conflict cleanly with subcommands (`args_conflicts_with_subcommands = true`).
+    assert!(crate::Cli::try_parse_from(["hanzo", "link", "--private", "status"]).is_err());
+
+    // Duplicate `hanzo devices link` is gone (no alias, no shim).
+    assert!(crate::Cli::try_parse_from(["hanzo", "devices", "link"]).is_err());
+    assert!(crate::Cli::try_parse_from(["hanzo", "devices", "link", "--private"]).is_err());
+}

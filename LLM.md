@@ -329,7 +329,7 @@ without naming a record (this machine's `Sampler`, a target's heartbeat, a hanzo
 card, a k3s node) is grouped by the host name it reports, and the group joins a record
 ONLY by an id this CLI or cloud vouches for, most trusted first: this machine's own
 (`config.toml` `[device] id`, written by every link; a console started without one links
-once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo devices link`
+once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo link`
 without `--name`) finds the record holding this machine's key by the heartbeat only that
 key signs and never POSTs a name over it, since cloud's link overwrites the name; a 409 or
 429 proves the key only with the device app's own `detail`, `heartbeat is not newer than

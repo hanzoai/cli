@@ -1,6 +1,6 @@
 //! `hanzo devices` — every linked device (a person's desktops, phones, browsers
-//! and CLIs, and the org's fleet nodes), linking this host, provider accounts,
-//! usage, and target device selection.
+//! and CLIs, and the org's fleet nodes), provider accounts, usage, and target
+//! device selection. Link this host with `hanzo link`.
 //!
 //! Talks to Hanzo Cloud (`/v1/devices`, `/v1/devices/accounts`,
 //! `/v1/devices/usage`) through [`Seam`] using the active Hanzo IAM Bearer
@@ -49,27 +49,6 @@ pub enum DevicesCommand {
         /// Filter by state (`online` or `offline`)
         #[arg(long, value_parser = ["online", "offline"])]
         state: Option<String>,
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Link this host under your Hanzo account and send signed Ed25519 heartbeats
-    Link {
-        /// Display name for this host (defaults to hostname)
-        #[arg(long)]
-        name: Option<String>,
-        /// Reachable ZAP endpoint (`https://...` or `wss://...`)
-        #[arg(long)]
-        zap: Option<String>,
-        /// Mark discovered local provider logins as shared with your other surfaces
-        #[arg(long)]
-        share_providers: bool,
-        /// Keep this device private to your personal account instead of sharing with the active org
-        #[arg(long)]
-        private: bool,
-        /// Link and send one signed heartbeat, then exit (for cron/tests)
-        #[arg(long)]
-        once: bool,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -199,14 +178,6 @@ pub async fn run(cfg: &mut Config, args: DevicesArgs) -> Result<()> {
         Some(DevicesCommand::List { class, state, json }) => {
             list(cfg, class.as_deref(), state.as_deref(), json).await
         }
-        Some(DevicesCommand::Link {
-            name,
-            zap,
-            share_providers,
-            private,
-            once,
-            json,
-        }) => host::link(cfg, name, zap, share_providers, !private, once, json).await,
         Some(DevicesCommand::Revoke { id }) => host::revoke(cfg, &id).await,
         Some(DevicesCommand::Accounts { command, json }) => match command {
             None => accounts(cfg, json).await,
@@ -349,7 +320,7 @@ pub(crate) fn memory(gb: f64) -> String {
 
 pub(crate) fn render_devices_table(devices: &[Device], active_id: Option<&str>) -> String {
     if devices.is_empty() {
-        return "no devices found — run `hanzo devices link` to link this host\n".to_string();
+        return "no devices found — run `hanzo link` to link this host\n".to_string();
     }
     let mut out = String::new();
     for d in devices {
@@ -414,7 +385,7 @@ pub(crate) fn render_accounts_table(val: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        return "no unified provider accounts found — run `hanzo devices link --share-providers` or `hanzo devices accounts add`\n".to_string();
+        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo devices accounts add`\n".to_string();
     }
     let mut out = String::new();
     for a in accounts {
@@ -689,5 +660,46 @@ mod tests {
         let usage_val = fetch_usage(&seam, None, None, None).await.unwrap();
         assert_eq!(usage_val["totals"]["requests"], 42);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn devices_subcommand_has_no_link_and_empty_hints_point_to_hanzo_link() {
+        use clap::{CommandFactory, Parser};
+
+        let devices_cmd = crate::Cli::command()
+            .find_subcommand("devices")
+            .expect("devices command exists")
+            .clone();
+        assert!(
+            devices_cmd.find_subcommand("link").is_none(),
+            "`hanzo devices link` must not exist; `hanzo link` is the one way"
+        );
+        for bad in [
+            &["hanzo", "devices", "link"][..],
+            &["hanzo", "devices", "link", "--private"],
+            &["hanzo", "devices", "link", "--once"],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(bad).is_err(),
+                "{bad:?} must fail cleanly"
+            );
+        }
+
+        let empty_devices = render_devices_table(&[], None);
+        assert!(empty_devices.contains("hanzo link"), "{empty_devices}");
+        assert!(
+            !empty_devices.contains("hanzo devices link"),
+            "{empty_devices}"
+        );
+
+        let empty_accounts = render_accounts_table(&json!({ "accounts": [] }));
+        assert!(
+            empty_accounts.contains("hanzo link --share-providers"),
+            "{empty_accounts}"
+        );
+        assert!(
+            !empty_accounts.contains("hanzo devices link"),
+            "{empty_accounts}"
+        );
     }
 }
