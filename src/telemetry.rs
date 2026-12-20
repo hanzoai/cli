@@ -152,6 +152,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Service { .. } => "service",
         Commands::App { .. } => "app",
         Commands::Model { .. } => "model",
+        Commands::Memory { .. } => "memory",
         Commands::Run { .. } => "run",
         Commands::Status { .. } => "status",
         Commands::Monitor(..) => "monitor",

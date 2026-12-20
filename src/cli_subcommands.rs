@@ -778,3 +778,23 @@ pub(crate) enum WalletCommands {
     },
     List,
 }
+
+#[derive(Subcommand)]
+pub(crate) enum MemoryCommands {
+    /// Compile a `.hmem` memory bank on the shared `gpu-jobs` queue with dual decontam gate
+    Train(Box<commands::memory::TrainArgs>),
+    /// Validate a local `.hmem` bank and publish it to `POST /v1/memory/banks`
+    Publish(Box<commands::memory::PublishArgs>),
+    /// List marketplace `.hmem` memory banks (`GET /v1/memory/banks`)
+    List(commands::memory::ListArgs),
+    /// Purchase metered or license access to a memory bank (`POST /v1/memory/banks/{id}/purchase`)
+    Buy(commands::memory::BuyArgs),
+    /// Fetch/verify a `.hmem` bank and mount it live on a Hanzo engine (`POST /v1/memory/banks/mount`)
+    Mount(commands::memory::MountArgs),
+    /// Unmount a `.hmem` memory bank from a Hanzo engine (`POST /v1/memory/banks/unmount`)
+    Unmount(commands::memory::UnmountArgs),
+    /// Inspect creator royalties and payouts (`GET /v1/memory/banks/earnings`)
+    Earnings(commands::memory::EarningsArgs),
+    #[command(external_subcommand)]
+    Other(Vec<String>),
+}
