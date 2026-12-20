@@ -713,6 +713,38 @@ fn render_ls(rows: &[&Value], now: DateTime<Utc>) -> String {
 // fleet
 // ---------------------------------------------------------------------------
 
+// A build describes compiled support. It says nothing about the active
+// device or model. Only project these fields from the newest live heartbeat.
+fn embedded_build(raw: &Value) -> Option<Value> {
+    let version = raw["version"].as_str()?;
+    let mut parts = version.split('.');
+    if version.len() > 48
+        || !(0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    let revision = raw["revision"]
+        .as_str()
+        .filter(|v| (7..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit()));
+    let backends = raw["backends"].as_array()?;
+    if backends.is_empty() || backends.len() > 5 {
+        return None;
+    }
+    for (i, name) in backends.iter().enumerate() {
+        if !matches!(name.as_str()?, "cpu" | "cuda" | "metal" | "rocm" | "vulkan")
+            || backends[..i].contains(name)
+        {
+            return None;
+        }
+    }
+    Some(json!({"version":version, "revision":revision, "backends":backends}))
+}
+
 /// One worker: host, backends, memory, heartbeat age, and whether it is online.
 pub fn worker(a: &Value, now: DateTime<Utc>) -> Value {
     let input = &a["input"];
@@ -764,6 +796,10 @@ pub fn worker(a: &Value, now: DateTime<Utc>) -> Value {
         .find_map(|&k| a.get(k).filter(|v| !v.is_null()))
         .filter(|_| online)
         .unwrap_or(&Value::Null);
+    m.insert(
+        "embeddedEngine".into(),
+        json!(embedded_build(&details["embedded_engine"])),
+    );
     let busy = details["busy"].as_bool();
     m.insert("busy".into(), json!(busy));
     m.insert(
@@ -836,6 +872,20 @@ fn render_fleet(rows: &[Value]) -> String {
                     .as_u64()
                     .map_or("-".into(), |g| format!("{g}G")),
                 secs.map_or("-".into(), |s| format!("{s} ago")),
+                w["embeddedEngine"]["version"]
+                    .as_str()
+                    .map_or("-".into(), |v| {
+                        let e = &w["embeddedEngine"];
+                        let backends = e["backends"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let rev = e["revision"].as_str().unwrap_or("?");
+                        format!("{v}@{rev} {backends}")
+                    }),
                 match w["busy"].as_bool() {
                     Some(true) => w["busyReason"].as_str().unwrap_or("yes"),
                     Some(false) => "no",
@@ -846,7 +896,15 @@ fn render_fleet(rows: &[Value]) -> String {
         })
         .collect();
     table(
-        &["HOST", "STATE", "BACKEND", "MEMORY", "HEARTBEAT", "BUSY"],
+        &[
+            "HOST",
+            "STATE",
+            "BACKEND",
+            "MEMORY",
+            "HEARTBEAT",
+            "EMBEDDED BUILD",
+            "BUSY",
+        ],
         &cells,
     )
 }
@@ -1403,6 +1461,36 @@ mod tests {
         row["execution"]["runId"] = json!("node-a");
         row["type"]["name"] = json!("other");
         assert_eq!(worker(&row, now())["online"], false);
+    }
+
+    #[test]
+    fn fleet_distinguishes_compiled_backends_from_hardware() {
+        let build = json!({"version":"1.7.118","revision":"06eb52c54a61","backends":["cpu","vulkan"],"args":"private"});
+        for bad in [json!([]), json!(["cpu", "cpu"]), json!(["private"])] {
+            let mut malformed = build.clone();
+            malformed["backends"] = bad;
+            assert!(embedded_build(&malformed).is_none());
+        }
+        let mut malformed = build.clone();
+        malformed["version"] = json!("1.7.private");
+        assert!(embedded_build(&malformed).is_none());
+        malformed = build.clone();
+        malformed["revision"] = json!("invalid/path");
+        assert!(embedded_build(&malformed).unwrap()["revision"].is_null());
+        let mut row = presence("2026-12-19T08:59:30Z");
+        row["input"]["embedded_engine"] = build.clone();
+        assert!(worker(&row, now())["embeddedEngine"].is_null());
+        row["details"] = json!({"embedded_engine":build});
+        let live = worker(&row, now());
+        assert_eq!(live["embeddedEngine"]["backends"], json!(["cpu", "vulkan"]));
+        let table = render_fleet(&[live]);
+        assert!(table.contains("1.7.118@06eb52c54a61 cpu,vulkan"));
+        assert!(!table.contains("private"));
+        row["lastHeartbeatDetails"] = json!({"busy":false});
+        assert!(worker(&row, now())["embeddedEngine"].is_null());
+        row["lastHeartbeatDetails"] = json!({"embedded_engine":build});
+        row["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
+        assert!(worker(&row, now())["embeddedEngine"].is_null());
     }
 
     #[test]
