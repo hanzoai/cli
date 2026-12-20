@@ -164,7 +164,7 @@ fn dashboard(telem: &ClusterTelemetry) -> String {
         telem.online()
     );
     if telem.nodes.is_empty() {
-        out.push_str("  no devices found — run `hanzo devices link` to link this host\n");
+        out.push_str("  no devices found — run `hanzo link` to link this host\n");
         return out;
     }
     out.push_str(&format!(
@@ -689,7 +689,8 @@ mod tests {
     fn an_empty_registry_says_so() {
         let text = dashboard(&ClusterTelemetry::default());
         assert!(text.contains("0 machines · 0 online"));
-        assert!(text.contains("hanzo devices link"));
+        assert!(text.contains("hanzo link"));
+        assert!(!text.contains("hanzo devices link"));
     }
 
     #[tokio::test]

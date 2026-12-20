@@ -130,18 +130,14 @@ enum Commands {
         command: AuthCommands,
     },
 
-    /// Link this machine to Hanzo cloud: on the org's network over Hanzo ZT, on
-    /// the fleet, and with a shell the console can drive
+    /// Link this machine to Hanzo cloud: on the org's network over Hanzo ZT,
+    /// registered in `/v1/devices`, on the fleet, and with a shell the console can drive
     #[command(args_conflicts_with_subcommands = true)]
     Link {
         #[command(subcommand)]
         command: Option<LinkCommands>,
-        #[arg(long)]
-        shell: Option<String>,
-        #[arg(long)]
-        read_only: bool,
-        #[arg(long)]
-        title: Option<String>,
+        #[command(flatten)]
+        opts: commands::link::LinkOpts,
     },
 
     /// Keep this machine present in the fleet: one beat every 30s, no shell, no session

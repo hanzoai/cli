@@ -535,6 +535,17 @@ fn link_speaks_the_network_from_this_machine() {
     assert!(parse(&[
         "hanzo",
         "link",
+        "--private",
+        "--once",
+        "--name",
+        "evo",
+        "--share-providers",
+        "--json",
+    ])
+    .is_ok());
+    assert!(parse(&[
+        "hanzo",
+        "link",
         "host",
         "engine",
         "127.0.0.1:1235",
@@ -555,7 +566,10 @@ fn link_speaks_the_network_from_this_machine() {
         &["hanzo", "link", "dial", "k8s.hanzo", "0"],
         &["hanzo", "link", "dial", "k8s.hanzo"],
         &["hanzo", "link", "--shell", "bash", "status"],
+        &["hanzo", "link", "--private", "status"],
         &["hanzo", "link", "grant"],
+        &["hanzo", "devices", "link"],
+        &["hanzo", "devices", "link", "--private"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }
