@@ -779,7 +779,7 @@ impl Seam {
         matches!(self.origin, Origin::Http(_))
     }
 
-    /// Resolve the HTTP base URL for streaming endpoints (e.g. SSE `/v1/workflow/events`).
+    /// Resolve the HTTP base URL for streaming endpoints (e.g. SSE `/v1/flow/events`).
     pub(crate) fn http_base_url(&self) -> String {
         if let Ok(u) = std::env::var("HANZO_API_URL") {
             let trimmed = u.trim().trim_end_matches('/');
