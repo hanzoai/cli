@@ -299,6 +299,20 @@ hanzo scan <path>               # find exposed secrets before you commit (non-ze
 hanzo mcp                       # every tool your org can call, in one list
 ```
 
+### Continuous Learning Alpha (`hanzo learn`)
+
+Manage local HMEM 2.0 stores or the Hanzo Cloud `/v1/learning` control plane (default-off, explicit opt-in consent, Immutable Safety Boundary, AES-256-GCM `.hmempkg` checkpoints, and one-click rollback). When `--remote` or `--api-base` is passed, `hanzo learn` automatically forwards your active `hanzo auth` IAM bearer token via `HANZO_API_TOKEN`.
+
+```bash
+hanzo learn --remote status --json
+hanzo learn --remote consent --opt-in --scope project --scope semantic --rsi-alpha
+hanzo learn --remote skills list --json
+hanzo learn --remote export --output state.hmempkg
+hanzo learn --remote rollback --version 1
+hanzo learn --remote reset --confirm
+hanzo learn budget --probe
+```
+
 ### Local project memory for Zen 7
 
 From a trusted checkout, run `hanzo init --learn .`. This enables project learning
