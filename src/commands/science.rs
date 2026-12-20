@@ -2066,111 +2066,126 @@ fn job_matches_target(task_queue: &str, target: &str) -> bool {
         || task_queue.starts_with(&format!("queue:{clean}."))
 }
 
-fn normalize_job_row(raw: &Value) -> Option<Value> {
-    let mut obj = raw.as_object()?.clone();
-    let exec_ref = obj.get("execution").and_then(Value::as_object);
-    let aid = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| obj.get("activityId"))
-        .or_else(|| obj.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let rid = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| obj.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| aid.clone());
-    let status = obj
-        .get("status")
-        .or_else(|| obj.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    obj.entry("id".to_string()).or_insert_with(|| json!(aid));
-    obj.entry("activityId".to_string())
-        .or_insert_with(|| json!(aid));
-    obj.entry("runId".to_string()).or_insert_with(|| json!(rid));
-    if !status.is_empty() {
-        obj.entry("status".to_string())
-            .or_insert_with(|| json!(status));
+// A partial or unparseable response is never evidence that work is absent.
+fn activity_field<'a>(row: &'a Value, paths: &[&str]) -> Result<&'a str> {
+    let mut found = None;
+    for path in paths {
+        if let Some(value) = row.pointer(path) {
+            let field = value.as_str().context("invalid activity field")?;
+            if field.trim().is_empty() || field != field.trim() || found.is_some_and(|v| v != field) {
+                bail!("invalid or inconsistent activity field {path}");
+            }
+            found = Some(field);
+        }
     }
-    Some(Value::Object(obj))
+    found.with_context(|| format!("missing activity field {}", paths[0]))
 }
 
-async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
-    let ns = args.namespace.trim();
-    let ns = if ns.is_empty() {
-        DEFAULT_JOBS_NAMESPACE
-    } else {
-        ns
-    };
-    let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
-    let mut results: Vec<Value> = Vec::new();
-    let mut cursor = String::new();
-    let mut seen_cursors = std::collections::HashSet::new();
+fn normalize_job_row(mut row: Value) -> Result<Value> {
+    let id = activity_field(&row, &["/execution/workflowId", "/activityId", "/id"])?.to_owned();
+    let run = activity_field(&row, &["/execution/runId", "/runId", "/run_id"])?.to_owned();
+    let status = activity_field(&row, &["/status", "/state"])?.to_owned();
+    row["activityId"] = json!(id);
+    row["id"] = json!(id);
+    row["runId"] = json!(run);
+    row["status"] = json!(status);
+    Ok(row)
+}
 
+fn verified_activity(value: Value, id: &str, run: &str) -> Result<Value> {
+    let row = normalize_job_row(value)?;
+    if row["id"] != id || row["runId"] != run {
+        bail!("activity response does not match {id}/{run}");
+    }
+    Ok(row)
+}
+
+pub(super) async fn activity_snapshot(seam: &Seam, ns: &str) -> Result<Vec<Value>> {
+    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let mut rows = Vec::new();
+    let mut cursor = String::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut identities = std::collections::HashSet::new();
     for _ in 0..50 {
         let mut q = vec![("pageSize".to_string(), "100".to_string())];
         if !cursor.is_empty() {
-            q.push(("cursor".to_string(), cursor.clone()));
+            q.push(("cursor".into(), cursor.clone()));
         }
-        let resp = seam
-            .send_json(
-                Method::GET,
-                &path,
-                &encode_query(&q),
-                None,
-                "list science jobs",
-            )
+        let page = seam
+            .send_json(Method::GET, &path, &encode_query(&q), None, "list science jobs")
             .await?;
-        for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-            let Some(row) = normalize_job_row(raw) else {
-                continue;
-            };
-            let st = row.get("status").and_then(Value::as_str).unwrap_or("");
-            if args.active && TERMINAL_ACTIVITY_STATES.contains(&st) {
-                continue;
+        if page.get("error").is_some_and(|v| !v.is_null())
+            || page.get("success") == Some(&Value::Bool(false))
+        {
+            bail!("activity service returned an error");
+        }
+        let mut arrays = ["activities", "data", "jobs"].into_iter().filter_map(|k| page.get(k));
+        let batch = arrays.next().unwrap_or(&page).as_array().context("invalid activity page")?;
+        if arrays.next().is_some() {
+            bail!("ambiguous activity page");
+        }
+        for item in batch {
+            let row = normalize_job_row(item.clone())?;
+            let key = (row["id"].as_str().unwrap().to_owned(), row["runId"].as_str().unwrap().to_owned());
+            if !identities.insert(key) {
+                bail!("repeated activity across queue pages");
             }
-            if let Some(ref target) = args.target {
-                let tq = row
-                    .get("taskQueue")
-                    .or_else(|| row.get("task_queue"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !job_matches_target(tq, target) {
-                    continue;
+            rows.push(row);
+        }
+        let mut next = None;
+        for key in ["nextCursor", "nextPageToken", "next", "next_cursor", "next_page_token"] {
+            if let Some(token) = page.get(key) {
+                let token = token.as_str().context("invalid activity cursor")?;
+                if token.trim() != token || next.is_some_and(|v| v != token) {
+                    bail!("ambiguous activity cursor");
+                }
+                next = Some(token);
+            }
+        }
+        let token = next.unwrap_or_default();
+        if token.is_empty() {
+            for flag in ["truncated", "hasMore", "has_more"] {
+                if page.get(flag).is_some_and(|v| v.as_bool() != Some(false)) {
+                    bail!("incomplete activity list without cursor");
                 }
             }
-            results.push(row);
-            if results.len() >= cap {
-                break;
+            if let Some(total) = page.get("total") {
+                if total.as_u64().context("invalid activity total")? > rows.len() as u64 {
+                    bail!("incomplete activity list");
+                }
             }
+            return Ok(rows);
         }
-        if results.len() >= cap {
-            break;
+        if !seen.insert(token.to_owned()) {
+            bail!("repeated activity cursor");
         }
-        let next = resp
-            .get("nextCursor")
-            .or_else(|| resp.get("nextPageToken"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if next.is_empty() || !seen_cursors.insert(next.clone()) {
-            break;
-        }
-        cursor = next;
+        cursor = token.to_owned();
     }
+    bail!("activity pagination limit reached before queue was complete")
+}
 
+async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
+    let ns = match args.namespace.trim() {
+        "" => DEFAULT_JOBS_NAMESPACE,
+        ns => ns,
+    };
+    let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
+    let mut results = activity_snapshot(seam, ns).await?;
+    results.retain(|row| {
+        if args.active && is_terminal_activity(row) {
+            return false;
+        }
+        args.target.as_ref().is_none_or(|target| {
+            let queue = row.get("taskQueue").or_else(|| row.get("task_queue"));
+            job_matches_target(queue.and_then(Value::as_str).unwrap_or(""), target)
+        })
+    });
+    let total = results.len();
+    results.truncate(cap);
     annotate_waiting_jobs(seam, &mut results).await;
     Ok(json!({
-        "namespace": ns,
-        "count": results.len(),
-        "data": results,
+        "namespace": ns, "count": results.len(), "total": total,
+        "truncated": total > cap, "data": results,
     }))
 }
 
@@ -2179,37 +2194,17 @@ async fn resolve_job_run_id(
     ns: &str,
     job_id: &str,
     explicit: Option<&str>,
-) -> String {
-    if let Some(rid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return rid.to_string();
+) -> Result<String> {
+    if let Some(rid) = explicit {
+        return Ok(validate_dispatch_id(rid)?.to_owned());
     }
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
-    if let Ok(resp) = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".to_string()],
-            None,
-            "resolve job run id",
-        )
-        .await
-    {
-        for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-            if let Some(row) = normalize_job_row(raw) {
-                if row.get("id").and_then(Value::as_str) == Some(job_id) {
-                    if let Some(rid) = row
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return rid.to_string();
-                    }
-                }
-            }
-        }
+    let rows = activity_snapshot(seam, ns).await?;
+    let mut matches = rows.iter().filter(|row| row["id"] == job_id);
+    let row = matches.next().context("job not visible in queue, supply a verified --run-id")?;
+    if matches.next().is_some() {
+        bail!("multiple runs for {job_id}, supply an explicit --run-id");
     }
-    job_id.to_string()
+    Ok(validate_dispatch_id(activity_field(row, &["/runId"])?)?.to_owned())
 }
 
 async fn get_job(
@@ -2225,16 +2220,8 @@ async fn get_job(
     } else {
         ns
     };
-    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = format!(
-        "/v1/workflow/namespaces/{}/activities/{}/{}",
-        enc(ns),
-        enc(job_id),
-        enc(&rid)
-    );
-    let mut val = seam
-        .send_json(Method::GET, &path, &[], None, "inspect science job")
-        .await?;
+    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await?;
+    let mut val = describe_activity(seam, ns, job_id, &rid).await?;
     if is_scheduled_job(&val) {
         let mut slice = [val];
         annotate_waiting_jobs(seam, &mut slice).await;
@@ -2257,7 +2244,7 @@ async fn cancel_job(
     } else {
         ns
     };
-    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
+    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await?;
     let path = format!(
         "/v1/workflow/namespaces/{}/activities/{}/{}/cancel",
         enc(ns),
@@ -2470,41 +2457,17 @@ async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) ->
         enc(job_id),
         enc(run_id)
     );
-    let mut val = seam
+    let response = seam
         .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
         .await?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.entry("id".to_string()).or_insert_with(|| json!(job_id));
-        let st = obj
-            .get("status")
-            .or_else(|| obj.get("state"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_default();
-        if !st.is_empty() {
-            obj.entry("status".to_string()).or_insert_with(|| json!(st));
-            obj.entry("state".to_string()).or_insert_with(|| json!(st));
-        }
-    }
-    Ok(val)
+    let mut row = verified_activity(response, job_id, run_id)?;
+    let state = row["status"].clone();
+    row["state"] = state;
+    Ok(row)
 }
 
-async fn probe_activity_if_exists(
-    seam: &Seam,
-    ns: &str,
-    job_id: &str,
-    run_id: &str,
-) -> Result<Option<Value>> {
-    match describe_activity(seam, ns, job_id, run_id).await {
-        Ok(val) => Ok(Some(val)),
-        Err(err) if is_science_unavailable_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-async fn resolve_idempotent_slot(
-    seam: &Seam,
-    ns: &str,
+fn resolve_idempotent_slot(
+    rows: &[Value],
     base_id: &str,
     strict_idempotent: bool,
     suffix_prefix: &str,
@@ -2515,51 +2478,36 @@ async fn resolve_idempotent_slot(
         } else {
             format!("{base_id}-{suffix_prefix}{slot_num}")
         };
-        let Some(existing) = probe_activity_if_exists(seam, ns, &slot, &slot).await? else {
+        let target = slot.as_str();
+        let mut matches = rows.iter().filter(|row| row["id"] == target);
+        let Some(existing) = matches.next() else {
             return Ok((slot, None, ""));
         };
-        let st = activity_state(&existing);
-        if !TERMINAL_ACTIVITY_STATES.contains(&st) {
-            return Ok((slot, Some(existing), "attached_to_inflight_activity"));
+        if matches.next().is_some() {
+            bail!("ambiguous activity slot {slot}, reclaim by run id");
         }
-        if strict_idempotent && st == "ACTIVITY_TASK_STATE_COMPLETED" {
-            return Ok((slot, Some(existing), "reused_completed_idempotent_result"));
+        if !is_terminal_activity(existing) {
+            return Ok((slot, Some(existing.clone()), "attached_to_inflight_activity"));
+        }
+        if strict_idempotent {
+            if activity_state(existing) != "ACTIVITY_TASK_STATE_COMPLETED" {
+                bail!("previous attempt {slot} ended without success, reconcile its receipt");
+            }
+            return Ok((slot, Some(existing.clone()), "reused_completed_idempotent_result"));
         }
     }
-    Ok((
-        format!("{base_id}-{}", Utc::now().timestamp_millis()),
-        None,
-        "",
-    ))
+    bail!("no verified free activity slot")
 }
 
-async fn find_active_duplicate_in_namespace(
-    seam: &Seam,
+fn find_active_duplicate_in_namespace(
+    rows: Vec<Value>,
     ns: &str,
     queue: &str,
     act_type: &str,
     dedup_key: &str,
     explicit_idem: Option<&str>,
 ) -> Result<Option<Value>> {
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
-    let resp = match seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".to_string()],
-            None,
-            "scan active gpu queue jobs for duplicates",
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(err) if is_science_unavailable_error(&err) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-        let Some(row) = normalize_job_row(raw) else {
-            continue;
-        };
+    for row in rows {
         if is_terminal_activity(&row) {
             continue;
         }
@@ -2612,7 +2560,7 @@ struct DedupAttachmentMeta<'a> {
     client_wait_timeout_seconds: Option<f64>,
 }
 
-fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> Value {
+fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> Result<Value> {
     let mut obj = match existing {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -2631,7 +2579,7 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| resolved_id.clone());
+        .context("missing duplicate run id")?;
 
     obj.insert("id".into(), json!(resolved_id));
     obj.insert("activityId".into(), json!(resolved_id));
@@ -2672,7 +2620,7 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
         "identical job is already in flight — attached to existing job (pass --wait to await completion, or --force-new to spawn a parallel copy)"
     };
     obj.insert("next_action".into(), json!(next_action));
-    Value::Object(obj)
+    Ok(Value::Object(obj))
 }
 
 async fn dispatch_single_gpu_activity(
@@ -2775,18 +2723,18 @@ async fn dispatch_single_gpu_activity(
         };
         let suffix_prefix = if strict { "r" } else { "g" };
 
+        let rows = activity_snapshot(seam, ns).await?;
         let (resolved_slot, mut existing, mut reason) =
-            resolve_idempotent_slot(seam, ns, &base_id, strict, suffix_prefix).await?;
+            resolve_idempotent_slot(&rows, &base_id, strict, suffix_prefix)?;
         if existing.is_none() {
             if let Some(found) = find_active_duplicate_in_namespace(
-                seam,
+                rows,
                 ns,
                 &queue,
                 act_type,
                 &dedup_key,
                 explicit_idem,
-            )
-            .await?
+            )?
             {
                 existing = Some(found);
                 reason = "attached_to_inflight_activity";
@@ -2805,7 +2753,7 @@ async fn dispatch_single_gpu_activity(
                     worker_budget_secs: opts.max_compute_seconds,
                     client_wait_timeout_seconds,
                 },
-            );
+            )?;
             if opts.dry_run {
                 return Ok(json!({
                     "dry_run": true,
@@ -2877,29 +2825,17 @@ async fn dispatch_single_gpu_activity(
             Some(body),
             "dispatch shared gpu queue activity",
         )
-        .await?;
+        .await
+        .with_context(|| format!("dispatch outcome unknown for {jid}/{rid}, reclaim before retry"))?;
 
-    let mut out = match resp {
-        Value::Object(m) => m,
-        _ => Map::new(),
-    };
-    let exec_ref = out.get("execution").and_then(Value::as_object);
-    let resolved_id = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| out.get("activityId"))
-        .or_else(|| out.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| jid.clone());
-    let resolved_run = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| out.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| rid.clone());
-
+    let verified = verified_activity(resp, &jid, &rid)
+        .with_context(|| format!("unverified dispatch receipt for {jid}/{rid}, reclaim before retry"))?;
+    if verified.get("requestId").is_some_and(|v| v != req_id.as_str()) {
+        bail!("request identity mismatch for {jid}/{rid}, reclaim before retry");
+    }
+    let mut out = verified.as_object().context("invalid dispatch receipt")?.clone();
+    let resolved_id = jid;
+    let resolved_run = rid;
     out.entry("id".to_string())
         .or_insert_with(|| json!(resolved_id));
     out.entry("activityId".to_string())
@@ -3225,7 +3161,8 @@ pub(crate) async fn dispatch_gpu_queue(
     if !explicit_targets.is_empty() {
         let mut status_map: std::collections::HashMap<String, &'static str> =
             std::collections::HashMap::new();
-        if let Ok(machines) = fetch_machines(seam, false, true, None, None, None).await {
+        {
+            let machines = fetch_machines(seam, false, true, None, None, None).await?;
             for m in machines {
                 let st = m
                     .get("status")
@@ -3259,7 +3196,7 @@ pub(crate) async fn dispatch_gpu_queue(
             );
         }
     } else {
-        let mut machines = match fetch_machines(
+        let mut machines = fetch_machines(
             seam,
             !opts.allow_when_busy,
             false,
@@ -3267,12 +3204,7 @@ pub(crate) async fn dispatch_gpu_queue(
             opts.backend.as_deref(),
             None,
         )
-        .await
-        {
-            Ok(list) => list,
-            Err(err) if is_science_unavailable_error(&err) => Vec::new(),
-            Err(err) => return Err(err),
-        };
+        .await?;
         if let Some(min_gb) = opts.min_memory_gb {
             machines.retain(|m| {
                 let mem = machine_memory_gb(m);
@@ -3454,13 +3386,11 @@ async fn lookup_item_with_research_fallback(
                             return Ok(Some(found));
                         }
                     }
-                    Err(err) if is_science_unavailable_error(&err) => {}
                     Err(err) => return Err(err),
                 }
             }
             Ok(None)
         }
-        Err(err) if is_science_unavailable_error(&err) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -3477,6 +3407,10 @@ pub(crate) async fn lookup_status(
         bail!("status requires a non-empty id");
     }
 
+    if run_id.is_some() {
+        let val = get_job(seam, namespace, id, run_id).await?;
+        return Ok(json!({ "kind": "job", "id": id, "data": val }));
+    }
     if let Some(found) = lookup_item_with_research_fallback(
         seam,
         "/v1/science/runs",
@@ -3503,13 +3437,8 @@ pub(crate) async fn lookup_status(
         return Ok(json!({ "kind": "study", "id": id, "data": found }));
     }
 
-    match get_job(seam, namespace, id, run_id).await {
-        Ok(val) => Ok(json!({ "kind": "job", "id": id, "data": val })),
-        Err(err) if is_science_unavailable_error(&err) => {
-            bail!("no run, study, or job found with id {id:?}")
-        }
-        Err(err) => Err(err),
-    }
+    let val = get_job(seam, namespace, id, run_id).await?;
+    Ok(json!({ "kind": "job", "id": id, "data": val }))
 }
 
 pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
@@ -4953,6 +4882,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_queue_cannot_cancel_or_dispatch() {
+        for (code, page) in [
+            (404, json!({})), (405, json!({})), (501, json!({})), (503, json!({})),
+            (200, json!({})), (200, json!({"activities":null})),
+            (200, json!({"activities":[],"truncated":true})),
+            (200, json!({"activities":[],"nextCursor":"repeat"})),
+            (200, json!({"activities":[],"nextCursor":1})),
+            (200, json!({"activities":[{"id":"job","status":"running"}]})),
+        ] {
+            let (url, calls) = spawn_mock_dispatch_server(move |req| {
+                if req.path.contains("cursor=second") {
+                    (code, page.clone())
+                } else if req.path.contains("cursor=repeat") {
+                    (200, json!({"activities":[],"nextCursor":"repeat"}))
+                } else {
+                    (200, json!({"activities":[],"nextCursor":"second"}))
+                }
+            }).await;
+            let seam = Seam::for_http_test(&url, "test-token", None);
+            assert!(cancel_job(&seam, "gpu-jobs", "job", None, None).await.is_err());
+            let opts = GpuQueueDispatchOptions { command: "fixture".into(), ..Default::default() };
+            assert!(dispatch_single_gpu_activity(&seam, &opts, "gpu-jobs", "research.bench", "dgx", "online").await.is_err());
+            assert!(calls.lock().unwrap().iter().all(|r| r.method == "GET" && r.path.contains("activities?")));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_duplicate_uses_exact_run_without_post() {
+        let (url, calls) = spawn_mock_dispatch_server(|req| {
+            if req.path.contains("cursor=p2") {
+                (200, json!({"activities":[{
+                    "execution":{"workflowId":"saved","runId":"actual"},
+                    "taskQueue":"gpu:dgx","status":"ACTIVITY_TASK_STATE_RUNNING",
+                    "type":"research.bench","input":{"idempotency_key":"fixture"}
+                }]}))
+            } else {
+                (200, json!({"activities":[],"nextPageToken":"p2"}))
+            }
+        }).await;
+        let seam = Seam::for_http_test(&url, "test-token", None);
+        let opts = GpuQueueDispatchOptions {
+            command: "fixture".into(), idempotency_key: Some("fixture".into()), ..Default::default()
+        };
+        let out = dispatch_single_gpu_activity(&seam, &opts, "gpu-jobs", "research.bench", "dgx", "online").await.unwrap();
+        assert_eq!(out["runId"], "actual");
+        assert_eq!(resolve_job_run_id(&seam, "gpu-jobs", "saved", None).await.unwrap(), "actual");
+        assert!(cancel_job(&seam, "gpu-jobs", "missing", None, None).await.is_err());
+        assert!(calls.lock().unwrap().iter().all(|r| r.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_execution_needs_explicit_run() {
+        let (url, calls) = spawn_mock_dispatch_server(|_| (200, json!({"activities":[
+            {"id":"job","runId":"a","status":"running"},
+            {"id":"job","runId":"b","status":"running"}
+        ]}))).await;
+        let seam = Seam::for_http_test(&url, "test-token", None);
+        assert!(cancel_job(&seam, "gpu-jobs", "job", None, None).await.is_err());
+        assert_eq!(resolve_job_run_id(&seam, "gpu-jobs", "job", Some("b")).await.unwrap(), "b");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(verified_activity(json!({"id":"job","runId":"a","status":"done"}), "job", "b").is_err());
+    }
+
+    #[tokio::test]
     async fn machines_jobs_and_status_hit_canonical_endpoints_and_order() {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
@@ -5087,7 +5080,7 @@ mod tests {
         let err = lookup_status(&seam, "missing-id", None, "gpu-jobs")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("no run, study, or job found"), "{err}");
+        assert!(err.to_string().contains("job not visible in queue"), "{err}");
     }
 
     #[test]
