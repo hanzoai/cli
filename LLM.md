@@ -43,9 +43,13 @@ to `crates/client`, so one copy links.
 are pass-throughs: `commands/forward.rs` and `commands/eval.rs` hand the argument list,
 unparsed, to `hanzo_gen::{rsi,wsp,autopilot}::cli::run_argv` and
 `hanzo_gen::embedded::minimal::cli::run`. Parsing, `--help` and every refusal are Gen's; the
-CLI decides nothing (`tests/forward.rs`, `main_product_tests.rs`). A measured run (`eval run`,
-`rsi run`) names the engine's own URL and the base model it must serve, `--engine-url` with
-`--checkpoint-sha256`, never a gateway alias. There is no default limit on steps, wall clock, cost or tokens, and no
+CLI decides nothing (`tests/forward.rs`, `main_product_tests.rs`), except where `eval run --model M` is
+pointed at an engine: `commands/served.rs` sends a model hanzod serves to hanzod, loads weights (a path,
+or `org/repo@rev` of the shared model cache, never downloaded) into an empty hanzod for the run and
+unloads them after, and leaves every other name to the provider. It never evicts a loaded model. `eval run`
+has no engine flags: each response carries `served_identity` (the engine's checkpoint sha256, or the
+provider, model and fingerprint), Gen stamps it on every sample and any verdict reads those facts.
+`rsi run` still names `--engine-url` with `--checkpoint-sha256`. There is no default limit on steps, wall clock, cost or tokens, and no
 ceiling on one you set; `--max-steps` and, for a whole run, `--run-max-cost-usd`,
 `--run-max-tokens`, `--run-max-wall-secs` are opt-in, and unset is unlimited. The per-turn limits
 (`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`) are Gen's `Limits`, flattened into

@@ -528,7 +528,7 @@ pub fn hf_hub_dir() -> PathBuf {
 }
 
 /// Convert `org/repo` into `models--org--repo` inside the hub cache.
-fn repo_cache_dir(hub_dir: &Path, repo_id: &str) -> PathBuf {
+pub(crate) fn repo_cache_dir(hub_dir: &Path, repo_id: &str) -> PathBuf {
     let folder = format!("models--{}", repo_id.replace('/', "--"));
     hub_dir.join(folder)
 }
