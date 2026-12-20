@@ -138,13 +138,13 @@ pub struct DeviceState {
 #[serde(default)]
 pub struct AuthState {
     /// The ACTIVE identity per brand: brand -> "owner/name". Changed ONLY by an
-    /// explicit `hanzo auth login` / `hanzo auth use` — never automatically, never as a
+    /// explicit `hanzo auth login` / `hanzo auth switch` — never automatically, never as a
     /// fallback. See `iam::store`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub active: BTreeMap<String, String>,
     /// The ACTIVE identity within each org: brand -> org -> name. What
     /// `hanzo --as <org>` speaks as. Set by a sign-in (the identity just filed)
-    /// and by `hanzo auth use` (which also sets the default above); moving one
+    /// and by `hanzo auth switch` (which also sets the default above); moving one
     /// org's choice leaves every other org's alone.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub active_in: BTreeMap<String, BTreeMap<String, String>>,

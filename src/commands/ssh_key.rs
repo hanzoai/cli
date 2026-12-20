@@ -72,15 +72,13 @@ pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) 
         SshKeyCommands::List {
             api,
             repo,
-            output,
             json,
             ..
         } => {
             let (token, org) = resolve_api_auth(cfg, brand).await?;
             let client = CloudGitClient::new(&api, token, org)?;
             let keys = client.list_keys(repo.as_deref()).await?;
-            let want_json = want_json_output(json, output.as_deref())?;
-            if want_json {
+            if json {
                 println!("{}", serde_json::to_string_pretty(&keys)?);
             } else if keys.is_empty() {
                 println!("No SSH keys registered on {}.", client.base_url);
@@ -105,11 +103,9 @@ pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) 
             repo,
             read_only,
             api,
-            output,
             json,
             ..
         } => {
-            let want_json = want_json_output(json, output.as_deref())?;
             let (raw_key, source_hint) = read_key_input(key_file.as_deref())?;
             let cleaned_key = validate_public_key(&raw_key)
                 .with_context(|| format!("invalid SSH public key from {source_hint}"))?;
@@ -125,7 +121,7 @@ pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) 
                     read_only,
                 )
                 .await?;
-            if want_json {
+            if json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
             } else {
                 println!(
@@ -160,17 +156,6 @@ pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) 
             }
             Ok(())
         }
-    }
-}
-
-fn want_json_output(json_flag: bool, output: Option<&str>) -> Result<bool> {
-    if json_flag {
-        return Ok(true);
-    }
-    match output {
-        None | Some("table") => Ok(false),
-        Some("json") => Ok(true),
-        Some(other) => bail!("-o {other}: the formats are table and json"),
     }
 }
 

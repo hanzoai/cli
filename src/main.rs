@@ -105,7 +105,7 @@ enum Commands {
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
-    /// Hanzo Science & Research CLI (`programs`, `studies`, `hypotheses`, `runs`, `machines`, `jobs`, `status`, `dispatch`, `compare`, `correlate`, `review`, `publish`)
+    /// Hanzo Science: `programs`, `studies`, `hypotheses`, `runs`, `status`, `ledger`, `machines`, `jobs`, `start`, `dispatch`, `cancel`, `compare`, `correlate`, `protocol`, `replicate`, `review`, `publish`
     Science(commands::science::ScienceArgs),
 
     /// Run or configure the local Hanzo MCP server (`hanzo mcp`, `doctor`, `install`, `pair`)
@@ -125,45 +125,6 @@ enum Commands {
     Auth {
         #[command(subcommand)]
         command: AuthCommands,
-    },
-
-    /// Sign in through Hanzo IAM (OIDC) — `hanzo auth login` at the top level
-    Login {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long, value_name = "PROVIDER")]
-        provider: Option<String>,
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
-        #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
-        account: Option<String>,
-    },
-
-    /// Show who you are signed in as and in which org — `hanzo auth show` at the top level
-    Whoami {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        /// Output format (`text` or `json`)
-        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
-        output: Option<String>,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Switch active identity (`owner/name`) or persisted org context (`<org>`) — `hanzo auth switch` at the top level
-    Switch {
-        /// Identity (`owner/name`) or organization (`<org>`) to switch to
-        #[arg(value_name = "TARGET")]
-        target: Option<String>,
-        /// Persist default organization context (`X-Org-Id`) for subsequent commands
-        #[arg(long = "org", value_name = "ORG", conflicts_with = "clear_org")]
-        context_org: Option<String>,
-        /// Clear persisted organization override back to the active identity's home org
-        #[arg(long)]
-        clear_org: bool,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
     },
 
     /// Link this machine to Hanzo cloud: on the org's network over Hanzo ZT, on
@@ -1058,10 +1019,10 @@ pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String>
         .map(|(_, name)| name.to_string());
     let mut found = Vec::new();
     nested(cmd, word, &mut Vec::new(), &mut found);
-    let exact = match found.as_slice() {
+    let exact = commands::verb::moved(word).map(str::to_string).or(match found.as_slice() {
         [only] => Some(only.clone()),
         _ => None,
-    };
+    });
     let mean = match (exact, near) {
         (Some(path), Some(name)) => format!("`hanzo {path}` or `hanzo {name}`"),
         (Some(only), None) | (None, Some(only)) => format!("`hanzo {only}`"),

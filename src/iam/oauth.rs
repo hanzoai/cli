@@ -226,7 +226,7 @@ pub async fn login(brand: &str, org: Option<&str>, open: bool, ask: &Ask) -> Res
 
     // Print the link BEFORE asking the OS to open it. `open` on this machine
     // can sit there until a browser answers, and that wait used to be the
-    // whole of `hanzo login`: no line, no URL, nothing to paste.
+    // whole of `hanzo auth login`: no line, no URL, nothing to paste.
     if open {
         println!("Opening your browser to sign in to {brand}...");
         println!("If it does not open, visit:\n  {authorize_url}\n");
@@ -711,7 +711,7 @@ impl Keyboard {
         // THE READ ENDS WITH THE LOGIN. On a desktop the socket wins and this
         // side is dropped mid-read; `tokio::io::stdin()` left that read parked
         // on the runtime's blocking pool, and the runtime waits for its blocking
-        // threads before the process can exit — so `hanzo login` printed "Signed
+        // threads before the process can exit — so `hanzo auth login` printed "Signed
         // in" and then sat there until someone pressed Enter, and that Enter was
         // swallowed. `typed` reads only a line that is already waiting, on its
         // own thread, and `_stop` ends it the moment this is dropped.
@@ -977,7 +977,7 @@ fn conclusion(origin: &str, failure: Option<&str>) -> String {
                  <p style=\"font-size:.875rem;letter-spacing:.08em;text-transform:uppercase;color:#a1a1aa\">{host}</p>\
                  <h1 style=\"font-size:1.5rem;font-weight:600;margin:.5rem 0 1rem\">Sign-in failed</h1>\
                  <p style=\"color:#d4d4d8;line-height:1.5\">{why}</p>\
-                 <p style=\"color:#a1a1aa\">Run <code style=\"color:#fff\">hanzo login</code> again.</p></main></body>"
+                 <p style=\"color:#a1a1aa\">Run <code style=\"color:#fff\">hanzo auth login</code> again.</p></main></body>"
             );
             format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\
@@ -1073,21 +1073,21 @@ fn page(origin: &str, title: &str, account: &str, heading: &str, detail: &str) -
     )
 }
 
-/// The page a finished `hanzo login` leaves in the browser. It names the
+/// The page a finished `hanzo auth login` leaves in the browser. It names the
 /// identity that signed in, and the one the terminal goes on as: the same one,
 /// or `kept` when hanzo.ai answered with an account nobody chose, or `--as`
 /// signed in another org, and the active identity stays as it was. The account
 /// chip at the top right opens a panel that says the same plainly and offers
 /// `again`, the command that asks which account, to copy. Nothing on it
 /// changes anything and it calls nothing: the port closes when the command
-/// returns, and `hanzo auth use` is the one way to switch.
+/// returns, and `hanzo auth switch` is the one way to switch.
 fn signed_in_page(origin: &str, who: Option<&Shown>, kept: Option<&str>, again: &str) -> String {
     let account = who
         .map(|who| account_face(who, kept, again))
         .unwrap_or_default();
     let detail = match (who, kept) {
         (Some(who), Some(kept)) => format!(
-            "Added {}. The terminal still uses {}.<br><code>hanzo auth use {}</code> switches.",
+            "Added {}. The terminal still uses {}.<br><code>hanzo auth switch {}</code> switches.",
             escape(&who.id),
             escape(kept),
             escape(&who.id)
@@ -1950,7 +1950,7 @@ mod tests {
     }
 
     /// The page names who signed in and who the terminal goes on as, and
-    /// offers nothing to click: switching is `hanzo auth use`, in the terminal.
+    /// offers nothing to click: switching is `hanzo auth switch`, in the terminal.
     #[test]
     fn signed_in_page_names_the_account_and_the_one_the_terminal_uses() {
         let who = Shown {
@@ -2005,7 +2005,7 @@ mod tests {
             "{kept}"
         );
         assert!(
-            kept.contains("<code>hanzo auth use hanzo/z</code>"),
+            kept.contains("<code>hanzo auth switch hanzo/z</code>"),
             "{kept}"
         );
         assert!(
@@ -2381,7 +2381,7 @@ mod tests {
     }
 
     /// The paste leg shares the runtime with the loopback. When the keyboard
-    /// is not a terminal it must not take a blocking read, or `hanzo login`
+    /// is not a terminal it must not take a blocking read, or `hanzo auth login`
     /// never returns after the browser already won.
     #[tokio::test]
     async fn wire_a_paste_does_not_hold_the_runtime_when_nothing_is_typed() {

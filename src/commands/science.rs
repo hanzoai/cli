@@ -138,7 +138,7 @@ pub struct JobsListArgs {
     #[arg(long)]
     pub active: bool,
     /// Filter by target machine ID (e.g. `dgx`)
-    #[arg(long, alias = "gpu")]
+    #[arg(long)]
     pub target: Option<String>,
     /// Maximum number of jobs to return (must be > 0)
     #[arg(long, value_parser = parse_positive_usize)]
@@ -146,42 +146,6 @@ pub struct JobsListArgs {
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct ProgramArgs {
-    #[command(subcommand)]
-    pub action: Option<ProgramAction>,
-    #[command(flatten)]
-    pub list: ProgramListArgs,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct StudyArgs {
-    #[command(subcommand)]
-    pub action: Option<StudyAction>,
-    #[command(flatten)]
-    pub list: StudyListArgs,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct HypothesisArgs {
-    #[command(subcommand)]
-    pub action: Option<HypothesisAction>,
-    #[command(flatten)]
-    pub list: HypothesisListArgs,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct RunArgs {
-    #[command(subcommand)]
-    pub action: Option<RunAction>,
-    #[command(flatten)]
-    pub list: RunListArgs,
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -230,17 +194,33 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct LedgerArgs {
+    /// Maximum number of records to return (must be > 0)
+    #[arg(long, value_parser = parse_positive_usize)]
+    pub limit: Option<usize>,
+    /// Emit raw JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CancelArgs {
+    /// Dispatched job ID to cancel
+    pub id: String,
+    /// Emit raw JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum ScienceCommand {
-    /// List or register Hanzo Science research programs (`GET/POST /v1/science/programs`)
-    #[command(visible_alias = "programs")]
-    Program(ProgramArgs),
-    /// List or create research studies with explicit StudyMode (`GET/POST /v1/science/studies`)
-    #[command(visible_alias = "studies")]
-    Study(StudyArgs),
-    /// List or pre-register falsifiable hypotheses (`GET/POST /v1/science/hypotheses`)
-    #[command(visible_alias = "hypotheses")]
-    Hypothesis(HypothesisArgs),
+    /// List Hanzo Science research programs (`GET /v1/science/programs`)
+    Programs(ProgramListArgs),
+    /// List recorded studies (`GET /v1/science/studies`)
+    Studies(StudyListArgs),
+    /// List pre-registered falsifiable hypotheses (`GET /v1/science/hypotheses`)
+    Hypotheses(HypothesisListArgs),
     /// Inspect or validate the HIP-1400/Science epistemic protocol contract
     Protocol {
         #[command(subcommand)]
@@ -248,25 +228,25 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List, record, or Factory-dispatch benchmark runs (`GET/POST /v1/science/runs`)
-    #[command(visible_alias = "runs")]
-    Run(RunArgs),
+    /// List recorded benchmark runs (`GET /v1/science/runs`)
+    Runs(RunListArgs),
     /// Discover linked compute machines (`/v1/compute/fleet/workers`)
-    #[command(visible_alias = "machine", alias = "fleet")]
     Machines(MachinesArgs),
-    /// Inspect and cancel queued or running Science jobs (`/v1/workflow/namespaces/gpu-jobs/activities`)
-    #[command(visible_alias = "job")]
+    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/gpu-jobs/activities`)
     Jobs(JobsArgs),
-    /// Inspect status of a run, study, or job by ID (resolves run -> study -> job)
+    /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
-    /// Dispatch or cancel narrowly authorized managed Science jobs (`POST /v1/research/dispatch`)
-    #[command(args_conflicts_with_subcommands = true)]
-    Dispatch {
+    /// The evidence ledger (`GET /v1/research/evidence`)
+    Ledger(LedgerArgs),
+    /// Create a program, a study, a hypothesis or a benchmark run
+    Start {
         #[command(subcommand)]
-        action: Option<DispatchAction>,
-        #[command(flatten)]
-        spec: DispatchJobArgs,
+        what: StartAction,
     },
+    /// Dispatch a narrowly authorized managed Science build, test, train or bench job (`POST /v1/research/dispatch`)
+    Dispatch(Box<DispatchJobArgs>),
+    /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
+    Cancel(CancelArgs),
     /// Compare baseline vs candidate runs or paired benchmark arms (`GET /v1/science/compare`)
     Compare {
         #[arg(long)]
@@ -356,70 +336,70 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(external_subcommand)]
+    Other(Vec<String>),
+}
+
+// Each verb with fields is its own `Args`: clap builds the whole command tree in one call
+// chain, and in a debug build every inline field of an enum lengthens that frame; the
+// default 2 MiB test stack has room for little of it.
+
+#[derive(Args, Debug, Clone)]
+pub struct ProgramCreateArgs {
+    #[arg(long)]
+    pub id: String,
+    #[arg(long)]
+    pub name: String,
+    #[arg(long, default_value = "")]
+    pub description: String,
+    #[arg(long)]
+    pub lead: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct StudyCreateArgs {
+    #[arg(long)]
+    pub id: String,
+    #[arg(long)]
+    pub title: String,
+    #[arg(long)]
+    pub question: String,
+    #[arg(long, default_value = "exploratory")]
+    pub mode: String,
+    #[arg(long)]
+    pub program: Option<String>,
+    #[arg(long)]
+    pub finding: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct HypothesisCreateArgs {
+    #[arg(long)]
+    pub statement: String,
+    #[arg(long = "null")]
+    pub null_hypothesis: String,
+    #[arg(long = "gate")]
+    pub gate_ref: String,
+    #[arg(long = "dataset", value_delimiter = ',')]
+    pub datasets: Vec<String>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub enum ProgramAction {
-    /// List canonical and org research programs
-    #[command(visible_alias = "ls")]
-    List(ProgramListArgs),
+pub enum StartAction {
     /// Register or update a research program charter
-    Create {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        #[arg(long)]
-        lead: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum StudyAction {
-    /// List recorded studies
-    #[command(visible_alias = "ls")]
-    List(StudyListArgs),
+    Program(ProgramCreateArgs),
     /// Create a study with an explicit StudyMode
-    Create {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        question: String,
-        #[arg(long, default_value = "exploratory")]
-        mode: String,
-        #[arg(long)]
-        program: Option<String>,
-        #[arg(long)]
-        finding: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum HypothesisAction {
-    /// List pre-registered hypotheses
-    #[command(visible_alias = "ls")]
-    List(HypothesisListArgs),
+    Study(StudyCreateArgs),
     /// Pre-register a falsifiable hypothesis
-    Create {
-        #[arg(long)]
-        statement: String,
-        #[arg(long = "null")]
-        null_hypothesis: String,
-        #[arg(long = "gate")]
-        gate_ref: String,
-        #[arg(long = "dataset", value_delimiter = ',')]
-        datasets: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Hypothesis(HypothesisCreateArgs),
+    /// Pre-register, record, or Factory-dispatch a benchmark run
+    Run(Box<RunCreateArgs>),
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -443,32 +423,7 @@ pub enum ProtocolAction {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub enum RunAction {
-    /// List recorded runs
-    #[command(visible_alias = "ls")]
-    List(RunListArgs),
-    /// Pre-register, record, or Factory-dispatch a benchmark run
-    Create(Box<RunCreateArgs>),
-}
-
-#[derive(Subcommand, Debug, Clone)]
 pub enum JobsAction {
-    /// List queued, running, and recent workflow jobs
-    #[command(visible_alias = "ls")]
-    List(JobsListArgs),
-    /// Inspect one job's live status and result by ID
-    Get {
-        /// Job / activity ID
-        id: String,
-        /// Optional workflow run ID (resolved from the queue when omitted)
-        #[arg(long = "run-id")]
-        run_id: Option<String>,
-        /// Workflow namespace (defaults to `gpu-jobs`)
-        #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
-        namespace: String,
-        #[arg(long)]
-        json: bool,
-    },
     /// Cancel a queued or running job by ID
     Cancel {
         /// Job / activity ID
@@ -547,20 +502,6 @@ pub struct RunCreateArgs {
     pub json: bool,
 }
 
-#[derive(Subcommand, Debug, Clone)]
-pub enum DispatchAction {
-    /// Submit a managed Science build/test/train/bench job (`POST /v1/research/dispatch`)
-    #[command(visible_alias = "create", visible_alias = "run")]
-    Submit(DispatchJobArgs),
-    /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
-    Cancel {
-        /// Dispatched job ID to cancel
-        id: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
 #[derive(Args, Debug, Clone, Default)]
 pub struct DispatchJobArgs {
     /// Workload kind (`build`, `test`, `train`, or `bench`)
@@ -576,10 +517,10 @@ pub struct DispatchJobArgs {
     #[arg(long)]
     pub command: Option<String>,
     /// Study ID to associate with this dispatch
-    #[arg(long = "study", alias = "study-id")]
+    #[arg(long = "study")]
     pub study_id: Option<String>,
     /// Experiment ID to associate with this dispatch
-    #[arg(long = "experiment", alias = "experiment-id")]
+    #[arg(long = "experiment")]
     pub experiment_id: Option<String>,
     /// Maximum budget in micro-USD (must be > 0)
     #[arg(long = "budget-micro-usd", value_parser = clap::value_parser!(u64).range(1..))]
@@ -2050,33 +1991,146 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             .await?;
             emit(&val, default_json)
         }
-        Some(ScienceCommand::Program(ProgramArgs { action, list })) => match action {
-            None | Some(ProgramAction::List(_)) => {
-                let opts = match action {
-                    Some(ProgramAction::List(l)) => l,
-                    _ => list,
-                };
-                let mut q = Vec::new();
-                if let Some(limit) = opts.limit {
-                    q.push(("limit".to_string(), limit.to_string()));
-                }
-                let val = match seam
-                    .send_json(
-                        Method::GET,
-                        "/v1/science/programs",
-                        &encode_query(&q),
-                        None,
-                        "list Hanzo Science programs",
-                    )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) if is_science_unavailable_error(&e) => canonical_programs_json(),
-                    Err(e) => return Err(e),
-                };
-                emit(&apply_limit(val, opts.limit), opts.json || default_json)
+        Some(ScienceCommand::Programs(opts)) => {
+            let mut q = Vec::new();
+            if let Some(limit) = opts.limit {
+                q.push(("limit".to_string(), limit.to_string()));
             }
-            Some(ProgramAction::Create {
+            let val = match seam
+                .send_json(
+                    Method::GET,
+                    "/v1/science/programs",
+                    &encode_query(&q),
+                    None,
+                    "list Hanzo Science programs",
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) if is_science_unavailable_error(&e) => canonical_programs_json(),
+                Err(e) => return Err(e),
+            };
+            emit(&apply_limit(val, opts.limit), opts.json || default_json)
+        }
+        Some(ScienceCommand::Studies(opts)) => {
+            let mut q = Vec::new();
+            if let Some(id) = opts.id {
+                q.push(("id".to_string(), id));
+            }
+            if let Some(p) = opts.program {
+                q.push(("program".to_string(), p));
+            }
+            if let Some(limit) = opts.limit {
+                q.push(("limit".to_string(), limit.to_string()));
+            }
+            let val = send_with_fallback(
+                &seam,
+                Method::GET,
+                "/v1/science/studies",
+                &q,
+                None,
+                "/v1/research/studies",
+                &q,
+                None,
+                "list science studies",
+            )
+            .await?;
+            emit(&apply_limit(val, opts.limit), opts.json || default_json)
+        }
+        Some(ScienceCommand::Hypotheses(opts)) => {
+            let mut q = Vec::new();
+            if let Some(limit) = opts.limit {
+                q.push(("limit".to_string(), limit.to_string()));
+            }
+            let val = send_with_fallback(
+                &seam,
+                Method::GET,
+                "/v1/science/hypotheses",
+                &q,
+                None,
+                "/v1/research/hypotheses",
+                &q,
+                None,
+                "list science hypotheses",
+            )
+            .await?;
+            emit(&apply_limit(val, opts.limit), opts.json || default_json)
+        }
+        Some(ScienceCommand::Protocol { action, json }) => {
+            let as_json = json || default_json;
+            match action {
+                None | Some(ProtocolAction::Show { .. }) => {
+                    let val = seam
+                        .send_json(
+                            Method::GET,
+                            "/v1/research/standard",
+                            &[],
+                            None,
+                            "fetch HIP-1400 science protocol conformance manifest",
+                        )
+                        .await?;
+                    emit(&val, as_json)
+                }
+                Some(ProtocolAction::Validate {
+                    study,
+                    benchmark,
+                    mode,
+                    json: j,
+                }) => {
+                    validate_run_identity(&study, &benchmark, &mode)?;
+                    let out = json!({
+                        "valid": true,
+                        "study_id": study,
+                        "benchmark_id": benchmark,
+                        "mode": mode,
+                        "satisfies_confirmatory_gate": mode_satisfies_confirmatory(&mode),
+                    });
+                    emit(&out, as_json || j)
+                }
+            }
+        }
+        Some(ScienceCommand::Runs(opts)) => {
+            let mut q = Vec::new();
+            if let Some(s) = opts.study {
+                q.push(("study".to_string(), s));
+            }
+            if let Some(b) = opts.benchmark {
+                q.push(("benchmark".to_string(), b));
+            }
+            if let Some(c) = opts.candidate {
+                q.push(("candidate".to_string(), c));
+            }
+            if let Some(v) = opts.agent_model {
+                q.push(("agent_model".to_string(), v));
+            }
+            if let Some(v) = opts.agent_harness {
+                q.push(("agent_harness".to_string(), v));
+            }
+            if let Some(v) = opts.mcp_client {
+                q.push(("mcp_client".to_string(), v));
+            }
+            if let Some(v) = opts.experiment_group {
+                q.push(("experiment_group".to_string(), v));
+            }
+            if let Some(limit) = opts.limit {
+                q.push(("limit".to_string(), limit.to_string()));
+            }
+            let val = send_with_fallback(
+                &seam,
+                Method::GET,
+                "/v1/science/runs",
+                &q,
+                None,
+                "/v1/research/runs",
+                &q,
+                None,
+                "list science runs",
+            )
+            .await?;
+            emit(&apply_limit(val, opts.limit), opts.json || default_json)
+        }
+        Some(ScienceCommand::Start { what }) => match what {
+            StartAction::Program(ProgramCreateArgs {
                 id,
                 name,
                 description,
@@ -2100,38 +2154,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     .await?;
                 emit(&val, default_json || j)
             }
-        },
-        Some(ScienceCommand::Study(StudyArgs { action, list })) => match action {
-            None | Some(StudyAction::List(_)) => {
-                let opts = match action {
-                    Some(StudyAction::List(l)) => l,
-                    _ => list,
-                };
-                let mut q = Vec::new();
-                if let Some(id) = opts.id {
-                    q.push(("id".to_string(), id));
-                }
-                if let Some(p) = opts.program {
-                    q.push(("program".to_string(), p));
-                }
-                if let Some(limit) = opts.limit {
-                    q.push(("limit".to_string(), limit.to_string()));
-                }
-                let val = send_with_fallback(
-                    &seam,
-                    Method::GET,
-                    "/v1/science/studies",
-                    &q,
-                    None,
-                    "/v1/research/studies",
-                    &q,
-                    None,
-                    "list science studies",
-                )
-                .await?;
-                emit(&apply_limit(val, opts.limit), opts.json || default_json)
-            }
-            Some(StudyAction::Create {
+            StartAction::Study(StudyCreateArgs {
                 id,
                 title,
                 question,
@@ -2177,32 +2200,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 .await?;
                 emit(&val, default_json || j)
             }
-        },
-        Some(ScienceCommand::Hypothesis(HypothesisArgs { action, list })) => match action {
-            None | Some(HypothesisAction::List(_)) => {
-                let opts = match action {
-                    Some(HypothesisAction::List(l)) => l,
-                    _ => list,
-                };
-                let mut q = Vec::new();
-                if let Some(limit) = opts.limit {
-                    q.push(("limit".to_string(), limit.to_string()));
-                }
-                let val = send_with_fallback(
-                    &seam,
-                    Method::GET,
-                    "/v1/science/hypotheses",
-                    &q,
-                    None,
-                    "/v1/research/hypotheses",
-                    &q,
-                    None,
-                    "list science hypotheses",
-                )
-                .await?;
-                emit(&apply_limit(val, opts.limit), opts.json || default_json)
-            }
-            Some(HypothesisAction::Create {
+            StartAction::Hypothesis(HypothesisCreateArgs {
                 statement,
                 null_hypothesis,
                 gate_ref,
@@ -2229,86 +2227,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 .await?;
                 emit(&val, default_json || j)
             }
-        },
-        Some(ScienceCommand::Protocol { action, json }) => {
-            let as_json = json || default_json;
-            match action {
-                None | Some(ProtocolAction::Show { .. }) => {
-                    let val = seam
-                        .send_json(
-                            Method::GET,
-                            "/v1/research/standard",
-                            &[],
-                            None,
-                            "fetch HIP-1400 science protocol conformance manifest",
-                        )
-                        .await?;
-                    emit(&val, as_json)
-                }
-                Some(ProtocolAction::Validate {
-                    study,
-                    benchmark,
-                    mode,
-                    json: j,
-                }) => {
-                    validate_run_identity(&study, &benchmark, &mode)?;
-                    let out = json!({
-                        "valid": true,
-                        "study_id": study,
-                        "benchmark_id": benchmark,
-                        "mode": mode,
-                        "satisfies_confirmatory_gate": mode_satisfies_confirmatory(&mode),
-                    });
-                    emit(&out, as_json || j)
-                }
-            }
-        }
-        Some(ScienceCommand::Run(RunArgs { action, list })) => match action {
-            None | Some(RunAction::List(_)) => {
-                let opts = match action {
-                    Some(RunAction::List(l)) => l,
-                    _ => list,
-                };
-                let mut q = Vec::new();
-                if let Some(s) = opts.study {
-                    q.push(("study".to_string(), s));
-                }
-                if let Some(b) = opts.benchmark {
-                    q.push(("benchmark".to_string(), b));
-                }
-                if let Some(c) = opts.candidate {
-                    q.push(("candidate".to_string(), c));
-                }
-                if let Some(v) = opts.agent_model {
-                    q.push(("agent_model".to_string(), v));
-                }
-                if let Some(v) = opts.agent_harness {
-                    q.push(("agent_harness".to_string(), v));
-                }
-                if let Some(v) = opts.mcp_client {
-                    q.push(("mcp_client".to_string(), v));
-                }
-                if let Some(v) = opts.experiment_group {
-                    q.push(("experiment_group".to_string(), v));
-                }
-                if let Some(limit) = opts.limit {
-                    q.push(("limit".to_string(), limit.to_string()));
-                }
-                let val = send_with_fallback(
-                    &seam,
-                    Method::GET,
-                    "/v1/science/runs",
-                    &q,
-                    None,
-                    "/v1/research/runs",
-                    &q,
-                    None,
-                    "list science runs",
-                )
-                .await?;
-                emit(&apply_limit(val, opts.limit), opts.json || default_json)
-            }
-            Some(RunAction::Create(create_args)) => {
+            StartAction::Run(create_args) => {
                 let as_json = default_json;
                 let RunCreateArgs {
                         id,
@@ -2519,22 +2438,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             emit(&out, json || default_json)
         }
         Some(ScienceCommand::Jobs(JobsArgs { action, list })) => match action {
-            None | Some(JobsAction::List(_)) => {
-                let opts = match action {
-                    Some(JobsAction::List(l)) => l,
-                    _ => list,
-                };
-                let val = list_jobs(&seam, &opts).await?;
-                emit(&val, opts.json || default_json)
-            }
-            Some(JobsAction::Get {
-                id,
-                run_id,
-                namespace,
-                json,
-            }) => {
-                let val = get_job(&seam, &namespace, &id, run_id.as_deref()).await?;
-                emit(&val, json || default_json)
+            None => {
+                let val = list_jobs(&seam, &list).await?;
+                emit(&val, list.json || default_json)
             }
             Some(JobsAction::Cancel {
                 id,
@@ -2563,24 +2469,29 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             let val = lookup_status(&seam, &id, run_id.as_deref(), &namespace).await?;
             emit(&val, json || default_json)
         }
-        Some(ScienceCommand::Dispatch { action, spec }) => match action {
-            Some(DispatchAction::Cancel { id, json }) => {
-                let val = cancel_research_dispatch(&seam, &id).await?;
-                emit(&val, json || default_json)
-            }
-            Some(DispatchAction::Submit(args)) => {
-                let as_json = args.json || default_json;
-                let req = args.into_request()?;
-                let receipt = dispatch_research_job(&seam, &req).await?;
-                emit(&serde_json::to_value(receipt)?, as_json)
-            }
-            None => {
-                let as_json = spec.json || default_json;
-                let req = spec.into_request()?;
-                let receipt = dispatch_research_job(&seam, &req).await?;
-                emit(&serde_json::to_value(receipt)?, as_json)
-            }
-        },
+        Some(ScienceCommand::Ledger(LedgerArgs { limit, json })) => {
+            let val = seam
+                .send_json(
+                    Method::GET,
+                    "/v1/research/evidence",
+                    &[],
+                    None,
+                    "read the evidence ledger",
+                )
+                .await?;
+            emit(&apply_limit(val, limit), json || default_json)
+        }
+        Some(ScienceCommand::Dispatch(spec)) => {
+            let as_json = spec.json || default_json;
+            let req = spec.into_request()?;
+            let receipt = dispatch_research_job(&seam, &req).await?;
+            emit(&serde_json::to_value(receipt)?, as_json)
+        }
+        Some(ScienceCommand::Cancel(CancelArgs { id, json })) => {
+            let val = cancel_research_dispatch(&seam, &id).await?;
+            emit(&val, json || default_json)
+        }
+        Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {
             study,
             baseline,
@@ -2829,11 +2740,11 @@ mod tests {
     #[test]
     fn parses_all_nine_science_subcommands() {
         let cases: &[&[&str]] = &[
-            &["hanzo", "program", "list"],
+            &["hanzo", "programs"],
             &[
                 "hanzo",
+                "start",
                 "study",
-                "create",
                 "--id",
                 "s1",
                 "--title",
@@ -2843,7 +2754,7 @@ mod tests {
                 "--mode",
                 "confirmatory",
             ],
-            &["hanzo", "hypothesis", "list"],
+            &["hanzo", "hypotheses"],
             &[
                 "hanzo",
                 "protocol",
@@ -2857,8 +2768,8 @@ mod tests {
             ],
             &[
                 "hanzo",
+                "start",
                 "run",
-                "create",
                 "--study",
                 "s1",
                 "--benchmark",
@@ -2939,18 +2850,8 @@ mod tests {
                 "--idempotency-key",
                 "idem-1",
             ],
-            &[
-                "hanzo",
-                "dispatch",
-                "submit",
-                "--kind",
-                "build",
-                "--command",
-                "cargo build",
-                "--budget-micro-usd",
-                "100000",
-            ],
-            &["hanzo", "dispatch", "cancel", "disp-123"],
+            &["hanzo", "cancel", "disp-123"],
+            &["hanzo", "ledger", "--limit", "5", "--json"],
         ];
         for argv in cases {
             if let Err(err) = TestCli::try_parse_from(*argv) {
@@ -3412,26 +3313,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_science_parity_aliases_defaults_and_flags() {
+    fn parses_the_listing_verbs_with_their_defaults_and_flags() {
         let ok_cases: &[&[&str]] = &[
             &["hanzo", "studies", "--limit", "3", "--json"],
             &["hanzo", "studies", "--program", "zen", "--limit", "5", "--json"],
-            &["hanzo", "study", "list", "--limit", "3", "--json"],
             &["hanzo", "runs", "--limit", "3", "--json"],
             &["hanzo", "runs", "--study", "s1", "--limit", "2", "--json"],
-            &["hanzo", "run", "list", "--limit", "3", "--json"],
             &["hanzo", "programs", "--limit", "4", "--json"],
-            &["hanzo", "program", "list", "--limit", "4", "--json"],
             &["hanzo", "hypotheses", "--limit", "2", "--json"],
-            &["hanzo", "hypothesis", "list", "--limit", "2", "--json"],
             &["hanzo", "machines", "--json"],
             &["hanzo", "machines", "--exclude-busy", "--json"],
             &["hanzo", "machines", "--include-offline", "--backend", "CUDA", "--limit", "2", "--json"],
             &["hanzo", "jobs"],
             &["hanzo", "jobs", "--limit", "3", "--json"],
-            &["hanzo", "jobs", "list", "--limit", "3", "--active", "--target", "dgx", "--json"],
-            &["hanzo", "jobs", "get", "job-123"],
-            &["hanzo", "jobs", "get", "job-123", "--json"],
+            &["hanzo", "jobs", "--limit", "3", "--active", "--target", "dgx", "--json"],
             &["hanzo", "jobs", "cancel", "job-123"],
             &["hanzo", "jobs", "cancel", "job-123", "--reason", "superseded", "--json"],
             &["hanzo", "status", "run-123", "--json"],
@@ -3467,6 +3362,38 @@ mod tests {
                 TestCli::try_parse_from(bad).is_err(),
                 "expected --limit 0 to fail for {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn one_verb_per_operation() {
+        let word = |argv: &[&str]| match TestCli::try_parse_from(argv).unwrap().science.command {
+            Some(ScienceCommand::Other(words)) => Some(words),
+            _ => None,
+        };
+        for old in [
+            "program", "study", "hypothesis", "run", "machine", "fleet", "job", "queue", "get",
+            "list", "ls", "create",
+        ] {
+            assert!(word(&["hanzo", old]).is_some(), "`{old}` is no verb");
+        }
+        for twin in [
+            &["hanzo", "studies", "list"][..],
+            &["hanzo", "runs", "ls"],
+            &["hanzo", "runs", "create", "--study", "s", "--benchmark", "b"],
+            &["hanzo", "jobs", "list"],
+            &["hanzo", "jobs", "get", "job-1"],
+            &["hanzo", "dispatch", "submit", "--kind", "build", "--command", "x"],
+            &["hanzo", "dispatch", "cancel", "d1"],
+            &["hanzo", "jobs", "--gpu", "dgx"],
+            &["hanzo", "dispatch", "--study-id", "s", "--kind", "build", "--command", "x"],
+        ] {
+            assert!(TestCli::try_parse_from(twin).is_err(), "{twin:?}");
+        }
+        let cmd = <TestCli as clap::CommandFactory>::command();
+        for sub in cmd.get_subcommands() {
+            assert_eq!(sub.get_visible_aliases().count(), 0, "`{}` has an alias", sub.get_name());
+            assert_eq!(sub.get_all_aliases().count(), 0, "`{}` has an alias", sub.get_name());
         }
     }
 

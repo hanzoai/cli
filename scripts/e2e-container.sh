@@ -3,7 +3,7 @@
 #   1. `hanzo models list` output formats (`table`, `json`, `yaml`)
 #   2. `hanzo chat completions` typed flags and `--data` refusal text
 #   3. `hanzo-mcp` starts and answers `initialize` within client timeout on a cold cache
-#   4. Isolated auth flow (`auth login --token -`, `auth show`, `auth token`, `auth logout`)
+#   4. Isolated auth flow (`auth login --token -`, `auth whoami`, `auth token`, `auth logout`)
 #
 # Runs inside Dockerfile.e2e (clean Debian image with empty cache) or directly
 # on any POSIX host with `HANZO_E2E_BIN` / `HANZO_E2E_MCP_BIN` or public installer.
@@ -34,10 +34,10 @@ fi
 
 CFG="$E2E_ROOT/config.toml"
 
-echo "==> 1. hanzo models list (anonymous, table + json)"
-"$HANZO_BIN" models list -o json --config "$CFG" > "$E2E_ROOT/models.json"
+echo "==> 1. hanzo models list (anonymous, json)"
+"$HANZO_BIN" models list --json --config "$CFG" > "$E2E_ROOT/models.json"
 jq -e '(if type == "array" then length else (.data | length) end) > 0' "$E2E_ROOT/models.json" >/dev/null
-"$HANZO_BIN" models list -o table --config "$CFG" | grep -qE 'zen|enso'
+"$HANZO_BIN" models list --config "$CFG" | grep -qE 'zen|enso'
 echo "PASS: models list"
 
 echo "==> 2. hanzo chat completions --data refusal"
@@ -63,12 +63,12 @@ echo "PASS: hanzo-mcp cold-cache initialize"
 echo "==> 4. auth flow & live typed chat completions (when HANZO_E2E_TOKEN is set)"
 if [ -n "${HANZO_E2E_TOKEN:-}" ]; then
   printf '%s\n' "$HANZO_E2E_TOKEN" | "$HANZO_BIN" auth login --token - --config "$CFG"
-  "$HANZO_BIN" auth show --config "$CFG"
+  "$HANZO_BIN" auth whoami --config "$CFG"
   "$HANZO_BIN" chat completions \
     --model zen6-flash \
     --messages '{"role":"user","content":"Reply OK"}' \
     --max-tokens 16 \
-    -o json \
+    --json \
     --config "$CFG" > "$E2E_ROOT/chat.json"
   jq -e '.choices[0].message.content | length > 0' "$E2E_ROOT/chat.json" >/dev/null
   "$HANZO_BIN" auth logout --config "$CFG"

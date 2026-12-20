@@ -368,7 +368,7 @@ async fn report(cfg: &Config, brand: &str, filed: &Filed, want: Option<&Wanted>)
     if held > 1 {
         println!(
             "{}",
-            format!("  {held} identities on {brand} — `hanzo auth list` to list, `hanzo auth use` to change")
+            format!("  {held} identities on {brand} — `hanzo auth list` to list, `hanzo auth switch` to change")
                 .dimmed()
         );
     }
@@ -387,12 +387,12 @@ fn standing(id: &Identity, active: Option<&Identity>) -> String {
             active.to_string().bold(),
             "(unchanged)".dimmed(),
             format!(
-                "  `hanzo --as {} …` speaks as {id}; `hanzo auth use {id}` makes {id} the default",
+                "  `hanzo --as {} …` speaks as {id}; `hanzo auth switch {id}` makes {id} the default",
                 id.owner
             )
             .dimmed()
         ),
-        None => format!("  no active identity — `hanzo auth use {id}`")
+        None => format!("  no active identity — `hanzo auth switch {id}`")
             .dimmed()
             .to_string(),
     }
@@ -476,13 +476,13 @@ fn format_whoami_json(who: &ActiveWhoami) -> serde_json::Value {
     out
 }
 
-/// Structured JSON representation of the active signed-in identity (`hanzo auth show --json`).
+/// Structured JSON representation of the active signed-in identity (`hanzo auth whoami --json`).
 pub async fn whoami_json(cfg: &mut Config, brand: &str) -> Result<serde_json::Value> {
     let who = resolve_whoami(cfg, brand).await?;
     Ok(format_whoami_json(&who))
 }
 
-/// `hanzo auth show [--brand] [--all]`: the ACTIVE identity, or every identity.
+/// `hanzo auth whoami [--brand]`: the ACTIVE identity; `hanzo auth list`: every identity.
 ///
 /// Listing lives here rather than behind a separate `identities` verb: one
 /// question ("who am I?"), one command, one way.
@@ -660,7 +660,7 @@ pub async fn logout(
         None if !store::list(cfg, brand).is_empty() => {
             println!(
                 "{}",
-                format!("  no active identity on {brand} — `hanzo auth use <owner/name>`:")
+                format!("  no active identity on {brand} — `hanzo auth switch <owner/name>`:")
                     .dimmed()
             );
             println!("{}", listing(cfg, brand));
@@ -892,7 +892,7 @@ mod tests {
             "{kept}"
         );
         assert!(
-            kept.contains("`hanzo auth use hanzo/grundy` makes hanzo/grundy the default"),
+            kept.contains("`hanzo auth switch hanzo/grundy` makes hanzo/grundy the default"),
             "{kept}"
         );
         assert!(plain(&standing(&z, None)).contains("no active identity"));

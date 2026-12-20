@@ -150,7 +150,7 @@ pub(crate) enum AuthCommands {
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
     },
-    /// Sign out of one identity (or all identities with `--all`)
+    /// Sign out one identity (the active one by default), or every identity with `--all`
     Logout {
         #[arg(value_name = "IDENTITY")]
         identity: Option<String>,
@@ -159,32 +159,24 @@ pub(crate) enum AuthCommands {
         #[arg(long)]
         all: bool,
     },
-    /// Show the active signed-in identity and organization
-    #[command(visible_alias = "whoami", visible_alias = "status")]
-    Show {
+    /// Who is signed in: the active identity and its org (`--json` is what `hanzo-mcp` answers)
+    Whoami {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
-        /// Output format (`text` or `json`)
-        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
-        output: Option<String>,
-        /// Emit structured JSON output
+        /// Print the identity as JSON
         #[arg(long)]
         json: bool,
     },
-    /// List all stored identities for this brand
+    /// Every identity this machine holds, the active one marked
     List {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
-        /// Output format (`text`, `table`, or `json`)
-        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
-        output: Option<String>,
-        /// Emit structured JSON output
+        /// Print the identities as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Switch active identity (`owner/name`) and/or default organization context (`<org>`)
-    #[command(visible_alias = "switch")]
-    Use {
+    /// Make an identity (`owner/name`) the active one for every tool on this machine, and/or set the default organization context (`<org>`)
+    Switch {
         /// Identity (`owner/name`) or organization (`<org>`) to switch to
         #[arg(value_name = "TARGET")]
         identity: Option<String>,
@@ -197,13 +189,15 @@ pub(crate) enum AuthCommands {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
     },
-    /// Print the active identity's short-lived access token
+    /// Print the active identity's short-lived access token, and nothing else
     Token {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
         #[arg(long)]
         network: Option<String>,
     },
+    #[command(external_subcommand)]
+    Other(Vec<String>),
 }
 
 #[derive(Subcommand)]
@@ -217,8 +211,6 @@ pub(crate) enum SshKeyCommands {
         repo: Option<String>,
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
-        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
-        output: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -240,8 +232,6 @@ pub(crate) enum SshKeyCommands {
         api: String,
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
         brand: String,
-        #[arg(short = 'o', long = "output", value_name = "FORMAT")]
-        output: Option<String>,
         #[arg(long)]
         json: bool,
     },
