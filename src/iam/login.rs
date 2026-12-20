@@ -398,6 +398,90 @@ fn standing(id: &Identity, active: Option<&Identity>) -> String {
     }
 }
 
+struct ActiveWhoami {
+    brand: String,
+    id: Identity,
+    context_org: Option<String>,
+    sub: Option<String>,
+    email: Option<String>,
+    name: Option<String>,
+    hermetic: bool,
+}
+
+async fn resolve_whoami(cfg: &mut Config, brand: &str) -> Result<ActiveWhoami> {
+    let brand = store::realm(cfg, brand)?;
+    oauth::server_url(&brand)?; // reject unknown brands before touching the keychain
+
+    if !super::context_switch::is_saved_org_override(cfg, &brand) {
+        store::within(cfg, &brand)?;
+    }
+    let Some((id, tokens)) = store::active_token(cfg, &brand).await? else {
+        bail!(
+            "not signed in to {brand} — run `hanzo auth login{}`",
+            brand_flag(&brand)
+        );
+    };
+
+    let context_org = cfg
+        .org
+        .as_deref()
+        .or(cfg.default_org.as_deref())
+        .filter(|org| *org != id.owner)
+        .map(str::to_string);
+
+    let hermetic = crate::commands::lifecycle::client::hermetic_test_mode();
+    let (sub, email, name) = if hermetic {
+        (
+            super::identity::subject(&tokens.access_token),
+            super::identity::email(&tokens.access_token),
+            None,
+        )
+    } else {
+        let who = oauth::userinfo(&brand, &tokens.access_token).await?;
+        (Some(who.sub), who.email, who.name)
+    };
+
+    Ok(ActiveWhoami {
+        brand,
+        id,
+        context_org,
+        sub,
+        email,
+        name,
+        hermetic,
+    })
+}
+
+fn format_whoami_json(who: &ActiveWhoami) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "authenticated": true,
+        "brand": who.brand,
+        "identity": who.id.to_string(),
+        "owner": who.id.owner,
+        "username": who.id.name,
+        "org": who.id.owner,
+    });
+    if let Some(ref ctx_org) = who.context_org {
+        out["context_org"] = serde_json::json!(ctx_org);
+    }
+    if let Some(ref sub) = who.sub {
+        out["sub"] = serde_json::json!(sub);
+    }
+    if let Some(ref email) = who.email {
+        out["email"] = serde_json::json!(email);
+    }
+    if let Some(ref name) = who.name {
+        out["name"] = serde_json::json!(name);
+    }
+    out
+}
+
+/// Structured JSON representation of the active signed-in identity (`hanzo auth show --json`).
+pub async fn whoami_json(cfg: &mut Config, brand: &str) -> Result<serde_json::Value> {
+    let who = resolve_whoami(cfg, brand).await?;
+    Ok(format_whoami_json(&who))
+}
+
 /// `hanzo auth show [--brand] [--all]`: the ACTIVE identity, or every identity.
 ///
 /// Listing lives here rather than behind a separate `identities` verb: one
@@ -426,37 +510,25 @@ pub async fn whoami(cfg: &mut Config, brand: &str, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    if !super::context_switch::is_saved_org_override(cfg, brand) {
-        store::within(cfg, brand)?;
-    }
-    let Some((id, tokens)) = store::active_token(cfg, brand).await? else {
-        bail!(
-            "not signed in to {brand} — run `hanzo auth login{}`",
-            brand_flag(brand)
-        );
-    };
+    let who = resolve_whoami(cfg, brand).await?;
 
     // `owner/name` first and bold: it is the billing org and the SuperAdmin
     // predicate, and it is exactly what a second identity makes ambiguous.
-    println!("{} {}", "identity:".dimmed(), id.to_string().bold());
+    println!("{} {}", "identity:".dimmed(), who.id.to_string().bold());
     println!(
         "{} {}",
         "org:".dimmed(),
-        format!("{} (billed here)", id.owner).cyan()
+        format!("{} (billed here)", who.id.owner).cyan()
     );
-    if let Some(note) = super::context_switch::context_org_note(cfg, &id) {
+    if let Some(note) = super::context_switch::context_org_note(cfg, &who.id) {
         println!("{} {note}", "context org:".dimmed());
     }
 
-    if crate::commands::lifecycle::client::hermetic_test_mode() {
-        if let Some(email) = super::identity::email(&tokens.access_token) {
-            println!("{} {}", "email:".dimmed(), email);
+    if !who.hermetic {
+        if let Some(sub) = who.sub {
+            println!("{} {}", "sub:".dimmed(), sub);
         }
-        return Ok(());
     }
-
-    let who = oauth::userinfo(brand, &tokens.access_token).await?;
-    println!("{} {}", "sub:".dimmed(), who.sub);
     if let Some(email) = who.email {
         println!("{} {}", "email:".dimmed(), email);
     }
@@ -861,5 +933,44 @@ mod tests {
     #[test]
     fn nothing_held_asks_nothing() {
         assert_eq!(pick(&[], None).unwrap(), None);
+    }
+
+    #[test]
+    fn format_whoami_json_emits_structured_identity() {
+        let who = ActiveWhoami {
+            brand: "hanzo".into(),
+            id: id("hanzo/z"),
+            context_org: Some("acme".into()),
+            sub: Some("u-42".into()),
+            email: Some("z@hanzo.ai".into()),
+            name: Some("Z".into()),
+            hermetic: false,
+        };
+        let v = format_whoami_json(&who);
+        assert_eq!(v["authenticated"], serde_json::json!(true));
+        assert_eq!(v["brand"], serde_json::json!("hanzo"));
+        assert_eq!(v["identity"], serde_json::json!("hanzo/z"));
+        assert_eq!(v["owner"], serde_json::json!("hanzo"));
+        assert_eq!(v["username"], serde_json::json!("z"));
+        assert_eq!(v["org"], serde_json::json!("hanzo"));
+        assert_eq!(v["context_org"], serde_json::json!("acme"));
+        assert_eq!(v["sub"], serde_json::json!("u-42"));
+        assert_eq!(v["email"], serde_json::json!("z@hanzo.ai"));
+        assert_eq!(v["name"], serde_json::json!("Z"));
+
+        let minimal = ActiveWhoami {
+            brand: "hanzo".into(),
+            id: id("hanzo/z"),
+            context_org: None,
+            sub: None,
+            email: None,
+            name: None,
+            hermetic: true,
+        };
+        let mv = format_whoami_json(&minimal);
+        assert!(mv.get("context_org").is_none());
+        assert!(mv.get("sub").is_none());
+        assert!(mv.get("email").is_none());
+        assert!(mv.get("name").is_none());
     }
 }

@@ -427,6 +427,51 @@ fn auth_owns_the_identity_verbs() {
     assert!(Cli::try_parse_from(["hanzo", "switch", "--org", "acme", "--clear-org"]).is_err());
     assert!(Cli::try_parse_from(["hanzo", "auth", "token"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "auth", "show", "--org", "x"]).is_err());
+
+    // Parity aliases and structured output flags for auth show/whoami/status and list
+    for argv in [
+        &["hanzo", "auth", "show", "--json"][..],
+        &["hanzo", "auth", "show", "-o", "json"][..],
+        &["hanzo", "auth", "show", "--output", "text"][..],
+        &["hanzo", "auth", "whoami"][..],
+        &["hanzo", "auth", "whoami", "--json"][..],
+        &["hanzo", "auth", "whoami", "-o", "json"][..],
+        &["hanzo", "auth", "status"][..],
+        &["hanzo", "auth", "status", "--json"][..],
+        &["hanzo", "auth", "status", "-o", "text"][..],
+        &["hanzo", "auth", "list", "--json"][..],
+        &["hanzo", "auth", "list", "-o", "json"][..],
+        &["hanzo", "auth", "list", "--output", "text"][..],
+        &["hanzo", "whoami", "--json"][..],
+        &["hanzo", "whoami", "-o", "json"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(argv).is_ok(),
+            "expected auth parity command to parse: {argv:?}"
+        );
+    }
+
+    // Verify `hanzo auth` and every AuthCommands variant have non-empty help descriptions
+    let root_cmd = Cli::command();
+    let auth_cmd = root_cmd.find_subcommand("auth").expect("auth subcommand");
+    assert!(
+        auth_cmd
+            .get_about()
+            .is_some_and(|a| !a.to_string().trim().is_empty()),
+        "auth command must have a description"
+    );
+    for sub in auth_cmd.get_subcommands() {
+        assert!(
+            sub.get_about()
+                .is_some_and(|a| !a.to_string().trim().is_empty()),
+            "auth subcommand `{}` must have a non-empty description",
+            sub.get_name()
+        );
+    }
+    let show_cmd = auth_cmd.find_subcommand("show").expect("auth show");
+    let aliases: Vec<&str> = show_cmd.get_visible_aliases().collect();
+    assert!(aliases.contains(&"whoami"), "aliases: {aliases:?}");
+    assert!(aliases.contains(&"status"), "aliases: {aliases:?}");
 }
 
 #[test]

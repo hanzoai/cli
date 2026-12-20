@@ -47,21 +47,47 @@ pub async fn logout(
     iam::logout(cfg, brand, identity, all).await
 }
 
-/// `hanzo auth show` — the active identity and org.
-pub async fn show(cfg: &mut Config, brand: &str) -> Result<()> {
-    iam::whoami(cfg, brand, false).await
+pub fn want_json_output(json: bool, output: Option<&str>) -> Result<bool> {
+    match output.map(str::trim) {
+        None => Ok(json),
+        Some("json") => Ok(true),
+        Some("text") | Some("table") if !json => Ok(false),
+        Some(other @ ("text" | "table")) => {
+            bail!("cannot combine --json with -o {other}")
+        }
+        Some(other) => bail!("-o {other}: expected `json` or `text`"),
+    }
 }
 
-/// `hanzo auth list [-o json]` — every identity, the active one marked (the ONE
-/// listing). `-o json` is the same list as data, for a tool that reads it.
-pub async fn list(cfg: &mut Config, brand: &str, output: Option<String>) -> Result<()> {
-    match output.as_deref() {
-        None | Some("table") => iam::whoami(cfg, brand, true).await,
-        Some("json") => {
-            println!("{}", store::identities_json(cfg, brand)?);
-            Ok(())
-        }
-        Some(other) => bail!("-o {other}: the formats are table and json"),
+/// `hanzo auth show [--json | -o json|text]` — the active identity and org.
+pub async fn show(
+    cfg: &mut Config,
+    brand: &str,
+    output: Option<String>,
+    json: bool,
+) -> Result<()> {
+    if want_json_output(json, output.as_deref())? {
+        let val = iam::whoami_json(cfg, brand).await?;
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        Ok(())
+    } else {
+        iam::whoami(cfg, brand, false).await
+    }
+}
+
+/// `hanzo auth list [--json | -o json|text]` — every identity, the active one marked (the ONE
+/// listing). `--json` / `-o json` is the same list as data, for a tool that reads it.
+pub async fn list(
+    cfg: &mut Config,
+    brand: &str,
+    output: Option<String>,
+    json: bool,
+) -> Result<()> {
+    if want_json_output(json, output.as_deref())? {
+        println!("{}", store::identities_json(cfg, brand)?);
+        Ok(())
+    } else {
+        iam::whoami(cfg, brand, true).await
     }
 }
 
@@ -99,4 +125,22 @@ pub async fn token(cfg: &mut Config, brand: &str) -> Result<()> {
     }
     println!("{}", tok.access_token);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_format_resolution_accepts_json_text_and_table() {
+        assert!(!want_json_output(false, None).unwrap());
+        assert!(want_json_output(true, None).unwrap());
+        assert!(want_json_output(false, Some("json")).unwrap());
+        assert!(want_json_output(true, Some("json")).unwrap());
+        assert!(!want_json_output(false, Some("text")).unwrap());
+        assert!(!want_json_output(false, Some("table")).unwrap());
+        assert!(want_json_output(true, Some("text")).is_err());
+        assert!(want_json_output(true, Some("table")).is_err());
+        assert!(want_json_output(false, Some("yaml")).is_err());
+    }
 }

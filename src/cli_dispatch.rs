@@ -42,7 +42,11 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             token,
             account,
         } => commands::auth::login(&mut config, &brand, provider, token, account).await?,
-        Commands::Whoami { brand } => commands::auth::show(&mut config, &brand).await?,
+        Commands::Whoami {
+            brand,
+            output,
+            json,
+        } => commands::auth::show(&mut config, &brand, output, json).await?,
         Commands::Switch {
             target,
             context_org,
@@ -61,10 +65,16 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 brand,
                 all,
             } => commands::auth::logout(&mut config, &brand, identity, all).await?,
-            AuthCommands::Show { brand } => commands::auth::show(&mut config, &brand).await?,
-            AuthCommands::List { brand, output } => {
-                commands::auth::list(&mut config, &brand, output).await?
-            }
+            AuthCommands::Show {
+                brand,
+                output,
+                json,
+            } => commands::auth::show(&mut config, &brand, output, json).await?,
+            AuthCommands::List {
+                brand,
+                output,
+                json,
+            } => commands::auth::list(&mut config, &brand, output, json).await?,
             AuthCommands::Use {
                 identity,
                 context_org,
