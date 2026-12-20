@@ -258,15 +258,25 @@ fn local_eval_parses_offline_and_submit_flags_while_absorbing_cloud_eval_ops() {
         Some(commands::eval::EvalSubcommand::Results { .. })
     ));
 
-    // Legacy `freehand` and `harness` subcommands are removed.
-    assert!(merged
-        .clone()
-        .try_get_matches_from(["hanzo", "freehand", "run"])
-        .is_err());
-    assert!(merged
-        .clone()
-        .try_get_matches_from(["hanzo", "harness", "inspect"])
-        .is_err());
+    // Legacy `freehand` and `harness` subcommands are removed (two bare words fall
+    // through to flattened coding-session positionals with no subcommand match).
+    assert!(merged.find_subcommand("freehand").is_none());
+    assert!(merged.find_subcommand("harness").is_none());
+    for argv in [
+        ["hanzo", "freehand", "run"],
+        ["hanzo", "harness", "inspect"],
+    ] {
+        if let Ok(m) = merged.clone().try_get_matches_from(argv) {
+            assert!(
+                commands::product::resolve(&hand, &m).is_none(),
+                "{argv:?} must not resolve to a product op"
+            );
+            assert!(
+                Cli::from_arg_matches(&m).unwrap().command.is_none(),
+                "{argv:?} must not match any subcommand"
+            );
+        }
+    }
 
     // Absorbed cloud `/v1/eval/*` subcommands remain reachable
     for (argv, expected) in [
