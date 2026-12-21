@@ -380,6 +380,17 @@ or reversed (but under `NO_COLOR` `theme::finish` maps the frame to
 reverse/dim/underline; a terminal that does not say truecolor gets the nearest of the 16, never RGB).
 `screen.rs` holds the rectangles for drawing AND hit-testing.
 
+**The workloads census places every process by its cgroup before its name**
+(`console/providers/{cgroup,workloads}.rs`). A process in a kubelet cgroup (`kubepods*` /
+`cri-containerd-<id>.scope`) is the Pod's: its cpu and memory add to the Pod's row (`procs=N`), and it
+is never a host `Process` or `Inference` worker, so the in-cluster `cloud` and a pod's `engine` do
+not show on the host. Pods are named by container id, else by pod uid, from the cluster's own pod
+list; where the cluster cannot be read the census asks the local hanzod
+(`GET /v1/cluster/workloads` over its socket, `KubeProvider::census_pods`). Host processes keep
+their name rules: `hanzod`/`k3s` Systemd, `llama`/`mlx`/`engine` Inference (still "serving
+unverified"), `cloud-hypervisor`/`qemu-system`/`firecracker` VM. With no pod list a pod's process
+is one `pod/<id>` row, never a host process.
+
 **The console is keyboard-first, vim-style, and ONE table drives all of it.** `keys.rs`
 `BINDINGS` is the only place a key is bound: the handler (`lookup`), the `?` help overlay
 (`keys::help`), the footer hint bar (`keys::hints`, which changes with the focused scope and
