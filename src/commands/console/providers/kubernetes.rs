@@ -202,6 +202,12 @@ pub struct ResourceRow {
     pub detail: String,
     pub unhealthy: bool,
     pub owner: String,
+    /// `metadata.uid`: what a cgroup names a Pod by.
+    #[serde(skip)]
+    pub uid: String,
+    /// Runtime ids of a Pod's containers: what a cgroup names a container by.
+    #[serde(skip)]
+    pub containers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -344,6 +350,15 @@ impl KubeProvider {
                 Err(e)
             }
         }
+    }
+
+    /// Pods for a census: the cluster's own answer, else the one hanzod serves at
+    /// `/v1/cluster/workloads` to a machine that holds no credentials for the API.
+    pub async fn census_pods(&mut self, namespace: Option<&str>) -> Vec<ResourceRow> {
+        if let Ok(rows) = self.list(ResourceKind::Pods, namespace).await {
+            return rows;
+        }
+        hanzod_pods(namespace).await.unwrap_or_default()
     }
 
     /// Dynamic API discovery across `/api/v1` and `/apis` (including CRDs).
@@ -645,6 +660,72 @@ pub fn redact_secrets(val: &mut Value) {
     }
 }
 
+/// The Pods of `GET /v1/cluster/workloads` on the local hanzod, over its socket.
+/// Never starts a daemon: no socket, no pods.
+#[cfg(unix)]
+async fn hanzod_pods(namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
+    let sock = crate::commands::host::zap_socket()?;
+    if std::fs::symlink_metadata(&sock).is_err() {
+        bail!("no hanzod socket at {}", sock.display());
+    }
+    let mut cfg = crate::config::Config::load(None)?;
+    let token = crate::commands::daemon::bearer(&mut cfg).await?;
+    let reply = crate::zap::send(
+        &sock,
+        &hanzo_client::Method::GET,
+        "/v1/cluster/workloads",
+        &token,
+        None,
+    )
+    .await?;
+    if !(200..300).contains(&reply.status) {
+        bail!("hanzod /v1/cluster/workloads answered {}", reply.status);
+    }
+    Ok(pod_rows(&reply.body, namespace))
+}
+
+#[cfg(not(unix))]
+async fn hanzod_pods(_namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
+    bail!("hanzod serves its cluster over a unix socket")
+}
+
+/// The Pod rows of a `{"workloads": {"items": [...]}}` answer, in `namespace` (all
+/// when `None`), sorted as `KubeProvider::list` sorts them.
+fn pod_rows(body: &Value, namespace: Option<&str>) -> Vec<ResourceRow> {
+    let mut rows: Vec<ResourceRow> = body
+        .pointer("/workloads/items")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("kind").and_then(|k| k.as_str()) == Some("Pod"))
+        .map(|item| parse_row(ResourceKind::Pods, item))
+        .filter(|r| namespace.is_none_or(|ns| r.namespace == ns))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.unhealthy
+            .cmp(&a.unhealthy)
+            .then_with(|| a.namespace.cmp(&b.namespace))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    rows
+}
+
+/// The runtime ids (`containerd://<id>` without its scheme) of every container a Pod
+/// status lists: init, app and ephemeral.
+fn container_ids(status: &Value) -> Vec<String> {
+    [
+        "initContainerStatuses",
+        "containerStatuses",
+        "ephemeralContainerStatuses",
+    ]
+    .iter()
+    .filter_map(|k| status.get(*k).and_then(|v| v.as_array()))
+    .flatten()
+    .filter_map(|c| c.get("containerID").and_then(|v| v.as_str()))
+    .filter_map(|id| id.split_once("://").map(|(_, id)| id.to_string()))
+    .collect()
+}
+
 fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
     let meta = item.get("metadata").unwrap_or(&Value::Null);
     let namespace = meta
@@ -750,6 +831,12 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: ip.to_string(),
                 unhealthy,
                 owner,
+                uid: meta
+                    .get("uid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                containers: container_ids(status),
             }
         }
         ResourceKind::Nodes => {
@@ -797,6 +884,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: ver.to_string(),
                 unhealthy: !is_ready || pressure,
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
         ResourceKind::Deployments | ResourceKind::StatefulSets => {
@@ -822,6 +911,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: String::new(),
                 unhealthy: ready < desired,
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
         ResourceKind::DaemonSets => {
@@ -850,6 +941,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: String::new(),
                 unhealthy: ready < desired,
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
         ResourceKind::Services => {
@@ -886,6 +979,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: ports.join(","),
                 unhealthy: false,
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
         ResourceKind::Secrets | ResourceKind::HelmReleases => {
@@ -910,6 +1005,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: "<metadata-only>".to_string(),
                 unhealthy: false,
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
         ResourceKind::Events => {
@@ -942,6 +1039,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: msg.chars().take(120).collect(),
                 unhealthy: etype.eq_ignore_ascii_case("Warning"),
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
         _ => {
@@ -961,6 +1060,8 @@ fn parse_row(kind: ResourceKind, item: &Value) -> ResourceRow {
                 detail: String::new(),
                 unhealthy: matches!(phase, "Failed" | "Lost" | "Terminating"),
                 owner,
+                uid: String::new(),
+                containers: Vec::new(),
             }
         }
     }
@@ -1049,5 +1150,34 @@ mod tests {
         ] {
             assert!(kind.deletable(), "{}", kind.title());
         }
+    }
+    #[test]
+    fn hanzod_workloads_give_pod_rows_that_a_cgroup_can_name() {
+        let answer = serde_json::json!({
+            "ready": true,
+            "workloads": {"items": [
+                {"kind": "Pod",
+                 "metadata": {"name": "hanzo-cloud-0", "namespace": "hanzo",
+                              "uid": "cc6e6e95-b47a-436e-b16c-0d0a4579ecb3"},
+                 "spec": {"nodeName": "dgx", "containers": [{}, {}]},
+                 "status": {"phase": "Running",
+                            "initContainerStatuses": [{"containerID": "containerd://aa11"}],
+                            "containerStatuses": [
+                                {"ready": true, "containerID": "containerd://bb22"},
+                                {"ready": true, "containerID": "containerd://cc33"}]}},
+                {"kind": "Pod",
+                 "metadata": {"name": "other", "namespace": "lux", "uid": "u2"},
+                 "status": {"phase": "Running"}},
+                {"kind": "Service", "metadata": {"name": "cloud", "namespace": "hanzo"}}
+            ]}
+        });
+        let all = pod_rows(&answer, None);
+        assert_eq!(all.len(), 2, "services are not pods");
+        let hanzo = pod_rows(&answer, Some("hanzo"));
+        assert_eq!(hanzo.len(), 1);
+        assert_eq!(hanzo[0].uid, "cc6e6e95-b47a-436e-b16c-0d0a4579ecb3");
+        assert_eq!(hanzo[0].containers, ["aa11", "bb22", "cc33"]);
+        assert_eq!(hanzo[0].node, "dgx");
+        assert!(pod_rows(&serde_json::json!({"error": "x"}), None).is_empty());
     }
 }

@@ -176,6 +176,8 @@ mod tests {
             detail: "http://x\x1b]0;t\x07".into(),
             unhealthy: false,
             owner: "o\n".into(),
+            uid: String::new(),
+            containers: Vec::new(),
         };
         row(&mut r);
         for s in [
