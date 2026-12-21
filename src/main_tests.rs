@@ -13,19 +13,19 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_4_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_15_nouns_8_lifecycle_verbs_4_onboarding_verbs() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 14 canonical nouns
-        "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
-        "compute", "cloud", "auth", "config", // 8 universal lifecycle verbs
+        // 15 canonical nouns
+        "dev", "console", "factory", "git", "ci", "cd", "science", "model", "data", "memory",
+        "agent", "compute", "cloud", "auth", "config", // 8 universal lifecycle verbs
         "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
         // 4 onboarding & connection verbs
         "login", "init", "link", "doctor",
     ];
-    assert_eq!(expected.len(), 26);
+    assert_eq!(expected.len(), 27);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -38,13 +38,13 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_4_onboarding_v
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 26"
+        "hand-written top-level commands must match exact 27"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 26 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 27 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 26);
+    assert_eq!(merged.get_subcommands().count(), 27);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -277,6 +277,20 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(Cli::try_parse_from(["hanzo", "login"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "init"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "doctor", "--offline"]).is_ok());
+
+    // Top-level `hanzo console` dispatches to the operations console, never `hanzo dev "console"`.
+    for argv in [
+        ["hanzo", "console"].as_slice(),
+        ["hanzo", "console", "pods"].as_slice(),
+        ["hanzo", "console", "models", "--json"].as_slice(),
+        ["hanzo", "console", "workloads"].as_slice(),
+    ] {
+        let parsed = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert!(
+            matches!(parsed.command, Some(Commands::Console(_))),
+            "{argv:?} must parse as Commands::Console"
+        );
+    }
 
     // `data` noun subcommands parse cleanly (canonical `filter`, zero `decontam` duplicate).
     for argv in [

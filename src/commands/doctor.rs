@@ -520,6 +520,62 @@ pub(crate) fn check_permissions_and_state(
     checks
 }
 
+/// Inspect (and optionally configure with `--fix`) scoped PQ Git SSH transport
+/// under `~/.hanzo/git/config` + `[includeIf]` rules for `*git.zt*` and `*hanzo.ai*`.
+/// Never writes an unscoped global `[core] sshCommand` into `~/.gitconfig`.
+pub(crate) fn check_git_ssh_config(home: &Path, fix: bool) -> DiagnosticCheck {
+    if crate::commands::git_ssh::is_scoped_git_ssh_configured(home) {
+        return DiagnosticCheck {
+            id: "permissions.git_ssh_config".into(),
+            category: "permissions".into(),
+            status: DiagnosticStatus::Pass,
+            summary: "Scoped PQ Git SSH config ready (~/.hanzo/git/config)".into(),
+            fixable: false,
+            fixed: false,
+            detail: format!(
+                "{} active for *git.zt* and *hanzo.ai* remotes",
+                home.join(".hanzo/git/config").display()
+            ),
+        };
+    }
+    if fix {
+        let hanzo_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hanzo"));
+        match crate::commands::git_ssh::ensure_scoped_git_ssh_config(home, &hanzo_bin) {
+            Ok(_) => DiagnosticCheck {
+                id: "permissions.git_ssh_config".into(),
+                category: "permissions".into(),
+                status: DiagnosticStatus::Pass,
+                summary: "Configured scoped PQ Git SSH transport (~/.hanzo/git/config)".into(),
+                fixable: true,
+                fixed: true,
+                detail: format!(
+                    "Wrote {} and scoped includeIf rules for *git.zt* and *hanzo.ai*",
+                    home.join(".hanzo/git/config").display()
+                ),
+            },
+            Err(e) => DiagnosticCheck {
+                id: "permissions.git_ssh_config".into(),
+                category: "permissions".into(),
+                status: DiagnosticStatus::Fail,
+                summary: "Failed to configure scoped PQ Git SSH transport".into(),
+                fixable: true,
+                fixed: false,
+                detail: format!("{e:#}"),
+            },
+        }
+    } else {
+        DiagnosticCheck {
+            id: "permissions.git_ssh_config".into(),
+            category: "permissions".into(),
+            status: DiagnosticStatus::Warn,
+            summary: "Scoped PQ Git SSH config (~/.hanzo/git/config) not configured".into(),
+            fixable: true,
+            fixed: false,
+            detail: "Run 'hanzo doctor --fix' to write ~/.hanzo/git/config with scoped includeIf rules for Hanzo remotes".into(),
+        }
+    }
+}
+
 async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
     let cred_paths = candidate_credential_paths();
@@ -1095,9 +1151,11 @@ pub async fn run(
     // 7. project
     checks.push(check_project());
     // 8. permissions & state
-    let hanzo_home = home_dir_resolved().join(".hanzo");
+    let home = home_dir_resolved();
+    let hanzo_home = home.join(".hanzo");
     let state_dir = runtime::jobs::state_dir();
     checks.extend(check_permissions_and_state(&hanzo_home, &state_dir, fix));
+    checks.push(check_git_ssh_config(&home, fix));
 
     // Local 3-layer lifecycle diagnostics
     if let Ok(local_diag) = crate::commands::lifecycle::doctor_checks(cfg).await {
@@ -1542,5 +1600,20 @@ mod tests {
         assert_eq!(cur_after[1].status, DiagnosticStatus::Pass);
         assert!(cur_after[1].fixed);
         assert!(!cursor.exists());
+
+        // Scoped git-ssh config check before & after --fix (never pollutes unscoped core.sshCommand).
+        let git_before = check_git_ssh_config(dir.path(), false);
+        assert_eq!(git_before.status, DiagnosticStatus::Warn);
+        assert!(git_before.fixable && !git_before.fixed);
+
+        let git_after = check_git_ssh_config(dir.path(), true);
+        assert_eq!(git_after.status, DiagnosticStatus::Pass);
+        assert!(git_after.fixed);
+
+        let git_again = check_git_ssh_config(dir.path(), false);
+        assert_eq!(git_again.status, DiagnosticStatus::Pass);
+        assert!(!git_again.fixable);
+        let global_cfg = std::fs::read_to_string(dir.path().join(".gitconfig")).unwrap();
+        assert!(!global_cfg.contains("sshCommand"));
     }
 }

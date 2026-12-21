@@ -28,10 +28,11 @@ fn print_subcommand_help(name: &str) -> Result<()> {
 
 pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
     match command {
-        // ── 14 Canonical Nouns ───────────────────────────────────────────────
+        // ── 15 Canonical Nouns ───────────────────────────────────────────────
         Commands::Dev(args) => {
             commands::dev::session(&mut config, (*args).dev("hanzo dev")?, Target::Repo).await?
         }
+        Commands::Console(args) => commands::console::run(args).await?,
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
         Commands::Git => print_subcommand_help("git")?,
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
