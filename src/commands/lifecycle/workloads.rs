@@ -389,6 +389,8 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
                 no_learn: false,
                 effort: None,
                 profile: None,
+                toolkit: None,
+                lazy: false,
                 positional: (!args.is_empty()).then(|| args.join(" ")),
                 tail: None,
                 passthrough: Vec::new(),
