@@ -19,17 +19,43 @@ fn help_flag_is_preserved() {
 }
 
 #[test]
-fn linked_ai_accounts_live_under_auth_and_git_ci_under_factory() {
-    let merged = commands::product::augment(Cli::command());
+fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
     let auth = merged.find_subcommand("auth").expect("auth");
     let accounts = auth.find_subcommand("link").expect("auth link");
     for verb in ["list", "get", "rm", "route", "create", "devices", "usage"] {
         assert!(accounts.find_subcommand(verb).is_some(), "auth link {verb}");
     }
 
+    // `factory` keeps status/runs/build/cancel/rerun — NO nested `factory git` or `factory ci`.
     let factory = merged.find_subcommand("factory").expect("factory");
-    assert!(factory.find_subcommand("git").is_some(), "factory git");
-    assert!(factory.find_subcommand("ci").is_some(), "factory ci");
+    assert!(factory.find_subcommand("git").is_none(), "factory git must be removed");
+    assert!(factory.find_subcommand("ci").is_none(), "factory ci must be removed");
+    for verb in ["status", "runs", "cancel", "rerun", "build"] {
+        assert!(factory.find_subcommand(verb).is_some(), "factory {verb}");
+    }
+
+    // Flat top-level `git`, `ci`, `cd` resolve cleanly to their backing product & local ops.
+    for (argv, expected_path) in [
+        (["hanzo", "git", "repos", "list"].as_slice(), "/v1/git/repos"),
+        (["hanzo", "git", "keys", "list"].as_slice(), "/v1/git/keys"),
+        (["hanzo", "ci", "runs"].as_slice(), "/v1/ci/runs"),
+        (["hanzo", "cd", "applications", "list"].as_slice(), "/v1/deploy/applications"),
+        (["hanzo", "cd", "live"].as_slice(), "/v1/deploy/live"),
+        (["hanzo", "cd", "clusters"].as_slice(), "/v1/deploy/clusters"),
+    ] {
+        let m = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        let Some(commands::product::Resolved::Leaf { op, .. }) =
+            commands::product::resolve(&hand, &m)
+        else {
+            panic!("{argv:?} must resolve to generated op");
+        };
+        assert_eq!(op.path, expected_path, "{argv:?}");
+    }
 }
 
 #[test]

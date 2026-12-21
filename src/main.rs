@@ -58,18 +58,33 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 11 canonical nouns + 8 universal lifecycle verbs + 3 onboarding verbs (22 total).
+/// 14 canonical nouns + 8 universal lifecycle verbs + 3 onboarding verbs (25 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 11 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 14 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
-    /// Repositories, issues, PRs, CI/CD runners, and builds on Hanzo Factory
+    /// Hanzo Factory runner status, recent runs, cancel, rerun, and image builds
     Factory {
         #[command(subcommand)]
         command: commands::factory::FactoryCommands,
+    },
+
+    /// Repositories, commits, branches, pull requests, keys, and PQ `.zt` Git operations
+    Git,
+
+    /// Pipelines, builds, runners, pools, workflows, and CI test gates
+    Ci {
+        #[command(subcommand)]
+        command: Option<CiCommands>,
+    },
+
+    /// Deployments, releases, rollouts, immutable pins, and delivery environments
+    Cd {
+        #[command(subcommand)]
+        command: Option<CdCommands>,
     },
 
     /// Experiments, benchmarks, research artifacts, evals, and reproducibility
@@ -240,16 +255,19 @@ enum Commands {
         account: Option<String>,
     },
 
-    /// Scaffold a project or index an existing folder with `--learn`
+    /// Scaffold `hanzo.toml` (or a new project), or index an existing folder with `--learn`
     Init {
         #[arg(short, long, default_value = "default", conflicts_with = "learn")]
         template: String,
         name: Option<String>,
+        /// Overwrite an existing `hanzo.toml` or project directory
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         memory: commands::init::MemoryArgs,
     },
 
-    /// Check installed tools, local runtime health, authentication, GPU runtime, and release integrity
+    /// Check auth, devices, GPU, models, runtimes, endpoints, project, and permissions (`--fix`, `--json`)
     Doctor {
         /// Download current releases and verify provenance and installed bytes
         #[arg(long, conflicts_with = "offline")]
@@ -260,6 +278,12 @@ enum Commands {
         /// Share diagnostics, Kai decision trace, and recent coding session report with Hanzo
         #[arg(long)]
         share: bool,
+        /// Automatically repair safe local issues (permissions, state dirs, corrupt cursors)
+        #[arg(long)]
+        fix: bool,
+        /// Emit structured JSON diagnostics report
+        #[arg(long)]
+        json: bool,
     },
 }
 

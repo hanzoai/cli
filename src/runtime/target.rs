@@ -14,6 +14,7 @@ use crate::commands::product::{HttpStatusError, Seam};
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+use crate::runtime::project::{discover_cwd_project, LoadedProject, ReproducibilityPin};
 
 const FLEET_WORKERS_PATH: &str = "/v1/fleet/workers";
 const ONLINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
@@ -266,10 +267,9 @@ pub struct ExecFlags {
     #[arg(
         long = "on",
         value_name = "TARGET",
-        default_value = "auto",
         value_parser = parse_exec_target_arg
     )]
-    pub on: ExecTarget,
+    pub on: Option<ExecTarget>,
 
     /// Model ID, alias, or checkpoint override
     #[arg(long = "model", value_name = "MODEL")]
@@ -339,8 +339,12 @@ impl ExecFlags {
         Ok(self.timeout_duration()?.map(|d| d.as_secs()))
     }
 
+    pub fn effective_on(&self) -> ExecTarget {
+        self.on.clone().unwrap_or(ExecTarget::Auto)
+    }
+
     pub fn has_placement_override(&self) -> bool {
-        !matches!(self.on, ExecTarget::Auto)
+        self.on.is_some()
             || self.gpu.is_some()
             || self.vram.is_some()
             || self.budget.is_some()
@@ -356,33 +360,95 @@ impl ExecFlags {
         model: Option<String>,
         prefer_local_when_auto: bool,
     ) -> Result<PlacementRequest> {
+        let project = discover_cwd_project()?;
+        self.to_request_with_project(
+            operation,
+            model,
+            prefer_local_when_auto,
+            project.as_ref(),
+            None,
+        )
+    }
+
+    pub fn to_request_with_project(
+        &self,
+        operation: impl Into<String>,
+        model: Option<String>,
+        prefer_local_when_auto: bool,
+        project: Option<&LoadedProject>,
+        dataset_path: Option<&Path>,
+    ) -> Result<PlacementRequest> {
         if self.detach && self.watch {
             bail!("--detach and --watch cannot be used together");
         }
         if self.gpu == Some(0) {
             bail!("--gpu must be >= 1");
         }
+        let eff_model = model
+            .or_else(|| self.model.clone())
+            .or_else(|| project.and_then(|p| p.config.model.name.clone()))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let eff_project = self
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                project.and_then(|p| {
+                    p.config
+                        .project
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+        let target = match &self.on {
+            Some(explicit) => explicit.clone(),
+            None => match project {
+                Some(p) => p.config.compute_target()?.unwrap_or(ExecTarget::Auto),
+                None => ExecTarget::Auto,
+            },
+        };
+        let prefer = if self.on.is_none() {
+            project
+                .map(|p| p.config.compute.prefer.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let vram_gib = match self.vram_gib()? {
+            Some(v) => Some(v),
+            None => match project {
+                Some(p) => p.config.compute_vram_gib()?,
+                None => None,
+            },
+        };
+        let budget_usd = match self.budget_usd()? {
+            Some(b) => Some(b),
+            None => project.and_then(|p| p.config.budget.max_usd),
+        };
+        let reproducibility =
+            project.and_then(|p| p.reproducibility_pin(eff_model.as_deref(), dataset_path));
+
         Ok(PlacementRequest {
             operation: operation.into(),
-            model: model
-                .or_else(|| self.model.clone())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            project: self
-                .project
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            target: self.on.clone(),
+            model: eff_model,
+            project: eff_project,
+            target,
+            prefer,
             gpu: self.gpu,
-            vram_gib: self.vram_gib()?,
-            budget_usd: self.budget_usd()?,
+            vram_gib,
+            budget_usd,
             timeout_secs: self.timeout_secs()?,
             detach: self.detach,
             watch: self.watch,
             dry_run: self.dry_run,
             prefer_local_when_auto,
+            reproducibility,
         })
     }
 }
@@ -517,6 +583,7 @@ pub struct PlacementRequest {
     pub model: Option<String>,
     pub project: Option<String>,
     pub target: ExecTarget,
+    pub prefer: Vec<String>,
     pub gpu: Option<u32>,
     pub vram_gib: Option<u64>,
     pub budget_usd: Option<f64>,
@@ -525,6 +592,7 @@ pub struct PlacementRequest {
     pub watch: bool,
     pub dry_run: bool,
     pub prefer_local_when_auto: bool,
+    pub reproducibility: Option<ReproducibilityPin>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -548,6 +616,8 @@ pub struct PlacementPlan {
     pub detach: bool,
     pub watch: bool,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reproducibility: Option<ReproducibilityPin>,
     #[serde(skip)]
     pub(crate) internal_route: InternalRoute,
 }
@@ -585,6 +655,8 @@ pub struct RunReceipt {
     pub timeout_secs: Option<u64>,
     pub detached: bool,
     pub namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reproducibility: Option<ReproducibilityPin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }
@@ -626,6 +698,7 @@ pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> RunReceipt {
         timeout_secs: plan.timeout_secs,
         detached: plan.detach || !plan.watch,
         namespace: DEFAULT_FLOW_NAMESPACE.to_string(),
+        reproducibility: plan.reproducibility.clone(),
         details,
     }
 }
@@ -965,6 +1038,7 @@ fn plan_for_local(req: &PlacementRequest, local: &LocalCapabilities) -> Placemen
         detach: req.detach,
         watch: req.watch,
         dry_run: req.dry_run,
+        reproducibility: req.reproducibility.clone(),
         internal_route: InternalRoute::Local,
     }
 }
@@ -984,6 +1058,7 @@ fn plan_for_node(req: &PlacementRequest, worker: &WorkerNode) -> PlacementPlan {
         detach: req.detach,
         watch: req.watch,
         dry_run: req.dry_run,
+        reproducibility: req.reproducibility.clone(),
         internal_route: InternalRoute::NodeQueue {
             node: worker.name.clone(),
             queue: worker.internal_queue.clone(),
@@ -1011,6 +1086,7 @@ fn plan_for_cloud(req: &PlacementRequest) -> PlacementPlan {
         detach: req.detach,
         watch: req.watch,
         dry_run: req.dry_run,
+        reproducibility: req.reproducibility.clone(),
         internal_route: InternalRoute::CloudQueue {
             namespace: DEFAULT_FLOW_NAMESPACE.to_string(),
         },
@@ -1123,6 +1199,28 @@ pub fn resolve_placement(
         }
 
         ExecTarget::Auto => {
+            if !req.prefer.is_empty() {
+                for pref in &req.prefer {
+                    match parse_exec_target(pref) {
+                        Ok(ExecTarget::Local) if local_fits(local, req) => {
+                            return Ok(plan_for_local(req, local));
+                        }
+                        Ok(ExecTarget::Cloud) if authorized => {
+                            return Ok(plan_for_cloud(req));
+                        }
+                        Ok(ExecTarget::Node(node_name)) if authorized => {
+                            if let Some(worker) = workers
+                                .iter()
+                                .find(|w| w.name.eq_ignore_ascii_case(&node_name) && worker_fits(w, req))
+                            {
+                                return Ok(plan_for_node(req, worker));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             if req.prefer_local_when_auto && local_fits(local, req) {
                 return Ok(plan_for_local(req, local));
             }
@@ -1327,6 +1425,7 @@ mod tests {
             model: Some("zen7".to_string()),
             project: None,
             target,
+            prefer: Vec::new(),
             gpu: None,
             vram_gib: None,
             budget_usd: None,
@@ -1335,6 +1434,7 @@ mod tests {
             watch: false,
             dry_run: true,
             prefer_local_when_auto: false,
+            reproducibility: None,
         }
     }
 
@@ -1508,7 +1608,7 @@ mod tests {
             "--dry-run",
         ])
         .unwrap();
-        assert_eq!(parsed.exec.on, ExecTarget::Node("dgx".into()));
+        assert_eq!(parsed.exec.on, Some(ExecTarget::Node("dgx".into())));
         assert_eq!(parsed.exec.vram_gib().unwrap(), Some(64));
         assert_eq!(parsed.exec.budget_usd().unwrap(), Some(10.0));
         assert_eq!(parsed.exec.timeout_secs().unwrap(), Some(7200));

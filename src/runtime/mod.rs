@@ -5,8 +5,10 @@
 //! and all 8 lifecycle verbs — zero duplicated flag definitions and zero leaked internal IDs.
 
 pub mod jobs;
+pub mod project;
 pub mod target;
 
+pub use project::{discover_cwd_project, scaffold_hanzo_toml, ReproducibilityPin};
 pub use target::{
     emit_plan, emit_receipt, extract_exec_flags, fetch_fleet_workers, has_exec_flags,
     probe_local_capabilities, receipt_from_dispatch, resolve_placement, resolve_placement_live,

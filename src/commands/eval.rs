@@ -2143,17 +2143,51 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
         return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
     }
 
+    let project = runtime::discover_cwd_project()?;
     if args.model.is_none() {
-        args.model = args.exec.model.clone();
+        args.model = args
+            .exec
+            .model
+            .clone()
+            .or_else(|| project.as_ref().and_then(|p| p.config.model.name.clone()));
+    }
+    if args.suite.is_none() {
+        if let Some(ref proj) = project {
+            if !proj.config.science.benchmarks.is_empty() {
+                args.suite = Some(proj.config.science.benchmarks.join(","));
+            }
+        }
     }
 
     if args.exec.has_placement_override() {
-        let req = args
-            .exec
-            .to_request("science.eval", args.model.clone(), false)?;
+        let req = args.exec.to_request_with_project(
+            "science.eval",
+            args.model.clone(),
+            false,
+            project.as_ref(),
+            None,
+        )?;
         let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
         if args.exec.dry_run {
-            return runtime::emit_plan(&plan, args.exec.json);
+            if args.exec.json {
+                let mut v = serde_json::to_value(&plan)?;
+                if let Some(obj) = v.as_object_mut() {
+                    if let Some(ref suite) = args.suite {
+                        obj.insert("suite".to_string(), json!(suite));
+                    }
+                    if let Some(ref proj) = project {
+                        if !proj.config.science.benchmarks.is_empty() {
+                            obj.insert(
+                                "benchmarks".to_string(),
+                                json!(proj.config.science.benchmarks),
+                            );
+                        }
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            return runtime::emit_plan(&plan, false);
         }
         if !matches!(plan.mode, PlacementMode::Local) {
             let seam = seam.ok_or_else(|| {
@@ -2190,6 +2224,7 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
                     study_id: args.study.clone(),
                     wait: plan.watch && !plan.detach,
                     wait_timeout_seconds: plan.timeout_secs,
+                    reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
             )

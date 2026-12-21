@@ -253,7 +253,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
     let cwd = std::env::current_dir().context("resolving current working directory")?;
 
     if exec.dry_run
-        || matches!(exec.on, ExecTarget::Node(_) | ExecTarget::Cloud)
+        || matches!(exec.effective_on(), ExecTarget::Node(_) | ExecTarget::Cloud)
         || exec.gpu.is_some()
         || exec.vram.is_some()
     {

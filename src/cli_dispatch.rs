@@ -1,6 +1,7 @@
-//! Top-level `Commands` dispatcher for the consolidated 22-command Hanzo CLI.
+//! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
 
 use anyhow::Result;
+use clap::CommandFactory;
 use serde_json::json;
 
 use crate::commands::dev::Target;
@@ -9,19 +10,32 @@ use crate::commands::product::Seam;
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, iam, runtime};
 use crate::{
-    AgentCommands, AppCommands, AuthCommands, BotCommands, ChainCommands, CloudCommands, Commands,
-    ComputeCommands, ConfigCommands, ContributeCommands, HostCommands, LinkCommands, MineCommands,
-    ModelCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
-    ServiceCommands, SshKeyCommands, UpCommands, ValidateCommands, WalletCommands,
+    AgentCommands, AppCommands, AuthCommands, BotCommands, CdCommands, ChainCommands, CiCommands,
+    Cli, CloudCommands, Commands, ComputeCommands, ConfigCommands, ContributeCommands,
+    HostCommands, LinkCommands, MineCommands, ModelCommands, NetworkCommands, ProofCommands,
+    RunnerCommands, SandboxCommands, ServiceCommands, SshKeyCommands, UpCommands, ValidateCommands,
+    WalletCommands,
 };
+
+fn print_subcommand_help(name: &str) -> Result<()> {
+    let merged = commands::product::augment(Cli::command());
+    if let Some(mut sub) = merged.find_subcommand(name).cloned() {
+        sub.print_help()?;
+        println!();
+    }
+    Ok(())
+}
 
 pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
     match command {
-        // ── 11 Canonical Nouns ───────────────────────────────────────────────
+        // ── 14 Canonical Nouns ───────────────────────────────────────────────
         Commands::Dev(args) => {
             commands::dev::session(&mut config, (*args).dev("hanzo dev")?, Target::Repo).await?
         }
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
+        Commands::Git => print_subcommand_help("git")?,
+        Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
+        Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
         Commands::Model { command } => dispatch_model(command, &mut config).await?,
         Commands::Data { command } => commands::data::run(&mut config, command).await?,
@@ -66,6 +80,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                             namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
                             wait: plan.watch && !plan.detach,
                             wait_timeout_seconds: plan.timeout_secs,
+                            reproducibility: plan.reproducibility.clone(),
                             ..Default::default()
                         },
                     )
@@ -145,21 +160,71 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Init {
             template,
             name,
+            force,
             memory,
         } => {
             if memory.learn {
                 commands::init::index(name.as_deref().unwrap_or("."), memory).await?;
             } else {
-                commands::init::run(template, name).await?;
+                commands::init::run(template, name, force).await?;
             }
         }
         Commands::Doctor {
             verify,
             offline,
             share,
-        } => commands::doctor::run(&mut config, verify, offline, share).await?,
+            fix,
+            json,
+        } => commands::doctor::run(&mut config, verify, offline, share, fix, json).await?,
     }
     Ok(())
+}
+
+async fn dispatch_ci(command: Option<CiCommands>, config: &mut config::Config) -> Result<()> {
+    let Some(command) = command else {
+        return print_subcommand_help("ci");
+    };
+    match command {
+        CiCommands::Status { json } => commands::factory::status(config, json).await,
+        CiCommands::Build {
+            context,
+            file,
+            tag,
+            platform,
+            json,
+        } => commands::factory::build(config, &context, file.as_deref(), &tag, &platform, json)
+            .await,
+        CiCommands::Cancel { repo, run, json } => {
+            commands::factory::act(config, "cancel", &repo, run, json).await
+        }
+        CiCommands::Rerun { repo, run, json } => {
+            commands::factory::act(config, "rerun", &repo, run, json).await
+        }
+        CiCommands::Runners { json } => {
+            commands::factory::fetch_surface(config, "/v1/git/runners", json).await
+        }
+        CiCommands::Pools { json } => {
+            commands::factory::fetch_surface(config, "/v1/git/pools", json).await
+        }
+        CiCommands::Workflows { json } => {
+            commands::factory::fetch_surface(config, "/v1/git/workflows", json).await
+        }
+    }
+}
+
+async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -> Result<()> {
+    let Some(command) = command else {
+        return print_subcommand_help("cd");
+    };
+    match command {
+        CdCommands::Pin(args) => {
+            commands::release::run(config, commands::release::ReleaseCommands::PinCheck(args)).await
+        }
+        CdCommands::Checksums(args) => {
+            commands::release::run(config, commands::release::ReleaseCommands::Checksums(args))
+                .await
+        }
+    }
 }
 
 async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> Result<()> {
@@ -173,17 +238,30 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
             study,
             exec,
         } => {
+            let project = runtime::discover_cwd_project()?;
             let model_id = target
                 .or(checkpoint)
                 .or_else(|| exec.model.clone())
+                .or_else(|| project.as_ref().and_then(|p| p.config.model.name.clone()))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "model or checkpoint is required (e.g. `hanzo model train zen7` or `--checkpoint zen7_10k`)"
+                        "model or checkpoint is required (e.g. `hanzo model train zen7` or configure `[model].name` in `hanzo.toml`)"
                     )
                 })?;
-            let req = exec.to_request("model.train", Some(model_id.clone()), false)?;
+            let dataset_path = from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("s3://"))
+                .map(std::path::Path::new);
+            let req = exec.to_request_with_project(
+                "model.train",
+                Some(model_id.clone()),
+                false,
+                project.as_ref(),
+                dataset_path,
+            )?;
             let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
             if exec.dry_run {
                 return runtime::emit_plan(&plan, exec.json);
@@ -218,6 +296,7 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                     study_id: study,
                     wait: plan.watch && !plan.detach,
                     wait_timeout_seconds: plan.timeout_secs,
+                    reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
             )
@@ -309,6 +388,7 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                             namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
                             wait: plan.watch && !plan.detach,
                             wait_timeout_seconds: plan.timeout_secs,
+                            reproducibility: plan.reproducibility.clone(),
                             ..Default::default()
                         },
                     )
@@ -355,6 +435,7 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                             namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
                             wait: plan.watch && !plan.detach,
                             wait_timeout_seconds: plan.timeout_secs,
+                            reproducibility: plan.reproducibility.clone(),
                             ..Default::default()
                         },
                     )

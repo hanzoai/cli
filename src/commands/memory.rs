@@ -938,7 +938,8 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         local_source,
     )?;
 
-    let wants_local = match &args.exec.on {
+    let eff_on = args.exec.effective_on();
+    let wants_local = match &eff_on {
         ExecTarget::Local => true,
         ExecTarget::Auto => local_source && args.exec.gpu.is_none() && args.exec.vram.is_none(),
         ExecTarget::Cloud | ExecTarget::Node(_) => false,
@@ -949,7 +950,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         let (workers, authorized) = match seam {
             Some(s) if !wants_local => {
                 let tok_ok = s.current_token().ok().is_some_and(|t| !t.trim().is_empty());
-                let w = if tok_ok && matches!(args.exec.on, ExecTarget::Auto | ExecTarget::Node(_))
+                let w = if tok_ok && matches!(eff_on, ExecTarget::Auto | ExecTarget::Node(_))
                 {
                     runtime::fetch_fleet_workers(s).await.unwrap_or_default()
                 } else {
@@ -964,7 +965,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     }
 
     if wants_local && local_source {
-        if matches!(args.exec.on, ExecTarget::Local)
+        if matches!(eff_on, ExecTarget::Local)
             || args.exec.gpu.is_some()
             || args.exec.vram.is_some()
         {
@@ -993,7 +994,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     let local_dataset_sha256 = (!from.starts_with("s3://") && Path::new(&from).is_file())
         .then(|| std::fs::read(&from).ok().map(|b| sha256_hex(&b)))
         .flatten();
-    let target = match &args.exec.on {
+    let target = match &eff_on {
         ExecTarget::Node(n) => Some(n.clone()),
         ExecTarget::Cloud | ExecTarget::Auto | ExecTarget::Local => None,
     };
@@ -1768,7 +1769,7 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
             return runtime::emit_plan(&plan, a.exec.json);
         }
         MemoryCommands::Build(a)
-            if matches!(a.exec.on, ExecTarget::Local | ExecTarget::Auto)
+            if matches!(a.exec.effective_on(), ExecTarget::Local | ExecTarget::Auto)
                 && a.exec.gpu.is_none()
                 && a.exec.vram.is_none()
                 && a.from
@@ -2064,11 +2065,11 @@ mod tests {
             panic!("build")
         };
         assert_eq!(
-            (t.quant, t.study.as_deref(), &t.exec.on, t.exec.json),
+            (t.quant, t.study.as_deref(), t.exec.effective_on(), t.exec.json),
             (
                 MemoryQuant::Int4,
                 Some("st-1"),
-                &ExecTarget::Node("dgx".into()),
+                ExecTarget::Node("dgx".into()),
                 true
             )
         );
@@ -2215,7 +2216,7 @@ mod tests {
                 manifest: None,
                 study: Some("study-chem-1".into()),
                 exec: ExecFlags {
-                    on: ExecTarget::Node("dgx".into()),
+                    on: Some(ExecTarget::Node("dgx".into())),
                     json: true,
                     ..Default::default()
                 },

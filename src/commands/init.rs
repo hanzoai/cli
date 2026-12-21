@@ -178,11 +178,22 @@ mod tests {
     }
 }
 
-pub async fn run(template: String, name: Option<String>) -> Result<()> {
+pub async fn run(template: String, name: Option<String>, force: bool) -> Result<()> {
+    if name.is_none() && template == "default" {
+        let cwd = std::env::current_dir()?;
+        let path = crate::runtime::scaffold_hanzo_toml(&cwd, None, force)?;
+        println!(
+            "{} Created {}",
+            "✅".green(),
+            path.display().to_string().yellow()
+        );
+        return Ok(());
+    }
+
     let project_name = name.unwrap_or_else(|| "hanzo-project".to_string());
     let project_path = Path::new(&project_name);
 
-    if project_path.exists() {
+    if project_path.exists() && !force {
         anyhow::bail!("Directory {} already exists", project_name);
     }
 
@@ -203,6 +214,8 @@ pub async fn run(template: String, name: Option<String>) -> Result<()> {
         "typescript" => create_typescript_project(project_path)?,
         _ => create_default_project(project_path)?,
     }
+
+    let _ = crate::runtime::scaffold_hanzo_toml(project_path, Some(&project_name), force)?;
 
     println!("{} Project created successfully!", "✅".green());
     println!("\nNext steps:");
