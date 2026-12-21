@@ -93,6 +93,7 @@ const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
 const FLEET_WORKERS_PATH: &str = "/v1/fleet/workers";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
+const DEVICES_PATH: &str = "/v1/devices";
 const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
 const TERMINAL_ACTIVITY_STATES: &[&str] = &[
@@ -1898,7 +1899,7 @@ async fn fetch_machines(
         Err(_) if targets.is_some() => None,
         Err(e) => return Err(e),
     };
-    Ok(normalize_machines(
+    let mut machines = normalize_machines(
         fleet_ok.as_ref(),
         targets.as_ref(),
         exclude_busy,
@@ -1906,7 +1907,9 @@ async fn fetch_machines(
         capability,
         backend,
         limit,
-    ))
+    );
+    attach_devices(seam, &mut machines).await;
+    Ok(machines)
 }
 
 fn is_scheduled_job(row: &Value) -> bool {
@@ -2000,12 +2003,11 @@ fn why_job_waiting(row: &Value, machines: &[Value]) -> Option<String> {
     let why = if let Some(target) = queue.strip_prefix("gpu:") {
         let lower = target.to_ascii_lowercase();
         let found = machines.iter().find(|m| {
-            m.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
-                || m.get("hostname")
+            ["id", "hostname", "device"].iter().any(|key| {
+                m.get(*key)
                     .and_then(Value::as_str)
                     .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+            })
         });
         match found {
             Some(m) => held(m),
@@ -2132,6 +2134,15 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
         ns
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
+    // A job's queue names its machine by device id; a target named by hostname matches either.
+    let mut wanted: Vec<String> = Vec::new();
+    if let Some(t) = args.target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        wanted.push(t.to_string());
+        if let Ok(queue) = target_queue(seam, Some(t)).await {
+            wanted.push(queue.trim_start_matches("gpu:").to_string());
+            wanted.push(queue);
+        }
+    }
     let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
     let mut results: Vec<Value> = Vec::new();
     let mut cursor = String::new();
@@ -2159,13 +2170,13 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
             if args.active && TERMINAL_ACTIVITY_STATES.contains(&st) {
                 continue;
             }
-            if let Some(ref target) = args.target {
+            if !wanted.is_empty() {
                 let tq = row
                     .get("taskQueue")
                     .or_else(|| row.get("task_queue"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !job_matches_target(tq, target) {
+                if !wanted.iter().any(|t| job_matches_target(tq, t)) {
                     continue;
                 }
             }
@@ -2314,17 +2325,112 @@ pub fn parse_targets(target: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Map `None`, `"any"`, or `"runs"` to shared `"runs"`, and `<machine>` to `"gpu:<machine>"`.
-pub fn resolve_task_queue(target: Option<&str>) -> String {
+/// A device id, the only name of a machine a queue accepts: `dev_` or `src_` and 32 lowercase hex digits.
+fn is_device_id(t: &str) -> bool {
+    t.strip_prefix("dev_")
+        .or_else(|| t.strip_prefix("src_"))
+        .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// The device id of the machine called `name` among the caller's devices: a case-insensitive
+/// exact match on the name, an online device preferred, and among those the fleet node (the
+/// daemon that claims jobs) over a desktop.
+fn device_id(devices: &[&Value], name: &str) -> Result<String> {
+    let text = |d: &Value, key: &str| d.get(key).and_then(Value::as_str).unwrap_or("?").to_string();
+    let list = |rows: &[&Value]| {
+        rows.iter()
+            .map(|d| format!("{} ({}, {})", text(*d, "id"), text(*d, "name"), text(*d, "state")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let named: Vec<&Value> = devices
+        .iter()
+        .copied()
+        .filter(|d| text(*d, "name").eq_ignore_ascii_case(name))
+        .collect();
+    let online: Vec<&Value> = named
+        .iter()
+        .copied()
+        .filter(|d| text(*d, "state") == "online")
+        .collect();
+    let live = if online.is_empty() { named } else { online };
+    let nodes: Vec<&Value> = live
+        .iter()
+        .copied()
+        .filter(|d| d.get("fleet").and_then(Value::as_bool) == Some(true) && text(*d, "kind") == "node")
+        .collect();
+    let pool = if nodes.is_empty() { live } else { nodes };
+    match pool.as_slice() {
+        [d] => {
+            let id = text(*d, "id");
+            if is_device_id(&id) {
+                Ok(id)
+            } else {
+                bail!("device {name:?} has no usable id: {}", list(&[*d]))
+            }
+        }
+        [] => bail!("no device named {name:?}; your devices: {}", list(devices)),
+        many => bail!("{name:?} names several devices: {}; pass the device id", list(many)),
+    }
+}
+
+/// The queue a target names: the shared `runs` for none or `any`, else `gpu:<device id>`. A
+/// machine name resolves through the device registry; a queue never carries a name.
+async fn target_queue(seam: &Seam, target: Option<&str>) -> Result<String> {
     let cleaned = target.map(str::trim).unwrap_or("");
     if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("any") || cleaned == DEFAULT_JOBS_NAMESPACE
     {
-        return DEFAULT_JOBS_NAMESPACE.to_string();
+        return Ok(DEFAULT_JOBS_NAMESPACE.to_string());
     }
-    if cleaned.starts_with("gpu:") {
-        return cleaned.to_string();
+    let name = cleaned.strip_prefix("gpu:").unwrap_or(cleaned);
+    if is_device_id(name) {
+        return Ok(format!("gpu:{name}"));
     }
-    format!("gpu:{cleaned}")
+    let answer = seam
+        .send_json(
+            Method::GET,
+            DEVICES_PATH,
+            &encode_query(&[("scope".to_string(), "all".to_string())]),
+            None,
+            "list linked devices",
+        )
+        .await?;
+    let rows = extract_rows(&answer, &["devices", "data"]);
+    Ok(format!("gpu:{}", device_id(&rows, name)?))
+}
+
+/// Give each machine row the device id its queue is named by, when the registry knows it.
+async fn attach_devices(seam: &Seam, machines: &mut [Value]) {
+    let Ok(answer) = seam
+        .send_json(
+            Method::GET,
+            DEVICES_PATH,
+            &encode_query(&[("scope".to_string(), "all".to_string())]),
+            None,
+            "list linked devices",
+        )
+        .await
+    else {
+        return;
+    };
+    let rows = extract_rows(&answer, &["devices", "data"]);
+    for machine in machines.iter_mut() {
+        let name = machine
+            .get("hostname")
+            .or_else(|| machine.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Ok(id) = device_id(&rows, &name) else {
+            continue;
+        };
+        if let Some(obj) = machine.as_object_mut() {
+            let queue = json!(format!("gpu:{id}"));
+            obj.insert("device".into(), json!(id));
+            obj.insert("job_queue".into(), queue.clone());
+            obj.insert("task_queue".into(), queue);
+        }
+    }
 }
 
 fn write_canonical_string(s: &str, out: &mut String) {
@@ -2716,7 +2822,7 @@ async fn dispatch_single_gpu_activity(
     } else {
         "any"
     };
-    let queue = resolve_task_queue(Some(raw_target));
+    let queue = target_queue(seam, Some(raw_target)).await?;
     let sched_to_close = if is_targeted { "72h" } else { "24h" };
     let when_idle_only = !opts.allow_when_busy;
 
@@ -3813,7 +3919,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 q.push(("id".to_string(), id));
             }
             if let Some(p) = opts.program {
-                q.push(("program".to_string(), p));
+                q.push(("programId".to_string(), p));
             }
             if let Some(limit) = opts.limit {
                 q.push(("limit".to_string(), limit.to_string()));
@@ -5227,6 +5333,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", "/v1/devices?scope=all") => (200, test_devices()),
                 ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => (
                     200,
                     json!({
@@ -5445,13 +5552,66 @@ mod tests {
         }
     }
 
+    const DGX_ID: &str = "dev_00000000000000000000000000000d01";
+    const RA_ID: &str = "src_00000000000000000000000000000a01";
+    const EVO_DESKTOP_ID: &str = "dev_00000000000000000000000000000e01";
+    const EVO_NODE_ID: &str = "dev_00000000000000000000000000000e02";
+    const EVO_STALE_ID: &str = "dev_00000000000000000000000000000e03";
+
+    fn test_devices() -> Value {
+        json!({ "devices": [
+            { "id": DGX_ID, "name": "dgx", "state": "online", "kind": "desktop" },
+            { "id": RA_ID, "name": "ra", "state": "online", "kind": "desktop" },
+            { "id": EVO_STALE_ID, "name": "evo", "state": "offline", "kind": "node", "fleet": true },
+            { "id": EVO_DESKTOP_ID, "name": "evo", "state": "online", "kind": "desktop" },
+            { "id": EVO_NODE_ID, "name": "EVO", "state": "online", "kind": "node", "fleet": true }
+        ] })
+    }
+
+    #[test]
+    fn a_machine_name_resolves_to_its_live_device_id() {
+        let devices = test_devices();
+        let rows = extract_rows(&devices, &["devices"]);
+        assert_eq!(device_id(&rows, "dgx").unwrap(), DGX_ID);
+        assert_eq!(device_id(&rows, "RA").unwrap(), RA_ID);
+        // The online fleet node outranks the online desktop and the stale daemon row.
+        assert_eq!(device_id(&rows, "evo").unwrap(), EVO_NODE_ID);
+        let missing = device_id(&rows, "nope").unwrap_err().to_string();
+        assert!(missing.contains("nope") && missing.contains(DGX_ID), "{missing}");
+        let two = json!([
+            { "id": DGX_ID, "name": "dgx", "state": "online" },
+            { "id": EVO_DESKTOP_ID, "name": "dgx", "state": "online" }
+        ]);
+        let ambiguous = device_id(&extract_rows(&two, &[]), "dgx").unwrap_err().to_string();
+        assert!(ambiguous.contains(DGX_ID) && ambiguous.contains(EVO_DESKTOP_ID), "{ambiguous}");
+        assert!(is_device_id(DGX_ID) && is_device_id(RA_ID));
+        assert!(!is_device_id("dgx") && !is_device_id("dev_xyz") && !is_device_id("gpu:dgx"));
+    }
+
+    #[tokio::test]
+    async fn a_queue_never_carries_a_machine_name() {
+        let (base_url, reqs) = spawn_mock_dispatch_server(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/devices?scope=all") => (200, test_devices()),
+            _ => (404, json!({"error": "not found"})),
+        })
+        .await;
+        let seam = Seam::for_http_test(&base_url, "test-token", None);
+        for shared in [None, Some("any"), Some("runs"), Some(" ")] {
+            assert_eq!(target_queue(&seam, shared).await.unwrap(), "runs");
+        }
+        // An id, bare or prefixed, is used as given and asks the registry nothing.
+        assert_eq!(target_queue(&seam, Some(DGX_ID)).await.unwrap(), format!("gpu:{DGX_ID}"));
+        let prefixed = format!("gpu:{RA_ID}");
+        assert_eq!(target_queue(&seam, Some(&prefixed)).await.unwrap(), prefixed);
+        assert!(reqs.lock().unwrap().is_empty());
+        assert_eq!(target_queue(&seam, Some("dgx")).await.unwrap(), format!("gpu:{DGX_ID}"));
+        assert_eq!(target_queue(&seam, Some("gpu:evo")).await.unwrap(), format!("gpu:{EVO_NODE_ID}"));
+        let err = target_queue(&seam, Some("nope")).await.unwrap_err().to_string();
+        assert!(err.contains("no device named"), "{err}");
+    }
+
     #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
-        assert_eq!(resolve_task_queue(None), "runs");
-        assert_eq!(resolve_task_queue(Some("any")), "runs");
-        assert_eq!(resolve_task_queue(Some("runs")), "runs");
-        assert_eq!(resolve_task_queue(Some("dgx")), "gpu:dgx");
-        assert_eq!(resolve_task_queue(Some("gpu:evo")), "gpu:evo");
 
         // Deterministic canonical SHA-256 contract under `runs` namespace + volatile key stripping.
         let mut p1 = Map::new();
@@ -5542,6 +5702,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", "/v1/devices?scope=all") => (200, test_devices()),
                 ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
                     (200, json!({"activities": []}))
                 }
@@ -5572,7 +5733,7 @@ mod tests {
         };
         let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
         assert_eq!(dispatched["machine"], json!("dgx"));
-        assert_eq!(dispatched["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dispatched["taskQueue"], json!(format!("gpu:{DGX_ID}")));
         assert_eq!(dispatched["deduplicated"], json!(false));
         assert_eq!(dispatched["existing"], json!(false));
         assert_eq!(dispatched["worker_budget_seconds"], json!(900));
@@ -5586,7 +5747,7 @@ mod tests {
             .collect();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].path, "/v1/flow/namespaces/runs/activities");
-        assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(posts[0].body["taskQueue"], json!(format!("gpu:{DGX_ID}")));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
         assert_eq!(posts[0].body["activityType"]["name"], json!("research.bench"));
         assert_eq!(posts[0].body["startToCloseTimeout"], json!("900s"));
@@ -5608,7 +5769,7 @@ mod tests {
             .iter()
             .filter_map(|r| r["taskQueue"].as_str())
             .collect();
-        assert_eq!(queues, vec!["gpu:dgx", "gpu:ra"]);
+        assert_eq!(queues, vec![format!("gpu:{DGX_ID}"), format!("gpu:{RA_ID}")]);
 
         // 3. When all matching machines are busy, falls back to shared `"runs"` queue
         reqs.lock().unwrap().clear();
@@ -5642,6 +5803,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", "/v1/devices?scope=all") => (200, test_devices()),
                 ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
                     (200, json!({"activities": vals}))
@@ -5691,7 +5853,7 @@ mod tests {
         assert_eq!(dry["dry_run"], json!(true));
         assert_eq!(dry["would_dispatch"], json!(true));
         assert_eq!(dry["deduplicated"], json!(false));
-        assert_eq!(dry["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dry["taskQueue"], json!(format!("gpu:{DGX_ID}")));
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -5866,6 +6028,7 @@ mod tests {
                             json!({"workers": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", "/v1/devices?scope=all") => (200, test_devices()),
                         ("GET", p)
                             if p.starts_with("/v1/flow/namespaces/runs/activities?") =>
                         {
