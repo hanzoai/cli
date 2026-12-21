@@ -1344,6 +1344,16 @@ both are pure functions of the resolved ROUTE, so every reader agrees without co
     An append, so the harness keeps its own tool-use/safety prompt; an untiered id
     rides no carrier and so claims nothing.
 
+**A test owns the `hanzod` it starts.** `hanzo model list` and a few other commands start the
+daemon and leave it running, detached in its own process group, so the end of a test that runs
+`hanzo` under a throwaway HOME leaves a daemon on every interface under a deleted HOME. Such a test
+`mod support;` (`tests/support/mod.rs`): `support::reap(home)` signals the group of every `hanzod.pid`
+below the home and of every process whose HOME is it (Linux), SIGTERM then SIGKILL after five
+seconds, and never a pid the home does not own; `support::LOOPBACK` (`HANZOD_MESH_BIND=127.0.0.1`,
+`hanzod`'s own setting) keeps the daemon off every interface while it runs. A home that is a value
+reaps in `Drop`; one that is a static (`tests/cli.rs`) reaps in an `atexit` handler.
+`tests/reaper.rs` is the proof.
+
 **Key entry points**: `src/main.rs` (clap tree + bare-`hanzo` flatten), `src/commands/`
 (one module per resource; `product/` = generated cloud tree), `src/iam/` (identity,
 token store, HIP-0111 OIDC PKCE), `gen:src/` (coding wrapper). Secrets arrive
