@@ -111,6 +111,7 @@ pub fn install_panic_hook(telemetry: &hanzo_event::Telemetry) {
 pub fn label(command: &Commands) -> &'static str {
     match command {
         Commands::Dev(..) => "dev",
+        Commands::Console(..) => "console",
         Commands::Factory { .. } => "factory",
         Commands::Git => "git",
         Commands::Ci { .. } => "ci",

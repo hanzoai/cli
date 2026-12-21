@@ -1218,7 +1218,7 @@ pub(crate) enum AuthCommands {
         /// Path to SSH public key (default: ~/.ssh/id_ed25519.pub)
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
-        /// Path to write the signed certificate (default: ~/.ssh/hanzo-cert.pub)
+        /// Path to write the signed certificate (default: ~/.hanzo/auth/ssh-cert.pub)
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
         /// Certificate lifetime (default: 8h, max: 24h)

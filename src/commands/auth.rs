@@ -226,9 +226,23 @@ pub(crate) fn validate_ssh_cert_ttl(raw: &str) -> Result<u64> {
     Ok(total_secs)
 }
 
+fn resolved_home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| anyhow!("cannot determine home directory"))
+}
+
 fn default_ssh_path(filename: &str) -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot determine home directory"))?;
-    Ok(home.join(".ssh").join(filename))
+    Ok(resolved_home_dir()?.join(".ssh").join(filename))
+}
+
+pub(crate) fn default_ssh_cert_path() -> Result<PathBuf> {
+    Ok(resolved_home_dir()?
+        .join(".hanzo")
+        .join("auth")
+        .join("ssh-cert.pub"))
 }
 
 /// Request a signed OpenSSH user certificate from `{api_url}/v1/iam/ssh/certificate`.
@@ -427,7 +441,7 @@ pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Re
     };
     let out_path = match opts.out {
         Some(p) => p,
-        None => default_ssh_path("hanzo-cert.pub")?,
+        None => default_ssh_cert_path()?,
     };
 
     let raw_key = std::fs::read_to_string(&key_path)

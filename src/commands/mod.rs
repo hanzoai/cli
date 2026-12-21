@@ -20,6 +20,7 @@ pub mod engine;
 pub mod eval;
 pub mod factory;
 pub mod forward;
+pub mod git_ssh;
 pub mod graph;
 pub mod kms;
 pub mod learn;

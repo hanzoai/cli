@@ -1,15 +1,15 @@
 //! The root man page — what `hanzo --help` prints.
 //!
-//! Renders strictly the 26 canonical top-level commands read directly off the
-//! Clap parser: 14 canonical nouns, 8 universal lifecycle verbs, and 4 onboarding
+//! Renders strictly the 27 canonical top-level commands read directly off the
+//! Clap parser: 15 canonical nouns, 8 universal lifecycle verbs, and 4 onboarding
 //! & connection verbs (`login`, `init`, `link`, `doctor`). Generated cloud
 //! products live cleanly beneath `hanzo cloud <product>`.
 
 use colored::Colorize;
 
 pub const CANONICAL_NOUNS: &[&str] = &[
-    "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent", "compute",
-    "cloud", "auth", "config",
+    "dev", "console", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
+    "compute", "cloud", "auth", "config",
 ];
 
 pub const LIFECYCLE_VERBS: &[&str] = &[
@@ -111,7 +111,7 @@ pub fn page(cmd: &clap::Command) -> String {
         o.push_str(&format!("     {}\n        {}\n\n", b(f), d));
     }
 
-    o.push_str(&format!("{}\n", b("NOUNS (14)")));
+    o.push_str(&format!("{}\n", b("NOUNS (15)")));
     for &name in CANONICAL_NOUNS {
         entry(&mut o, name, &about_of(cmd, name));
     }
@@ -165,7 +165,7 @@ mod tests {
             .chain(ONBOARDING_VERBS.iter())
             .copied()
             .collect();
-        assert_eq!(expected.len(), 26);
+        assert_eq!(expected.len(), 27);
 
         let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
         let actual_set: std::collections::BTreeSet<&str> = merged
@@ -173,7 +173,7 @@ mod tests {
             .map(clap::Command::get_name)
             .collect();
         assert_eq!(actual_set, expected_set);
-        assert_eq!(merged.get_subcommands().count(), 26);
+        assert_eq!(merged.get_subcommands().count(), 27);
 
         for name in &expected {
             let sub = hand.find_subcommand(name).expect("command exists");

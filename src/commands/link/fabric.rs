@@ -118,6 +118,15 @@ pub async fn connect_git(
         .await;
     }
     ensure_git_zt_ssh_config(port)?;
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = crate::commands::git_ssh::ensure_scoped_git_ssh_config(&home, &exe);
+        }
+    }
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let fqn = caller.scope("git.hanzo")?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
