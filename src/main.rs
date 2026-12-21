@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod iam;
 mod image;
+mod runtime;
 mod telemetry;
 #[cfg(unix)]
 mod zap;
@@ -127,8 +128,10 @@ enum Commands {
     Run {
         /// Model ID/alias, project directory, registered app name, script, or image
         target: String,
+        /// Unified execution, resource, and placement flags
+        #[command(flatten)]
+        exec: runtime::ExecFlags,
         /// Arguments or prompt passed to the target
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
 

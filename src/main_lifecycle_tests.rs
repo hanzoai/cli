@@ -124,7 +124,7 @@ fn canonical_resource_vocabulary_parses_cleanly() {
         Cli::try_parse_from(["hanzo", "run", "zen-nano", "explain", "k3s"]).expect("hanzo run");
     assert!(matches!(
         run_cmd.command,
-        Some(Commands::Run { target, args }) if target == "zen-nano" && args == ["explain", "k3s"]
+        Some(Commands::Run { target, args, .. }) if target == "zen-nano" && args == ["explain", "k3s"]
     ));
     assert!(matches!(
         Cli::try_parse_from(["hanzo", "ps", "--json"])

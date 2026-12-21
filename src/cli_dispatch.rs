@@ -7,7 +7,7 @@ use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::product::Seam;
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::{commands, config, iam};
+use crate::{commands, config, iam, runtime};
 use crate::{
     AgentCommands, AppCommands, AuthCommands, BotCommands, ChainCommands, CloudCommands, Commands,
     ComputeCommands, ConfigCommands, ContributeCommands, HostCommands, LinkCommands, MineCommands,
@@ -38,7 +38,45 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         },
 
         // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────
-        Commands::Run { target, args } => resources::run_target(&mut config, target, args).await?,
+        Commands::Run { target, exec, args } => {
+            if exec.has_placement_override() {
+                let req = exec.to_request("run", Some(target.clone()), true)?;
+                let (plan, seam) = runtime::resolve_placement_live(&mut config, &req).await?;
+                if exec.dry_run {
+                    runtime::emit_plan(&plan, exec.json)?;
+                    return Ok(());
+                }
+                if !matches!(plan.mode, runtime::PlacementMode::Local) {
+                    let seam = seam.ok_or_else(|| {
+                        anyhow::anyhow!("remote execution requires authentication — run `hanzo login`")
+                    })?;
+                    let mut cmd = format!("hanzo run {}", target.trim());
+                    if !args.is_empty() {
+                        cmd.push(' ');
+                        cmd.push_str(&args.join(" "));
+                    }
+                    let out = dispatch_gpu_queue(
+                        &seam,
+                        &GpuQueueDispatchOptions {
+                            command: cmd,
+                            target: plan.dispatch_target(),
+                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                            max_compute_seconds: plan.timeout_secs,
+                            activity_type: Some("research.bench".to_string()),
+                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                            wait: plan.watch && !plan.detach,
+                            wait_timeout_seconds: plan.timeout_secs,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                    runtime::emit_receipt(&receipt, exec.json)?;
+                    return Ok(());
+                }
+            }
+            resources::run_target(&mut config, target, args).await?
+        }
         Commands::Ps { json } => lifecycle::ps(json).await?,
         Commands::Logs {
             target,
@@ -98,18 +136,41 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
 async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> Result<()> {
     match command {
         ModelCommands::Train {
+            target,
             checkpoint,
             from,
             steps,
             exclusion_manifest,
             study,
-            on,
-            json: as_json,
+            exec,
         } => {
-            let seam = Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?;
+            let model_id = target
+                .or(checkpoint)
+                .or_else(|| exec.model.clone())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "model or checkpoint is required (e.g. `hanzo model train zen7` or `--checkpoint zen7_10k`)"
+                    )
+                })?;
+            let req = exec.to_request("model.train", Some(model_id.clone()), false)?;
+            let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
+            if exec.dry_run {
+                return runtime::emit_plan(&plan, exec.json);
+            }
+            if matches!(plan.mode, runtime::PlacementMode::Local) {
+                anyhow::bail!(
+                    "local training runner is not installed on this host; run with `--on <machine>` or `--on cloud` (use `--dry-run` to preview placement)"
+                );
+            }
+            let seam = match seam {
+                Some(s) => s,
+                None => Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?,
+            };
             let mut cmd = format!(
                 "hanzo model train --checkpoint {} --steps {} --exclusion-manifest {}",
-                checkpoint.trim(),
+                model_id,
                 steps,
                 exclusion_manifest.trim()
             );
@@ -120,33 +181,43 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                 &seam,
                 &GpuQueueDispatchOptions {
                     command: cmd,
-                    target: on,
+                    target: plan.dispatch_target(),
+                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    max_compute_seconds: plan.timeout_secs,
                     activity_type: Some("research.train".to_string()),
                     namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
                     study_id: study,
+                    wait: plan.watch && !plan.detach,
+                    wait_timeout_seconds: plan.timeout_secs,
                     ..Default::default()
                 },
             )
             .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                println!(
-                    "Queued model training run for {} (steps={steps}, manifest={exclusion_manifest})",
-                    checkpoint
-                );
-            }
-            Ok(())
+            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            runtime::emit_receipt(&receipt, exec.json)
         }
         ModelCommands::Distill {
             teacher,
             student,
             from,
             study,
-            on,
-            json: as_json,
+            exec,
         } => {
-            let seam = Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?;
+            let model_label = format!("{}->{}", teacher.trim(), student.trim());
+            let req = exec.to_request("model.distill", Some(model_label), false)?;
+            let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
+            if exec.dry_run {
+                return runtime::emit_plan(&plan, exec.json);
+            }
+            if matches!(plan.mode, runtime::PlacementMode::Local) {
+                anyhow::bail!(
+                    "local distillation runner is not installed on this host; run with `--on <machine>` or `--on cloud` (use `--dry-run` to preview placement)"
+                );
+            }
+            let seam = match seam {
+                Some(s) => s,
+                None => Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?,
+            };
             let mut cmd = format!(
                 "hanzo model distill --teacher {} --student {}",
                 teacher.trim(),
@@ -159,29 +230,112 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                 &seam,
                 &GpuQueueDispatchOptions {
                     command: cmd,
-                    target: on,
+                    target: plan.dispatch_target(),
+                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    max_compute_seconds: plan.timeout_secs,
                     activity_type: Some("research.train".to_string()),
                     namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
                     study_id: study,
+                    wait: plan.watch && !plan.detach,
+                    wait_timeout_seconds: plan.timeout_secs,
                     ..Default::default()
                 },
             )
             .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                println!("Queued distillation run: {teacher} -> {student}");
-            }
-            Ok(())
+            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            runtime::emit_receipt(&receipt, exec.json)
         }
-        ModelCommands::Edit(args) => commands::forward::wsp(args).await,
+        ModelCommands::Edit(args) => {
+            if runtime::has_exec_flags(&args.args) {
+                let (exec, rest) = runtime::extract_exec_flags(&args.args)?;
+                let inferred_model = exec.model.clone().or_else(|| {
+                    rest.iter()
+                        .find(|a| !a.starts_with('-'))
+                        .cloned()
+                });
+                let req = exec.to_request("model.edit", inferred_model, true)?;
+                let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
+                if exec.dry_run {
+                    return runtime::emit_plan(&plan, exec.json);
+                }
+                if !matches!(plan.mode, runtime::PlacementMode::Local) {
+                    let seam = seam.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "remote model edit requires authentication — run `hanzo login`"
+                        )
+                    })?;
+                    let cmd = if rest.is_empty() {
+                        "hanzo model edit".to_string()
+                    } else {
+                        format!("hanzo model edit {}", rest.join(" "))
+                    };
+                    let out = dispatch_gpu_queue(
+                        &seam,
+                        &GpuQueueDispatchOptions {
+                            command: cmd,
+                            target: plan.dispatch_target(),
+                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                            max_compute_seconds: plan.timeout_secs,
+                            activity_type: Some("research.train".to_string()),
+                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                            wait: plan.watch && !plan.detach,
+                            wait_timeout_seconds: plan.timeout_secs,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                    return runtime::emit_receipt(&receipt, exec.json);
+                }
+                return commands::forward::wsp(commands::forward::Forward { args: rest }).await;
+            }
+            commands::forward::wsp(args).await
+        }
         ModelCommands::Learn(args) => commands::learn::run(config, args).await,
         ModelCommands::Weights { command } => commands::weights::run(command).await,
         ModelCommands::Serve {
             model,
             overlay,
+            exec,
             passthrough,
-        } => commands::engine::serve(config, model, overlay, passthrough).await,
+        } => {
+            if exec.has_placement_override() {
+                let req = exec.to_request("model.serve", Some(model.clone()), true)?;
+                let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
+                if exec.dry_run {
+                    return runtime::emit_plan(&plan, exec.json);
+                }
+                if !matches!(plan.mode, runtime::PlacementMode::Local) {
+                    let seam = seam.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "remote model serving requires authentication — run `hanzo login`"
+                        )
+                    })?;
+                    let mut cmd = format!("hanzo model serve {}", model.trim());
+                    if let Some(ov) = overlay.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        cmd.push_str(&format!(" --overlay {ov}"));
+                    }
+                    let out = dispatch_gpu_queue(
+                        &seam,
+                        &GpuQueueDispatchOptions {
+                            command: cmd,
+                            target: plan.dispatch_target(),
+                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                            max_compute_seconds: plan.timeout_secs,
+                            activity_type: Some("research.bench".to_string()),
+                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                            wait: plan.watch && !plan.detach,
+                            wait_timeout_seconds: plan.timeout_secs,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                    return runtime::emit_receipt(&receipt, exec.json);
+                }
+            }
+            commands::engine::serve(config, model, overlay, passthrough).await
+        }
         ModelCommands::List { json } => resources::model_list(json).await,
         ModelCommands::Pull { model, node } => resources::model_pull(&model, &node).await,
         ModelCommands::Inspect {
