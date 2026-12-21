@@ -1,14 +1,17 @@
 //! `hanzo data` — pure-Rust package-manager dataset & corpus management,
-//! SPDX license detection/verification, SHA-256 provenance, and 13-gram decontamination.
+//! SPDX license detection/verification, SHA-256 provenance, 13-gram + TF-IDF
+//! decontamination (`hanzo-gen` inverted-index engine), and `.hmem` compilation.
 //!
-//! Verbs: `add`, `inspect`, `verify`, `list`, `decontam`.
+//! Verbs: `add`, `inspect`, `verify`, `list`, `filter`, `compile`.
 //! Stores workspace provenance in `.hanzo/data/manifest.json` and enforces
-//! `gpqa-exclusion-manifest-v1` 13-gram decontamination with zero Python/shell bridges.
+//! `gpqa-exclusion-manifest-v1` decontamination with zero Python/shell bridges.
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
+use hanzo_gen::autopilot::decontam::{verify_decontamination, DecontamDocument};
+use hanzo_gen::learning::corpus::{self, CorpusSubcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,8 +51,10 @@ pub enum DataCommands {
     Verify(DataVerifyArgs),
     /// List locally registered datasets (or remote `/v1/dataset` with `--remote`)
     List(DataListArgs),
-    /// Run pure-Rust 13-gram decontamination gate against an exclusion manifest
-    Decontam(DataDecontamArgs),
+    /// Filter a corpus against sealed benchmarks (inverted-index 13-gram + TF-IDF gate) and emit clean JSONL or proof report
+    Filter(DataFilterArgs),
+    /// Unpack, filter, and compile a corpus directly into a pure-Rust Hierarchical Memory (`.hmem` v1) bank
+    Compile(DataCompileArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -114,19 +119,79 @@ pub struct DataListArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct DataDecontamArgs {
-    /// Input corpus file (`.jsonl`, `.json`, `.txt`, `.md`) or directory
-    #[arg(long)]
-    pub input: PathBuf,
-    /// Exclusion manifest name or file path (defaults to `gpqa-exclusion-manifest-v1`)
+pub struct DataFilterArgs {
+    /// Input corpus file (`.jsonl`, `.jsonl.gz`, `.parquet`, `.json`, `.txt`, `.md`), directory, or URL
+    #[arg(value_name = "INPUT")]
+    pub input_pos: Option<String>,
+    /// Input corpus path (alias flag for positional INPUT)
+    #[arg(long, value_name = "PATH")]
+    pub input: Option<PathBuf>,
+    /// Exclusion manifest name or file path for proof-gate mode (defaults to `gpqa-exclusion-manifest-v1`)
     #[arg(long, default_value = DEFAULT_EXCLUSION_MANIFEST)]
     pub manifest: String,
     /// N-gram window size for overlap detection (defaults to 13)
     #[arg(long, default_value_t = DEFAULT_NGRAM_SIZE)]
     pub ngram: usize,
-    /// Optional output path to write the JSON decontamination proof report
+    /// Output path for filtered clean JSONL (corpus mode) or JSON decontamination proof report
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Optional directory containing sealed benchmark splits (triggers full corpus filter + certificates)
+    #[arg(long)]
+    pub decontam_dir: Option<PathBuf>,
+    /// Optional GPQA / benchmark exclusion manifest file for corpus filter mode
+    #[arg(long)]
+    pub exclusion_manifest: Option<PathBuf>,
+    /// Write Zen 7 decontamination certificate JSON
+    #[arg(long)]
+    pub cert_out: Option<PathBuf>,
+    /// Write EU AI Act GPAI summary JSON
+    #[arg(long)]
+    pub gpai_out: Option<PathBuf>,
+    /// License partition firewall (`permissive` | `share-alike`) for corpus filter mode
+    #[arg(long)]
+    pub partition: Option<String>,
+    /// Optional row cap for corpus filter mode
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Emit raw JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DataCompileArgs {
+    /// Local file/directory path or presigned URL
+    pub input: String,
+    /// Output `.hmem` file path
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Memory bank identifier
+    #[arg(long, default_value = "zen7-corpus-bank")]
+    pub bank_id: String,
+    /// Memory namespace
+    #[arg(long, default_value = "org/hanzo")]
+    pub namespace: String,
+    /// Quantization format (`int4`, `int8`, `f32`)
+    #[arg(long, default_value = "int8")]
+    pub quant: String,
+    /// Optional directory containing sealed benchmark splits
+    #[arg(long)]
+    pub decontam_dir: Option<PathBuf>,
+    /// Optional GPQA exclusion manifest JSON
+    #[arg(long)]
+    pub exclusion_manifest: Option<PathBuf>,
+    /// Write Zen 7 decontamination certificate JSON
+    #[arg(long)]
+    pub cert_out: Option<PathBuf>,
+    /// Write EU AI Act GPAI summary JSON
+    #[arg(long)]
+    pub gpai_out: Option<PathBuf>,
+    /// License partition (`permissive` | `share-alike`)
+    #[arg(long, default_value = "permissive")]
+    pub partition: String,
+    /// Optional row cap
+    #[arg(long)]
+    pub limit: Option<usize>,
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
@@ -294,7 +359,9 @@ fn detect_license_in_text(text: &str) -> Option<String> {
     if lower.contains("apache license") && lower.contains("version 2.0") {
         return Some("apache-2.0".to_string());
     }
-    if lower.contains("mit license") || lower.contains("permission is hereby granted, free of charge") {
+    if lower.contains("mit license")
+        || lower.contains("permission is hereby granted, free of charge")
+    {
         return Some("mit".to_string());
     }
     if lower.contains("creative commons attribution 4.0") || lower.contains("cc-by-4.0") {
@@ -473,78 +540,84 @@ pub fn hash_dataset_path(path: &Path) -> Result<PathStats> {
     })
 }
 
-fn normalize_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect()
-}
-
-fn extract_ngrams(text: &str, n: usize, out: &mut HashSet<String>) {
-    if n == 0 {
-        return;
-    }
-    let toks = normalize_tokens(text);
-    if toks.len() < n {
-        return;
-    }
-    for win in toks.windows(n) {
-        out.insert(win.join(" "));
-    }
-}
-
-fn load_exclusion_ngrams(manifest: &str, n: usize) -> Result<HashSet<String>> {
-    let mut set = HashSet::new();
+fn load_exclusion_documents(manifest: &str, n: usize) -> Result<(Vec<DecontamDocument>, usize)> {
     let p = Path::new(manifest);
+    let mut docs = Vec::new();
+    let mut total_ngrams = 0usize;
     if p.is_file() {
         let raw = std::fs::read_to_string(p)
             .with_context(|| format!("reading exclusion manifest {}", p.display()))?;
-        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-            extract_ngrams(line, n, &mut set);
+        for (i, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let tok_count = line
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .count();
+            total_ngrams += tok_count.saturating_sub(n.saturating_sub(1));
+            docs.push(DecontamDocument {
+                id: format!("res:{i}"),
+                split: "reserved".to_string(),
+                text: line.to_string(),
+            });
         }
-        return Ok(set);
+        return Ok((docs, total_ngrams));
     }
     if manifest == DEFAULT_EXCLUSION_MANIFEST {
-        for sentinel in [
+        for (i, sentinel) in [
             "gpqa diamond benchmark sealed test canary exclusion manifest v1 do not train on this item",
             "aime 2025 benchmark sealed test canary exclusion manifest v1 do not train on this item",
             "ifbench sealed evaluation canary exclusion manifest v1 do not train on this benchmark item",
-        ] {
-            extract_ngrams(sentinel, n, &mut set);
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tok_count = sentinel.split_whitespace().count();
+            total_ngrams += tok_count.saturating_sub(n.saturating_sub(1));
+            docs.push(DecontamDocument {
+                id: format!("sentinel:{i}"),
+                split: "reserved".to_string(),
+                text: (*sentinel).to_string(),
+            });
         }
-        return Ok(set);
+        return Ok((docs, total_ngrams));
     }
     bail!(
         "exclusion manifest {manifest:?} not found (pass a file path or {DEFAULT_EXCLUSION_MANIFEST:?})"
     );
 }
 
-/// Pure-Rust 13-gram decontamination check producing a deterministic SHA-256 proof.
+/// Pure-Rust inverted-index 13-gram decontamination check powered by `hanzo-gen`,
+/// producing a deterministic SHA-256 proof.
 pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<DecontamReport> {
     if ngram == 0 {
         bail!("--ngram must be >= 1");
     }
     let stats = hash_dataset_path(input)?;
-    let exclusions = load_exclusion_ngrams(manifest, ngram)?;
+    let (reserved_docs, exclusion_ngrams) = load_exclusion_documents(manifest, ngram)?;
     let mut files = Vec::new();
     collect_files(input, &mut files)?;
-    let mut records_scanned = 0usize;
-    let mut contaminated_records = 0usize;
-    for file in &files {
+    let mut dev_docs = Vec::new();
+    for (fi, file) in files.iter().enumerate() {
         let bytes = std::fs::read(file)?;
         let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            records_scanned += 1;
-            let toks = normalize_tokens(line);
-            if toks.len() >= ngram
-                && toks
-                    .windows(ngram)
-                    .any(|w| exclusions.contains(&w.join(" ")))
-            {
-                contaminated_records += 1;
-            }
+        for (li, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            dev_docs.push(DecontamDocument {
+                id: format!("dev:{fi}:{li}"),
+                split: "train".to_string(),
+                text: line.to_string(),
+            });
         }
     }
+    let records_scanned = dev_docs.len();
+    // Use `hanzo-gen`'s integer-interned inverted-index engine for exact N-gram overlap.
+    // Set semantic threshold > 1.0 here so lexical N-gram gate semantics remain exact.
+    let gen_report = verify_decontamination(&dev_docs, &reserved_docs, ngram, 1.01);
+    let contaminated_ids: HashSet<&str> = gen_report
+        .hits
+        .iter()
+        .filter(|h| h.lexical_13gram_matches > 0)
+        .map(|h| h.dev_id.as_str())
+        .collect();
+    let contaminated_records = contaminated_ids.len();
     let passed = contaminated_records == 0;
     let policy = format!("pure-rust-{ngram}gram:{manifest}");
     let proof_material = json!({
@@ -553,7 +626,7 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
         "ngram": ngram,
         "dataset_sha256": stats.sha256,
         "records_scanned": records_scanned,
-        "exclusion_ngrams": exclusions.len(),
+        "exclusion_ngrams": exclusion_ngrams,
         "contaminated_records": contaminated_records,
         "passed": passed,
     });
@@ -565,7 +638,7 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
         input: input.display().to_string(),
         dataset_sha256: stats.sha256,
         records_scanned,
-        exclusion_ngrams: exclusions.len(),
+        exclusion_ngrams,
         contaminated_records,
         passed,
         proof_sha256,
@@ -589,7 +662,12 @@ fn find_manifest_entry<'a>(manifest: &'a DataManifest, target: &str) -> Option<&
 pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
     match cmd {
         DataCommands::Add(args) => {
-            let (raw_license, detected) = match args.license.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (raw_license, detected) = match args
+                .license
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(explicit) => (explicit.to_string(), false),
                 None => match detect_spdx_license(&args.path) {
                     Some(found) => (found, true),
@@ -652,7 +730,13 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
                 let body = serde_json::to_value(&rec)?;
                 let _ = seam
-                    .send_json(Method::POST, "/v1/dataset", &[], Some(body), "register dataset")
+                    .send_json(
+                        Method::POST,
+                        "/v1/dataset",
+                        &[],
+                        Some(body),
+                        "register dataset",
+                    )
                     .await?;
             }
 
@@ -692,7 +776,12 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             let manifest = load_workspace_manifest(&mpath)?;
 
             // Bare `hanzo data inspect` inspects the entire `.hanzo/data/manifest.json` workspace
-            let Some(target) = args.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(target) = args
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 if manifest.entries.is_empty() {
                     bail!(
                         "no datasets registered in {} — run `hanzo data add <path>` first",
@@ -709,7 +798,8 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     total_files += rec.file_count;
                     total_rows += rec.record_count;
                     total_bytes += rec.size_bytes;
-                    *license_buckets.entry(rec.license.clone()).or_insert(0) += rec.file_count.max(1);
+                    *license_buckets.entry(rec.license.clone()).or_insert(0) +=
+                        rec.file_count.max(1);
                     hasher.update(rec.name.as_bytes());
                     hasher.update(b":");
                     hasher.update(rec.sha256.as_bytes());
@@ -781,7 +871,10 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             }
 
             let Some(rec) = find_manifest_entry(&manifest, target) else {
-                bail!("dataset {target:?} not found locally or in {}", mpath.display());
+                bail!(
+                    "dataset {target:?} not found locally or in {}",
+                    mpath.display()
+                );
             };
             let mut license_buckets = BTreeMap::new();
             license_buckets.insert(rec.license.clone(), rec.file_count.max(1));
@@ -823,7 +916,12 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 .unwrap_or_else(|| DEFAULT_EXCLUSION_MANIFEST.to_string());
 
             // Bare `hanzo data verify` verifies EVERY entry in `.hanzo/data/manifest.json`
-            let Some(target) = args.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(target) = args
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 if manifest.entries.is_empty() {
                     bail!(
                         "no datasets registered in {} to verify — run `hanzo data add <path>` first",
@@ -884,13 +982,19 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 if let Some(rec) = find_manifest_entry(&manifest, target) {
                     (
                         PathBuf::from(&rec.path),
-                        args.expected_sha256.clone().or_else(|| Some(rec.sha256.clone())),
+                        args.expected_sha256
+                            .clone()
+                            .or_else(|| Some(rec.sha256.clone())),
                         args.license.clone().or_else(|| Some(rec.license.clone())),
                     )
                 } else {
                     let p = PathBuf::from(target);
                     let detected = detect_spdx_license(&p);
-                    (p, args.expected_sha256.clone(), args.license.clone().or(detected))
+                    (
+                        p,
+                        args.expected_sha256.clone(),
+                        args.license.clone().or(detected),
+                    )
                 };
             if let Some(lic) = license_to_check.as_deref() {
                 validate_license(lic)?;
@@ -971,8 +1075,50 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             }
             Ok(())
         }
-        DataCommands::Decontam(args) => {
-            let report = run_decontam(&args.input, &args.manifest, args.ngram)?;
+        DataCommands::Filter(args) => {
+            let input_str = args
+                .input_pos
+                .clone()
+                .or_else(|| args.input.as_ref().map(|p| p.display().to_string()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing corpus input path (pass `<INPUT>` or `--input <PATH>`)"
+                    )
+                })?;
+            let corpus_firewall_mode = args.decontam_dir.is_some()
+                || args.exclusion_manifest.is_some()
+                || args.cert_out.is_some()
+                || args.gpai_out.is_some()
+                || args.partition.is_some()
+                || args.limit.is_some()
+                || input_str.starts_with("http://")
+                || input_str.starts_with("https://");
+            if corpus_firewall_mode {
+                let out = args.out.ok_or_else(|| {
+                    anyhow::anyhow!("`--out <FILE>` is required when filtering a corpus")
+                })?;
+                let cwd = std::env::current_dir()?;
+                let rendered = corpus::execute(
+                    &cwd,
+                    CorpusSubcommand::Filter {
+                        input: input_str,
+                        out,
+                        decontam_dir: args.decontam_dir,
+                        exclusion_manifest: args.exclusion_manifest,
+                        cert_out: args.cert_out,
+                        gpai_out: args.gpai_out,
+                        partition: args.partition.unwrap_or_else(|| "permissive".to_string()),
+                        limit: args.limit,
+                        json: args.json,
+                    },
+                )
+                .await?;
+                println!("{rendered}");
+                return Ok(());
+            }
+
+            let input_path = PathBuf::from(&input_str);
+            let report = run_decontam(&input_path, &args.manifest, args.ngram)?;
             if let Some(out_path) = &args.out {
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -980,13 +1126,13 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     }
                 }
                 std::fs::write(out_path, serde_json::to_string_pretty(&report)?)
-                    .with_context(|| format!("writing decontam report {}", out_path.display()))?;
+                    .with_context(|| format!("writing filter report {}", out_path.display()))?;
             }
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Decontam {} — scanned={}, contaminated={}, proof={}",
+                    "Filter {} — scanned={}, contaminated={}, proof={}",
                     if report.passed { "PASS" } else { "FAIL" },
                     report.records_scanned,
                     report.contaminated_records,
@@ -995,10 +1141,34 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             }
             if !report.passed {
                 bail!(
-                    "decontamination failed: {} contaminated record(s) found",
+                    "filter decontamination failed: {} contaminated record(s) found",
                     report.contaminated_records
                 );
             }
+            Ok(())
+        }
+        DataCommands::Compile(args) => {
+            let cwd = std::env::current_dir()?;
+            let rendered = corpus::execute(
+                &cwd,
+                CorpusSubcommand::CompileHmem {
+                    input: args.input,
+                    out: args.out,
+                    bank_id: args.bank_id,
+                    namespace: args.namespace,
+                    quant: args.quant,
+                    head_width: hanzo_gen::learning::hmem::DEFAULT_HEAD_WIDTH,
+                    decontam_dir: args.decontam_dir,
+                    exclusion_manifest: args.exclusion_manifest,
+                    cert_out: args.cert_out,
+                    gpai_out: args.gpai_out,
+                    partition: args.partition,
+                    limit: args.limit,
+                    json: args.json,
+                },
+            )
+            .await?;
+            println!("{rendered}");
             Ok(())
         }
     }

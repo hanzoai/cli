@@ -66,7 +66,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 }
                 if !matches!(plan.mode, runtime::PlacementMode::Local) {
                     let seam = seam.ok_or_else(|| {
-                        anyhow::anyhow!("remote execution requires authentication — run `hanzo login`")
+                        anyhow::anyhow!(
+                            "remote execution requires authentication — run `hanzo login`"
+                        )
                     })?;
                     let mut cmd = format!("hanzo run {}", target.trim());
                     if !args.is_empty() {
@@ -102,7 +104,13 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             }
             let slug: String = target
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
                 .collect();
             let local_run_id = format!(
                 "run-{}-{}",
@@ -217,7 +225,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             }) => {
                 commands::link::connect_git(&mut config, port, host, signer, install).await?;
             }
-            Some(LinkCommands::Ls { signer }) => commands::link::status(&mut config, signer).await?,
+            Some(LinkCommands::Ls { signer }) => {
+                commands::link::status(&mut config, signer).await?
+            }
             Some(LinkCommands::Rm { name, signer }) => {
                 commands::link::rm(&mut config, name, signer).await?;
             }
@@ -255,8 +265,9 @@ async fn dispatch_ci(command: Option<CiCommands>, config: &mut config::Config) -
             tag,
             platform,
             json,
-        } => commands::factory::build(config, &context, file.as_deref(), &tag, &platform, json)
-            .await,
+        } => {
+            commands::factory::build(config, &context, file.as_deref(), &tag, &platform, json).await
+        }
         CiCommands::Cancel { repo, run, json } => {
             commands::factory::act(config, "cancel", &repo, run, json).await
         }
@@ -381,8 +392,22 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                 return runtime::emit_plan(&plan, exec.json);
             }
             if matches!(plan.mode, runtime::PlacementMode::Local) {
+                if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let cwd = std::env::current_dir()?;
+                    let mut distill_args = vec![
+                        "plan".to_string(),
+                        "--input".to_string(),
+                        src.to_string(),
+                        "--teacher".to_string(),
+                        teacher.trim().to_string(),
+                    ];
+                    if exec.json {
+                        distill_args.push("--json".to_string());
+                    }
+                    return hanzo_gen::learning::distill::run_argv(&distill_args, &cwd).await;
+                }
                 anyhow::bail!(
-                    "local distillation runner is not installed on this host; run with `--on <machine>` or `--on cloud` (use `--dry-run` to preview placement)"
+                    "local distillation requires `--from <corpus>` (or dispatch remotely with `--on <machine>` / `--on cloud`)"
                 );
             }
             let seam = match seam {
@@ -419,11 +444,10 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
         ModelCommands::Edit(args) => {
             if runtime::has_exec_flags(&args.args) {
                 let (exec, rest) = runtime::extract_exec_flags(&args.args)?;
-                let inferred_model = exec.model.clone().or_else(|| {
-                    rest.iter()
-                        .find(|a| !a.starts_with('-'))
-                        .cloned()
-                });
+                let inferred_model = exec
+                    .model
+                    .clone()
+                    .or_else(|| rest.iter().find(|a| !a.starts_with('-')).cloned());
                 let req = exec.to_request("model.edit", inferred_model, true)?;
                 let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
                 if exec.dry_run {
@@ -518,8 +542,8 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
         } => {
             let resolved = commands::engine::resolve_model_id(&model);
             let hub = commands::engine::hf_hub_dir();
-            let cached = commands::engine::cached_snapshot(&hub, resolved)
-                .map(|p| p.display().to_string());
+            let cached =
+                commands::engine::cached_snapshot(&hub, resolved).map(|p| p.display().to_string());
             let identity = reqwest::Client::builder()
                 .no_proxy()
                 .timeout(std::time::Duration::from_secs(3))
@@ -530,7 +554,15 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
                         "{}/v1/learning/identity",
                         engine_url.trim().trim_end_matches('/')
                     );
-                    async move { c.get(&u).send().await.ok()?.json::<serde_json::Value>().await.ok() }
+                    async move {
+                        c.get(&u)
+                            .send()
+                            .await
+                            .ok()?
+                            .json::<serde_json::Value>()
+                            .await
+                            .ok()
+                    }
                 });
             let engine_identity = match identity {
                 Some(fut) => fut.await,
@@ -565,7 +597,13 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
             drain,
             wait_memory,
         } => {
-            let swap = commands::engine::Swap { version, checkpoint, sha256, drain, wait_memory };
+            let swap = commands::engine::Swap {
+                version,
+                checkpoint,
+                sha256,
+                drain,
+                wait_memory,
+            };
             commands::engine::swap(config, swap).await
         }
     }
@@ -596,7 +634,9 @@ async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> 
         },
         AgentCommands::Inbox(args) => commands::inbox::run(config, args).await,
         AgentCommands::Prompt(args) => commands::prompt::run(args).await,
-        AgentCommands::Desktop(args) => commands::dev::session(config, *args, Target::Desktop).await,
+        AgentCommands::Desktop(args) => {
+            commands::dev::session(config, *args, Target::Desktop).await
+        }
     }
 }
 
@@ -617,7 +657,9 @@ async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config)
         ComputeCommands::Runner { command } => match command {
             RunnerCommands::Start => commands::runner::start(config).await,
         },
-        ComputeCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
+        ComputeCommands::Status { infer, local } => {
+            commands::status::run(config, infer, local).await
+        }
         ComputeCommands::K8s { args } => commands::k8s::run(args).await,
         ComputeCommands::Sandbox { command } => match command {
             Some(SandboxCommands::Run(args)) => {
@@ -647,7 +689,9 @@ async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config)
             }
             Some(SandboxCommands::Stop { name }) => resources::sandbox_stop(config, name).await,
             Some(SandboxCommands::Models) => list_models(config).await,
-            Some(SandboxCommands::Pull { model, node }) => commands::engine::pull(&model, &node).await,
+            Some(SandboxCommands::Pull { model, node }) => {
+                commands::engine::pull(&model, &node).await
+            }
             Some(SandboxCommands::Load { node, model }) => {
                 load_cluster_fleet(&node, model.as_deref()).await
             }
@@ -664,10 +708,7 @@ async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config)
     }
 }
 
-async fn dispatch_cloud(
-    command: Option<CloudCommands>,
-    config: &mut config::Config,
-) -> Result<()> {
+async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Config) -> Result<()> {
     let Some(command) = command else {
         return commands::status::run(config, false, false).await;
     };
@@ -804,14 +845,16 @@ async fn dispatch_cloud(
                 }
             }
         }
-        CloudCommands::App { command } => match command.unwrap_or(AppCommands::List { json: false }) {
-            AppCommands::Start { name } => resources::app_start(config, name.as_deref()).await,
-            AppCommands::Stop { name } => resources::app_stop(config, name.as_deref()).await,
-            AppCommands::List { json } => resources::app_list(config, json).await,
-            AppCommands::Logs { name, follow } => {
-                resources::app_logs(config, name.as_deref(), follow).await
+        CloudCommands::App { command } => {
+            match command.unwrap_or(AppCommands::List { json: false }) {
+                AppCommands::Start { name } => resources::app_start(config, name.as_deref()).await,
+                AppCommands::Stop { name } => resources::app_stop(config, name.as_deref()).await,
+                AppCommands::List { json } => resources::app_list(config, json).await,
+                AppCommands::Logs { name, follow } => {
+                    resources::app_logs(config, name.as_deref(), follow).await
+                }
             }
-        },
+        }
         CloudCommands::Host { command } => match command {
             HostCommands::Start => commands::host::start(config).await,
             HostCommands::Status => commands::host::status(config).await,
@@ -875,16 +918,7 @@ async fn dispatch_cloud(
                 label,
                 activate,
             } => commands::network::add(
-                config,
-                name,
-                network_id,
-                chain_id,
-                rpc,
-                api,
-                iam,
-                explorer,
-                label,
-                activate,
+                config, name, network_id, chain_id, rpc, api, iam, explorer, label, activate,
             ),
             NetworkCommands::Discover { json } => commands::participation::discover(json),
             NetworkCommands::Join {
@@ -909,9 +943,7 @@ async fn dispatch_cloud(
                 no_drain,
                 revoke_key,
                 json,
-            } => {
-                commands::participation::leave(config, network, !no_drain, revoke_key, json).await
-            }
+            } => commands::participation::leave(config, network, !no_drain, revoke_key, json).await,
         },
         CloudCommands::Wallet { command } => match command {
             WalletCommands::Show => commands::wallet::show(config),
@@ -1048,15 +1080,8 @@ async fn dispatch_cloud(
             dry_run,
             json,
         } => {
-            commands::participation::join(
-                config,
-                network,
-                classes,
-                hours_per_day,
-                dry_run,
-                json,
-            )
-            .await
+            commands::participation::join(config, network, classes, hours_per_day, dry_run, json)
+                .await
         }
         CloudCommands::Leave {
             network,
@@ -1071,7 +1096,9 @@ async fn dispatch_cloud(
                 json,
             } => commands::genesis::validate_start(config, network, commission_bps, json).await,
             ValidateCommands::Stop { json } => commands::genesis::validate_stop(json).await,
-            ValidateCommands::Status { json } => commands::genesis::validate_status(config, json).await,
+            ValidateCommands::Status { json } => {
+                commands::genesis::validate_status(config, json).await
+            }
             ValidateCommands::Stake {
                 amount,
                 network,

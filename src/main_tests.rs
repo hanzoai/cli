@@ -20,15 +20,17 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_4_onboarding_v
     let expected = [
         // 14 canonical nouns
         "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
-        "compute", "cloud", "auth", "config",
-        // 8 universal lifecycle verbs
+        "compute", "cloud", "auth", "config", // 8 universal lifecycle verbs
         "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
         // 4 onboarding & connection verbs
         "login", "init", "link", "doctor",
     ];
     assert_eq!(expected.len(), 26);
 
-    let hand_names: Vec<&str> = hand.get_subcommands().map(clap::Command::get_name).collect();
+    let hand_names: Vec<&str> = hand
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect();
     let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
     let merged_set: std::collections::BTreeSet<&str> = merged
         .get_subcommands()
@@ -54,9 +56,21 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_4_onboarding_v
         factory.find_subcommand("ci").is_none(),
         "nested `hanzo factory ci` must not exist"
     );
-    assert!(merged.find_subcommand("git").expect("git").find_subcommand("repos").is_some());
-    assert!(merged.find_subcommand("ci").expect("ci").find_subcommand("runs").is_some());
-    assert!(merged.find_subcommand("cd").expect("cd").find_subcommand("applications").is_some());
+    assert!(merged
+        .find_subcommand("git")
+        .expect("git")
+        .find_subcommand("repos")
+        .is_some());
+    assert!(merged
+        .find_subcommand("ci")
+        .expect("ci")
+        .find_subcommand("runs")
+        .is_some());
+    assert!(merged
+        .find_subcommand("cd")
+        .expect("cd")
+        .find_subcommand("applications")
+        .is_some());
 
     // Zero top-level aliases and zero hidden legacy shims.
     for sub in merged.get_subcommands() {
@@ -81,10 +95,42 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_4_onboarding_v
 
     // Legacy top-level duplicates/shims must NOT exist.
     for gone in [
-        "gen", "daemon", "research", "devices", "eval", "learn", "weights", "mcp",
-        "engine", "pull", "up", "down", "start", "restart", "reset", "status", "version",
-        "sandbox", "vm", "k8s", "runner", "service", "app", "bot", "inbox", "prompt", "rsi",
-        "wsp", "autopilot", "desktop", "code", "network", "wallet", "chain", "kms", "release",
+        "gen",
+        "daemon",
+        "research",
+        "devices",
+        "eval",
+        "learn",
+        "weights",
+        "mcp",
+        "engine",
+        "pull",
+        "up",
+        "down",
+        "start",
+        "restart",
+        "reset",
+        "status",
+        "version",
+        "sandbox",
+        "vm",
+        "k8s",
+        "runner",
+        "service",
+        "app",
+        "bot",
+        "inbox",
+        "prompt",
+        "rsi",
+        "wsp",
+        "autopilot",
+        "desktop",
+        "code",
+        "network",
+        "wallet",
+        "chain",
+        "kms",
+        "release",
     ] {
         assert!(
             merged.find_subcommand(gone).is_none(),
@@ -218,7 +264,9 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "watch", "run-1", "--namespace", "runs", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "watch", "run-1", "--namespace", "runs", "--json"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["hanzo", "stop"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "stop", "run-1", "--namespace", "runs"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "resume", "job-1"]).is_ok());
@@ -230,16 +278,47 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(Cli::try_parse_from(["hanzo", "init"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "doctor", "--offline"]).is_ok());
 
-    // `data` noun subcommands parse cleanly.
+    // `data` noun subcommands parse cleanly (canonical `filter`, zero `decontam` duplicate).
     for argv in [
         ["hanzo", "data", "list"].as_slice(),
-        ["hanzo", "data", "add", "corpus.jsonl", "--license", "apache-2.0"].as_slice(),
+        [
+            "hanzo",
+            "data",
+            "add",
+            "corpus.jsonl",
+            "--license",
+            "apache-2.0",
+        ]
+        .as_slice(),
         ["hanzo", "data", "inspect", "corpus.jsonl"].as_slice(),
         ["hanzo", "data", "verify", "corpus.jsonl"].as_slice(),
-        ["hanzo", "data", "decontam", "--input", "corpus.jsonl"].as_slice(),
+        ["hanzo", "data", "filter", "--input", "corpus.jsonl"].as_slice(),
+        [
+            "hanzo",
+            "data",
+            "filter",
+            "corpus.jsonl",
+            "--out",
+            "clean.jsonl",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "data",
+            "compile",
+            "corpus.jsonl",
+            "--out",
+            "bank.hmem",
+        ]
+        .as_slice(),
+        ["hanzo", "science", "wedge", "omniscience", "--help"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");
     }
+    assert!(
+        Cli::try_parse_from(["hanzo", "data", "decontam", "--input", "corpus.jsonl"]).is_err(),
+        "legacy `hanzo data decontam` duplicate must not exist"
+    );
 }
 
 #[test]
@@ -292,8 +371,18 @@ fn every_entry_spelling_resolves_to_one_session() {
 
     let merged = commands::product::augment(Cli::command());
     for name in [
-        "gemini", "qwen", "opencode", "kilo", "crush", "pi", "copilot", "amp", "grok", "kilocode",
-        "muse", "muse-code",
+        "gemini",
+        "qwen",
+        "opencode",
+        "kilo",
+        "crush",
+        "pi",
+        "copilot",
+        "amp",
+        "grok",
+        "kilocode",
+        "muse",
+        "muse-code",
     ] {
         let argv: Vec<String> = ["hanzo", "dev", &format!("--{name}"), "fix it"]
             .iter()
@@ -319,7 +408,10 @@ fn every_entry_spelling_resolves_to_one_session() {
         keep(&["hanzo", "--claude"])
     );
     assert_eq!(
-        backend_flags(&merged, keep(&["hanzo", "compute", "vm", "run", "--gemini"])),
+        backend_flags(
+            &merged,
+            keep(&["hanzo", "compute", "vm", "run", "--gemini"])
+        ),
         keep(&["hanzo", "compute", "vm", "run", "--gemini"])
     );
 
@@ -327,7 +419,14 @@ fn every_entry_spelling_resolves_to_one_session() {
     let Some(Commands::Dev(args)) = cli.command else {
         panic!("expected dev")
     };
-    assert!((*args).dev("hanzo dev").unwrap().into_options(root()).unwrap().cloud);
+    assert!(
+        (*args)
+            .dev("hanzo dev")
+            .unwrap()
+            .into_options(root())
+            .unwrap()
+            .cloud
+    );
     assert!(Cli::try_parse_from(["hanzo", "dev", "--claude", "--no-route"]).is_err());
     assert!(Cli::try_parse_from(["hanzo", "--no-route"]).is_err());
 }
@@ -372,7 +471,10 @@ fn a_lone_word_that_is_one_nested_command_names_its_path() {
             .collect()
     };
     let e = misspelled(&merged, &line(&["balance"])).expect("a nested command");
-    assert!(e.contains("did you mean `hanzo cloud billing balance`?"), "{e}");
+    assert!(
+        e.contains("did you mean `hanzo cloud billing balance`?"),
+        "{e}"
+    );
     assert!(e.contains("`hanzo dev \"balance\"`"), "{e}");
     let e = misspelled(&merged, &line(&["undeploy"])).expect("a nested command");
     assert!(
@@ -457,7 +559,9 @@ fn auth_owns_the_identity_verbs() {
     ] {
         assert!(Cli::try_parse_from(line).is_ok(), "{line:?}");
     }
-    assert!(Cli::try_parse_from(["hanzo", "auth", "switch", "--org", "acme", "--clear-org"]).is_err());
+    assert!(
+        Cli::try_parse_from(["hanzo", "auth", "switch", "--org", "acme", "--clear-org"]).is_err()
+    );
     assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "--org", "x"]).is_err());
     assert!(Cli::try_parse_from(["hanzo", "auth", "list", "-o", "json"]).is_err());
 
@@ -470,21 +574,28 @@ fn auth_owns_the_identity_verbs() {
             "auth subcommand `{}` must have a non-empty description",
             sub.get_name()
         );
-        assert_eq!(sub.get_visible_aliases().count(), 0, "`{}` has an alias", sub.get_name());
+        assert_eq!(
+            sub.get_visible_aliases().count(),
+            0,
+            "`{}` has an alias",
+            sub.get_name()
+        );
     }
 }
 
 #[test]
 fn a_word_that_is_no_verb_is_refused_in_one_line_naming_the_verb() {
-    let said = |group: &str, word: &str| {
-        commands::verb::refuse(group, &[word.to_string()]).to_string()
-    };
+    let said =
+        |group: &str, word: &str| commands::verb::refuse(group, &[word.to_string()]).to_string();
     for (word, verb) in [("show", "whoami"), ("status", "whoami"), ("use", "switch")] {
         let e = said("auth", word);
         assert!(!e.contains('\n'), "{e}");
         assert!(e.contains(&format!("no verb `{word}`")), "{e}");
         assert!(e.contains(&format!("use `{verb}`")), "{e}");
-        assert!(e.contains("Verbs: login, logout, whoami, list, switch, token"), "{e}");
+        assert!(
+            e.contains("Verbs: login, logout, whoami, list, switch, token"),
+            "{e}"
+        );
     }
     let e = said("auth", "frobnicate");
     assert!(!e.contains("use `"), "{e}");
@@ -522,11 +633,11 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     };
     let m = parse("--as admin auth login");
     assert_eq!(path(&m), ["auth", "login"]);
-    assert_eq!(m.get_one::<String>("org").map(String::as_str), Some("admin"));
     assert_eq!(
-        path(&parse("--as admin link ls")),
-        ["link", "ls"]
+        m.get_one::<String>("org").map(String::as_str),
+        Some("admin")
     );
+    assert_eq!(path(&parse("--as admin link ls")), ["link", "ls"]);
     let m = parse("--as admin claude status");
     assert!(path(&m).is_empty());
 
@@ -586,8 +697,26 @@ fn model_subcommands_parse_cleanly() {
     use hanzo_gen::learning::cli::WeightsSubcommand;
 
     for argv in [
-        ["hanzo", "model", "train", "--checkpoint", "zen7_10k", "--steps", "100"].as_slice(),
-        ["hanzo", "model", "distill", "--teacher", "zen7", "--student", "zen7-mini"].as_slice(),
+        [
+            "hanzo",
+            "model",
+            "train",
+            "--checkpoint",
+            "zen7_10k",
+            "--steps",
+            "100",
+        ]
+        .as_slice(),
+        [
+            "hanzo",
+            "model",
+            "distill",
+            "--teacher",
+            "zen7",
+            "--student",
+            "zen7-mini",
+        ]
+        .as_slice(),
         ["hanzo", "model", "edit", "schema"].as_slice(),
         ["hanzo", "model", "learn", "status", "--json"].as_slice(),
         ["hanzo", "model", "weights", "status"].as_slice(),
@@ -611,8 +740,16 @@ fn model_subcommands_parse_cleanly() {
     ));
     assert!(matches!(
         Cli::try_parse_from([
-            "hanzo", "model", "weights", "promote", "--rev", "rev-0001-abcd1234", "--activate",
-            "--engine-url", "http://127.0.0.1:1234", "--force",
+            "hanzo",
+            "model",
+            "weights",
+            "promote",
+            "--rev",
+            "rev-0001-abcd1234",
+            "--activate",
+            "--engine-url",
+            "http://127.0.0.1:1234",
+            "--force",
         ])
         .unwrap()
         .command,
@@ -658,7 +795,10 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     .await
     .unwrap();
     assert!(compile_out.contains("PENDING"), "{compile_out}");
-    assert!(compile_out.contains("compiler_unavailable"), "{compile_out}");
+    assert!(
+        compile_out.contains("compiler_unavailable"),
+        "{compile_out}"
+    );
 
     let promote_err = execute(
         tmp.path(),
