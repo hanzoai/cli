@@ -1450,6 +1450,8 @@ mod tests {
             detail: String::new(),
             unhealthy: false,
             owner: String::new(),
+            uid: String::new(),
+            containers: Vec::new(),
         }
     }
 

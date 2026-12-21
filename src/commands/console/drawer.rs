@@ -377,6 +377,8 @@ mod tests {
             detail: "10.0.0.7".into(),
             unhealthy: false,
             owner: String::new(),
+            uid: String::new(),
+            containers: Vec::new(),
         }
     }
 

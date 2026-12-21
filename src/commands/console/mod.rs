@@ -199,10 +199,7 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
         }
         Some(ConsoleSubcommand::Services) | Some(ConsoleSubcommand::Workloads) => {
             let mut kube = KubeProvider::connect(args.context.as_deref());
-            let pods = kube
-                .list(ResourceKind::Pods, ns_opt.as_deref())
-                .await
-                .unwrap_or_default();
+            let pods = kube.census_pods(ns_opt.as_deref()).await;
             let census = collect_census(&pods);
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&census)?);
@@ -286,10 +283,7 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
         }
         Some(ConsoleSubcommand::Diagnose) => {
             let mut kube = KubeProvider::connect(args.context.as_deref());
-            let pods = kube
-                .list(ResourceKind::Pods, None)
-                .await
-                .unwrap_or_default();
+            let pods = kube.census_pods(None).await;
             let census = collect_census(&pods);
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&census)?);
