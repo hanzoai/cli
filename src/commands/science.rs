@@ -2106,6 +2106,7 @@ pub(super) async fn activity_snapshot(seam: &Seam, ns: &str) -> Result<Vec<Value
     let mut cursor = String::new();
     let mut seen = std::collections::HashSet::new();
     let mut identities = std::collections::HashSet::new();
+    let mut expected_total: Option<u64> = None;
     for _ in 0..50 {
         let mut q = vec![("pageSize".to_string(), "100".to_string())];
         if !cursor.is_empty() {
@@ -2115,9 +2116,17 @@ pub(super) async fn activity_snapshot(seam: &Seam, ns: &str) -> Result<Vec<Value
             .send_json(Method::GET, &path, &encode_query(&q), None, "list science jobs")
             .await?;
         if page.get("error").is_some_and(|v| !v.is_null())
-            || page.get("success") == Some(&Value::Bool(false))
+            || page.get("success").is_some_and(|v| v.as_bool() != Some(true))
         {
             bail!("activity service returned an error");
+        }
+        // Some services only include the snapshot size on the first page.
+        if let Some(total) = page.get("total") {
+            let total = total.as_u64().context("invalid activity total")?;
+            if expected_total.is_some_and(|previous| previous != total) {
+                bail!("activity total changed during pagination");
+            }
+            expected_total = Some(total);
         }
         let mut arrays = ["activities", "data", "jobs"].into_iter().filter_map(|k| page.get(k));
         let batch = arrays.next().unwrap_or(&page).as_array().context("invalid activity page")?;
@@ -2143,16 +2152,17 @@ pub(super) async fn activity_snapshot(seam: &Seam, ns: &str) -> Result<Vec<Value
             }
         }
         let token = next.unwrap_or_default();
-        if token.is_empty() {
-            for flag in ["truncated", "hasMore", "has_more"] {
-                if page.get(flag).is_some_and(|v| v.as_bool() != Some(false)) {
-                    bail!("incomplete activity list without cursor");
-                }
+        for flag in ["hasMore", "has_more"] {
+            if page.get(flag).is_some_and(|v| v.as_bool() != Some(!token.is_empty())) {
+                bail!("activity pagination flag {flag} disagrees with cursor");
             }
-            if let Some(total) = page.get("total") {
-                if total.as_u64().context("invalid activity total")? > rows.len() as u64 {
-                    bail!("incomplete activity list");
-                }
+        }
+        if token.is_empty() {
+            if page.get("truncated").is_some_and(|v| v.as_bool() != Some(false)) {
+                bail!("incomplete activity list without cursor");
+            }
+            if expected_total.is_some_and(|total| total != rows.len() as u64) {
+                bail!("activity count does not match declared total");
             }
             return Ok(rows);
         }
@@ -4909,6 +4919,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inconsistent_snapshot_cannot_cancel_or_dispatch() {
+        for (first, last) in [
+            (json!({"total": 2}), json!({})),
+            (json!({"total": 2}), json!({"total": 1})),
+            (json!({"total": "1"}), json!({})),
+            (json!({}), json!({"total": 0})),
+            (json!({"hasMore": false}), json!({})),
+            (json!({"success": "false"}), json!({})),
+        ] {
+            let (url, calls) = spawn_mock_dispatch_server(move |req| {
+                let page = if req.path.contains("cursor=p2") {
+                    let mut page = last.clone();
+                    page["activities"] = json!([{"id":"job","runId":"run","status":"running"}]);
+                    page
+                } else {
+                    let mut page = first.clone();
+                    page["activities"] = json!([]);
+                    page["nextCursor"] = json!("p2");
+                    page
+                };
+                (200, page)
+            })
+            .await;
+            let seam = Seam::for_http_test(&url, "test-token", None);
+            assert!(cancel_job(&seam, "gpu-jobs", "job", None, None)
+                .await
+                .is_err());
+            let opts = GpuQueueDispatchOptions {
+                command: "fixture".into(),
+                ..Default::default()
+            };
+            assert!(dispatch_single_gpu_activity(
+                &seam, &opts, "gpu-jobs", "research.bench", "dgx", "online"
+            )
+            .await
+            .is_err());
+            let requests = calls.lock().unwrap();
+            assert!(requests.len() >= 2);
+            assert!(requests.iter().all(|r| r.method == "GET" && r.path.contains("activities?")));
+        }
+    }
+
+    #[tokio::test]
     async fn late_duplicate_uses_exact_run_without_post() {
         let (url, calls) = spawn_mock_dispatch_server(|req| {
             if req.path.contains("cursor=p2") {
@@ -4918,7 +4971,7 @@ mod tests {
                     "type":"research.bench","input":{"idempotency_key":"fixture"}
                 }]}))
             } else {
-                (200, json!({"activities":[],"nextPageToken":"p2"}))
+                (200, json!({"activities":[],"nextPageToken":"p2","total":1,"hasMore":true}))
             }
         }).await;
         let seam = Seam::for_http_test(&url, "test-token", None);
