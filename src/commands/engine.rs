@@ -6,8 +6,11 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
+use hanzo_client::Method;
+use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::commands::launch;
 use crate::config::Config;
@@ -936,17 +939,272 @@ pub async fn down() -> Result<()> {
     Ok(())
 }
 
-/// `hanzo engine status` — the fleet off the device registry
-#[allow(dead_code)]
-pub async fn status(cfg: &mut Config) -> Result<()> {
-    let telem = crate::commands::monitor::collect_telemetry(cfg).await?;
-    crate::commands::monitor::render_dashboard(&telem);
+/// What `hanzo model swap` asks hanzod for.
+pub struct Swap {
+    pub version: Option<String>,
+    pub checkpoint: Option<String>,
+    pub sha256: Option<String>,
+    pub drain: Option<u64>,
+    pub wait_memory: Option<u64>,
+}
+
+impl Swap {
+    /// The body of `POST /v1/ai/swap`: only what was asked for.
+    fn body(&self) -> Result<Value> {
+        if self.version.is_none() && self.checkpoint.is_none() {
+            bail!("name what to swap to: --version, --checkpoint, or both");
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(v) = &self.version {
+            body.insert("version".into(), json!(v));
+        }
+        if let Some(c) = &self.checkpoint {
+            // hanzod resolves nothing relative to its own directory.
+            let abs = std::path::absolute(c).with_context(|| format!("--checkpoint {c}"))?;
+            body.insert("checkpoint".into(), json!(abs));
+        }
+        if let Some(s) = &self.sha256 {
+            body.insert("sha256".into(), json!(s));
+        }
+        if let Some(n) = self.drain {
+            body.insert("drain_secs".into(), json!(n));
+        }
+        if let Some(n) = self.wait_memory {
+            body.insert("admit_secs".into(), json!(n));
+        }
+        Ok(Value::Object(body))
+    }
+
+    /// How long the call may take: the drain, the memory wait, and a start that can take
+    /// minutes, twice over for a swap that has to put the old engine back.
+    fn limit(&self) -> Duration {
+        let start = Duration::from_secs(900);
+        let held = Duration::from_secs(self.drain.unwrap_or(900) + self.wait_memory.unwrap_or(0));
+        (held + start) * 2
+    }
+}
+
+/// One call to this machine's hanzod over its own socket, which only this user can open.
+/// The status is the daemon's answer: a 4xx or 5xx has a body worth showing.
+async fn hanzod(
+    cfg: &mut Config,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    limit: Duration,
+) -> Result<(u16, Value)> {
+    #[cfg(not(unix))]
+    {
+        let _ = (cfg, method, path, body, limit);
+        bail!("hanzo model talks to hanzod over its unix socket; this platform has none");
+    }
+    #[cfg(unix)]
+    {
+        let sock = crate::commands::host::zap_socket()?;
+        if !sock.exists() {
+            bail!("hanzod is not running ({} is missing); start it with `hanzo up`", sock.display());
+        }
+        let token = crate::commands::daemon::bearer(cfg).await.unwrap_or_default();
+        let sent = crate::zap::send(&sock, &method, path, &token, body.as_ref());
+        let reply = tokio::time::timeout(limit, sent)
+            .await
+            .map_err(|_| anyhow!("hanzod did not answer {path} within {}s", limit.as_secs()))??;
+        Ok((reply.status, reply.body))
+    }
+}
+
+/// The error of a non-2xx answer, as the daemon said it.
+fn refusal(path: &str, status: u16, body: &Value) -> anyhow::Error {
+    let why = body
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| body.to_string());
+    let state = body.get("status").and_then(Value::as_str).unwrap_or("refused");
+    anyhow!("{path} {state} ({status}): {why}")
+}
+
+/// `hanzo model status` — the engine this machine's hanzod runs.
+pub async fn status(cfg: &mut Config, json_out: bool) -> Result<()> {
+    let limit = Duration::from_secs(30);
+    let (code, status) = hanzod(cfg, Method::GET, "/v1/ai/status", None, limit).await?;
+    if code != 200 {
+        return Err(refusal("/v1/ai/status", code, &status));
+    }
+    // Identity is read from the loaded engine and is absent while none is loaded.
+    let identity = match hanzod(cfg, Method::GET, "/v1/ai/identity", None, limit).await {
+        Ok((200, v)) => v,
+        _ => Value::Null,
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&json!({ "status": status, "identity": identity }))?);
+        return Ok(());
+    }
+    print!("{}", render_status(&status, &identity));
+    Ok(())
+}
+
+fn render_status(status: &Value, identity: &Value) -> String {
+    let text = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string();
+    let mut out = String::new();
+    let running = status["engine_running"].as_bool().unwrap_or(false);
+    let model = text(status, "/active_model");
+    out.push_str(&format!(
+        "engine   {}   {}   generation {}\n",
+        if running { "running" } else { "stopped" },
+        model,
+        status["generation"].as_u64().unwrap_or(0),
+    ));
+    out.push_str(&format!("binary   {}\n", text(status, "/lease/bin")));
+    if let Some(cfg) = status.pointer("/lease/config_file").and_then(Value::as_str) {
+        out.push_str(&format!("config   {cfg}\n"));
+    }
+    if identity.is_object() {
+        out.push_str(&format!("weights  {}\n", text(identity, "/base_model_sha256")));
+        if let Some(b) = identity.get("binary_sha256").and_then(Value::as_str) {
+            out.push_str(&format!("build    {b}\n"));
+        }
+    }
+    let lease = &status["lease"];
+    match lease.get("holder").filter(|h| h.is_object()) {
+        Some(h) => out.push_str(&format!(
+            "lease    {} by {} ({}), {} waiting\n",
+            text(h, "/what"),
+            text(h, "/who"),
+            text(h, "/phase"),
+            lease["waiting"].as_u64().unwrap_or(0),
+        )),
+        None => out.push_str("lease    free\n"),
+    }
+    out.push_str(&format!(
+        "serving  {} request(s){}\n",
+        lease["serving"].as_u64().unwrap_or(0),
+        if lease["closed"].as_bool().unwrap_or(false) { ", admitting none" } else { "" },
+    ));
+    if let Some(last) = lease.get("last_swap").filter(|l| l.is_object()) {
+        out.push_str(&format!("last     {}\n", last));
+    }
+    out
+}
+
+/// `hanzo model load [MODEL]`
+pub async fn load(cfg: &mut Config, model: Option<String>) -> Result<()> {
+    let body = model.map(|m| json!({ "model": m }));
+    let (code, reply) =
+        hanzod(cfg, Method::POST, "/v1/ai/load", body, Duration::from_secs(1800)).await?;
+    if code != 200 {
+        return Err(refusal("/v1/ai/load", code, &reply));
+    }
+    println!(
+        "loaded {} on :{}",
+        reply["model"].as_str().unwrap_or("-"),
+        reply["port"].as_u64().unwrap_or(0)
+    );
+    Ok(())
+}
+
+/// `hanzo model unload`
+pub async fn unload(cfg: &mut Config) -> Result<()> {
+    let (code, reply) =
+        hanzod(cfg, Method::POST, "/v1/ai/unload", None, Duration::from_secs(120)).await?;
+    if code != 200 {
+        return Err(refusal("/v1/ai/unload", code, &reply));
+    }
+    println!("unloaded");
+    Ok(())
+}
+
+/// `hanzo model swap` — drain, stop, start, verify, release; hanzod puts the old engine back
+/// when the new one does not come up as asked.
+pub async fn swap(cfg: &mut Config, swap: Swap) -> Result<()> {
+    let body = swap.body()?;
+    let (code, reply) =
+        hanzod(cfg, Method::POST, "/v1/ai/swap", Some(body), swap.limit()).await?;
+    if code != 200 {
+        return Err(refusal("/v1/ai/swap", code, &reply));
+    }
+    let sha = |side: &str| {
+        reply
+            .pointer(&format!("/{side}/base_model_sha256"))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_string()
+    };
+    let version = |side: &str| {
+        reply
+            .pointer(&format!("/{side}/engine_version"))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_string()
+    };
+    println!("swapped   engine {} -> {}", version("from"), version("to"));
+    println!("before    {}", sha("from"));
+    println!("after     {}", sha("to"));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swap_names_what_it_moves_to_and_only_that() {
+        let swap = |version: Option<&str>, checkpoint: Option<&str>| Swap {
+            version: version.map(Into::into),
+            checkpoint: checkpoint.map(Into::into),
+            sha256: None,
+            drain: None,
+            wait_memory: None,
+        };
+        assert!(swap(None, None).body().is_err());
+        assert_eq!(
+            swap(Some("1.7.121-2b03ce694-cuda"), None).body().unwrap(),
+            json!({ "version": "1.7.121-2b03ce694-cuda" })
+        );
+        let body = Swap {
+            sha256: Some("ab".repeat(32)),
+            drain: Some(60),
+            wait_memory: Some(3600),
+            ..swap(Some("1.7.121"), Some("/data/models/zen7"))
+        }
+        .body()
+        .unwrap();
+        assert_eq!(body["checkpoint"], "/data/models/zen7");
+        assert_eq!(body["drain_secs"], 60);
+        assert_eq!(body["admit_secs"], 3600);
+        assert_eq!(body["sha256"], "ab".repeat(32));
+        // The daemon never sees a path relative to this shell.
+        let body = swap(None, Some("models/zen7")).body().unwrap();
+        assert!(Path::new(body["checkpoint"].as_str().unwrap()).is_absolute());
+    }
+
+    #[test]
+    fn a_swap_may_take_as_long_as_two_engines_boot() {
+        let swap = |drain, wait_memory| Swap { version: None, checkpoint: None, sha256: None, drain, wait_memory };
+        assert!(swap(Some(10), None).limit() >= Duration::from_secs(1800));
+        assert!(swap(Some(10), Some(7200)).limit() > swap(Some(10), None).limit());
+    }
+
+    #[test]
+    fn status_says_who_holds_the_gpu_and_what_the_engine_loaded() {
+        let status = json!({
+            "engine_running": true, "active_model": "zen7", "generation": 3,
+            "lease": {
+                "bin": "/home/z/.local/bin/hanzo-engine-1.7.121-2b03ce694-cuda",
+                "holder": { "what": "swap", "who": "admin/z", "phase": "draining" },
+                "waiting": 1, "serving": 2, "closed": true,
+            },
+        });
+        let identity = json!({ "base_model_sha256": "7a".repeat(32) });
+        let out = render_status(&status, &identity);
+        assert!(out.contains("running   zen7   generation 3"), "{out}");
+        assert!(out.contains("hanzo-engine-1.7.121-2b03ce694-cuda"));
+        assert!(out.contains(&"7a".repeat(32)));
+        assert!(out.contains("lease    swap by admin/z (draining), 1 waiting"), "{out}");
+        assert!(out.contains("serving  2 request(s), admitting none"), "{out}");
+        let idle = render_status(&json!({ "engine_running": false, "lease": { "holder": null } }), &Value::Null);
+        assert!(idle.contains("stopped") && idle.contains("lease    free"), "{idle}");
+    }
 
     #[test]
     fn resolves_friendly_aliases_and_preserves_explicit_repos() {

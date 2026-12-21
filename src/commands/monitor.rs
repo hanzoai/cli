@@ -3,7 +3,7 @@
 //! `hanzo monitor` subscribes to the local `hanzod`'s coalesced Server-Sent Events
 //! stream (`GET /v1/events`) and redraws on each state change.
 //!
-//! The fleet (`hanzo status --infer`, `hanzo engine status`, the `hanzo up`
+//! The fleet (`hanzo status --infer`, the `hanzo up`
 //! board) is the org's device registry, `GET /v1/devices`, read through the seam
 //! `hanzo devices list` reads through: one row per record, named by the record,
 //! hardware and engines as the device reported them. Nothing about a machine is
