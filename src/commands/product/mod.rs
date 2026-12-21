@@ -43,10 +43,11 @@ use serde_json::{json, Map, Value};
 mod generated;
 pub(crate) use generated::{OPS, PRODUCTS};
 
-// The table's TYPES are their own module because `src/bin/driftgate.rs` reads the
-// same generated table — see `op.rs`.
-mod op;
-pub use op::{Field, Op, Ty};
+// The table's TYPES and unified typed Operation registry are their own module
+// because `src/bin/driftgate.rs` and `src/bin/genspec.rs` read the same table.
+pub mod emit;
+pub mod op;
+pub use op::{Field, Op, OperationRegistry, Ty};
 
 /// A non-2xx HTTP status returned by the cloud API. 4xx responses are normal
 /// user, auth, or validation refusals; 5xx responses are upstream server/gateway

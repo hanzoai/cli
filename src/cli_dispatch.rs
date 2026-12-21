@@ -48,6 +48,10 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::List => commands::config::list(&config)?,
             ConfigCommands::Get { key } => commands::config::get(&config, &key)?,
             ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value)?,
+            ConfigCommands::Schema {
+                format,
+                capabilities,
+            } => commands::config::schema(format, &capabilities)?,
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
@@ -169,6 +173,65 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 commands::init::run(template, name, force).await?;
             }
         }
+        Commands::Link {
+            target,
+            command,
+            opts,
+        } => match command {
+            None => {
+                if let Some(port_or_url) = target {
+                    let backend_mode = if std::path::Path::new(&port_or_url).is_dir() {
+                        "static".to_string()
+                    } else {
+                        "proxy".to_string()
+                    };
+                    commands::share::run(&mut config, port_or_url, backend_mode, opts.name).await?;
+                } else {
+                    commands::link::run(&mut config, opts).await?;
+                }
+            }
+            Some(LinkCommands::Ssh {
+                machine,
+                port,
+                user,
+                signer,
+                install,
+                args,
+            }) => {
+                commands::link::connect_ssh(
+                    &mut config,
+                    machine,
+                    port,
+                    user,
+                    signer,
+                    install,
+                    args,
+                )
+                .await?;
+            }
+            Some(LinkCommands::Git {
+                port,
+                host,
+                signer,
+                install,
+            }) => {
+                commands::link::connect_git(&mut config, port, host, signer, install).await?;
+            }
+            Some(LinkCommands::Ls { signer }) => commands::link::status(&mut config, signer).await?,
+            Some(LinkCommands::Rm { name, signer }) => {
+                commands::link::rm(&mut config, name, signer).await?;
+            }
+            Some(LinkCommands::Grant { folder }) => {
+                commands::link::folders::grant(&mut config, folder).await?;
+            }
+            Some(LinkCommands::Revoke { folder }) => {
+                commands::link::folders::revoke(&mut config, folder).await?;
+            }
+            Some(LinkCommands::Folders) => commands::link::folders::list(&mut config).await?,
+            Some(LinkCommands::Instructions { command }) => {
+                commands::link::instructions::run(&mut config, command).await?;
+            }
+        },
         Commands::Doctor {
             verify,
             offline,
@@ -527,35 +590,6 @@ async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> 
 async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config) -> Result<()> {
     match command {
         ComputeCommands::Devices(args) => commands::devices::run(config, args).await,
-        ComputeCommands::Link { command, opts } => match command {
-            None => commands::link::run(config, opts).await,
-            Some(LinkCommands::Host {
-                name,
-                target,
-                signer,
-                install,
-            }) => commands::link::host(config, name.zip(target), signer, install).await,
-            Some(LinkCommands::Dial {
-                service,
-                port,
-                signer,
-                install,
-            }) => commands::link::dial(config, service, port, signer, install).await,
-            Some(LinkCommands::Status { signer }) => commands::link::status(config, signer).await,
-            Some(LinkCommands::Rm { name, signer }) => {
-                commands::link::rm(config, name, signer).await
-            }
-            Some(LinkCommands::Grant { folder }) => {
-                commands::link::folders::grant(config, folder).await
-            }
-            Some(LinkCommands::Revoke { folder }) => {
-                commands::link::folders::revoke(config, folder).await
-            }
-            Some(LinkCommands::Folders) => commands::link::folders::list(config).await,
-            Some(LinkCommands::Instructions { command }) => {
-                commands::link::instructions::run(config, command).await
-            }
-        },
         ComputeCommands::Fleet(args) => {
             commands::science::run(
                 config,
@@ -774,11 +808,6 @@ async fn dispatch_cloud(
                 passthrough,
             } => commands::host::serve(service, passthrough).await,
         },
-        CloudCommands::Share {
-            target,
-            backend_mode,
-            name,
-        } => commands::share::run(config, target, backend_mode, name).await,
         CloudCommands::Network { command } => match command {
             NetworkCommands::List => commands::network::list(config),
             NetworkCommands::Current => commands::network::current(config),

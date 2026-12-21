@@ -674,7 +674,7 @@ mod tests {
             .clone();
         assert!(
             devices_cmd.find_subcommand("link").is_none(),
-            "`hanzo compute devices link` must not exist; `hanzo compute link` is the one way"
+            "`hanzo compute devices link` must not exist; `hanzo link` is the one way"
         );
         for bad in [
             &["hanzo", "compute", "devices", "link"][..],

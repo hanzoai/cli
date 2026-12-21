@@ -332,14 +332,6 @@ pub(crate) enum BotCommands {
 pub(crate) enum ComputeCommands {
     /// Fleet devices, provider accounts, usage, and target selection
     Devices(commands::devices::DevicesArgs),
-    /// Link this machine to Hanzo cloud over Hanzo ZT and register in the fleet
-    #[command(args_conflicts_with_subcommands = true)]
-    Link {
-        #[command(subcommand)]
-        command: Option<LinkCommands>,
-        #[command(flatten)]
-        opts: commands::link::LinkOpts,
-    },
     /// Discover linked compute fleet workers (`/v1/fleet/workers`)
     Fleet(commands::science::MachinesArgs),
     /// Manage the local microVM (`start|stop|resize|status`) or pass args through to `hanzo-vm`
@@ -397,42 +389,79 @@ pub(crate) enum RunnerCommands {
     Start,
 }
 
+pub(crate) fn parse_link_target(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.parse::<u16>().is_ok_and(|p| p > 0)
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('~')
+        || s.contains(':')
+    {
+        Ok(s.to_string())
+    } else {
+        Err(format!(
+            "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo link 3000`), \
+             or one of: ssh, git, ls, rm"
+        ))
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum LinkCommands {
-    Host {
-        #[arg(requires = "target")]
-        name: Option<String>,
-        #[arg(requires = "name")]
-        target: Option<String>,
-        #[command(flatten)]
-        signer: commands::link::Signer,
-        #[command(flatten)]
-        install: commands::link::Install,
-    },
-    Dial {
-        service: String,
-        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+    /// Enable IAM-secured `ssh.zt` on this machine, or connect to a remote machine (`hanzo link ssh [MACHINE]`)
+    Ssh {
+        /// Optional remote machine name to connect to over Hanzo ZT
+        machine: Option<String>,
+        /// Local SSH port to expose when hosting `ssh.zt`
+        #[arg(long, default_value_t = 22, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
+        /// Remote SSH user when connecting to a machine
+        #[arg(short = 'l', long)]
+        user: Option<String>,
+        #[command(flatten)]
+        signer: commands::link::Signer,
+        #[command(flatten)]
+        install: commands::link::Install,
+        /// Additional arguments forwarded to `ssh` when connecting to a machine
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Configure and connect PQ `git.zt` automatically over Hanzo ZT
+    Git {
+        /// Local tunnel port for `git.zt`
+        #[arg(long, default_value_t = 2222, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+        /// Host local git over Hanzo ZT instead of connecting as client
+        #[arg(long)]
+        host: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
         #[command(flatten)]
         install: commands::link::Install,
     },
-    Status {
+    /// List active Hanzo ZT linked services and machine link status
+    Ls {
         #[command(flatten)]
         signer: commands::link::Signer,
     },
+    /// Remove a published Hanzo ZT service
     Rm {
         name: String,
         #[command(flatten)]
         signer: commands::link::Signer,
     },
+    /// Grant a local folder to cloud coding runs
     Grant {
         folder: PathBuf,
     },
+    /// Revoke a granted local folder
     Revoke {
         folder: PathBuf,
     },
+    /// List folders granted to cloud coding runs
     Folders,
     /// Inspect, export, diff, and sync `~/.hanzo/dev/AGENTS.md` across linked machines
     Instructions {
@@ -622,14 +651,6 @@ pub(crate) enum CloudCommands {
     Host {
         #[command(subcommand)]
         command: HostCommands,
-    },
-    /// Publish a local service to a public `https://<token>.share.hanzo.ai` URL
-    Share {
-        target: String,
-        #[arg(long, default_value = "proxy")]
-        backend_mode: String,
-        #[arg(long)]
-        name: Option<String>,
     },
     /// Network selection, local `hanzod` node operations, and sovereign networks
     Network {
@@ -1218,6 +1239,15 @@ pub(crate) enum ConfigCommands {
     Get { key: String },
     /// Set a configuration value by key
     Set { key: String, value: String },
+    /// Emit unified Operation Registry schemas (`mcp`, `json-schema`, `openapi`, `python-sdk`, `desktop`, `docs`)
+    Schema {
+        /// Output surface format
+        #[arg(long, value_enum, default_value_t = commands::config::SchemaFormat::JsonSchema)]
+        format: commands::config::SchemaFormat,
+        /// Optional comma-separated backend capabilities to surface flat at top level (e.g. `kms,s3`)
+        #[arg(long, value_delimiter = ',')]
+        capabilities: Vec<String>,
+    },
     #[command(hide = true)]
     Profile,
 }

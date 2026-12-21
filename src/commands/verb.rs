@@ -68,7 +68,6 @@ pub fn moved(word: &str) -> Option<&'static str> {
         "whoami" => Some("auth whoami"),
         "switch" => Some("auth switch"),
         "devices" => Some("compute devices"),
-        "link" => Some("compute link"),
         "vm" => Some("compute vm"),
         "eval" => Some("science eval"),
         "learn" => Some("model learn"),

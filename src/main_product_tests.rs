@@ -187,7 +187,7 @@ fn agent_owns_mcp_autopilot_rsi_bot_inbox_prompt() {
 }
 
 #[test]
-fn compute_owns_devices_link_fleet_vm_runner_status_and_absorbs_cloud_compute() {
+fn compute_owns_devices_fleet_vm_runner_status_and_link_is_top_level() {
     let hand = Cli::command();
     let merged = commands::product::augment(hand.clone());
 
@@ -196,7 +196,10 @@ fn compute_owns_devices_link_fleet_vm_runner_status_and_absorbs_cloud_compute() 
         ["hanzo", "compute", "devices", "accounts", "--json"].as_slice(),
         ["hanzo", "compute", "devices", "usage", "--json"].as_slice(),
         ["hanzo", "compute", "devices", "use", "dev_dgx01", "--json"].as_slice(),
-        ["hanzo", "compute", "link", "status"].as_slice(),
+        ["hanzo", "link", "ls"].as_slice(),
+        ["hanzo", "link", "ssh"].as_slice(),
+        ["hanzo", "link", "git"].as_slice(),
+        ["hanzo", "link", "3000"].as_slice(),
         ["hanzo", "compute", "fleet", "--json"].as_slice(),
         ["hanzo", "compute", "vm", "status"].as_slice(),
         ["hanzo", "compute", "runner", "start"].as_slice(),

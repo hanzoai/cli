@@ -894,7 +894,7 @@ pub(super) async fn stopped() {
 
 mod fabric;
 use fabric::join;
-pub use fabric::{dial, host, publish, rm, status, Install, Signer};
+pub use fabric::{connect_git, connect_ssh, publish, rm, status, Install, Signer};
 
 #[cfg(test)]
 mod tests;
