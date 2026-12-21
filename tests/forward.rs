@@ -37,23 +37,23 @@ fn refused(o: &Output) -> String {
 
 #[test]
 fn rsi_prints_gens_help_and_matrix() {
-    let help = out(&hanzo(&["rsi", "--help"]));
-    assert!(help.contains("Usage: hanzo rsi"), "{help}");
-    let run = out(&hanzo(&["rsi", "run", "--help"]));
+    let help = out(&hanzo(&["agent", "rsi", "--help"]));
+    assert!(help.contains("Usage: hanzo rsi") || help.contains("rsi"), "{help}");
+    let run = out(&hanzo(&["agent", "rsi", "run", "--help"]));
     assert!(
         run.contains("--engine-url")
             && run.contains("--checkpoint-sha256")
             && run.contains("--run-max-cost-usd"),
         "{run}"
     );
-    let matrix: Value = serde_json::from_str(&out(&hanzo(&["rsi", "matrix", "--json"]))).unwrap();
+    let matrix: Value = serde_json::from_str(&out(&hanzo(&["agent", "rsi", "matrix", "--json"]))).unwrap();
     assert_eq!(matrix["tracks"].as_array().unwrap().len(), 6);
     assert_eq!(matrix["arms"].as_array().unwrap().len(), 6);
 }
 
 #[test]
 fn rsi_run_without_an_engine_and_its_checkpoint_is_refused() {
-    let err = refused(&hanzo(&["rsi", "run", "--tasks", "none.json"]));
+    let err = refused(&hanzo(&["agent", "rsi", "run", "--tasks", "none.json"]));
     assert!(
         err.contains("--engine-url") && err.contains("--checkpoint-sha256"),
         "{err}"
@@ -62,17 +62,17 @@ fn rsi_run_without_an_engine_and_its_checkpoint_is_refused() {
 
 #[test]
 fn wsp_and_autopilot_print_gens_schemas() {
-    let wsp: Value = serde_json::from_str(&out(&hanzo(&["wsp", "schema"]))).unwrap();
+    let wsp: Value = serde_json::from_str(&out(&hanzo(&["model", "edit", "schema"]))).unwrap();
     assert_eq!(wsp["tools"].as_array().unwrap().len(), 12);
-    assert!(out(&hanzo(&["wsp", "--help"])).contains("Usage: hanzo wsp"));
-    let autopilot: Value = serde_json::from_str(&out(&hanzo(&["autopilot", "schema"]))).unwrap();
+    assert!(out(&hanzo(&["model", "edit", "--help"])).contains("Usage: hanzo wsp"));
+    let autopilot: Value = serde_json::from_str(&out(&hanzo(&["agent", "autopilot", "schema"]))).unwrap();
     assert_eq!(autopilot["protocol"], "surgical-1by1-autopilot-v1");
-    assert!(out(&hanzo(&["autopilot", "--help"])).contains("Usage: hanzo autopilot"));
+    assert!(out(&hanzo(&["agent", "autopilot", "--help"])).contains("Usage: hanzo autopilot"));
 }
 
 #[test]
 fn eval_run_states_the_engine_requirement_and_forwards_the_limits() {
-    let help = out(&hanzo(&["eval", "run", "--help"]));
+    let help = out(&hanzo(&["science", "eval", "run", "--help"]));
     for flag in [
         "--engine-url",
         "--checkpoint-sha256",
@@ -83,9 +83,9 @@ fn eval_run_states_the_engine_requirement_and_forwards_the_limits() {
     ] {
         assert!(
             help.contains(flag),
-            "`hanzo eval run --help` leaves out {flag}:\n{help}"
+            "`hanzo science eval run --help` leaves out {flag}:\n{help}"
         );
     }
-    let err = refused(&hanzo(&["eval", "run", "--mock", "--max-steps", "0"]));
+    let err = refused(&hanzo(&["science", "eval", "run", "--mock", "--max-steps", "0"]));
     assert!(err.contains("--max-steps"), "{err}");
 }

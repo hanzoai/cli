@@ -31,7 +31,8 @@ const MEANT: &[(&str, &str, &str)] = &[
     ("science", "create", "start"),
     ("science", "new", "start"),
     ("memory", "ls", "list"),
-    ("memory", "compile", "train"),
+    ("memory", "compile", "build"),
+    ("memory", "train", "build"),
     ("memory", "upload", "publish"),
     ("memory", "purchase", "buy"),
     ("memory", "load", "mount"),
@@ -60,13 +61,18 @@ pub fn refuse(group: &str, words: &[String]) -> anyhow::Error {
     anyhow!("hanzo {group}: no verb `{word}`{meant}. Verbs: {}", verbs.join(", "))
 }
 
-/// The path of a command that used to be one word at the top: `hanzo login` is `hanzo auth login`.
+/// The path of a command that lives under a canonical noun.
 pub fn moved(word: &str) -> Option<&'static str> {
     match word {
-        "login" => Some("auth login"),
         "logout" => Some("auth logout"),
         "whoami" => Some("auth whoami"),
         "switch" => Some("auth switch"),
+        "devices" => Some("compute devices"),
+        "link" => Some("compute link"),
+        "vm" => Some("compute vm"),
+        "eval" => Some("science eval"),
+        "learn" => Some("model learn"),
+        "weights" => Some("model weights"),
         _ => None,
     }
 }

@@ -31,7 +31,12 @@ const WARNING: &str = "Enabling runc runs this workload on the host kernel. A co
 fn host_k3s_is_refused_before_any_desired_state_write() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    for argv in [&["up"][..], &["start"], &["restart"], &["vm", "start"]] {
+    for argv in [
+        &["cloud", "up"][..],
+        &["cloud", "start"],
+        &["cloud", "restart"],
+        &["compute", "vm", "start"],
+    ] {
         for env in [false, true] {
             let mut command = cli(home);
             command.args(argv);
@@ -57,7 +62,7 @@ fn plan_and_apply_share_the_native_request_without_persisting_consent() {
     let plan = |args: &[&str]| -> Value {
         let result = cli(dir.path())
             .env("HANZO_RUNTIME", "native")
-            .arg("up")
+            .args(["cloud", "up"])
             .args(args)
             .args(["plan", "--json"])
             .assert()
@@ -85,14 +90,14 @@ fn plan_and_apply_share_the_native_request_without_persisting_consent() {
 fn vm_help_needs_no_companion_and_lists_both_command_families() {
     let dir = tempfile::tempdir().unwrap();
     cli(dir.path())
-        .args(["vm", "--help"])
+        .args(["compute", "vm", "--help"])
         .assert()
         .success()
         .stdout(contains("resize"))
         .stdout(contains("checkpoint"))
         .stdout(contains("vm run"));
     cli(dir.path())
-        .args(["vm", "start", "--help"])
+        .args(["compute", "vm", "start", "--help"])
         .assert()
         .success()
         .stdout(contains("--allow-runc"))
@@ -118,11 +123,11 @@ esac
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     for argv in [
-        &["vm", "run", "--", "true"][..],
-        &["sandbox", "exec", "--vm", "--", "true"],
-        &["start"],
-        &["restart"],
-        &["service", "restart", "cloud"],
+        &["compute", "vm", "run", "--", "true"][..],
+        &["compute", "sandbox", "exec", "--vm", "--", "true"],
+        &["cloud", "start"],
+        &["cloud", "restart"],
+        &["cloud", "service", "restart", "cloud"],
     ] {
         cli(dir.path())
             .args(argv)
@@ -138,9 +143,9 @@ esac
 fn sandbox_never_records_a_start_or_stop_without_a_runtime() {
     let dir = tempfile::tempdir().unwrap();
     for args in [
-        &["sandbox", "start", "dev"][..],
-        &["sandbox", "start", "dev", "--node", "elsewhere"],
-        &["sandbox", "stop", "dev"],
+        &["compute", "sandbox", "start", "dev"][..],
+        &["compute", "sandbox", "start", "dev", "--node", "elsewhere"],
+        &["compute", "sandbox", "stop", "dev"],
     ] {
         cli(dir.path()).args(args).assert().failure();
         assert!(!dir.path().join("lifecycle/state.json").exists());

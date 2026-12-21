@@ -766,6 +766,7 @@ async fn fetch(resolved: &str, include: &[&str], node: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn dir_bytes(path: &Path) -> u64 {
     let mut sum = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
@@ -784,6 +785,7 @@ fn dir_bytes(path: &Path) -> u64 {
 }
 
 /// `hanzo engine list` — list locally cached models in the Hugging Face Hub cache.
+#[allow(dead_code)]
 pub fn list() -> Result<()> {
     let hub_dir = hf_hub_dir();
     let mut rows: Vec<(String, u64, String)> = Vec::new();
@@ -935,6 +937,7 @@ pub async fn down() -> Result<()> {
 }
 
 /// `hanzo engine status` — the fleet off the device registry
+#[allow(dead_code)]
 pub async fn status(cfg: &mut Config) -> Result<()> {
     let telem = crate::commands::monitor::collect_telemetry(cfg).await?;
     crate::commands::monitor::render_dashboard(&telem);

@@ -84,6 +84,7 @@ pub async fn index(folder: &str, args: MemoryArgs) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use hanzo_gen::learning::WeightScope;
@@ -273,7 +274,7 @@ dependencies = []
     // Create main.py
     fs::write(
         path.join("main.py"),
-        r#"#!/usr/bin/env python3
+        r#"#!/usr/bin/env uv run python
 
 def main():
     print("Hello from Hanzo!")

@@ -85,6 +85,7 @@ impl std::error::Error for HttpStatusError {}
 /// The answer to "which names are local" is read off the parser itself rather
 /// than restated in a list. [`catalog`] advertises exactly this set, so the man
 /// page cannot name a top-level group the parser does not accept.
+#[cfg(test)]
 pub(crate) fn mounted(cmd: &Command) -> Vec<&'static str> {
     let taken: std::collections::HashSet<&str> =
         cmd.get_subcommands().map(clap::Command::get_name).collect();
@@ -109,27 +110,24 @@ pub(crate) fn mounted(cmd: &Command) -> Vec<&'static str> {
 /// it is an arrangement of it — so it is settled here, by arranging, and
 /// `src/curation.rs` no longer carries an entry that says "taken".
 pub fn augment(mut cmd: Command) -> Command {
-    // The parser MINTS a `help` subcommand of its own, during `build`, after this
-    // has run — so a generated product of that name arrives second and clap
-    // refuses two commands with one name. The collision law above settles it the
-    // same way it settles every other clash, and here it is the parser's own
-    // affordance that stands down: `/v1/help` is the customer help center
-    // (articles, categories, support tickets), four served operations that
-    // reached nobody while clap held the word.
-    //
-    // clap carries this setting to every subcommand, so `hanzo iam help` goes with
-    // it and not only the root one — which is the right size of change rather than
-    // collateral. `--help` sits on every command and is the spelling the man page
-    // teaches; bare `hanzo` prints that page. `help` as a positional was a second
-    // spelling of one act, and one act has one spelling.
     if product_names().contains(&"help") {
         cmd = cmd.disable_help_subcommand(true);
     }
+    let has_cloud = cmd.find_subcommand("cloud").is_some();
     for product in product_names() {
-        cmd = match cmd.find_subcommand(product).is_some() {
-            false => cmd.subcommand(build_product(product)),
-            true => cmd.mut_subcommand(product, |local| absorb(local, product)),
-        };
+        if cmd.find_subcommand(product).is_some() {
+            cmd = cmd.mut_subcommand(product, |local| absorb(local, product));
+        } else if has_cloud {
+            cmd = cmd.mut_subcommand("cloud", |cloud| {
+                if cloud.find_subcommand(product).is_some() {
+                    cloud.mut_subcommand(product, |local| absorb(local, product))
+                } else {
+                    cloud.subcommand(build_product(product))
+                }
+            });
+        } else {
+            cmd = cmd.subcommand(build_product(product));
+        }
     }
     cmd
 }
@@ -159,10 +157,7 @@ fn absorb_node(mut local: Command, node: &Node) -> Command {
         } else if !child.children.is_empty() {
             let group_name = local
                 .get_subcommands()
-                .find(|c| {
-                    (c.get_name() == name || c.get_all_aliases().any(|a| a == name))
-                        && c.get_subcommands().next().is_some()
-                })
+                .find(|c| c.get_name() == name || c.get_all_aliases().any(|a| a == name))
                 .map(|c| c.get_name().to_string());
             if let Some(g) = group_name {
                 local = local.mut_subcommand(g, |sub| absorb_node(sub, child));
@@ -190,6 +185,7 @@ fn product_names() -> Vec<&'static str> {
 /// the SAME names the parser accepts and the SAME prose the group help shows.
 /// `cmd` is the hand-written derive tree, before augmentation: a product whose
 /// name a local command owns is not mounted, so it is not advertised either.
+#[cfg(test)]
 pub(crate) fn catalog(cmd: &Command) -> Vec<(&'static str, String)> {
     mounted(cmd)
         .into_iter()
@@ -609,6 +605,44 @@ pub enum LeafBody {
 /// names an operation, and only the hand-written tree knows which is which.
 pub fn resolve(hand: &Command, matches: &ArgMatches) -> Option<Resolved> {
     let (top, sub) = matches.subcommand()?;
+
+    // Generated cloud products that do not collide with a top-level canonical
+    // noun mount cleanly under `hanzo cloud <product> ...`.
+    if top == "cloud" {
+        let (prod, prod_sub) = sub.subcommand()?;
+        if !is_product(prod) {
+            return None;
+        }
+        let mut chain: Vec<&str> = vec![prod];
+        let mut m = prod_sub;
+        while let Some((n, mm)) = m.subcommand() {
+            chain.push(n);
+            m = mm;
+        }
+        if let Some(cloud_hand) = hand.find_subcommand("cloud") {
+            if let Some(mut cursor) = cloud_hand.find_subcommand(prod) {
+                if chain.len() == 1 {
+                    return None;
+                }
+                let mut owned_by_local = true;
+                for seg in &chain[1..] {
+                    match cursor.find_subcommand(seg) {
+                        Some(next) => cursor = next,
+                        None => {
+                            owned_by_local = false;
+                            break;
+                        }
+                    }
+                }
+                if owned_by_local {
+                    return None;
+                }
+            }
+        }
+        let op = find_op(&chain)?;
+        return Some(resolve_leaf(op, m));
+    }
+
     if !is_product(top) {
         return None;
     }

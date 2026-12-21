@@ -35,7 +35,7 @@ fn startup_is_idempotent_singleton_and_uninstall_stops_it() {
     std::fs::write(&profile, "# existing config\n").unwrap();
     for _ in 0..2 {
         assert!(command(home.path())
-            .args(["shell", "install"])
+            .args(["compute", "shell", "install"])
             .status()
             .unwrap()
             .success());
@@ -44,7 +44,7 @@ fn startup_is_idempotent_singleton_and_uninstall_stops_it() {
     assert_eq!(body.matches("# >>> hanzo shell >>>").count(), 1);
     assert!(body.starts_with("# existing config\n"));
     let mut first = command(home.path())
-        .args(["shell", "daemon"])
+        .args(["compute", "shell", "daemon"])
         .spawn()
         .unwrap();
     // Wait for the actual OS lock, rather than guessing when startup finished.
@@ -67,7 +67,7 @@ fn startup_is_idempotent_singleton_and_uninstall_stops_it() {
     }
     assert!(first.try_wait().unwrap().is_none());
     let mut second = command(home.path())
-        .args(["shell", "daemon"])
+        .args(["compute", "shell", "daemon"])
         .spawn()
         .unwrap();
     let until = Instant::now() + Duration::from_secs(15);
@@ -84,7 +84,7 @@ fn startup_is_idempotent_singleton_and_uninstall_stops_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(command(home.path())
-        .args(["shell", "uninstall"])
+        .args(["compute", "shell", "uninstall"])
         .status()
         .unwrap()
         .success());
@@ -113,7 +113,7 @@ fn malformed_profile_is_not_overwritten() {
     let body = "# mine\n# >>> hanzo shell >>>\nunfinished\n";
     std::fs::write(&profile, body).unwrap();
     assert!(!command(home.path())
-        .args(["shell", "install"])
+        .args(["compute", "shell", "install"])
         .status()
         .unwrap()
         .success());
@@ -124,7 +124,7 @@ fn malformed_profile_is_not_overwritten() {
 fn installer_path_setup_does_not_enable_presence() {
     let home = tempfile::tempdir().unwrap();
     assert!(command(home.path())
-        .args(["shell", "install", "--path-only"])
+        .args(["compute", "shell", "install", "--path-only"])
         .status()
         .unwrap()
         .success());
@@ -133,17 +133,17 @@ fn installer_path_setup_does_not_enable_presence() {
     assert!(!body.contains("shell daemon"));
     assert!(!home.path().join(".hanzo/shell-enabled").exists());
     assert!(command(home.path())
-        .args(["shell", "daemon"])
+        .args(["compute", "shell", "daemon"])
         .status()
         .unwrap()
         .success());
     assert!(command(home.path())
-        .args(["shell", "install"])
+        .args(["compute", "shell", "install"])
         .status()
         .unwrap()
         .success());
     assert!(command(home.path())
-        .args(["shell", "install", "--path-only"])
+        .args(["compute", "shell", "install", "--path-only"])
         .status()
         .unwrap()
         .success());

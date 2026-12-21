@@ -35,7 +35,7 @@ fn network_discover_and_join_dry_run_emit_signed_identity() {
     let root = tempfile::tempdir().unwrap();
 
     let discover_out = isolated_hanzo(root.path())
-        .args(["network", "discover", "--json"])
+        .args(["cloud", "network", "discover", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -50,6 +50,7 @@ fn network_discover_and_join_dry_run_emit_signed_identity() {
 
     let join_out = isolated_hanzo(root.path())
         .args([
+            "cloud",
             "network",
             "join",
             "mainnet",
@@ -83,7 +84,8 @@ fn proof_generate_verify_rejects_replay_and_tampering() {
 
     let gen_out = isolated_hanzo(root.path())
         .args([
-            "proof",
+            "cloud",
+            "prove",
             "generate",
             "--workload-id",
             "wl-genesis-1",
@@ -110,7 +112,7 @@ fn proof_generate_verify_rejects_replay_and_tampering() {
 
     // First verify succeeds and records nonce in replay ledger
     let verify1 = isolated_hanzo(root.path())
-        .args(["proof", "verify", receipt_path.to_str().unwrap(), "--json"])
+        .args(["cloud", "prove", "verify", receipt_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(
@@ -123,7 +125,7 @@ fn proof_generate_verify_rejects_replay_and_tampering() {
 
     // Second verify of the same receipt MUST fail replay protection
     let verify2 = isolated_hanzo(root.path())
-        .args(["proof", "verify", receipt_path.to_str().unwrap()])
+        .args(["cloud", "prove", "verify", receipt_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -134,7 +136,7 @@ fn proof_generate_verify_rejects_replay_and_tampering() {
 
     // Receipts summary reflects generated receipt
     let list_out = isolated_hanzo(root.path())
-        .args(["proof", "receipts", "--json"])
+        .args(["cloud", "prove", "receipts", "--json"])
         .output()
         .unwrap();
     assert!(list_out.status.success());
@@ -149,22 +151,21 @@ fn proof_generate_verify_rejects_replay_and_tampering() {
 fn top_level_genesis_commands_parse_help() {
     let root = tempfile::tempdir().unwrap();
     for args in [
-        vec!["discover", "--help"],
-        vec!["contribute", "--help"],
-        vec!["join", "--help"],
-        vec!["leave", "--help"],
-        vec!["mine", "--help"],
-        vec!["prove", "--help"],
-        vec!["proof", "--help"],
-        vec!["validate", "--help"],
-        vec!["earnings", "--help"],
-        vec!["reconcile", "--help"],
-        vec!["rollback", "--help"],
-        vec!["verify", "--help"],
-        vec!["chain", "--help"],
-        vec!["network", "discover", "--help"],
-        vec!["network", "join", "--help"],
-        vec!["network", "leave", "--help"],
+        vec!["cloud", "discover", "--help"],
+        vec!["cloud", "contribute", "--help"],
+        vec!["cloud", "join", "--help"],
+        vec!["cloud", "leave", "--help"],
+        vec!["cloud", "mine", "--help"],
+        vec!["cloud", "prove", "--help"],
+        vec!["cloud", "validate", "--help"],
+        vec!["cloud", "earnings", "--help"],
+        vec!["cloud", "reconcile", "--help"],
+        vec!["cloud", "rollback", "--help"],
+        vec!["cloud", "verify", "--help"],
+        vec!["cloud", "chain", "--help"],
+        vec!["cloud", "network", "discover", "--help"],
+        vec!["cloud", "network", "join", "--help"],
+        vec!["cloud", "network", "leave", "--help"],
     ] {
         let out = isolated_hanzo(root.path()).args(&args).output().unwrap();
         assert!(
@@ -182,7 +183,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
 
     // 1. Top-level discover
     let discover_out = isolated_hanzo(root.path())
-        .args(["discover", "--json"])
+        .args(["cloud", "discover", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -197,6 +198,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     // 2. Top-level join --dry-run
     let join_out = isolated_hanzo(root.path())
         .args([
+            "cloud",
             "join",
             "mainnet",
             "--class",
@@ -216,7 +218,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
 
     // 3. Contribute requires explicit consent
     let no_consent = isolated_hanzo(root.path())
-        .args(["contribute", "enable", "--max-cpu-cores", "2"])
+        .args(["cloud", "contribute", "enable", "--max-cpu-cores", "2"])
         .output()
         .unwrap();
     assert!(
@@ -228,6 +230,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     // 4. Contribute enable with --consent + bounds, then status, then verify
     let contrib_enable = isolated_hanzo(root.path())
         .args([
+            "cloud",
             "contribute",
             "enable",
             "--consent",
@@ -258,7 +261,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(contrib_json["policy"]["max_gpu_percent"].as_u64(), Some(70));
 
     let contrib_status = isolated_hanzo(root.path())
-        .args(["contribute", "status", "--json"])
+        .args(["cloud", "contribute", "status", "--json"])
         .output()
         .unwrap();
     assert!(contrib_status.status.success());
@@ -269,6 +272,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     let receipt_path = root.path().join("top-level-receipt.json");
     let prove_gen = isolated_hanzo(root.path())
         .args([
+            "cloud",
             "prove",
             "generate",
             "--workload-id",
@@ -290,7 +294,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert!(prove_gen.status.success());
 
     let prove_status = isolated_hanzo(root.path())
-        .args(["prove", "status", "--json"])
+        .args(["cloud", "prove", "status", "--json"])
         .output()
         .unwrap();
     assert!(prove_status.status.success());
@@ -299,7 +303,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(ps_json["total_receipts"].as_u64(), Some(1));
 
     let earnings_out = isolated_hanzo(root.path())
-        .args(["earnings", "--local", "--json"])
+        .args(["cloud", "earnings", "--local", "--json"])
         .output()
         .unwrap();
     assert!(earnings_out.status.success());
@@ -314,6 +318,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     // 6. Top-level `validate stake --dry-run`
     let stake_out = isolated_hanzo(root.path())
         .args([
+            "cloud",
             "validate",
             "stake",
             "--amount",
@@ -337,7 +342,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
 
     // 7. Top-level `reconcile --dry-run` and `rollback --dry-run`
     let reconcile_out = isolated_hanzo(root.path())
-        .args(["reconcile", "--dry-run", "--json"])
+        .args(["cloud", "reconcile", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -349,7 +354,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(rec_json["converged"], Value::Bool(true));
 
     let rollback_out = isolated_hanzo(root.path())
-        .args(["rollback", "--dry-run", "--json"])
+        .args(["cloud", "rollback", "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(rollback_out.status.success());
@@ -359,7 +364,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
 
     // 8. Top-level `verify --offline` + `verify <receipt.json>`
     let verify_offline = isolated_hanzo(root.path())
-        .args(["verify", "--offline", "--json"])
+        .args(["cloud", "verify", "--offline", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -371,7 +376,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(vo_json["verified"], Value::Bool(true));
 
     let verify_receipt = isolated_hanzo(root.path())
-        .args(["verify", receipt_path.to_str().unwrap(), "--json"])
+        .args(["cloud", "verify", receipt_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(verify_receipt.status.success());
@@ -380,7 +385,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
 
     // 9. Top-level `contribute disable` and `leave`
     let contrib_disable = isolated_hanzo(root.path())
-        .args(["contribute", "disable", "--json"])
+        .args(["cloud", "contribute", "disable", "--json"])
         .output()
         .unwrap();
     assert!(contrib_disable.status.success());
@@ -388,7 +393,7 @@ fn top_level_discover_join_contribute_prove_validate_earnings_reconcile_verify()
     assert_eq!(cd_json["policy"]["enabled"], Value::Bool(false));
 
     let leave_out = isolated_hanzo(root.path())
-        .args(["leave", "mainnet", "--no-drain", "--json"])
+        .args(["cloud", "leave", "mainnet", "--no-drain", "--json"])
         .output()
         .unwrap();
     assert!(leave_out.status.success());

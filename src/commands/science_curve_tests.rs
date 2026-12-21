@@ -230,7 +230,7 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
     assert!(p.feed_line("event: activity.completed").is_none());
     assert!(p.feed_line("id: 7").is_none());
     assert!(p
-        .feed_line(r#"data: {"namespace":"gpu-jobs","workflow_id":"job-1","run_id":"r1"}"#)
+        .feed_line(r#"data: {"namespace":"runs","workflow_id":"job-1","run_id":"r1"}"#)
         .is_none());
     let ev = p.feed_line("").unwrap();
     assert!(ev.is_terminal() && ev.id.as_deref() == Some("7") && ev.workflow_id == "job-1");
@@ -248,7 +248,7 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             "data: {\"id\":\"req-1\",\"choices\":[{\"delta\":{\"content\":\"42\"}}]}\n\ndata: {\"usage\":{\"completion_tokens\":2},\"choices\":[]}\n\ndata: [DONE]\n\n"
                 .to_string(),
         ),
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities") => (
+        ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities") => (
             200,
             "application/json",
             json!({"activities": [
@@ -257,15 +257,15 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             ]})
             .to_string(),
         ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+        ("POST", "/v1/flow/namespaces/runs/activities") => {
             (200, "application/json", json!({"ok": true}).to_string())
         }
-        ("GET", p) if p.starts_with("/v1/workflow/events") => (
+        ("GET", p) if p.starts_with("/v1/flow/events") => (
             200,
             "text/event-stream",
             CURVE_SUITES
                 .iter()
-                .map(|s| format!("event: activity.completed\ndata: {{\"namespace\":\"gpu-jobs\",\"workflow_id\":\"s1-rung1-10k-eval-{s}\"}}\n\n"))
+                .map(|s| format!("event: activity.completed\ndata: {{\"namespace\":\"runs\",\"workflow_id\":\"s1-rung1-10k-eval-{s}\"}}\n\n"))
                 .collect(),
         ),
         ("POST", "/v1/science/runs") => (503, "application/json", json!({"error": "transient"}).to_string()),
@@ -367,7 +367,7 @@ fn one_verb_per_operation_cli_parsing() {
             s.get_name()
         })
         .collect();
-    assert_eq!(names, vec!["status", "eval", "watch", "resume-rung1"]);
+    assert_eq!(names, vec!["status", "eval", "resume-rung1"]);
     assert!(matches!(
         TestCli::try_parse_from(["curve", "ls"])
             .unwrap()
@@ -382,11 +382,12 @@ fn one_verb_per_operation_cli_parsing() {
             .command,
         Some(CurveCommand::ResumeRung1(_))
     ));
+    // `watch` is NOT a `science curve` verb — it is exclusively top-level `hanzo watch`.
     assert!(matches!(
         TestCli::try_parse_from(["curve", "watch", "--job", "j1"])
             .unwrap()
             .curve
             .command,
-        Some(CurveCommand::Watch(_))
+        Some(CurveCommand::Other(_))
     ));
 }

@@ -32,6 +32,9 @@ const AMBIENT: [&str; 6] = [
 
 fn hanzo(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(hanzo_bin());
+    if args.first() == Some(&"weights") {
+        cmd.arg("model");
+    }
     cmd.args(args).current_dir(dir);
     for name in AMBIENT {
         cmd.env_remove(name);

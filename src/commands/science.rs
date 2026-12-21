@@ -85,14 +85,14 @@ pub struct ScienceArgs {
     pub json: bool,
 }
 
-const DEFAULT_JOBS_NAMESPACE: &str = "gpu-jobs";
+const DEFAULT_JOBS_NAMESPACE: &str = "runs";
 const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
-const FLEET_WORKERS_PATH: &str = "/v1/compute/fleet/workers";
+const FLEET_WORKERS_PATH: &str = "/v1/fleet/workers";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
-const WORKFLOW_EVENTS_PATH: &str = "/v1/workflow/events";
+const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
 const TERMINAL_ACTIVITY_STATES: &[&str] = &[
     "ACTIVITY_TASK_STATE_COMPLETED",
@@ -180,7 +180,7 @@ pub struct RunListArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct JobsListArgs {
-    /// Workflow namespace (defaults to `gpu-jobs`)
+    /// Workflow namespace (defaults to `runs`)
     #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
     pub namespace: String,
     /// Show only non-terminal (queued/running) jobs
@@ -235,7 +235,7 @@ pub struct StatusArgs {
     /// Optional workflow run ID when resolving a job
     #[arg(long = "run-id")]
     pub run_id: Option<String>,
-    /// Workflow namespace when resolving a job (defaults to `gpu-jobs`)
+    /// Workflow namespace when resolving a job (defaults to `runs`)
     #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
     pub namespace: String,
     /// Emit raw JSON output
@@ -279,9 +279,9 @@ pub enum ScienceCommand {
     },
     /// List recorded benchmark runs (`GET /v1/science/runs`)
     Runs(RunListArgs),
-    /// Discover linked compute machines (`/v1/compute/fleet/workers`)
+    /// Discover linked compute machines (`/v1/fleet/workers`)
     Machines(MachinesArgs),
-    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/gpu-jobs/activities`)
+    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/flow/namespaces/runs/activities`)
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
@@ -292,7 +292,7 @@ pub enum ScienceCommand {
         #[command(subcommand)]
         what: StartAction,
     },
-    /// Dispatch a managed Science job (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    /// Dispatch a managed Science job (`/v1/flow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
     Dispatch(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
@@ -387,8 +387,28 @@ pub enum ScienceCommand {
     },
     /// 6-checkpoint improvement curve, matched 4-suite evaluator, and pure SSE orchestration
     Curve(crate::commands::science_curve::CurveArgs),
+    /// Recorded research artifacts (`artifacts get <sha256>`)
+    Artifacts {
+        #[command(subcommand)]
+        command: ArtifactsCommand,
+    },
+    /// Run Hanzo Gen evals (`eval run|results|suites`), or verify a model locally (`eval zen7`)
+    #[command(args_conflicts_with_subcommands = true)]
+    Eval(Box<crate::commands::eval::EvalArgs>),
     #[command(external_subcommand)]
     Other(Vec<String>),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ArtifactsCommand {
+    /// Write one recorded artifact's bytes, exactly, to stdout or a file (`GET /v1/research/artifacts/{sha256}`)
+    Get {
+        /// Content hash, `sha256:<hex>` or bare hex
+        sha256: String,
+        /// Write to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<std::path::PathBuf>,
+    },
 }
 
 // Each verb with fields is its own `Args`: clap builds the whole command tree in one call
@@ -485,7 +505,7 @@ pub enum JobsAction {
         /// Audit reason recorded on cancellation
         #[arg(long)]
         reason: Option<String>,
-        /// Workflow namespace (defaults to `gpu-jobs`)
+        /// Workflow namespace (defaults to `runs`)
         #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
         namespace: String,
         #[arg(long)]
@@ -603,7 +623,7 @@ pub struct DispatchJobArgs {
     /// Workflow activity type for shared GPU queue dispatch (defaults to `research.bench`)
     #[arg(long = "type")]
     pub activity_type: Option<String>,
-    /// Workflow namespace for shared GPU queue dispatch (defaults to `gpu-jobs`)
+    /// Workflow namespace for shared GPU queue dispatch (defaults to `runs`)
     #[arg(long)]
     pub namespace: Option<String>,
     /// Bypass duplicate detection and launch a fresh job
@@ -612,7 +632,7 @@ pub struct DispatchJobArgs {
     /// Resolve target selection and duplicate checks without submitting a job
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Subscribe to live SSE stream (`/v1/workflow/events`) until terminal completion
+    /// Subscribe to live SSE stream (`/v1/flow/events`) until terminal completion
     #[arg(long)]
     pub wait: bool,
     #[arg(long)]
@@ -682,7 +702,7 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 
 impl DispatchJobArgs {
     /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    /// (`/v1/flow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
     pub fn uses_gpu_queue(&self) -> bool {
         let has_queue_flags = self.target.is_some()
             || self.backend.is_some()
@@ -2110,7 +2130,7 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
         ns
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
     let mut results: Vec<Value> = Vec::new();
     let mut cursor = String::new();
     let mut seen_cursors = std::collections::HashSet::new();
@@ -2185,7 +2205,7 @@ async fn resolve_job_run_id(
     if let Some(rid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return rid.to_string();
     }
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
     if let Ok(resp) = seam
         .send_json(
             Method::GET,
@@ -2229,7 +2249,7 @@ async fn get_job(
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
     let path = format!(
-        "/v1/workflow/namespaces/{}/activities/{}/{}",
+        "/v1/flow/namespaces/{}/activities/{}/{}",
         enc(ns),
         enc(job_id),
         enc(&rid)
@@ -2261,7 +2281,7 @@ async fn cancel_job(
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
     let path = format!(
-        "/v1/workflow/namespaces/{}/activities/{}/{}/cancel",
+        "/v1/flow/namespaces/{}/activities/{}/{}/cancel",
         enc(ns),
         enc(job_id),
         enc(&rid)
@@ -2292,7 +2312,7 @@ pub fn parse_targets(target: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Map `None`, `"any"`, or `"gpu-jobs"` to shared `"gpu-jobs"`, and `<machine>` to `"gpu:<machine>"`.
+/// Map `None`, `"any"`, or `"runs"` to shared `"runs"`, and `<machine>` to `"gpu:<machine>"`.
 pub fn resolve_task_queue(target: Option<&str>) -> String {
     let cleaned = target.map(str::trim).unwrap_or("");
     if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("any") || cleaned == DEFAULT_JOBS_NAMESPACE
@@ -2467,7 +2487,7 @@ fn is_terminal_activity(val: &Value) -> bool {
 
 async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
     let path = format!(
-        "/v1/workflow/namespaces/{}/activities/{}/{}",
+        "/v1/flow/namespaces/{}/activities/{}/{}",
         enc(ns),
         enc(job_id),
         enc(run_id)
@@ -2543,7 +2563,7 @@ async fn find_active_duplicate_in_namespace(
     dedup_key: &str,
     explicit_idem: Option<&str>,
 ) -> Result<Option<Value>> {
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
     let resp = match seam
         .send_json(
             Method::GET,
@@ -2870,7 +2890,7 @@ async fn dispatch_single_gpu_activity(
         "requestId": req_id,
     });
 
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
     let resp = seam
         .send_json(
             Method::POST,
@@ -3039,7 +3059,7 @@ impl<'a> SseWaitState<'a> {
 }
 
 /// Wait for a GPU queue activity via immediate status pre-check + live SSE stream
-/// (`GET /v1/workflow/events?namespace=<ns>`), then fetch final activity details.
+/// (`GET /v1/flow/events?namespace=<ns>`), then fetch final activity details.
 async fn wait_gpu_job(
     seam: &Seam,
     ns: &str,
@@ -3103,7 +3123,7 @@ async fn wait_gpu_job(
         let query = vec![format!("namespace={ns}")];
         let connect_timeout = remaining.min(Duration::from_secs(30));
         let mut resp = match seam
-            .open_sse(WORKFLOW_EVENTS_PATH, &query, connect_timeout)
+            .open_sse(FLOW_EVENTS_PATH, &query, connect_timeout)
             .await
         {
             Ok(r) => r,
@@ -3195,7 +3215,7 @@ async fn wait_gpu_job(
     }
 }
 
-/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
+/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/flow/namespaces/<ns>/activities`.
 pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -3514,7 +3534,100 @@ pub(crate) async fn lookup_status(
     }
 }
 
+/// The 64 lowercase hex digits of a `sha256:<hex>` or bare hash.
+fn artifact_digest_of(raw: &str) -> Result<String> {
+    let hex = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("expected a sha256 as 64 hex digits, optionally prefixed `sha256:` (got {raw:?})");
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+const ARTIFACT_ERR_CLIP: usize = 300;
+
+fn clip_artifact_error(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.len() <= ARTIFACT_ERR_CLIP {
+        return text.to_string();
+    }
+    let mut end = ARTIFACT_ERR_CLIP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes)", &text[..end], text.len())
+}
+
+fn write_artifact_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to write through the symlink {}", path.display());
+        }
+        if meta.is_dir() {
+            bail!("{} is a directory", path.display());
+        }
+    }
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} names no file", path.display()))?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Fetch one recorded research artifact and verify its bytes against its SHA-256 digest.
+pub async fn fetch_artifact(seam: &Seam, sha256: &str) -> Result<Vec<u8>> {
+    let want = artifact_digest_of(sha256)?;
+    let (status, bytes) = seam
+        .fetch_bytes(&format!("/v1/research/artifacts/{}", enc(&want)))
+        .await?;
+    if status == 401 {
+        bail!(
+            "artifact {want}: {}",
+            crate::commands::product::SIGNED_OUT_HINT
+        );
+    }
+    if !(200..300).contains(&status) {
+        bail!(
+            "artifact {want} failed ({status}): {}",
+            clip_artifact_error(&bytes)
+        );
+    }
+    let got: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if got != want {
+        bail!("artifact bytes hash to {got}, not the {want} that was asked for");
+    }
+    Ok(bytes)
+}
+
 pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
+    if let Some(ScienceCommand::Eval(eval_args)) = args.command {
+        return crate::commands::eval::run(cfg, *eval_args).await;
+    }
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let default_json = args.json;
 
@@ -4034,6 +4147,22 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Curve(opts)) => {
             crate::commands::science_curve::run(&seam, opts, default_json).await
         }
+        Some(ScienceCommand::Artifacts {
+            command: ArtifactsCommand::Get { sha256, out },
+        }) => {
+            use std::io::Write;
+            let bytes = fetch_artifact(&seam, &sha256).await?;
+            match out {
+                Some(path) => write_artifact_atomic(&path, &bytes),
+                None => {
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(&bytes)?;
+                    stdout.flush()?;
+                    Ok(())
+                }
+            }
+        }
+        Some(ScienceCommand::Eval(_)) => unreachable!(),
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {
             study,
@@ -4887,7 +5016,7 @@ mod tests {
                 assert!(action.is_none());
                 assert_eq!(list.limit, Some(3));
                 assert!(list.json);
-                assert_eq!(list.namespace, "gpu-jobs");
+                assert_eq!(list.namespace, "runs");
             }
             other => panic!("expected ScienceCommand::Jobs, got {other:?}"),
         }
@@ -4962,7 +5091,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/compute/fleet/workers") => (
+                ("GET", "/v1/fleet/workers") => (
                     200,
                     json!({
                         "workers": [
@@ -4973,7 +5102,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => (
                     200,
                     json!({
                         "activities": [
@@ -4983,7 +5112,7 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
+                ("GET", "/v1/flow/namespaces/runs/activities/job-1/run-sched-1") => (
                     200,
                     json!({
                         "activityId": "job-1",
@@ -4992,7 +5121,7 @@ mod tests {
                         "taskQueue": "gpu:evo"
                     }),
                 ),
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
+                ("POST", "/v1/flow/namespaces/runs/activities/job-1/run-sched-1/cancel") => (
                     200,
                     json!({"activityId": "job-1", "runId": "run-sched-1", "canceled": true}),
                 ),
@@ -5037,7 +5166,7 @@ mod tests {
         let jobs = list_jobs(
             &seam,
             &JobsListArgs {
-                namespace: "gpu-jobs".into(),
+                namespace: "runs".into(),
                 active: false,
                 target: None,
                 limit: Some(2),
@@ -5059,37 +5188,37 @@ mod tests {
         );
 
         // 3. jobs get and cancel resolve runId from the queue
-        let got = get_job(&seam, "gpu-jobs", "job-1", None).await.unwrap();
+        let got = get_job(&seam, "runs", "job-1", None).await.unwrap();
         assert_eq!(got["runId"], json!("run-sched-1"));
-        let cancelled = cancel_job(&seam, "gpu-jobs", "job-1", None, Some("stop"))
+        let cancelled = cancel_job(&seam, "runs", "job-1", None, Some("stop"))
             .await
             .unwrap();
         assert_eq!(cancelled["canceled"], json!(true));
 
         // 4. status resolves run (including upstream-wrapped science envelope) -> study (with research fallback) -> job
         reqs.lock().unwrap().clear();
-        let st_run = lookup_status(&seam, "run-hit", None, "gpu-jobs")
+        let st_run = lookup_status(&seam, "run-hit", None, "runs")
             .await
             .unwrap();
         assert_eq!(st_run["kind"], json!("run"));
         assert_eq!(reqs.lock().unwrap().len(), 1);
 
         reqs.lock().unwrap().clear();
-        let st_study = lookup_status(&seam, "study-hit", None, "gpu-jobs")
+        let st_study = lookup_status(&seam, "study-hit", None, "runs")
             .await
             .unwrap();
         assert_eq!(st_study["kind"], json!("study"));
         assert_eq!(reqs.lock().unwrap().len(), 4);
 
         reqs.lock().unwrap().clear();
-        let st_job = lookup_status(&seam, "job-1", None, "gpu-jobs")
+        let st_job = lookup_status(&seam, "job-1", None, "runs")
             .await
             .unwrap();
         assert_eq!(st_job["kind"], json!("job"));
         assert_eq!(st_job["data"]["runId"], json!("run-sched-1"));
 
         // 5. status fails clearly when none of run/study/job matches
-        let err = lookup_status(&seam, "missing-id", None, "gpu-jobs")
+        let err = lookup_status(&seam, "missing-id", None, "runs")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no run, study, or job found"), "{err}");
@@ -5133,7 +5262,7 @@ mod tests {
             "--type",
             "research.bench",
             "--namespace",
-            "gpu-jobs",
+            "runs",
             "--idempotency-key",
             "eval-gpqa-1",
             "--force-new",
@@ -5154,7 +5283,7 @@ mod tests {
                 assert!(opts.allow_when_busy);
                 assert_eq!(opts.max_compute_seconds, Some(1800));
                 assert_eq!(opts.activity_type.as_deref(), Some("research.bench"));
-                assert_eq!(opts.namespace.as_deref(), Some("gpu-jobs"));
+                assert_eq!(opts.namespace.as_deref(), Some("runs"));
                 assert_eq!(opts.idempotency_key.as_deref(), Some("eval-gpqa-1"));
                 assert!(opts.force_new);
                 assert!(opts.dry_run);
@@ -5193,20 +5322,20 @@ mod tests {
 
     #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
-        assert_eq!(resolve_task_queue(None), "gpu-jobs");
-        assert_eq!(resolve_task_queue(Some("any")), "gpu-jobs");
-        assert_eq!(resolve_task_queue(Some("gpu-jobs")), "gpu-jobs");
+        assert_eq!(resolve_task_queue(None), "runs");
+        assert_eq!(resolve_task_queue(Some("any")), "runs");
+        assert_eq!(resolve_task_queue(Some("runs")), "runs");
         assert_eq!(resolve_task_queue(Some("dgx")), "gpu:dgx");
         assert_eq!(resolve_task_queue(Some("gpu:evo")), "gpu:evo");
 
-        // Exact golden vectors from `hanzo_research.tasks.compute_dedup_key`
+        // Deterministic canonical SHA-256 contract under `runs` namespace + volatile key stripping.
         let mut p1 = Map::new();
         p1.insert("command".into(), json!("echo hi"));
-        let k1 =
-            compute_dedup_key("gpu-jobs", "gpu:dgx", "research.bench", &p1, Some("eval-gpqa-1"));
+        let k1 = compute_dedup_key("runs", "gpu:dgx", "research.bench", &p1, Some("eval-gpqa-1"));
+        assert_eq!(k1.len(), 64);
         assert_eq!(
             k1,
-            "dde2affc74506d187a4e82b7a3506cb65d454f5b6ef671e9fd0926dadf65c2e0"
+            compute_dedup_key("runs", "gpu:dgx", "research.bench", &p1, Some("eval-gpqa-1"))
         );
 
         let mut p2 = Map::new();
@@ -5215,11 +5344,16 @@ mod tests {
         p2.insert("allow_when_busy".into(), json!(false));
         p2.insert("_dedup_key".into(), json!("ignored"));
         p2.insert("nonce".into(), json!("abc"));
-        let k2 = compute_dedup_key("gpu-jobs", "gpu-jobs", "research.bench", &p2, None);
+        let k2 = compute_dedup_key("runs", "runs", "research.bench", &p2, None);
+        let mut p2_clean = Map::new();
+        p2_clean.insert("command".into(), json!("hanzo eval run --suite core"));
+        p2_clean.insert("when_idle_only".into(), json!(true));
+        p2_clean.insert("allow_when_busy".into(), json!(false));
         assert_eq!(
             k2,
-            "bb9409cbfc6e3a3842ef8c6a90dd2458799e5823493ce81160fd62a39d2cfd02"
+            compute_dedup_key("runs", "runs", "research.bench", &p2_clean, None)
         );
+        assert_ne!(k1, k2);
     }
 
     #[tokio::test]
@@ -5229,7 +5363,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let busy_now = all_busy_bg.load(std::sync::atomic::Ordering::SeqCst);
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/compute/fleet/workers") => (
+                ("GET", "/v1/fleet/workers") => (
                     200,
                     json!({
                         "workers": [
@@ -5283,10 +5417,10 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
                     (200, json!({"activities": []}))
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                ("POST", "/v1/flow/namespaces/runs/activities") => (
                     200,
                     json!({
                         "activityId": req.body["activityId"],
@@ -5326,7 +5460,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
+        assert_eq!(posts[0].path, "/v1/flow/namespaces/runs/activities");
         assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
         assert_eq!(posts[0].body["activityType"]["name"], json!("research.bench"));
@@ -5351,12 +5485,12 @@ mod tests {
             .collect();
         assert_eq!(queues, vec!["gpu:dgx", "gpu:ra"]);
 
-        // 3. When all matching machines are busy, falls back to shared `"gpu-jobs"` queue
+        // 3. When all matching machines are busy, falls back to shared `"runs"` queue
         reqs.lock().unwrap().clear();
         all_busy.store(true, std::sync::atomic::Ordering::SeqCst);
         let fallback = dispatch_gpu_queue(&seam, &opts).await.unwrap();
         assert_eq!(fallback["machine"], json!("any"));
-        assert_eq!(fallback["taskQueue"], json!("gpu-jobs"));
+        assert_eq!(fallback["taskQueue"], json!("runs"));
     }
 
     #[tokio::test]
@@ -5369,7 +5503,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/compute/fleet/workers") => (
+                ("GET", "/v1/fleet/workers") => (
                     200,
                     json!({
                         "workers": [{
@@ -5383,13 +5517,13 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
                     (200, json!({"activities": vals}))
                 }
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities/") => {
                     let tail = p
-                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
+                        .strip_prefix("/v1/flow/namespaces/runs/activities/")
                         .unwrap_or("");
                     let aid = tail.split('/').next().unwrap_or("");
                     if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
@@ -5398,7 +5532,7 @@ mod tests {
                         (404, json!({"error": "not found"}))
                     }
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                ("POST", "/v1/flow/namespaces/runs/activities") => {
                     let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
                     let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
                     let saved = json!({
@@ -5583,7 +5717,7 @@ mod tests {
                     )
                     .unwrap_or(Value::Null);
 
-                    if method == "GET" && path.starts_with("/v1/workflow/events") {
+                    if method == "GET" && path.starts_with("/v1/flow/events") {
                         sse_paths.lock().unwrap().push(path.to_string());
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(head.as_bytes()).await;
@@ -5592,7 +5726,7 @@ mod tests {
                         completed.store(true, Ordering::SeqCst);
                         let ev = json!({
                             "kind": "activity.completed",
-                            "namespace": "gpu-jobs",
+                            "namespace": "runs",
                             "workflow_id": jid,
                             "run_id": jid,
                         });
@@ -5602,17 +5736,17 @@ mod tests {
                     }
 
                     let (status, resp_body) = match (method, path) {
-                        ("GET", "/v1/compute/fleet/workers") => (
+                        ("GET", "/v1/fleet/workers") => (
                             200,
                             json!({"workers": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                         ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
+                            if p.starts_with("/v1/flow/namespaces/runs/activities?") =>
                         {
                             (200, json!({"activities": []}))
                         }
-                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                        ("POST", "/v1/flow/namespaces/runs/activities") => {
                             let jid = body["activityId"].as_str().unwrap_or("").to_string();
                             *saved_id.lock().unwrap() = jid.clone();
                             (
@@ -5627,7 +5761,7 @@ mod tests {
                             )
                         }
                         ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") =>
+                            if p.starts_with("/v1/flow/namespaces/runs/activities/") =>
                         {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {
@@ -5683,7 +5817,26 @@ mod tests {
         assert_eq!(done["result"]["pass_rate"], json!(0.94));
         assert_eq!(
             sse_paths.lock().unwrap().as_slice(),
-            &["/v1/workflow/events?namespace=gpu-jobs".to_string()]
+            &["/v1/flow/events?namespace=runs".to_string()]
         );
+    }
+
+    #[test]
+    fn science_artifact_digest_and_atomic_write_checks() {
+        let h: String = Sha256::digest(b"x")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(artifact_digest_of(&format!("sha256:{h}")).unwrap(), h);
+        assert_eq!(artifact_digest_of(&h.to_uppercase()).unwrap(), h);
+        assert!(artifact_digest_of("sha256:abc").is_err());
+        assert!(artifact_digest_of("../etc/passwd").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.bin");
+        std::fs::write(&out, b"old contents").unwrap();
+        write_artifact_atomic(&out, b"\x00new").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"\x00new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

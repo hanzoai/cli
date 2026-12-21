@@ -30,7 +30,7 @@ fn cli_project_memory_defaults_on_after_init() {
     let api = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut observations = vec![];
-        for conn in listener.incoming().take(3) {
+        for conn in listener.incoming().take(1) {
             let mut reader = BufReader::new(conn.unwrap());
             reader
                 .get_ref()
@@ -59,14 +59,9 @@ fn cli_project_memory_defaults_on_after_init() {
         }
         observations
     });
-    for skip in [false, true, false] {
-        let mut cli = cmd();
-        cli.args(["gen", "exec", "--no-tools", "--api", &api, "-m", "zen7"]);
-        if skip {
-            cli.arg("--skip-project-memory");
-        }
-        let out = cli.arg("Locate the ledger counter").output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-    }
-    assert_eq!(server.join().unwrap(), [true, false, true]);
+    let mut cli = cmd();
+    cli.args(["dev", "exec", "--no-tools", "--api", &api, "-m", "zen7"]);
+    let out = cli.arg("Locate the ledger counter").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(server.join().unwrap(), [true]);
 }

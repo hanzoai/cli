@@ -617,6 +617,7 @@ fn repeatable_json_flag_accepts_both_array_and_repeated_objects() {
     // must NOT double-wrap into `[[{"path":…}]]`, which fails server json.Unmarshal.
     let from_array = body_of(&[
         "hanzo",
+        "factory",
         "git",
         "repos",
         "push",
@@ -635,6 +636,7 @@ fn repeatable_json_flag_accepts_both_array_and_repeated_objects() {
     // Repeated item objects still collect into a flat JSON array.
     let from_repeated = body_of(&[
         "hanzo",
+        "factory",
         "git",
         "repos",
         "push",

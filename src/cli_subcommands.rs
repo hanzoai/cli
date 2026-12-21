@@ -1,28 +1,172 @@
 use clap::Subcommand;
 use std::path::PathBuf;
 
+use crate::commands::lifecycle::units::{
+    parse_cpus, parse_disk_mb, parse_memory_mb, parse_up_disk_mb, parse_up_memory_mb,
+};
 use crate::{commands, iam};
+
+// ── `hanzo model` ────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum ModelCommands {
+    /// Queue or launch a model training run (`runs`)
+    Train {
+        /// Target model or checkpoint identifier (e.g. `zen7_10k`)
+        #[arg(long)]
+        checkpoint: String,
+        /// Training dataset path or `s3://` URI
+        #[arg(long)]
+        from: Option<String>,
+        /// Number of training steps
+        #[arg(long, default_value_t = 1000)]
+        steps: u64,
+        /// Exclusion manifest enforced on training data
+        #[arg(long = "exclusion-manifest", default_value = commands::data::DEFAULT_EXCLUSION_MANIFEST)]
+        exclusion_manifest: String,
+        /// Science study ID to link the training run
+        #[arg(long)]
+        study: Option<String>,
+        /// Execution target (`local`, `cloud`, `auto`, or `<host>`)
+        #[arg(long = "on")]
+        on: Option<String>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Queue a model distillation run (`runs`)
+    Distill {
+        /// Teacher model ID or checkpoint
+        #[arg(long)]
+        teacher: String,
+        /// Student model ID or checkpoint
+        #[arg(long)]
+        student: String,
+        /// Training/distillation corpus path or `s3://` URI
+        #[arg(long)]
+        from: Option<String>,
+        /// Science study ID to link the distillation run
+        #[arg(long)]
+        study: Option<String>,
+        /// Execution target (`local`, `cloud`, `auto`, or `<host>`)
+        #[arg(long = "on")]
+        on: Option<String>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Weight-space programming and surgical model editing (`wsp`)
+    #[command(disable_help_flag = true)]
+    Edit(commands::forward::Forward),
+    /// Pure-Rust continuous learning (`status|consent|skills|inspect|export|import|rollback|reset|budget`)
+    Learn(commands::learn::LearnArgs),
+    /// Manage continuous project-local Zen 7 weights (`.hanzo/weights/` & `.hanzo/memory/`)
+    Weights {
+        #[command(subcommand)]
+        command: hanzo_gen::learning::cli::WeightsSubcommand,
+    },
+    /// Serve a model on a local `/v1` inference endpoint
+    Serve {
+        model: String,
+        #[arg(long, value_name = "FILE")]
+        overlay: Option<String>,
+        #[arg(last = true, allow_hyphen_values = true)]
+        passthrough: Vec<String>,
+    },
+    /// List cached and active local AI models
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull model weights into the shared Hugging Face cache
+    Pull {
+        model: String,
+        #[arg(long, default_value = "local")]
+        node: String,
+    },
+    /// Inspect model metadata, local cache snapshot, or serving engine `/v1/learning/identity`
+    Inspect {
+        /// Model ID or alias (e.g. `zen7`, `zen7-coder`)
+        model: String,
+        /// Engine base URL for live checkpoint identity verification
+        #[arg(long = "engine-url", default_value = commands::learn::DEFAULT_ENGINE_URL)]
+        engine_url: String,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+// ── `hanzo memory` ───────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum MemoryCommands {
+    /// Compile a `.hmem` v1 memory bank in pure Rust (or schedule a remote run via `--on`)
+    Build(Box<commands::memory::BuildArgs>),
+    /// Fetch/verify a `.hmem` bank and mount it live on a Hanzo engine
+    Mount(commands::memory::MountArgs),
+    /// Unmount a `.hmem` memory bank from a Hanzo engine
+    Unmount(commands::memory::UnmountArgs),
+    /// List marketplace `.hmem` memory banks (`GET /v1/memory/banks`)
+    List(commands::memory::ListArgs),
+    /// Validate a local `.hmem` bank and publish it to `POST /v1/memory/banks`
+    Publish(Box<commands::memory::PublishArgs>),
+    /// Inspect a local `.hmem` memory bank's header, stamps, and SHA-256
+    Inspect(commands::memory::InspectArgs),
+    /// Verify a local `.hmem` memory bank's cryptographic integrity and base-model binding
+    Verify(commands::memory::VerifyArgs),
+    /// Purchase metered or license access to a memory bank (`POST /v1/memory/banks/{id}/purchase`)
+    Buy(commands::memory::BuyArgs),
+    /// Inspect creator royalties and payouts (`GET /v1/memory/banks/earnings`)
+    Earnings(commands::memory::EarningsArgs),
+}
+
+// ── `hanzo agent` ────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum AgentCommands {
+    /// Run or configure the local Hanzo MCP server (`doctor`, `install`, `pair`, `connect`)
+    #[command(args_conflicts_with_subcommands = true)]
+    Mcp {
+        #[command(subcommand)]
+        command: Option<McpCommands>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Surgical autopilot (`decontam`, `cache-key`, `verify-budget`, `schema`)
+    #[command(disable_help_flag = true)]
+    Autopilot(commands::forward::Forward),
+    /// RecursiveSI v1 runner (`matrix`, `run`, `verify-seal`)
+    #[command(disable_help_flag = true)]
+    Rsi(commands::forward::Forward),
+    /// Run a local Hanzo Bot gateway or embedded agent wired to local LLMs
+    Bot {
+        #[command(subcommand)]
+        command: BotCommands,
+    },
+    /// Hanzo inbox, execution requests, and approval workflows
+    Inbox(commands::inbox::InboxArgs),
+    /// Canonical unified Hanzo system prompt and progressive `hanzoskills.com` discovery
+    Prompt(commands::prompt::PromptArgs),
+    /// Point an agent at the desktop and browser instead of the repo
+    Desktop(Box<commands::cloud_sessions::SessionArgs>),
+}
 
 #[derive(Subcommand)]
 pub(crate) enum McpCommands {
     /// Diagnose MCP clients, native computer control, ZAP router, and browser extension
     Doctor {
-        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
-        /// Self-repair browser native messaging registrations before checking
         #[arg(long)]
         fix: bool,
     },
-    /// Configure Hanzo MCP for one or all local AI clients (`all`, `hanzo`, `codex`, `claude`, `claude-desktop`, `cursor`, `gemini`, `antigravity`)
+    /// Configure Hanzo MCP for one or all local AI clients
     Install {
-        /// Target client (`all` configures every supported local AI client)
         #[arg(default_value = "all")]
         target: String,
-        /// Optional path to the hanzo-mcp binary to register
         #[arg(long)]
         binary: Option<PathBuf>,
-        /// Preview changes without writing files
         #[arg(long)]
         dry_run: bool,
     },
@@ -50,243 +194,24 @@ pub(crate) enum McpCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Connect this machine to Hanzo Cloud (`wss://api.hanzo.ai/v1/node/connect`) for mobile, cloud agents, and third-party MCP clients
+    /// Connect this machine to Hanzo Cloud for mobile, cloud agents, and third-party MCP clients
     Connect {
-        /// Cloud WebSocket node endpoint (defaults to wss://api.hanzo.ai/v1/node/connect)
         #[arg(long)]
         url: Option<String>,
-        /// Stable node identifier within your org (defaults to `<hostname>-mcp`)
         #[arg(long)]
         node_id: Option<String>,
-        /// Human-readable display name shown in mobile/console
         #[arg(long)]
         name: Option<String>,
-        /// Optional comma-separated subset of tools to expose remotely (default: all)
         #[arg(long)]
         tools: Option<String>,
-        /// Verify cloud handshake, print connected node info, and exit
         #[arg(long)]
         once: bool,
     },
 }
 
 #[derive(Subcommand)]
-pub(crate) enum ServiceCommands {
-    /// Start a local platform service (`cloud`, `engine`, `iam`, `datastore`, `analytics`, `insights`, `storage`, `commerce`)
-    Start { name: String },
-    /// Stop a local platform service
-    Stop { name: String },
-    /// Restart a local platform service
-    Restart { name: String },
-    /// List local platform services and their status
-    #[command(visible_alias = "ls", alias = "status")]
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum AppCommands {
-    /// Start a registered application (by name/prefix, or current directory if omitted)
-    Start { name: Option<String> },
-    /// Stop a registered application (by name/prefix, or current directory if omitted)
-    Stop { name: Option<String> },
-    /// List registered local applications
-    #[command(visible_alias = "ls", alias = "ps")]
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-    /// View or follow logs for a local application
-    Logs {
-        name: Option<String>,
-        #[arg(short = 'f', long = "follow")]
-        follow: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ModelCommands {
-    /// Pull model weights into the shared local cache
-    Pull {
-        model: String,
-        #[arg(long, default_value = "local")]
-        node: String,
-    },
-    /// Run local inference or start serving a model (`hanzo model run <model> [prompt...]`)
-    Run {
-        model: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        prompt: Vec<String>,
-    },
-    /// List cached and active local AI models
-    #[command(visible_alias = "ls")]
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Serve a model on a local `/v1` inference endpoint
-    Serve {
-        model: String,
-        #[arg(long, value_name = "FILE")]
-        overlay: Option<String>,
-        #[arg(last = true, allow_hyphen_values = true)]
-        passthrough: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum AuthCommands {
-    /// Sign in (defaults to Hanzo IAM; pass `--provider <name>` for another provider)
-    Login {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        /// Provider to sign in with (defaults to `hanzo`; or `claude`, `chatgpt`, `agy`, `cursor`, `openai`, `anthropic`, `pick`)
-        #[arg(long, value_name = "PROVIDER")]
-        provider: Option<String>,
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
-        #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
-        account: Option<String>,
-    },
-    /// Sign out one identity (the active one by default), or every identity with `--all`
-    Logout {
-        #[arg(value_name = "IDENTITY")]
-        identity: Option<String>,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long)]
-        all: bool,
-    },
-    /// Who is signed in: the active identity and its org (`--json` is what `hanzo-mcp` answers)
-    Whoami {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        /// Print the identity as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Every identity this machine holds, the active one marked
-    List {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        /// Print the identities as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Make an identity (`owner/name`) the active one for every tool on this machine, and/or set the default organization context (`<org>`)
-    Switch {
-        /// Identity (`owner/name`) or organization (`<org>`) to switch to
-        #[arg(value_name = "TARGET")]
-        identity: Option<String>,
-        /// Persist default organization context (`X-Org-Id`) for subsequent commands
-        #[arg(long = "org", value_name = "ORG", conflicts_with = "clear_org")]
-        context_org: Option<String>,
-        /// Clear persisted organization override back to the active identity's home org
-        #[arg(long)]
-        clear_org: bool,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-    },
-    /// Print the active identity's short-lived access token, and nothing else
-    Token {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long)]
-        network: Option<String>,
-    },
-    #[command(external_subcommand)]
-    Other(Vec<String>),
-}
-
-#[derive(Subcommand)]
-pub(crate) enum SshKeyCommands {
-    /// List SSH public keys registered for your Hanzo IAM identity / org
-    #[command(alias = "ls")]
-    List {
-        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
-        api: String,
-        #[arg(long)]
-        repo: Option<String>,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Add an SSH public key to Hanzo IAM / Hanzo Factory via `/v1/git/keys` (defaults to ~/.ssh/id_ed25519.pub)
-    Add {
-        /// Path to the `.pub` public key file, or `-` to read from stdin
-        #[arg(value_name = "KEY_FILE")]
-        key_file: Option<PathBuf>,
-        /// Key label shown in Hanzo IAM / Factory
-        #[arg(short = 't', long)]
-        title: Option<String>,
-        /// Register as a deploy key scoped to a single repository (org admin only)
-        #[arg(long)]
-        repo: Option<String>,
-        /// Mark a deploy key read-only (pull/clone only, no push)
-        #[arg(long)]
-        read_only: bool,
-        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
-        api: String,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete an SSH public key by ID (e.g. `key_7c2e` from `hanzo ssh-key list`)
-    #[command(alias = "rm")]
-    Delete {
-        /// Key ID (`key_...`) from `hanzo ssh-key list`
-        id: String,
-        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
-        api: String,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ConfigCommands {
-    List,
-    Get {
-        key: String,
-    },
-    Set {
-        key: String,
-        value: String,
-    },
-    #[command(hide = true)]
-    Profile,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum EngineCommands {
-    Pull {
-        model: String,
-        #[arg(long, default_value = "local")]
-        node: String,
-    },
-    #[command(visible_alias = "ls")]
-    List,
-    Serve {
-        model: String,
-        #[arg(long, value_name = "FILE")]
-        overlay: Option<String>,
-        #[arg(last = true, allow_hyphen_values = true)]
-        passthrough: Vec<String>,
-    },
-    Up,
-    Down,
-    Status,
-}
-
-#[derive(Subcommand)]
 pub(crate) enum BotCommands {
-    #[command(visible_alias = "start", alias = "serve", alias = "up")]
+    /// Start the local Hanzo Bot gateway
     Gateway {
         #[arg(long, default_value_t = 19001)]
         port: u16,
@@ -297,7 +222,7 @@ pub(crate) enum BotCommands {
         #[arg(long)]
         force: bool,
     },
-    #[command(visible_alias = "chat", alias = "say")]
+    /// Send a one-shot prompt to the local Hanzo Bot
     Ask {
         message: String,
         #[arg(long, default_value = "zen-nano")]
@@ -307,11 +232,12 @@ pub(crate) enum BotCommands {
         #[arg(long)]
         json: bool,
     },
-    #[command(visible_alias = "computer")]
+    /// Browser and computer-use automation
     Browser {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Show local Hanzo Bot gateway status
     Status {
         #[arg(long, default_value = "http://127.0.0.1:1234")]
         engine_url: String,
@@ -320,396 +246,75 @@ pub(crate) enum BotCommands {
     },
 }
 
-#[derive(Subcommand)]
-pub(crate) enum RunnerCommands {
-    Start,
-}
+// ── `hanzo compute` ──────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
-pub(crate) enum ChainCommands {
-    Up { network: String },
-    Status,
-    Down,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum HostCommands {
-    Start,
-    Status,
-    Stop,
-    Serve {
-        #[arg(default_value = "cloud")]
-        service: String,
-        #[arg(last = true, allow_hyphen_values = true)]
-        passthrough: Vec<String>,
+pub(crate) enum ComputeCommands {
+    /// Fleet devices, provider accounts, usage, and target selection
+    Devices(commands::devices::DevicesArgs),
+    /// Link this machine to Hanzo cloud over Hanzo ZT and register in the fleet
+    #[command(args_conflicts_with_subcommands = true)]
+    Link {
+        #[command(subcommand)]
+        command: Option<LinkCommands>,
+        #[command(flatten)]
+        opts: commands::link::LinkOpts,
     },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum UpCommands {
-    #[command(alias = "dashboard", alias = "ui")]
-    Console,
-    #[command(alias = "ps")]
-    Status,
-    /// Print the local dev Root CA path, `.zt` DNS responder, and shell TLS exports
-    /// (self-contained — no OS keychain changes)
-    Ca {
-        /// Print only shell export statements (suitable for `eval "$(hanzo up ca --env)"`)
-        #[arg(long, conflicts_with_all = ["path", "json"])]
-        env: bool,
-        /// Print only the local Root CA certificate path
-        #[arg(long, conflicts_with_all = ["env", "json"])]
-        path: bool,
-        /// Emit structured JSON
-        #[arg(long, conflicts_with_all = ["env", "path"])]
-        json: bool,
-    },
-    /// Show what `hanzo up` with the same flags would do on this machine — its
-    /// blueprint digest, steps and their progress, downloads and privileges —
-    /// changing nothing
-    Plan {
-        /// Emit structured JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Apply the last blueprint that completed on this machine (changes what
-    /// runs, deletes nothing)
-    Rollback,
-    Down {
-        #[arg(long, alias = "all", conflicts_with_all = ["cloud", "all_workloads"])]
-        vm: bool,
-        #[arg(long, conflicts_with_all = ["vm", "all_workloads"])]
-        cloud: bool,
-        #[arg(long, conflicts_with_all = ["vm", "cloud"])]
-        all_workloads: bool,
-    },
-    #[command(hide = true)]
-    Supervise {
-        #[arg(long)]
-        runtime_only: bool,
-    },
-    #[command(external_subcommand)]
-    Service(Vec<String>),
-}
-
-#[derive(Subcommand)]
-pub(crate) enum SandboxCommands {
-    /// Run a coding agent in an isolated sandbox (matches `sbx run <agent>`)
-    Run(Box<commands::cloud_sessions::SessionArgs>),
-    /// Execute a command inside the Seatbelt kernel sandbox (or `--vm` Linux microVM)
-    Exec {
-        /// Boot a disposable Linux guest without project mounts or guest networking by default
-        #[arg(long)]
-        vm: bool,
-        /// Enable network access for the guest
-        #[arg(long, requires = "vm")]
-        allow_net: bool,
-        /// Change the Seatbelt working directory. For guest mounts use `hanzo vm run --mount`
-        #[arg(short = 'C', long, conflicts_with = "vm")]
-        cd: Option<PathBuf>,
+    /// Discover linked compute fleet workers (`/v1/fleet/workers`)
+    Fleet(commands::science::MachinesArgs),
+    /// Manage the local microVM (`start|stop|resize|status`) or pass args through to `hanzo-vm`
+    #[command(disable_help_flag = true)]
+    Vm {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
+        args: Vec<String>,
     },
-    /// Run a sandboxed headless browser computer-use capture & local Zen-Nano audit on a URL
-    #[command(visible_alias = "browse", alias = "inspect")]
-    Computer {
-        url: String,
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        #[arg(long, default_value = "http://127.0.0.1:1234")]
-        engine_url: String,
+    /// Provide this machine as a CI runner
+    Runner {
+        #[command(subcommand)]
+        command: RunnerCommands,
     },
-    /// List active sandboxes & agent workspaces
-    #[command(alias = "ls", alias = "ps")]
-    List,
-    /// Explore container environments, sandbox templates, and model catalog
-    Explore,
-    /// Start an isolated sandbox environment (`hanzo sandbox start [name]`)
-    Start {
-        name: Option<String>,
+    /// Show local 3-layer system status and cloud fleet health
+    Status {
+        /// Show the fleet as the device registry states it
         #[arg(long)]
-        image: Option<String>,
-        #[arg(long, default_value = "local")]
-        node: String,
+        infer: bool,
+        /// Show only the local 3-layer system status (skip remote cloud fleet query)
+        #[arg(long)]
+        local: bool,
     },
-    /// Stop a running sandbox environment (`hanzo sandbox stop [name]`)
-    Stop { name: Option<String> },
-    /// Launch an environment from a template
-    Launch {
-        template: String,
-        #[arg(long, default_value = "local")]
-        node: String,
+    /// Manage the local or Zero-Trust Hanzo Kubernetes cluster (`kubectl` passthrough)
+    #[command(disable_help_flag = true)]
+    K8s {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
-    /// Show the models the fleet's engines report on `/v1/devices`
-    Models,
-    /// Pull model weights targeting a specific node
-    Pull {
-        model: String,
-        #[arg(long, default_value = "local")]
-        node: String,
+    /// Agent sandboxes and isolated execution environments
+    Sandbox {
+        #[command(subcommand)]
+        command: Option<SandboxCommands>,
     },
-    /// Load model weights into memory across the cluster fleet
+    /// Live telemetry inspector and cluster dashboard for GPU inference cluster & models
+    Monitor(commands::monitor::Args),
+    /// Keep this machine present in the fleet: one beat every 30s, no shell, no session
+    Beat,
+    /// Opt-in shell startup hook and quiet background fleet presence + runner
+    Shell {
+        #[command(subcommand)]
+        command: commands::shell::Action,
+    },
+    /// Pull and load models across the distributed cluster fleet
     Load {
         #[arg(long, default_value = "all")]
         node: String,
         #[arg(long)]
         model: Option<String>,
     },
-    /// Open the interactive fleet operations console
-    #[command(alias = "dashboard", alias = "console")]
-    Ui,
 }
 
 #[derive(Subcommand)]
-pub(crate) enum NetworkCommands {
-    List,
-    Current,
-    Use {
-        name: String,
-    },
-    /// Show local `hanzod` version, native Dev runtime health, routes, and catalog
-    Status {
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Manage local `hanzod` Dev sessions persisted in SQLite
-    Sessions {
-        #[command(subcommand)]
-        command: Option<crate::commands::daemon::SessionCommand>,
-    },
-    /// Drive local `hanzod` computer-control route (read and act ops)
-    Computer {
-        #[arg(value_name = "ACTION")]
-        action: Option<String>,
-        #[arg(long, value_name = "JSON")]
-        data: Option<String>,
-        #[arg(long = "arg", value_name = "KEY=VALUE")]
-        args: Vec<String>,
-        #[arg(long)]
-        approve: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    Add {
-        name: String,
-        #[arg(long)]
-        network_id: u64,
-        #[arg(long)]
-        chain_id: Option<u64>,
-        #[arg(long)]
-        rpc: String,
-        #[arg(long)]
-        api: String,
-        #[arg(long)]
-        iam: Option<String>,
-        #[arg(long)]
-        explorer: Option<String>,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long)]
-        activate: bool,
-    },
-    /// Discover this machine's unified cryptographic node identity and hardware/runtime capabilities
-    Discover {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
-    Join {
-        /// Target network name (defaults to the active network)
-        network: Option<String>,
-        /// Execution classes to contribute (repeatable, e.g. --class inference --class gpu)
-        #[arg(long = "class", value_name = "CLASS")]
-        classes: Vec<String>,
-        /// Declared daily availability window in hours
-        #[arg(long)]
-        hours_per_day: Option<f64>,
-        /// Build and sign the admission envelope locally without calling the network API
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Leave a Hanzo decentralized cloud network and optionally revoke this node's Ed25519 keypair
-    Leave {
-        /// Target network name (defaults to the active network)
-        network: Option<String>,
-        /// Skip graceful mining drain on local `hanzod` before leaving
-        #[arg(long)]
-        no_drain: bool,
-        /// Revoke and remove this machine's local Ed25519 device keypair
-        #[arg(long)]
-        revoke_key: bool,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ContributeCommands {
-    /// Inspect current opt-in resource contribution consent, caps, and node capabilities
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Enable opt-in resource contribution with explicit consent and resource limits
-    #[command(visible_alias = "set", alias = "on", alias = "start")]
-    Enable {
-        /// Execution classes to contribute (repeatable, e.g. --class inference --class cuda)
-        #[arg(long = "class", value_name = "CLASS")]
-        classes: Vec<String>,
-        /// Maximum CPU cores dedicated to contributed workloads
-        #[arg(long)]
-        max_cpu_cores: Option<usize>,
-        /// Maximum memory in GiB dedicated to contributed workloads
-        #[arg(long)]
-        max_memory_gb: Option<u32>,
-        /// Maximum GPU utilization percentage (1..=100)
-        #[arg(long)]
-        max_gpu_percent: Option<u8>,
-        /// Maximum hours per day to contribute (0 < h <= 24)
-        #[arg(long)]
-        hours_per_day: Option<f64>,
-        /// Optional contribution schedule window (e.g. `off-peak`, `22:00-06:00`, `always`)
-        #[arg(long)]
-        schedule: Option<String>,
-        /// Target network name (defaults to active network)
-        #[arg(long)]
-        network: Option<String>,
-        /// Explicit opt-in consent authorizing local compute contribution
-        #[arg(long, visible_alias = "yes")]
-        consent: bool,
-        /// Fail if local `hanzod` cannot immediately sync the contribution policy
-        #[arg(long)]
-        sync: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Disable resource contribution, revoke consent, and drain active mining workloads
-    #[command(visible_alias = "off", alias = "stop", alias = "revoke")]
-    Disable {
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ValidateCommands {
-    /// Start participating as a blockchain validator via local `hanzod` (`hanzo-chain`)
-    Start {
-        /// Target network (`mainnet`, `testnet`, `devnet`; defaults to active network)
-        network: Option<String>,
-        /// Validator commission rate in basis points (0..=10000; e.g. 500 = 5.00%)
-        #[arg(long, default_value_t = 500)]
-        commission_bps: u16,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop local blockchain validator participation on `hanzod`
-    Stop {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show local blockchain validator and chain sync status
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Sign and submit a validator stake intent via local `hanzod` or Hanzo Cloud
-    Stake {
-        /// Stake amount (positive decimal, e.g. `1000` or `2500.5`)
-        #[arg(long)]
-        amount: String,
-        /// Target network (defaults to active network)
-        #[arg(long)]
-        network: Option<String>,
-        /// Validator commission rate in basis points (0..=10000)
-        #[arg(long, default_value_t = 500)]
-        commission_bps: u16,
-        /// Build and verify the Ed25519-signed stake envelope locally without submitting
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum MineCommands {
-    /// Start mining AI inference/compute workloads via local `hanzod`
-    Start {
-        /// Optional model to serve while mining
-        #[arg(long)]
-        model: Option<String>,
-        /// Target network name (defaults to active network)
-        #[arg(long)]
-        network: Option<String>,
-        /// Maximum concurrent workloads to accept
-        #[arg(long, default_value_t = 1)]
-        max_concurrency: u32,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop mining AI workloads on local `hanzod`
-    Stop {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show current mining status from local `hanzod`
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ProofCommands {
-    /// Generate an Ed25519-signed, metered compute receipt with replay-protected nonce
-    Generate {
-        #[arg(long)]
-        workload_id: String,
-        #[arg(long)]
-        model: String,
-        #[arg(long, default_value_t = 0)]
-        input_tokens: u64,
-        #[arg(long, default_value_t = 0)]
-        output_tokens: u64,
-        #[arg(long, default_value_t = 0)]
-        compute_ms: u64,
-        #[arg(long)]
-        network: Option<String>,
-        /// Optional path to write the signed JSON receipt
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify a signed compute receipt's digest, Ed25519 signature, freshness, and replay ledger
-    Verify {
-        /// Path to the JSON receipt file
-        file: PathBuf,
-        /// Maximum receipt age in seconds (0 disables expiry check)
-        #[arg(long, default_value_t = 3600)]
-        max_age_secs: i64,
-        /// Record and enforce single-use `(node_id, nonce)` replay protection
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        check_replay: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show verifiable workload proof status, receipt counts, and replay ledger summary
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect locally recorded metered compute receipts and totals
-    Receipts {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
+pub(crate) enum RunnerCommands {
+    /// Start registering and running CI jobs on this machine
+    Start,
 }
 
 #[derive(Subcommand)]
@@ -757,6 +362,644 @@ pub(crate) enum LinkCommands {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum SandboxCommands {
+    /// Run a coding agent in an isolated sandbox
+    Run(Box<commands::cloud_sessions::SessionArgs>),
+    /// Execute a command inside the Seatbelt kernel sandbox (or `--vm` Linux microVM)
+    Exec {
+        #[arg(long)]
+        vm: bool,
+        #[arg(long, requires = "vm")]
+        allow_net: bool,
+        #[arg(short = 'C', long, conflicts_with = "vm")]
+        cd: Option<PathBuf>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Run a sandboxed headless browser computer-use capture & audit on a URL
+    Computer {
+        url: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value = "http://127.0.0.1:1234")]
+        engine_url: String,
+    },
+    /// List active sandboxes & agent workspaces
+    List,
+    /// Explore container environments, sandbox templates, and model catalog
+    Explore,
+    /// Start an isolated sandbox environment
+    Start {
+        name: Option<String>,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long, default_value = "local")]
+        node: String,
+    },
+    /// Stop a running sandbox environment
+    Stop { name: Option<String> },
+    /// Launch an environment from a template
+    Launch {
+        template: String,
+        #[arg(long, default_value = "local")]
+        node: String,
+    },
+    /// Show the models the fleet's engines report on `/v1/devices`
+    Models,
+    /// Pull model weights targeting a specific node
+    Pull {
+        model: String,
+        #[arg(long, default_value = "local")]
+        node: String,
+    },
+    /// Load model weights into memory across the cluster fleet
+    Load {
+        #[arg(long, default_value = "all")]
+        node: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Open the interactive fleet operations console
+    Ui,
+}
+
+// ── `hanzo cloud` ────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum CloudCommands {
+    /// Bring up the local Hanzo Cloud environment
+    Up {
+        #[command(subcommand)]
+        command: Option<UpCommands>,
+        #[arg(long, default_value = "4", value_parser = parse_cpus)]
+        cpus: u32,
+        #[arg(long, default_value = "4096", value_parser = parse_up_memory_mb)]
+        memory: u64,
+        #[arg(long = "disk-size", default_value = "32768", value_parser = parse_up_disk_mb)]
+        disk_size: u64,
+        #[arg(long, value_name = "IMAGE", default_value = commands::up::CLOUD)]
+        cloud: String,
+        #[arg(
+            long,
+            value_name = "LAYOUT",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with_all = ["ai_only", "native", "strict_registry"]
+        )]
+        local: Option<String>,
+        #[arg(long, value_name = "SUBSYSTEMS", env = "CLOUD_ENABLE_STAGED")]
+        staged: Option<String>,
+        #[arg(long, value_name = "URL", env = "CLOUD_IAM_ISSUER")]
+        iam_issuer: Option<String>,
+        #[arg(long, value_name = "URL", env = "CLOUD_AI_BASE_URL")]
+        ai_base_url: Option<String>,
+        #[arg(long, env = "HANZO_STRICT_REGISTRY")]
+        strict_registry: bool,
+        #[arg(long)]
+        attest: bool,
+        #[arg(long, value_name = "CLUSTER")]
+        link: Option<String>,
+        #[arg(long, conflicts_with = "no_ui")]
+        ui: bool,
+        #[arg(long, conflicts_with = "ui")]
+        no_ui: bool,
+        #[arg(long, conflicts_with_all = ["ai_only", "cloud_only"])]
+        full: bool,
+        #[arg(long, conflicts_with_all = ["cloud_only", "full"])]
+        ai_only: bool,
+        #[arg(long, conflicts_with_all = ["ai_only", "full"])]
+        cloud_only: bool,
+        #[arg(long)]
+        mainnet: bool,
+        #[arg(long)]
+        native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
+    },
+    /// Stop workloads in the selected environment while keeping the local runtime warm
+    Down {
+        #[arg(long, conflicts_with_all = ["cloud", "all_workloads"])]
+        vm: bool,
+        #[arg(long, conflicts_with_all = ["vm", "all_workloads"])]
+        cloud: bool,
+        #[arg(long, conflicts_with_all = ["vm", "cloud"])]
+        all_workloads: bool,
+    },
+    /// Start the local Hanzo runtime without deploying Cloud or apps
+    Start {
+        #[arg(long, default_value = "4", value_parser = parse_cpus)]
+        cpus: u32,
+        #[arg(long, default_value = "4096", value_parser = parse_memory_mb)]
+        memory: u64,
+        #[arg(long = "disk-size", default_value = "32768", value_parser = parse_disk_mb)]
+        disk_size: u64,
+        #[arg(long)]
+        native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
+        #[arg(long, env = "HANZO_STRICT_REGISTRY")]
+        strict_registry: bool,
+    },
+    /// Restart the local Hanzo runtime and restore previously running workloads
+    Restart {
+        #[arg(long, default_value = "4", value_parser = parse_cpus)]
+        cpus: u32,
+        #[arg(long, default_value = "4096", value_parser = parse_memory_mb)]
+        memory: u64,
+        #[arg(long = "disk-size", default_value = "32768", value_parser = parse_disk_mb)]
+        disk_size: u64,
+        #[arg(long, value_name = "IMAGE", default_value = commands::up::CLOUD)]
+        cloud: String,
+        #[arg(long, value_name = "SUBSYSTEMS", env = "CLOUD_ENABLE_STAGED")]
+        staged: Option<String>,
+        #[arg(long, value_name = "URL", env = "CLOUD_IAM_ISSUER")]
+        iam_issuer: Option<String>,
+        #[arg(long, value_name = "URL", env = "CLOUD_AI_BASE_URL")]
+        ai_base_url: Option<String>,
+        #[arg(long, env = "HANZO_STRICT_REGISTRY")]
+        strict_registry: bool,
+        #[arg(long)]
+        native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
+    },
+    /// Reset local Hanzo dev environment state
+    Reset {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Start, stop, restart, and inspect local Hanzo platform services
+    Service {
+        #[command(subcommand)]
+        command: Option<ServiceCommands>,
+    },
+    /// Start, stop, list, and inspect logs for local user applications
+    App {
+        #[command(subcommand)]
+        command: Option<AppCommands>,
+    },
+    /// The local cloud host — serve cloud commands from a checkout
+    Host {
+        #[command(subcommand)]
+        command: HostCommands,
+    },
+    /// Publish a local service to a public `https://<token>.share.hanzo.ai` URL
+    Share {
+        target: String,
+        #[arg(long, default_value = "proxy")]
+        backend_mode: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Network selection, local `hanzod` node operations, and sovereign networks
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommands,
+    },
+    /// Wallet identity — PQ cloud custody (KMS/MPC) or local keychain
+    Wallet {
+        #[command(subcommand)]
+        command: WalletCommands,
+    },
+    /// Opt in to or out of the embedded chain (`hanzo-chain`)
+    Chain {
+        #[command(subcommand)]
+        command: ChainCommands,
+    },
+    /// Non-exportable KMS remote signing, verification, key custody, and sealed org secrets
+    Kms {
+        #[command(subcommand)]
+        command: commands::kms::KmsCommands,
+    },
+    /// Native release verification: immutable SHA pinning, SHA-256 checksums, and updater signing
+    Release {
+        #[command(subcommand)]
+        command: commands::release::ReleaseCommands,
+    },
+    /// Open the unified Hanzo operations console
+    Console(commands::console::ConsoleArgs),
+    /// Show local 3-layer system status and cloud fleet health
+    Status {
+        #[arg(long)]
+        infer: bool,
+        #[arg(long)]
+        local: bool,
+    },
+    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`) to its current release
+    Upgrade { tools: Vec<String> },
+    /// Roll back the local runtime to the last completed blueprint
+    Rollback {
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Converge local 3-layer Hanzo infrastructure to match desired state
+    Reconcile {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        native: bool,
+        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+        allow_runc: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify cryptographic compute receipts, local node provenance, cluster attestation, or release integrity
+    Verify {
+        file: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["file", "attest", "offline"])]
+        releases: bool,
+        #[arg(long, conflicts_with_all = ["file", "releases"])]
+        attest: bool,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long, default_value_t = 3600)]
+        max_age_secs: i64,
+        #[arg(long)]
+        no_replay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// A shell on a Hanzo machine over Hanzo ZT or Cloudflare Access
+    Ssh {
+        machine: String,
+        #[arg(short = 'l', long)]
+        user: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        via: commands::ssh::Via,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Scan local files for exposed secrets
+    Scan { path: PathBuf },
+    /// Look at a file in the terminal: images, PDFs, documents, tables, code, video
+    Preview {
+        path: PathBuf,
+        #[arg(long)]
+        tui: bool,
+    },
+    /// Serve, bundle, and preview local web SPAs and static sites
+    Serve(commands::serve::Args),
+    /// Build a container image with BuildKit inside a `hanzo-vm` microVM
+    Build(commands::build::Args),
+    /// Collect and share a redacted coding session & diagnostic report
+    Report {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Discover this machine's unified cryptographic node identity and capabilities
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure opt-in resource contribution limits, schedule, and signed consent
+    Contribute {
+        #[command(subcommand)]
+        command: Option<ContributeCommands>,
+    },
+    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
+    Join {
+        network: Option<String>,
+        #[arg(long = "class", value_name = "CLASS")]
+        classes: Vec<String>,
+        #[arg(long)]
+        hours_per_day: Option<f64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully drain and leave a Hanzo decentralized cloud network
+    Leave {
+        network: Option<String>,
+        #[arg(long)]
+        no_drain: bool,
+        #[arg(long)]
+        revoke_key: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Participate as a blockchain validator (`start`, `stop`, `status`, `stake`)
+    Validate {
+        #[command(subcommand)]
+        command: ValidateCommands,
+    },
+    /// Mine AI inference and compute workloads via `hanzod`
+    Mine {
+        #[command(subcommand)]
+        command: MineCommands,
+    },
+    /// Generate, verify, and inspect Ed25519-signed verifiable workload receipts & proofs
+    Prove {
+        #[command(subcommand)]
+        command: ProofCommands,
+    },
+    /// Inspect metered workload receipts, rewards, and payout balances
+    Earnings {
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Personal & organization knowledge graph
+    Graph {
+        #[command(subcommand)]
+        command: commands::graph::GraphCommands,
+    },
+    /// List and manage connected social & messaging channels
+    Channels(commands::channels::ChannelsArgs),
+    /// Connect a social or messaging channel via OAuth
+    Connect(commands::channels::ConnectArgs),
+    /// Create, schedule, publish, and inspect social posts & RSS autoposts
+    Post(commands::channels::PostArgs),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ServiceCommands {
+    Start { name: String },
+    Stop { name: String },
+    Restart { name: String },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AppCommands {
+    Start { name: Option<String> },
+    Stop { name: Option<String> },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Logs {
+        name: Option<String>,
+        #[arg(short = 'f', long = "follow")]
+        follow: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ChainCommands {
+    Up { network: String },
+    Status,
+    Down,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum HostCommands {
+    Start,
+    Status,
+    Stop,
+    Serve {
+        #[arg(default_value = "cloud")]
+        service: String,
+        #[arg(last = true, allow_hyphen_values = true)]
+        passthrough: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum UpCommands {
+    Console,
+    Status,
+    Ca {
+        #[arg(long, conflicts_with_all = ["path", "json"])]
+        env: bool,
+        #[arg(long, conflicts_with_all = ["env", "json"])]
+        path: bool,
+        #[arg(long, conflicts_with_all = ["env", "path"])]
+        json: bool,
+    },
+    Plan {
+        #[arg(long)]
+        json: bool,
+    },
+    Rollback,
+    Down {
+        #[arg(long, conflicts_with_all = ["cloud", "all_workloads"])]
+        vm: bool,
+        #[arg(long, conflicts_with_all = ["vm", "all_workloads"])]
+        cloud: bool,
+        #[arg(long, conflicts_with_all = ["vm", "cloud"])]
+        all_workloads: bool,
+    },
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long)]
+        runtime_only: bool,
+    },
+    #[command(external_subcommand)]
+    Service(Vec<String>),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NetworkCommands {
+    List,
+    Current,
+    Use { name: String },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Sessions {
+        #[command(subcommand)]
+        command: Option<crate::commands::daemon::SessionCommand>,
+    },
+    Computer {
+        #[arg(value_name = "ACTION")]
+        action: Option<String>,
+        #[arg(long, value_name = "JSON")]
+        data: Option<String>,
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        name: String,
+        #[arg(long)]
+        network_id: u64,
+        #[arg(long)]
+        chain_id: Option<u64>,
+        #[arg(long)]
+        rpc: String,
+        #[arg(long)]
+        api: String,
+        #[arg(long)]
+        iam: Option<String>,
+        #[arg(long)]
+        explorer: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        activate: bool,
+    },
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    Join {
+        network: Option<String>,
+        #[arg(long = "class", value_name = "CLASS")]
+        classes: Vec<String>,
+        #[arg(long)]
+        hours_per_day: Option<f64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Leave {
+        network: Option<String>,
+        #[arg(long)]
+        no_drain: bool,
+        #[arg(long)]
+        revoke_key: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ContributeCommands {
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Enable {
+        #[arg(long = "class", value_name = "CLASS")]
+        classes: Vec<String>,
+        #[arg(long)]
+        max_cpu_cores: Option<usize>,
+        #[arg(long)]
+        max_memory_gb: Option<u32>,
+        #[arg(long)]
+        max_gpu_percent: Option<u8>,
+        #[arg(long)]
+        hours_per_day: Option<f64>,
+        #[arg(long)]
+        schedule: Option<String>,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long)]
+        consent: bool,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Disable {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ValidateCommands {
+    Start {
+        network: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        commission_bps: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Stake {
+        #[arg(long)]
+        amount: String,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        commission_bps: u16,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MineCommands {
+    Start {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        max_concurrency: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProofCommands {
+    Generate {
+        #[arg(long)]
+        workload_id: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value_t = 0)]
+        input_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        output_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        compute_ms: u64,
+        #[arg(long)]
+        network: Option<String>,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Verify {
+        file: PathBuf,
+        #[arg(long, default_value_t = 3600)]
+        max_age_secs: i64,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        check_replay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Receipts {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum WalletCommands {
     Show,
     Address,
@@ -779,22 +1022,122 @@ pub(crate) enum WalletCommands {
     List,
 }
 
+// ── `hanzo auth` & `hanzo config` ────────────────────────────────────────────
+
 #[derive(Subcommand)]
-pub(crate) enum MemoryCommands {
-    /// Compile a `.hmem` memory bank on the shared `gpu-jobs` queue with dual decontam gate
-    Train(Box<commands::memory::TrainArgs>),
-    /// Validate a local `.hmem` bank and publish it to `POST /v1/memory/banks`
-    Publish(Box<commands::memory::PublishArgs>),
-    /// List marketplace `.hmem` memory banks (`GET /v1/memory/banks`)
-    List(commands::memory::ListArgs),
-    /// Purchase metered or license access to a memory bank (`POST /v1/memory/banks/{id}/purchase`)
-    Buy(commands::memory::BuyArgs),
-    /// Fetch/verify a `.hmem` bank and mount it live on a Hanzo engine (`POST /v1/memory/banks/mount`)
-    Mount(commands::memory::MountArgs),
-    /// Unmount a `.hmem` memory bank from a Hanzo engine (`POST /v1/memory/banks/unmount`)
-    Unmount(commands::memory::UnmountArgs),
-    /// Inspect creator royalties and payouts (`GET /v1/memory/banks/earnings`)
-    Earnings(commands::memory::EarningsArgs),
+pub(crate) enum AuthCommands {
+    /// Sign in (defaults to Hanzo IAM; pass `--provider <name>` for another provider)
+    Login {
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
+        account: Option<String>,
+    },
+    /// Sign out one identity (the active one by default), or every identity with `--all`
+    Logout {
+        #[arg(value_name = "IDENTITY")]
+        identity: Option<String>,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Who is signed in: the active identity and its org
+    Whoami {
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every identity this machine holds, the active one marked
+    List {
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make an identity (`owner/name`) active or set default organization context
+    Switch {
+        #[arg(value_name = "TARGET")]
+        identity: Option<String>,
+        #[arg(long = "org", value_name = "ORG", conflicts_with = "clear_org")]
+        context_org: Option<String>,
+        #[arg(long)]
+        clear_org: bool,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+    },
+    /// Print the active identity's short-lived access token
+    Token {
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        network: Option<String>,
+    },
+    /// Manage SSH public keys via Hanzo IAM (`list`, `add`, `delete`)
+    #[command(name = "ssh-key")]
+    SshKey {
+        #[command(subcommand)]
+        command: SshKeyCommands,
+    },
     #[command(external_subcommand)]
     Other(Vec<String>),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SshKeyCommands {
+    /// List SSH public keys registered for your Hanzo IAM identity / org
+    List {
+        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
+        api: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an SSH public key to Hanzo IAM / Factory via `/v1/git/keys`
+    Add {
+        #[arg(value_name = "KEY_FILE")]
+        key_file: Option<PathBuf>,
+        #[arg(short = 't', long)]
+        title: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
+        api: String,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete an SSH public key by ID
+    Delete {
+        id: String,
+        #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
+        api: String,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ConfigCommands {
+    /// List local CLI configuration entries
+    List,
+    /// Read a configuration value by key
+    Get { key: String },
+    /// Set a configuration value by key
+    Set { key: String, value: String },
+    #[command(hide = true)]
+    Profile,
 }

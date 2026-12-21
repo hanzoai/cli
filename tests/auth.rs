@@ -488,6 +488,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
 
     hanzo(&home)
         .args([
+            "cloud",
             "network",
             "add",
             "ctx-net",
@@ -505,7 +506,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         .success();
 
     hanzo(&home)
-        .args(["billing", "balance"])
+        .args(["cloud", "billing", "balance"])
         .env("HTTP_PROXY", &proxy)
         .env("http_proxy", &proxy)
         .env_remove("NO_PROXY")
@@ -557,7 +558,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         .success();
 
     hanzo(&home)
-        .args(["billing", "balance"])
+        .args(["cloud", "billing", "balance"])
         .env("HTTP_PROXY", &proxy)
         .env("http_proxy", &proxy)
         .env_remove("NO_PROXY")

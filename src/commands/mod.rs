@@ -14,6 +14,7 @@ pub mod chain;
 pub mod channels;
 pub mod config;
 pub mod console;
+pub mod data;
 pub mod doctor;
 pub mod engine;
 pub mod eval;
@@ -23,6 +24,7 @@ pub mod graph;
 pub mod kms;
 pub mod learn;
 pub mod lifecycle;
+pub mod lifecycle_verbs;
 pub mod man;
 pub mod mcp;
 pub mod memory;
@@ -40,16 +42,16 @@ pub mod up;
 pub mod upgrade;
 pub mod verb;
 pub mod version;
+pub mod watch;
 pub mod weights;
 
-// The one coding/agent orchestrator, behind `hanzo dev` and `hanzo desktop`.
+// The one coding/agent orchestrator, behind `hanzo dev` and `hanzo agent desktop`.
 pub mod cloud_sessions;
 pub mod daemon;
 pub mod dev;
 pub mod dev_server;
 pub mod devices;
 pub mod inbox;
-pub mod research;
 pub mod science;
 pub mod science_curve;
 pub mod prompt;
