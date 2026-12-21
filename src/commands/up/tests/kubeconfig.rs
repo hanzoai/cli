@@ -95,7 +95,7 @@ async fn kube_client_retries_transient_eof_resets_and_503_responses() {
     std::fs::write(
         &kc,
         format!(
-            "apiVersion: v1\nclusters:\n- name: local\n  cluster:\n    server: http://{addr}\n    insecure-skip-tls-verify: true\nusers:\n- name: local\n  user:\n    token: test-token\n"
+            "apiVersion: v1\nclusters:\n- name: local\n  cluster:\n    server: http://{addr}\nusers:\n- name: local\n  user:\n    token: test-token\n"
         ),
     )
     .unwrap();
@@ -105,6 +105,53 @@ async fn kube_client_retries_transient_eof_resets_and_503_responses() {
         .await
         .unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn kubeconfig_rejects_insecure_skip_tls_verify_on_https() {
+    let yaml = r#"
+apiVersion: v1
+clusters:
+- name: prod
+  cluster:
+    server: https://k8s.hanzo.ai:6443
+    insecure-skip-tls-verify: true
+users:
+- name: prod
+  user:
+    token: test-token
+"#;
+    let err = match KubeClient::parse_kubeconfig(yaml) {
+        Ok(_) => panic!("HTTPS kubeconfig with insecure-skip-tls-verify: true must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("insecure-skip-tls-verify"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn kubeconfig_rejects_https_without_ca() {
+    let yaml = r#"
+apiVersion: v1
+clusters:
+- name: prod
+  cluster:
+    server: https://k8s.hanzo.ai:6443
+users:
+- name: prod
+  user:
+    token: test-token
+"#;
+    let err = match KubeClient::parse_kubeconfig(yaml) {
+        Ok(_) => panic!("HTTPS kubeconfig without CA must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("certificate-authority-data"),
+        "unexpected error: {err:#}"
+    );
 }
 
 #[test]
