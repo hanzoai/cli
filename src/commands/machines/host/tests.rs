@@ -67,10 +67,10 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
             let (status, reply) = {
                 let mut held = records.lock().unwrap();
                 match line.split_once(' ').unwrap() {
-                    ("GET", "/v1/devices") => (
+                    ("GET", "/v1/machines") => (
                         200,
                         json!({
-                            "devices": held
+                            "machines": held
                                 .iter()
                                 .map(|h| json!({
                                     "id": h.id,
@@ -83,7 +83,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                                 .collect::<Vec<_>>()
                         }),
                     ),
-                    ("POST", "/v1/devices") => {
+                    ("POST", "/v1/machines") => {
                         let key = body["key"].as_str().unwrap().to_string();
                         let name = body["name"].as_str().unwrap().to_string();
                         match held.iter_mut().find(|h| h.key == key) {
@@ -110,10 +110,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                         }
                     }
                     ("PATCH", path) => {
-                        let id = path
-                            .strip_prefix("/v1/devices/")
-                            .and_then(|p| p.strip_suffix("/share"))
-                            .unwrap();
+                        let id = path.strip_prefix("/v1/machines/").unwrap();
                         let scope = body["share_scope"].as_str().unwrap_or("").to_string();
                         match held.iter_mut().find(|h| h.id == id) {
                             Some(h) => {
@@ -125,7 +122,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                     }
                     ("POST", path) => {
                         let id = path
-                            .strip_prefix("/v1/devices/")
+                            .strip_prefix("/v1/machines/")
                             .and_then(|p| p.strip_suffix("/heartbeat"))
                             .unwrap();
                         match held.iter().find(|h| h.id == id) {
@@ -298,9 +295,9 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
     assert_eq!(
         log.lock().unwrap().as_slice(),
         [
-            "GET /v1/devices",
-            "POST /v1/devices/dev_dgx/heartbeat",
-            "POST /v1/devices/dev_isis/heartbeat",
+            "GET /v1/machines",
+            "POST /v1/machines/dev_dgx/heartbeat",
+            "POST /v1/machines/dev_isis/heartbeat",
         ],
         "the record is found by the beat only its key signs; no link sends a name"
     );
@@ -326,7 +323,7 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
     .unwrap();
     assert_eq!(
         log.lock().unwrap().as_slice(),
-        ["GET /v1/devices", "POST /v1/devices/dev_isis/heartbeat"],
+        ["GET /v1/machines", "POST /v1/machines/dev_isis/heartbeat"],
         "the recorded id is tried first"
     );
     assert_eq!(records.lock().unwrap()[1].name, "isis");
@@ -370,7 +367,7 @@ async fn a_beat_refused_as_too_soon_or_not_newer_still_names_the_holder() {
         assert_eq!(got.interval_secs, 30, "{status}");
         assert_eq!(records.lock().unwrap()[1].name, "isis", "{status}");
         assert!(
-            !log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"),
+            !log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"),
             "{status}: no link"
         );
         assert_eq!(
@@ -439,7 +436,7 @@ async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
         "{err:#}"
     );
     assert_eq!(records.lock().unwrap()[0].name, "isis");
-    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"));
     assert_eq!(cfg.device.id, None);
 }
 
@@ -470,7 +467,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
     assert_eq!(got.id, "dev_new");
     assert_eq!(records.lock().unwrap()[1].name, default_hostname());
     assert_eq!(records.lock().unwrap()[0].name, "dgx");
-    assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+    assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"));
 
     // `hanzo link --name isis` renames it, as asked.
     let got = register(
@@ -556,10 +553,10 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
         assert_eq!(
             log.lock().unwrap().as_slice(),
             [
-                "POST /v1/devices",
-                "POST /v1/devices",
-                "PATCH /v1/devices/dev_new/share",
-                "POST /v1/devices/dev_new/heartbeat",
+                "POST /v1/machines",
+                "POST /v1/machines",
+                "PATCH /v1/machines/dev_new",
+                "POST /v1/machines/dev_new/heartbeat",
             ],
             "status {status}"
         );
@@ -601,9 +598,9 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(
         log.lock().unwrap().as_slice(),
         [
-            "POST /v1/devices",
-            "PATCH /v1/devices/dev_new/share",
-            "POST /v1/devices/dev_new/heartbeat",
+            "POST /v1/machines",
+            "PATCH /v1/machines/dev_new",
+            "POST /v1/machines/dev_new/heartbeat",
         ]
     );
 
@@ -633,7 +630,7 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(records2.lock().unwrap()[0].share_scope, "personal");
     assert_eq!(
         log2.lock().unwrap().as_slice(),
-        ["POST /v1/devices", "POST /v1/devices/dev_new/heartbeat"]
+        ["POST /v1/machines", "POST /v1/machines/dev_new/heartbeat"]
     );
 }
 
@@ -875,15 +872,15 @@ fn default_hostname_resolves_real_os_hostname() {
 
 #[test]
 fn revoke_not_found_gives_actionable_hint() {
-    let by_name = format_revoke_not_found("my-laptop", "device not found").to_string();
-    assert!(by_name.contains("revoke device failed (404): device not found"));
-    assert!(by_name.contains("dev_"), "{by_name}");
-    assert!(by_name.contains("`hanzo devices`"), "{by_name}");
+    let by_name = format_revoke_not_found("my-laptop", "machine not found").to_string();
+    assert!(by_name.contains("revoke machine failed (404): machine not found"));
+    assert!(by_name.contains("mch_"), "{by_name}");
+    assert!(by_name.contains("`hanzo compute machines`"), "{by_name}");
 
-    let by_id = format_revoke_not_found("dev_0123456789abcdef", "device not found").to_string();
-    assert!(by_id.contains("revoke device failed (404): device not found"));
+    let by_id = format_revoke_not_found("mch_0123456789abcdef", "machine not found").to_string();
+    assert!(by_id.contains("revoke machine failed (404): machine not found"));
     assert!(by_id.contains("already be revoked"), "{by_id}");
-    assert!(by_id.contains("`hanzo devices`"), "{by_id}");
+    assert!(by_id.contains("`hanzo compute machines`"), "{by_id}");
 }
 
 #[tokio::test]

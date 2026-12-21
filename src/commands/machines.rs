@@ -1,10 +1,11 @@
-//! `hanzo devices` — every linked device (a person's desktops, phones, browsers
-//! and CLIs, and the org's fleet nodes), provider accounts, usage, and target
-//! device selection. Link this host with `hanzo link`.
+//! `hanzo compute machines | cpus | gpus` — every linked and cloud machine,
+//! CPU pools, GPUs, provider accounts, usage, and target selection.
+//! Link this host with `hanzo link`.
 //!
-//! Talks to Hanzo Cloud (`/v1/devices`, `/v1/devices/accounts`,
-//! `/v1/devices/usage`) through [`Seam`] using the active Hanzo IAM Bearer
-//! session (`HANZO_API_KEY`, `HANZO_API_TOKEN`, or keyring) and `--as <org>`.
+//! Talks to Hanzo Cloud (`/v1/machines`, `/v1/cpus`, `/v1/gpus`,
+//! `/v1/machines/accounts`, `/v1/machines/usage`) through [`Seam`] using the
+//! active Hanzo IAM Bearer session (`HANZO_API_KEY`, `HANZO_API_TOKEN`, or
+//! keyring) and `--as <org>`.
 
 pub mod host;
 
@@ -21,15 +22,15 @@ use crate::iam::paths::DEFAULT_BRAND;
 
 #[derive(Args, Debug, Clone)]
 #[command(args_conflicts_with_subcommands = true)]
-pub struct DevicesArgs {
+pub struct MachinesArgs {
     #[command(subcommand)]
-    pub command: Option<DevicesCommand>,
+    pub command: Option<MachinesCommand>,
 
-    /// Filter devices by execution class (e.g. cuda, rocm, metal, cpu, vulkan, inference, train)
+    /// Filter machines by execution class (e.g. cuda, rocm, metal, cpu, vulkan, inference, train)
     #[arg(long)]
     pub class: Option<String>,
 
-    /// Filter devices by state (`online` or `offline`)
+    /// Filter machines by state (`online` or `offline`)
     #[arg(long, value_parser = ["online", "offline"])]
     pub state: Option<String>,
 
@@ -38,9 +39,23 @@ pub struct DevicesArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug, Clone, Default)]
+pub struct CpusArgs {
+    /// Emit raw JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct GpusArgs {
+    /// Emit raw JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Subcommand, Debug, Clone)]
-pub enum DevicesCommand {
-    /// List linked devices (`GET /v1/devices`)
+pub enum MachinesCommand {
+    /// List linked and cloud machines (`GET /v1/machines`)
     #[command(visible_alias = "ls")]
     List {
         /// Filter by execution class (e.g. cuda, rocm, metal, cpu, vulkan, inference, train)
@@ -53,13 +68,13 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke a linked device (`DELETE /v1/devices/:id`); its key cannot link again
+    /// Revoke/unlink a machine (`DELETE /v1/machines/:id`); its key cannot link again
     #[command(visible_alias = "rm")]
     Revoke {
-        /// Device id (`dev_...`)
+        /// Machine id (`mch_...` or `dev_...`)
         id: String,
     },
-    /// Unified provider accounts (`/v1/devices/accounts`): list, seal a key, remove one
+    /// Unified provider accounts (`/v1/machines/accounts`): list, seal a key, remove one
     #[command(args_conflicts_with_subcommands = true)]
     Accounts {
         #[command(subcommand)]
@@ -68,7 +83,7 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show device and model usage summary (`GET /v1/devices/usage`)
+    /// Show machine and model usage summary (`GET /v1/machines/usage`)
     Usage {
         /// Optional grouping dimension (`source`, `machine`, `provider`, `model`, `user`, `day`)
         #[arg(long, value_parser = ["source", "machine", "provider", "model", "user", "day"])]
@@ -83,10 +98,18 @@ pub enum DevicesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Select and persist the active target device ID in local Hanzo config
+    /// Select and persist the active target machine ID in local Hanzo config
     Use {
-        /// Target device ID (e.g. `dev_...` or `src_...`)
-        device_id: String,
+        /// Target machine ID (e.g. `mch_...`, `dev_...`, or `src_...`)
+        machine_id: String,
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the ZAP endpoint for a linked machine (`GET /v1/machines/:id/zap`)
+    Zap {
+        /// Machine ID
+        id: String,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -95,7 +118,7 @@ pub enum DevicesCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AccountsCommand {
-    /// Seal a provider API key into Hanzo KMS (`POST /v1/devices/accounts`)
+    /// Seal a provider API key into Hanzo KMS (`POST /v1/machines/accounts`)
     Add {
         /// Provider catalog name (e.g. `anthropic`, `openai`, `google`, `openrouter`)
         #[arg(long)]
@@ -110,7 +133,7 @@ pub enum AccountsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a KMS-sealed provider account (`DELETE /v1/devices/accounts/:id`)
+    /// Remove a KMS-sealed provider account (`DELETE /v1/machines/accounts/:id`)
     #[command(visible_alias = "delete")]
     Rm { id: String },
 }
@@ -124,7 +147,7 @@ where
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Device {
+pub struct Machine {
     pub id: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub kind: String,
@@ -167,19 +190,19 @@ pub struct Device {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DevicesResponse {
+pub struct MachinesResponse {
     #[serde(default, deserialize_with = "null_as_default")]
-    pub devices: Vec<Device>,
+    pub machines: Vec<Machine>,
 }
 
-pub async fn run(cfg: &mut Config, args: DevicesArgs) -> Result<()> {
+pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
     match args.command {
         None => list(cfg, args.class.as_deref(), args.state.as_deref(), args.json).await,
-        Some(DevicesCommand::List { class, state, json }) => {
+        Some(MachinesCommand::List { class, state, json }) => {
             list(cfg, class.as_deref(), state.as_deref(), json).await
         }
-        Some(DevicesCommand::Revoke { id }) => host::revoke(cfg, &id).await,
-        Some(DevicesCommand::Accounts { command, json }) => match command {
+        Some(MachinesCommand::Revoke { id }) => host::revoke(cfg, &id).await,
+        Some(MachinesCommand::Accounts { command, json }) => match command {
             None => accounts(cfg, json).await,
             Some(AccountsCommand::Add {
                 provider,
@@ -189,14 +212,37 @@ pub async fn run(cfg: &mut Config, args: DevicesArgs) -> Result<()> {
             }) => host::add_account(cfg, &provider, &label, &key, json).await,
             Some(AccountsCommand::Rm { id }) => host::delete_account(cfg, &id).await,
         },
-        Some(DevicesCommand::Usage { by, from, to, json }) => {
+        Some(MachinesCommand::Usage { by, from, to, json }) => {
             usage(cfg, by.as_deref(), from.as_deref(), to.as_deref(), json).await
         }
-        Some(DevicesCommand::Use { device_id, json }) => use_device(cfg, &device_id, json),
+        Some(MachinesCommand::Use { machine_id, json }) => use_machine(cfg, &machine_id, json),
+        Some(MachinesCommand::Zap { id, json }) => zap(cfg, &id, json).await,
     }
 }
 
-pub(crate) fn devices_query(class: Option<&str>, state: Option<&str>) -> Vec<String> {
+pub async fn run_cpus(cfg: &mut Config, args: CpusArgs) -> Result<()> {
+    let seam = open(cfg).await?;
+    let val = fetch_cpus(&seam).await?;
+    if args.json {
+        println!("{}", format_json(&val)?);
+        return Ok(());
+    }
+    print!("{}", render_cpus_table(&val));
+    Ok(())
+}
+
+pub async fn run_gpus(cfg: &mut Config, args: GpusArgs) -> Result<()> {
+    let seam = open(cfg).await?;
+    let val = fetch_gpus(&seam).await?;
+    if args.json {
+        println!("{}", format_json(&val)?);
+        return Ok(());
+    }
+    print!("{}", render_gpus_table(&val));
+    Ok(())
+}
+
+pub(crate) fn machines_query(class: Option<&str>, state: Option<&str>) -> Vec<String> {
     let mut query = Vec::new();
     if let Some(c) = class.map(str::trim).filter(|s| !s.is_empty()) {
         query.push(format!("execution_class={c}"));
@@ -221,30 +267,49 @@ pub(crate) fn usage_query(by: Option<&str>, from: Option<&str>, to: Option<&str>
     query
 }
 
-/// The seam every `/v1/devices` read opens. `hanzo devices` and the console's
-/// fleet both open it here and read through [`fetch_devices`], so a signed-out
-/// caller gets the same sentence from each.
+/// The seam every `/v1/machines`, `/v1/cpus`, and `/v1/gpus` read opens.
 pub(crate) async fn open(cfg: &mut Config) -> Result<Seam> {
     Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await
 }
 
-pub(crate) async fn fetch_devices(
+pub(crate) async fn fetch_machines(
     seam: &Seam,
     class: Option<&str>,
     state: Option<&str>,
-) -> Result<(Value, Vec<Device>)> {
-    let query = devices_query(class, state);
+) -> Result<(Value, Vec<Machine>)> {
+    let query = machines_query(class, state);
     let val = seam
-        .send_json(Method::GET, "/v1/devices", &query, None, "list devices")
+        .send_json(Method::GET, "/v1/machines", &query, None, "list machines")
         .await?;
-    let devices = decode_devices(&val)?;
-    Ok((val, devices))
+    let machines = decode_machines(&val)?;
+    Ok((val, machines))
+}
+
+pub(crate) async fn fetch_cpus(seam: &Seam) -> Result<Value> {
+    seam.send_json(Method::GET, "/v1/cpus", &[], None, "list cpus")
+        .await
+}
+
+pub(crate) async fn fetch_gpus(seam: &Seam) -> Result<Value> {
+    seam.send_json(Method::GET, "/v1/gpus", &[], None, "list gpus")
+        .await
+}
+
+pub(crate) async fn fetch_zap(seam: &Seam, id: &str) -> Result<Value> {
+    seam.send_json(
+        Method::GET,
+        &format!("/v1/machines/{id}/zap"),
+        &[],
+        None,
+        "fetch machine zap endpoint",
+    )
+    .await
 }
 
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
     seam.send_json(
         Method::GET,
-        "/v1/devices/accounts",
+        "/v1/machines/accounts",
         &[],
         None,
         "list provider accounts",
@@ -261,30 +326,30 @@ async fn fetch_usage(
     let query = usage_query(by, from, to);
     seam.send_json(
         Method::GET,
-        "/v1/devices/usage",
+        "/v1/machines/usage",
         &query,
         None,
-        "fetch device usage",
+        "fetch machine usage",
     )
     .await
 }
 
-pub(crate) fn decode_devices(val: &Value) -> Result<Vec<Device>> {
-    if let Some(arr) = val.get("devices") {
-        return serde_json::from_value::<Vec<Device>>(arr.clone())
-            .context("decoding devices list from response");
+pub(crate) fn decode_machines(val: &Value) -> Result<Vec<Machine>> {
+    if let Some(arr) = val.get("machines") {
+        return serde_json::from_value::<Vec<Machine>>(arr.clone())
+            .context("decoding machines list from response");
     }
-    if let Some(arr) = val.get("data").and_then(|d| d.get("devices")) {
-        return serde_json::from_value::<Vec<Device>>(arr.clone())
-            .context("decoding devices list from data envelope");
+    if let Some(arr) = val.get("data").and_then(|d| d.get("machines")) {
+        return serde_json::from_value::<Vec<Machine>>(arr.clone())
+            .context("decoding machines list from data envelope");
     }
     if val.is_array() {
-        return serde_json::from_value::<Vec<Device>>(val.clone())
-            .context("decoding devices array");
+        return serde_json::from_value::<Vec<Machine>>(val.clone())
+            .context("decoding machines array");
     }
-    let env: DevicesResponse =
-        serde_json::from_value(val.clone()).context("decoding devices response")?;
-    Ok(env.devices)
+    let env: MachinesResponse =
+        serde_json::from_value(val.clone()).context("decoding machines response")?;
+    Ok(env.machines)
 }
 
 pub(crate) fn format_json(val: &Value) -> Result<String> {
@@ -297,19 +362,38 @@ async fn list(
     state: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
-    let (val, devices) = fetch_devices(&open(cfg).await?, class, state).await?;
+    let (val, machines) = fetch_machines(&open(cfg).await?, class, state).await?;
     if as_json {
         println!("{}", format_json(&val)?);
         return Ok(());
     }
     print!(
         "{}",
-        render_devices_table(&devices, cfg.device.active.as_deref())
+        render_machines_table(&machines, cfg.device.active.as_deref())
     );
     Ok(())
 }
 
-/// A device's reported memory, `128GB` or `15.5GB`.
+async fn zap(cfg: &mut Config, id: &str, as_json: bool) -> Result<()> {
+    let seam = open(cfg).await?;
+    let val = fetch_zap(&seam, id).await?;
+    if as_json {
+        println!("{}", format_json(&val)?);
+        return Ok(());
+    }
+    if let Some(url) = val
+        .get("zap")
+        .or_else(|| val.get("url"))
+        .and_then(Value::as_str)
+    {
+        println!("{url}");
+    } else {
+        println!("{}", format_json(&val)?);
+    }
+    Ok(())
+}
+
+/// A machine's reported memory, `128GB` or `15.5GB`.
 pub(crate) fn memory(gb: f64) -> String {
     if gb.fract().abs() < f64::EPSILON {
         format!("{gb:.0}GB")
@@ -318,49 +402,134 @@ pub(crate) fn memory(gb: f64) -> String {
     }
 }
 
-pub(crate) fn render_devices_table(devices: &[Device], active_id: Option<&str>) -> String {
-    if devices.is_empty() {
-        return "no devices found — run `hanzo link` to link this host\n".to_string();
+pub(crate) fn render_machines_table(machines: &[Machine], active_id: Option<&str>) -> String {
+    if machines.is_empty() {
+        return "no machines found — run `hanzo link` to link this host\n".to_string();
     }
     let mut out = String::new();
-    for d in devices {
-        let state = if d.state.is_empty() {
+    for m in machines {
+        let state = if m.state.is_empty() {
             "offline"
         } else {
-            d.state.as_str()
+            m.state.as_str()
         };
         let dot = match state {
             "online" => "●".green().to_string(),
             "revoked" => "✗".red().to_string(),
             _ => "○".dimmed().to_string(),
         };
-        let active_marker = if active_id == Some(d.id.as_str()) {
+        let active_marker = if active_id == Some(m.id.as_str()) {
             "*".cyan().bold().to_string()
         } else {
             " ".to_string()
         };
-        let classes = d
+        let classes = m
             .execution_classes
             .as_deref()
             .filter(|c| !c.is_empty())
             .map(|c| c.join(","))
             .unwrap_or_else(|| "-".to_string());
-        let accel = d
+        let accel = m
             .accelerator
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("-");
-        let mem = d.memory_gb.map(memory).unwrap_or_else(|| "-".to_string());
-        let route_label = if d.routable { "routable" } else { "direct" };
-        let owner = if d.owner_label.is_empty() {
+        let mem = m.memory_gb.map(memory).unwrap_or_else(|| "-".to_string());
+        let route_label = if m.routable { "routable" } else { "direct" };
+        let owner = if m.owner_label.is_empty() {
             String::new()
         } else {
-            format!("  {}", d.owner_label.dimmed())
+            format!("  {}", m.owner_label.dimmed())
         };
         out.push_str(&format!(
             "{active_marker} {dot} {}  {:<18}  {:<7}  {:<7}  {}/{:<6}  {:<8}  [{}]  {}  {}{}\n",
-            d.id, d.name, d.kind, state, d.os, d.arch, route_label, classes, accel, mem, owner
+            m.id, m.name, m.kind, state, m.os, m.arch, route_label, classes, accel, mem, owner
+        ));
+    }
+    out
+}
+
+pub(crate) fn render_cpus_table(val: &Value) -> String {
+    let rows = val
+        .get("cpus")
+        .or_else(|| val.get("data").and_then(|d| d.get("cpus")))
+        .or_else(|| val.get("data"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "no CPUs found — run `hanzo link` to link this host\n".to_string();
+    }
+    let mut out = String::new();
+    for c in rows {
+        let machine = c
+            .get("machine")
+            .or_else(|| c.get("name"))
+            .or_else(|| c.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let model = c
+            .get("model")
+            .or_else(|| c.get("cpu_model"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let cores = c
+            .get("cores")
+            .or_else(|| c.get("logical_cores"))
+            .and_then(Value::as_u64)
+            .map(|n| format!("{n} cores"))
+            .unwrap_or_else(|| "-".to_string());
+        let arch = c.get("arch").and_then(Value::as_str).unwrap_or("-");
+        let state = c.get("state").and_then(Value::as_str).unwrap_or("online");
+        out.push_str(&format!(
+            "{machine:<18}  {state:<8}  {arch:<6}  {cores:<10}  {model}\n"
+        ));
+    }
+    out
+}
+
+pub(crate) fn render_gpus_table(val: &Value) -> String {
+    let rows = val
+        .get("gpus")
+        .or_else(|| val.get("data").and_then(|d| d.get("gpus")))
+        .or_else(|| val.get("data"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "no GPUs found — run `hanzo link` on a GPU host\n".to_string();
+    }
+    let mut out = String::new();
+    for g in rows {
+        let machine = g
+            .get("machine")
+            .or_else(|| g.get("machine_name"))
+            .or_else(|| g.get("host"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let model = g
+            .get("model")
+            .or_else(|| g.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let backend = g
+            .get("backend")
+            .or_else(|| g.get("vendor"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let vram = g
+            .get("vram_mb")
+            .or_else(|| g.get("memory_mb"))
+            .and_then(Value::as_u64)
+            .map(|mb| format!("{}GB", mb / 1024))
+            .or_else(|| g.get("vram_gb").and_then(Value::as_f64).map(memory))
+            .unwrap_or_else(|| "-".to_string());
+        let state = g.get("state").and_then(Value::as_str).unwrap_or("online");
+        out.push_str(&format!(
+            "{machine:<18}  {state:<8}  {backend:<8}  {vram:<8}  {model}\n"
         ));
     }
     out
@@ -385,7 +554,7 @@ pub(crate) fn render_accounts_table(val: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo devices accounts add`\n".to_string();
+        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo compute machines accounts add`\n".to_string();
     }
     let mut out = String::new();
     for a in accounts {
@@ -424,10 +593,10 @@ async fn usage(
     Ok(())
 }
 
-pub(crate) fn select_device(cfg: &mut Config, device_id: &str) -> Result<String> {
-    let trimmed = device_id.trim();
+pub(crate) fn select_machine(cfg: &mut Config, machine_id: &str) -> Result<String> {
+    let trimmed = machine_id.trim();
     if trimmed.is_empty() {
-        bail!("device ID cannot be empty");
+        bail!("machine ID cannot be empty");
     }
     let selected = trimmed.to_string();
     cfg.update(|fresh| {
@@ -437,18 +606,18 @@ pub(crate) fn select_device(cfg: &mut Config, device_id: &str) -> Result<String>
     Ok(selected)
 }
 
-fn use_device(cfg: &mut Config, device_id: &str, as_json: bool) -> Result<()> {
-    let selected = select_device(cfg, device_id)?;
+fn use_machine(cfg: &mut Config, machine_id: &str, as_json: bool) -> Result<()> {
+    let selected = select_machine(cfg, machine_id)?;
     let payload = json!({
         "active": selected,
-        "device_id": selected,
+        "machine_id": selected,
         "config": cfg.effective_path().display().to_string(),
     });
     if as_json {
         println!("{}", format_json(&payload)?);
     } else {
         println!(
-            "{} active target device set to {}",
+            "{} active target machine set to {}",
             "✓".green(),
             selected.bold()
         );
@@ -500,16 +669,16 @@ mod tests {
     }
 
     #[test]
-    fn devices_query_builds_expected_params() {
-        assert!(devices_query(None, None).is_empty());
-        assert!(devices_query(Some("   "), Some("")).is_empty());
+    fn machines_query_builds_expected_params() {
+        assert!(machines_query(None, None).is_empty());
+        assert!(machines_query(Some("   "), Some("")).is_empty());
         assert_eq!(
-            devices_query(Some("cuda"), None),
+            machines_query(Some("cuda"), None),
             vec!["execution_class=cuda"]
         );
-        assert_eq!(devices_query(None, Some("online")), vec!["state=online"]);
+        assert_eq!(machines_query(None, Some("online")), vec!["state=online"]);
         assert_eq!(
-            devices_query(Some(" metal "), Some(" offline ")),
+            machines_query(Some(" metal "), Some(" offline ")),
             vec!["execution_class=metal", "state=offline"]
         );
     }
@@ -524,11 +693,11 @@ mod tests {
     }
 
     #[test]
-    fn device_contract_deserializes_with_and_without_optional_fields() {
+    fn machine_contract_deserializes_with_and_without_optional_fields() {
         let payload = json!({
-            "devices": [
+            "machines": [
                 {
-                    "id": "dev_dgx01",
+                    "id": "mch_dgx01",
                     "kind": "desktop",
                     "name": "dgx-spark",
                     "os": "linux",
@@ -538,7 +707,7 @@ mod tests {
                     "routable": true,
                     "last_seen": "2026-12-16T08:00:00Z",
                     "linked_at": "2026-12-01T00:00:00Z",
-                    "zap": "https://zap.hanzo.ai/v1/dev/zap/dev_dgx01",
+                    "zap": "https://zap.hanzo.ai/v1/machines/mch_dgx01/zap",
                     "share_scope": "org",
                     "owned": true,
                     "owner_label": "z@hanzo.ai",
@@ -547,45 +716,45 @@ mod tests {
                     "memory_gb": 128
                 },
                 {
-                    "id": "dev_mac02",
-                    "kind": "laptop",
-                    "name": "mbp-z",
-                    "os": "darwin",
-                    "arch": "arm64",
+                    "id": "mch_van02",
+                    "kind": "node",
+                    "name": "van",
+                    "os": "linux",
+                    "arch": "amd64",
                     "version": "8.5.1518",
-                    "state": "offline",
+                    "state": "online",
                     "routable": false,
                     "last_seen": "2026-12-15T20:00:00Z",
                     "linked_at": "2026-11-15T00:00:00Z",
                     "zap": "",
-                    "share_scope": "personal",
+                    "share_scope": "org",
                     "owned": true,
                     "owner_label": "z@hanzo.ai"
                 }
             ]
         });
 
-        let devices = decode_devices(&payload).unwrap();
-        assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].id, "dev_dgx01");
-        assert!(devices[0].routable);
-        assert!(devices[0].owned);
-        assert_eq!(devices[0].owner_label, "z@hanzo.ai");
+        let machines = decode_machines(&payload).unwrap();
+        assert_eq!(machines.len(), 2);
+        assert_eq!(machines[0].id, "mch_dgx01");
+        assert!(machines[0].routable);
+        assert!(machines[0].owned);
+        assert_eq!(machines[0].owner_label, "z@hanzo.ai");
         assert_eq!(
-            devices[0].execution_classes.as_deref(),
+            machines[0].execution_classes.as_deref(),
             Some(&["cuda".into(), "inference".into(), "train".into()][..])
         );
-        assert_eq!(devices[0].accelerator.as_deref(), Some("NVIDIA GB10"));
-        assert_eq!(devices[0].memory_gb, Some(128.0));
+        assert_eq!(machines[0].accelerator.as_deref(), Some("NVIDIA GB10"));
+        assert_eq!(machines[0].memory_gb, Some(128.0));
 
-        assert_eq!(devices[1].id, "dev_mac02");
-        assert!(!devices[1].routable);
-        assert_eq!(devices[1].execution_classes, None);
-        assert_eq!(devices[1].accelerator, None);
-        assert_eq!(devices[1].memory_gb, None);
+        assert_eq!(machines[1].id, "mch_van02");
+        assert!(!machines[1].routable);
+        assert_eq!(machines[1].execution_classes, None);
+        assert_eq!(machines[1].accelerator, None);
+        assert_eq!(machines[1].memory_gb, None);
 
-        let table = render_devices_table(&devices, Some("dev_dgx01"));
-        assert!(table.contains("dev_dgx01"));
+        let table = render_machines_table(&machines, Some("mch_dgx01"));
+        assert!(table.contains("mch_dgx01"));
         assert!(table.contains("cuda,inference,train"));
         assert!(table.contains("NVIDIA GB10"));
         assert!(table.contains("128GB"));
@@ -594,8 +763,8 @@ mod tests {
     #[test]
     fn json_formatting_preserves_contract_fields() {
         let val = json!({
-            "devices": [{
-                "id": "dev_1",
+            "machines": [{
+                "id": "mch_1",
                 "state": "online"
             }]
         });
@@ -605,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn select_device_persists_to_config_and_rejects_empty() {
+    fn select_machine_persists_to_config_and_rejects_empty() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         let mut cfg = Config::default();
@@ -616,38 +785,63 @@ mod tests {
         })
         .unwrap();
 
-        assert!(select_device(&mut cfg, "   ").is_err());
+        assert!(select_machine(&mut cfg, "   ").is_err());
 
-        let selected = select_device(&mut cfg, "  dev_dgx01  ").unwrap();
-        assert_eq!(selected, "dev_dgx01");
-        assert_eq!(cfg.device.active.as_deref(), Some("dev_dgx01"));
+        let selected = select_machine(&mut cfg, "  mch_dgx01  ").unwrap();
+        assert_eq!(selected, "mch_dgx01");
+        assert_eq!(cfg.device.active.as_deref(), Some("mch_dgx01"));
 
         let reloaded = Config::load(Some(cfg_path)).unwrap();
-        assert_eq!(reloaded.device.active.as_deref(), Some("dev_dgx01"));
+        assert_eq!(reloaded.device.active.as_deref(), Some("mch_dgx01"));
         assert_eq!(reloaded.default_org.as_deref(), Some("hanzo"));
     }
 
     #[tokio::test]
-    async fn fetch_devices_accounts_and_usage_hit_expected_endpoints() {
-        let devices_body = r#"{"devices":[{"id":"dev_dgx01","kind":"desktop","name":"dgx","os":"linux","arch":"arm64","version":"8.5.1518","state":"online","routable":true,"last_seen":"2026-12-16T08:00:00Z","linked_at":"2026-12-01T00:00:00Z","zap":"https://zap.hanzo.ai/v1/dev/zap/dev_dgx01","share_scope":"org","owned":true,"owner_label":"z@hanzo.ai","execution_classes":["cuda"],"accelerator":"GB10","memory_gb":128}]}"#;
+    async fn fetch_machines_cpus_gpus_zap_accounts_and_usage_hit_canonical_endpoints() {
+        let machines_body = r#"{"machines":[{"id":"mch_dgx01","kind":"desktop","name":"dgx","os":"linux","arch":"arm64","version":"8.5.1518","state":"online","routable":true,"last_seen":"2026-12-16T08:00:00Z","linked_at":"2026-12-01T00:00:00Z","zap":"https://zap.hanzo.ai/v1/machines/mch_dgx01/zap","share_scope":"org","owned":true,"owner_label":"z@hanzo.ai","execution_classes":["cuda"],"accelerator":"GB10","memory_gb":128}]}"#;
         let (base, srv) = spawn_mock_server(
             "GET",
-            "/v1/devices?execution_class=cuda&state=online",
+            "/v1/machines?execution_class=cuda&state=online",
             "200 OK",
-            devices_body,
+            machines_body,
         )
         .await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
-        let (_, devices) = fetch_devices(&seam, Some("cuda"), Some("online"))
+        let (_, machines) = fetch_machines(&seam, Some("cuda"), Some("online"))
             .await
             .unwrap();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].id, "dev_dgx01");
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].id, "mch_dgx01");
+        srv.await.unwrap();
+
+        let cpus_body = r#"{"cpus":[{"machine":"van","cores":64,"arch":"amd64","model":"EPYC","state":"online"}]}"#;
+        let (base, srv) = spawn_mock_server("GET", "/v1/cpus", "200 OK", cpus_body).await;
+        let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
+        let cpus_val = fetch_cpus(&seam).await.unwrap();
+        assert!(render_cpus_table(&cpus_val).contains("van"));
+        srv.await.unwrap();
+
+        let gpus_body = r#"{"gpus":[{"machine":"dgx","model":"NVIDIA GB10","backend":"cuda","vram_mb":131072,"state":"online"}]}"#;
+        let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
+        let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
+        let gpus_val = fetch_gpus(&seam).await.unwrap();
+        assert!(render_gpus_table(&gpus_val).contains("NVIDIA GB10"));
+        srv.await.unwrap();
+
+        let zap_body = r#"{"zap":"https://zap.hanzo.ai/v1/machines/mch_dgx01/zap"}"#;
+        let (base, srv) =
+            spawn_mock_server("GET", "/v1/machines/mch_dgx01/zap", "200 OK", zap_body).await;
+        let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
+        let zap_val = fetch_zap(&seam, "mch_dgx01").await.unwrap();
+        assert_eq!(
+            zap_val["zap"],
+            "https://zap.hanzo.ai/v1/machines/mch_dgx01/zap"
+        );
         srv.await.unwrap();
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;
         let (base, srv) =
-            spawn_mock_server("GET", "/v1/devices/accounts", "200 OK", accounts_body).await;
+            spawn_mock_server("GET", "/v1/machines/accounts", "200 OK", accounts_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let acc_val = fetch_accounts(&seam).await.unwrap();
         assert_eq!(acc_val["accounts"][0]["id"], "acc_1");
@@ -655,7 +849,8 @@ mod tests {
         srv.await.unwrap();
 
         let usage_body = r#"{"totals":{"requests":42,"tokens":10000},"sources":[]}"#;
-        let (base, srv) = spawn_mock_server("GET", "/v1/devices/usage", "200 OK", usage_body).await;
+        let (base, srv) =
+            spawn_mock_server("GET", "/v1/machines/usage", "200 OK", usage_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let usage_val = fetch_usage(&seam, None, None, None).await.unwrap();
         assert_eq!(usage_val["totals"]["requests"], 42);
@@ -663,23 +858,29 @@ mod tests {
     }
 
     #[test]
-    fn devices_subcommand_has_no_link_and_empty_hints_point_to_hanzo_link() {
+    fn compute_devices_is_deleted_and_machines_cpus_gpus_are_canonical() {
         use clap::{CommandFactory, Parser};
 
-        let devices_cmd = crate::Cli::command()
+        let root_cmd = crate::Cli::command();
+        assert!(
+            root_cmd.find_subcommand("devices").is_none(),
+            "top-level `hanzo devices` must be deleted"
+        );
+        let compute_cmd = root_cmd
             .find_subcommand("compute")
             .expect("compute command exists")
-            .find_subcommand("devices")
-            .expect("devices command exists")
             .clone();
         assert!(
-            devices_cmd.find_subcommand("link").is_none(),
-            "`hanzo compute devices link` must not exist; `hanzo link` is the one way"
+            compute_cmd.find_subcommand("devices").is_none(),
+            "`hanzo compute devices` must be deleted"
         );
+        assert!(compute_cmd.find_subcommand("machines").is_some());
+        assert!(compute_cmd.find_subcommand("cpus").is_some());
+        assert!(compute_cmd.find_subcommand("gpus").is_some());
+
         for bad in [
-            &["hanzo", "compute", "devices", "link"][..],
-            &["hanzo", "compute", "devices", "link", "--private"],
-            &["hanzo", "compute", "devices", "link", "--once"],
+            &["hanzo", "compute", "devices"][..],
+            &["hanzo", "compute", "machines", "link"][..],
         ] {
             assert!(
                 crate::Cli::try_parse_from(bad).is_err(),
@@ -687,11 +888,11 @@ mod tests {
             );
         }
 
-        let empty_devices = render_devices_table(&[], None);
-        assert!(empty_devices.contains("hanzo link"), "{empty_devices}");
+        let empty_machines = render_machines_table(&[], None);
+        assert!(empty_machines.contains("hanzo link"), "{empty_machines}");
         assert!(
-            !empty_devices.contains("hanzo devices link"),
-            "{empty_devices}"
+            !empty_machines.contains("hanzo devices"),
+            "{empty_machines}"
         );
 
         let empty_accounts = render_accounts_table(&json!({ "accounts": [] }));
@@ -700,7 +901,7 @@ mod tests {
             "{empty_accounts}"
         );
         assert!(
-            !empty_accounts.contains("hanzo devices link"),
+            !empty_accounts.contains("hanzo devices"),
             "{empty_accounts}"
         );
     }

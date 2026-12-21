@@ -1494,10 +1494,7 @@ fn default_bank_cache_dir() -> PathBuf {
     {
         return PathBuf::from(dir.trim());
     }
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("hanzo")
-        .join("memory-banks")
+    crate::paths::cache_dir().join("memory-banks")
 }
 
 async fn download_verified_hmem(
@@ -2327,9 +2324,9 @@ mod tests {
         assert_eq!(verified["verified"], json!(true));
 
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/fleet/workers") => MockResp::Json(
+            ("GET", "/v1/machines") => MockResp::Json(
                 200,
-                json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
+                json!({"machines": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
             ),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
             ("GET", p)

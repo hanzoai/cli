@@ -46,10 +46,7 @@ pub fn page() -> String {
 
 /// Write the page and hand back its path, for `ttyd --index`.
 pub fn install() -> Result<PathBuf> {
-    let dir = dirs::data_local_dir()
-        .ok_or_else(|| anyhow::anyhow!("no data directory to write the terminal page into"))?
-        .join("hanzo")
-        .join("term");
+    let dir = crate::paths::term_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("index.html");
     // Rewritten every run: the page is a build artifact of THIS binary, and a

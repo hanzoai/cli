@@ -67,7 +67,7 @@ impl DashboardView {
             DashboardView::Compute => {
                 "This machine and its siblings: GPU, memory, disk, network, serving"
             }
-            DashboardView::LocalModels => "Models the fleet's engines report on /v1/devices",
+            DashboardView::LocalModels => "Models the fleet's engines report on /v1/machines",
             DashboardView::CloudServices => {
                 "Unified cloud subsystems, microVMs & zero-trust transport"
             }
@@ -340,7 +340,7 @@ impl App {
     /// device record carries engine metrics.
     pub fn fleet_note(&self) -> String {
         match &self.fleet {
-            None => "reading /v1/devices".into(),
+            None => "reading /v1/machines".into(),
             Some(Err(e)) => e.clone(),
             Some(Ok(_)) => crate::commands::monitor::NO_ENGINE_METRICS.into(),
         }
@@ -2346,7 +2346,7 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
     // Models Table
     let model_block = Block::default()
         .title(Span::styled(
-            " Fleet Models (engines on /v1/devices records) ",
+            " Fleet Models (engines on /v1/machines records) ",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -2820,8 +2820,8 @@ mod tests {
     /// Two registry records: `isis` online with an engine exposing two models, `ra`
     /// offline with none.
     fn fleet_fixture() -> Fleet {
-        let devices = crate::commands::devices::decode_devices(&serde_json::json!({
-            "devices": [
+        let machines = crate::commands::machines::decode_machines(&serde_json::json!({
+            "machines": [
                 {"id": "dev_isis", "name": "isis", "os": "darwin", "arch": "arm64",
                  "state": "online", "accelerator": "Apple M4 Max", "memory_gb": 128,
                  "providers": [
@@ -2833,7 +2833,7 @@ mod tests {
         }))
         .unwrap();
         Ok(crate::commands::monitor::ClusterTelemetry {
-            nodes: devices
+            nodes: machines
                 .iter()
                 .map(crate::commands::monitor::node_stats)
                 .collect(),

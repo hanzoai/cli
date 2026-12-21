@@ -35,7 +35,7 @@ pub(crate) mod tests;
 
 use crate::commands::console::lens::{narrow, Entry, Ledger, Lens, Slice};
 use crate::commands::product::Seam;
-use crate::commands::{devices, network, status};
+use crate::commands::{machines, network, status};
 use crate::config::{Config, ConsoleLayout};
 use crate::iam::{paths, store};
 use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
@@ -579,7 +579,7 @@ impl Board {
                 let found = tx.clone();
                 handle.spawn(async move {
                     let mut cfg = Config::load(None).unwrap_or_default();
-                    if let Some(id) = devices::host::device_id(&mut cfg).await {
+                    if let Some(id) = machines::host::device_id(&mut cfg).await {
                         let _ = found.send(Update::Device(id.map_err(|e| format!("{e:#}"))));
                     }
                 });
@@ -1514,7 +1514,7 @@ fn linked_at(l: &Linked) -> Option<i64> {
 }
 
 async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    let rows = read(cfg, "/v1/devices", "devices").await?;
+    let rows = read(cfg, "/v1/machines", "machines").await?;
     Ok(rows
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())

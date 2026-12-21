@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod iam;
 mod image;
+mod paths;
 mod runtime;
 mod telemetry;
 #[cfg(unix)]
@@ -574,10 +575,12 @@ pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String>
         .map(|(_, name)| name.to_string());
     let mut found = Vec::new();
     nested(cmd, word, &mut Vec::new(), &mut found);
-    let exact = commands::verb::moved(word).map(str::to_string).or(match found.as_slice() {
-        [only] => Some(only.clone()),
-        _ => None,
-    });
+    let exact = commands::verb::moved(word)
+        .map(str::to_string)
+        .or(match found.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        });
     let mean = match (exact, near) {
         (Some(path), Some(name)) => format!("`hanzo {path}` or `hanzo {name}`"),
         (Some(only), None) | (None, Some(only)) => format!("`hanzo {only}`"),

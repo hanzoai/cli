@@ -9,8 +9,8 @@
 //! - `hanzo rollback [--dry-run]` — blueprint rollback preview and execution
 //! - `hanzo verify [FILE]` — cryptographic receipt, local provenance, cluster attestation, and release verification
 
-use crate::commands::devices::host;
 use crate::commands::lifecycle::{self, client as lc_client, project, provision, resources};
+use crate::commands::machines::host;
 use crate::commands::{daemon, doctor, network, participation, up};
 use crate::config::Config;
 use crate::iam::{paths, store};

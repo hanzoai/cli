@@ -46,7 +46,6 @@ mod dependencies;
 pub mod folders;
 pub mod instructions;
 mod network;
-mod unit;
 pub(crate) mod zt;
 
 pub use network::Caller;
@@ -225,7 +224,7 @@ async fn start_ttyd(port: u16, shell: &Shell, writable: bool) -> Result<Ttyd> {
 }
 
 /// Flags for `hanzo link` — the single canonical command to link this machine:
-/// Hanzo ZT network join, `/v1/devices` Ed25519 registration (with revoked-key
+/// Hanzo ZT network join, `/v1/machines` Ed25519 registration (with revoked-key
 /// auto-rotation, default `share_scope: "org"` + `--private` opt-out, local
 /// `hanzod :3690/v1/node/worker` SSE sync, and signed heartbeats), run-target,
 /// and console shell.
@@ -240,7 +239,7 @@ pub struct LinkOpts {
     /// Session title shown in the console
     #[arg(long)]
     pub title: Option<String>,
-    /// Display name for this host in `/v1/devices` (defaults to hostname)
+    /// Display name for this host in `/v1/machines` (defaults to hostname)
     #[arg(long)]
     pub name: Option<String>,
     /// Reachable ZAP endpoint (`https://...` or `wss://...`)
@@ -249,20 +248,20 @@ pub struct LinkOpts {
     /// Mark discovered local provider logins as shared with your other surfaces
     #[arg(long)]
     pub share_providers: bool,
-    /// Keep this device private to your personal account instead of sharing with the active org
+    /// Keep this machine private to your personal account instead of sharing with the active org
     #[arg(long)]
     pub private: bool,
     /// Link this host and send one signed heartbeat, then exit (for cron/tests)
     #[arg(long)]
     pub once: bool,
-    /// Emit raw JSON for the device link response
+    /// Emit raw JSON for the machine link response
     #[arg(long)]
     pub json: bool,
 }
 
 impl LinkOpts {
-    fn host_opts(&self) -> crate::commands::devices::host::HostLinkOpts {
-        crate::commands::devices::host::HostLinkOpts {
+    fn host_opts(&self) -> crate::commands::machines::host::HostLinkOpts {
+        crate::commands::machines::host::HostLinkOpts {
             name: self.name.clone(),
             zap: self.zap.clone(),
             share_providers: self.share_providers,
@@ -272,7 +271,7 @@ impl LinkOpts {
         }
     }
 
-    fn has_explicit_device_flags(&self) -> bool {
+    fn has_explicit_machine_flags(&self) -> bool {
         self.name.is_some()
             || self.zap.is_some()
             || self.share_providers
@@ -313,11 +312,11 @@ async fn join_zt(caller: &Caller, quiet: bool) {
 pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     if opts.once {
         // Best-effort ZT join when an OAuth session is active (cron/CI using
-        // `HANZO_API_KEY` still links `/v1/devices` cleanly without OAuth).
+        // `HANZO_API_KEY` still links `/v1/machines` cleanly without OAuth).
         if let Ok(caller) = Caller::sign_in(cfg, None).await {
             join_zt(&caller, opts.json).await;
         }
-        crate::commands::devices::host::link(cfg, opts.host_opts()).await?;
+        crate::commands::machines::host::link(cfg, opts.host_opts()).await?;
         return Ok(());
     }
 
@@ -334,14 +333,14 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     // shell with it.
     join_zt(&caller, opts.json).await;
 
-    // Link this host in `/v1/devices` (auto-rotating a revoked device key,
+    // Link this host in `/v1/machines` (auto-rotating a revoked machine key,
     // default `share_scope: "org"` with `--private` opt-out, local `hanzod`
     // SSE worker sync, and background signed Ed25519 heartbeats).
-    let _device_beat = match crate::commands::devices::host::link(cfg, opts.host_opts()).await {
+    let _machine_beat = match crate::commands::machines::host::link(cfg, opts.host_opts()).await {
         Ok(guard) => guard,
-        Err(e) if opts.has_explicit_device_flags() => return Err(e),
+        Err(e) if opts.has_explicit_machine_flags() => return Err(e),
         Err(e) => {
-            crate::warn(&format!("could not link machine in /v1/devices: {e:#}"));
+            crate::warn(&format!("could not link machine in /v1/machines: {e:#}"));
             None
         }
     };
@@ -894,7 +893,7 @@ pub(super) async fn stopped() {
 
 mod fabric;
 use fabric::join;
-pub use fabric::{connect_git, connect_ssh, publish, rm, status, Install, Signer};
+pub use fabric::{connect_git, connect_ssh, publish, rm, status, Signer};
 
 #[cfg(test)]
 mod tests;

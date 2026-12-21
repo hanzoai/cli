@@ -1734,7 +1734,7 @@ mod tests {
         for p in [
             "/v1/compute/k8s/clusters",
             "/v1/deploy/applications",
-            "/v1/fleet/workers",
+            "/v1/machines",
         ] {
             let from = local
                 .get(p)

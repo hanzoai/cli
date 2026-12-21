@@ -91,7 +91,7 @@ const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
-const FLEET_WORKERS_PATH: &str = "/v1/fleet/workers";
+const MACHINES_PATH: &str = "/v1/machines";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
 const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
@@ -280,7 +280,7 @@ pub enum ScienceCommand {
     },
     /// List recorded benchmark runs (`GET /v1/science/runs`)
     Runs(RunListArgs),
-    /// Discover linked compute machines (`/v1/fleet/workers`)
+    /// Discover linked compute machines (`/v1/machines`)
     Machines(MachinesArgs),
     /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
     Jobs(JobsArgs),
@@ -1600,13 +1600,14 @@ fn normalize_machines(
         std::collections::HashMap::new();
 
     if let Some(resp) = fleet_resp {
-        for raw in extract_rows(resp, &["workers", "data", "machines"]) {
+        for raw in extract_rows(resp, &["machines", "workers", "data"]) {
             let Some(obj) = raw.as_object() else {
                 continue;
             };
             let id = obj
                 .get("id")
                 .or_else(|| obj.get("hostname"))
+                .or_else(|| obj.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1616,12 +1617,14 @@ fn normalize_machines(
             }
             let hostname = obj
                 .get("hostname")
+                .or_else(|| obj.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id);
             let status = obj
                 .get("status")
+                .or_else(|| obj.get("state"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1887,7 +1890,7 @@ async fn fetch_machines(
     let fleet = seam
         .send_json(
             Method::GET,
-            FLEET_WORKERS_PATH,
+            MACHINES_PATH,
             &[],
             None,
             "list linked compute machines",
@@ -5265,10 +5268,10 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/fleet/workers") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
-                        "workers": [
+                        "machines": [
                             {"id": "dgx", "hostname": "dgx", "status": "online", "busy": false, "gpus": [{"name": "NVIDIA GB10"}]},
                             {"id": "evo", "hostname": "evo", "status": "busy", "busy": true, "busyReason": "gpu_utilization_high", "gpus": [{"name": "AMD Strix Halo"}]},
                             {"id": "offline-box", "hostname": "offline-box", "status": "offline", "busy": false}
@@ -5551,10 +5554,10 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let busy_now = all_busy_bg.load(std::sync::atomic::Ordering::SeqCst);
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/fleet/workers") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
-                        "workers": [
+                        "machines": [
                             {
                                 "id": "van",
                                 "hostname": "van",
@@ -5694,10 +5697,10 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/fleet/workers") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
-                        "workers": [{
+                        "machines": [{
                             "id": "dgx",
                             "hostname": "dgx",
                             "status": "online",
@@ -5927,12 +5930,14 @@ mod tests {
                     }
 
                     let (status, resp_body) = match (method, path) {
-                        ("GET", "/v1/fleet/workers") => (
+                        ("GET", "/v1/machines") => (
                             200,
-                            json!({"workers": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
+                            json!({"machines": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                        ("GET", p)
+                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
+                        {
                             (200, json!({"activities": []}))
                         }
                         ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
@@ -5949,7 +5954,9 @@ mod tests {
                                 }),
                             )
                         }
-                        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                        ("GET", p)
+                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") =>
+                        {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {
                                 (404, json!({"error": "not found"}))

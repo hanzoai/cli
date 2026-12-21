@@ -1,7 +1,7 @@
 //! Decentralized cloud participation, mining, and cryptographic receipts.
 //!
 //! Unifies the Genesis CLI participation lifecycle around the machine's single
-//! persistent Ed25519 device key (`commands::devices::host::machine_key_path`):
+//! persistent Ed25519 machine key (`commands::machines::host::machine_key_path`):
 //! - `hanzo network discover` — local hardware/accelerator/runtime capability probe
 //! - `hanzo network join` / `hanzo network leave` — signed admission & revocation
 //!   against `/v1/network/mesh/nodes/{nodeId}` (or local `hanzod` ZAP socket)
@@ -9,7 +9,7 @@
 //! - `hanzo proof <generate|verify|receipts>` — Ed25519-signed metered compute
 //!   receipts with canonical SHA-256 preimage, freshness window, and replay ledger.
 
-use crate::commands::devices::host;
+use crate::commands::machines::host;
 use crate::commands::network;
 use crate::config::Config;
 use crate::iam::{paths, store};

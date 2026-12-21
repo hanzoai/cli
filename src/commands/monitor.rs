@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use crate::commands::devices::{self, host::MachineProvider, Device};
+use crate::commands::machines::{self, host::MachineProvider, Machine};
 use crate::commands::product::Seam;
 use crate::commands::up::compute::{canonical_os_arch, drain_sse_frames, parse_event_snapshot};
 use crate::config::Config;
@@ -80,14 +80,14 @@ impl ClusterTelemetry {
 /// carries an engine metrics endpoint to read them from.
 pub const NO_ENGINE_METRICS: &str = "— (no device record carries engine metrics)";
 
-/// A `/v1/devices` record as a fleet row.
-pub fn node_stats(d: &Device) -> NodeStats {
+/// A `/v1/machines` record as a fleet row.
+pub fn node_stats(d: &Machine) -> NodeStats {
     let accelerator = d
         .accelerator
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let memory = d.memory_gb.filter(|gb| *gb > 0.0).map(devices::memory);
+    let memory = d.memory_gb.filter(|gb| *gb > 0.0).map(machines::memory);
     let hardware = match (accelerator, memory) {
         (Some(a), Some(m)) => Some(format!("{a} · {m}")),
         (Some(a), None) => Some(a.to_string()),
@@ -118,19 +118,19 @@ pub fn node_stats(d: &Device) -> NodeStats {
     }
 }
 
-/// The fleet off `GET /v1/devices`, read through the seam `hanzo devices list`
+/// The fleet off `GET /v1/machines`, read through the seam `hanzo compute machines`
 /// reads through: a refusal is that command's error, word for word.
 pub async fn fleet(seam: &Seam) -> Result<ClusterTelemetry> {
-    let (_, records) = devices::fetch_devices(seam, None, None).await?;
+    let (_, records) = machines::fetch_machines(seam, None, None).await?;
     Ok(ClusterTelemetry {
         nodes: records.iter().map(node_stats).collect(),
     })
 }
 
 /// The signed-in caller's fleet. Signed out, it fails with the sentence
-/// `hanzo devices list` prints, and the command exits non-zero.
+/// `hanzo compute machines` prints, and the command exits non-zero.
 pub async fn collect_telemetry(cfg: &mut Config) -> Result<ClusterTelemetry> {
-    fleet(&devices::open(cfg).await?).await
+    fleet(&machines::open(cfg).await?).await
 }
 
 /// `—` for an empty list, else its items joined.
@@ -597,7 +597,7 @@ mod tests {
     /// Three `/v1/devices` records as the cloud returns them: `isis` online with a
     /// login and a `local_ai` engine (one model listed twice), `ra` offline with
     /// nothing reported, `van` with memory but no accelerator.
-    const DEVICES: &str = r#"{"devices":[
+    const MACHINES: &str = r#"{"machines":[
         {"id":"dev_isis","kind":"desktop","name":"isis","os":"macos","arch":"aarch64",
          "version":"8.5.1526","state":"online","routable":true,
          "last_seen":"2026-12-17T08:00:00Z","linked_at":"2026-12-01T00:00:00Z",
@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn node_stats_reads_the_record_and_invents_nothing() {
-        let records = devices::decode_devices(&serde_json::from_str(DEVICES).unwrap()).unwrap();
+        let records = machines::decode_machines(&serde_json::from_str(MACHINES).unwrap()).unwrap();
         let nodes: Vec<NodeStats> = records.iter().map(node_stats).collect();
 
         assert_eq!(
@@ -694,17 +694,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fleet_is_one_row_per_v1_devices_record() {
-        let (base, srv) = serve_once("200 OK", DEVICES).await;
+    async fn fleet_is_one_row_per_v1_machines_record() {
+        let (base, srv) = serve_once("200 OK", MACHINES).await;
         let seam = Seam::for_http_test(&base, "test-jwt", None);
         let telem = fleet(&seam).await.unwrap();
         let names: Vec<&str> = telem.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["isis", "ra", "van"]);
-        assert!(srv.await.unwrap().starts_with("GET /v1/devices "));
+        assert!(srv.await.unwrap().starts_with("GET /v1/machines "));
     }
 
     #[tokio::test]
-    async fn signed_out_fleet_fails_with_the_devices_list_sentence() {
+    async fn signed_out_fleet_fails_with_the_machines_list_sentence() {
         const REFUSED: &str = r#"{"error":"validated principal is required"}"#;
         let (base, srv) = serve_once("401 Unauthorized", REFUSED).await;
         let console = fleet(&Seam::for_http_test(&base, "", None))
@@ -713,7 +713,7 @@ mod tests {
         srv.await.unwrap();
 
         let (base, srv) = serve_once("401 Unauthorized", REFUSED).await;
-        let list = devices::fetch_devices(&Seam::for_http_test(&base, "", None), None, None)
+        let list = machines::fetch_machines(&Seam::for_http_test(&base, "", None), None, None)
             .await
             .unwrap_err();
         srv.await.unwrap();
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(format!("{console:#}"), format!("{list:#}"));
         assert_eq!(
             format!("{console:#}"),
-            format!("list devices: {SIGNED_OUT_HINT}")
+            format!("list machines: {SIGNED_OUT_HINT}")
         );
     }
 
