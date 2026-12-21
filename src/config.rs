@@ -1,6 +1,7 @@
 //! CLI configuration — the persisted state of the `hanzo` CLI.
 //!
-//! One file, one source of truth: `~/.config/hanzo/config.toml`. It holds only
+//! One file, one source of truth: `~/.hanzo/config.toml` (`$HANZO_HOME/config.toml`,
+//! with safe legacy read fallback from `~/.config/hanzo/config.toml`). It holds only
 //! NON-SECRET data — cloud endpoint, SDK paths, the selected network + any
 //! custom networks, and wallet METADATA (address, custody, label). Secrets
 //! (IAM tokens, local wallet keys) live in the OS keychain via `keyring`, never
@@ -302,21 +303,25 @@ pub struct StoredWallet {
 }
 
 impl Config {
-    /// The default config path: `${XDG_CONFIG_HOME}/hanzo/config.toml`.
+    /// The default config path: `~/.hanzo/config.toml` (`$HANZO_HOME/config.toml`).
     pub fn default_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("hanzo")
-            .join("config.toml")
+        crate::paths::config_path()
     }
 
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        let explicit = path.is_some();
         let config_path = path.unwrap_or_else(Self::default_path);
-        let mut cfg = if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path)
-                .with_context(|| format!("reading config {}", config_path.display()))?;
-            toml::from_str(&content)
-                .with_context(|| format!("parsing config {}", config_path.display()))?
+        let read_path = if config_path.exists() {
+            Some(config_path.clone())
+        } else if !explicit {
+            crate::paths::legacy_config_fallback()
+        } else {
+            None
+        };
+        let mut cfg = if let Some(ref src) = read_path {
+            let content = std::fs::read_to_string(src)
+                .with_context(|| format!("reading config {}", src.display()))?;
+            toml::from_str(&content).with_context(|| format!("parsing config {}", src.display()))?
         } else {
             Self::default()
         };
@@ -416,7 +421,7 @@ impl Config {
     }
 
     /// Point this config at a throwaway file so a test that exercises `save`
-    /// can never write to the developer's real `~/.config/hanzo/config.toml`
+    /// can never write to the developer's real `~/.hanzo/config.toml`
     /// (an empty `path` falls back to [`Config::default_path`]).
     #[cfg(test)]
     pub fn set_path_for_test(&mut self, path: PathBuf) {

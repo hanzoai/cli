@@ -659,7 +659,7 @@ pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
 }
 
 async fn finish_link(cfg: &mut Config, cluster: Option<String>) -> Result<()> {
-    crate::commands::devices::host::ensure_linked(cfg).await;
+    crate::commands::machines::host::ensure_linked(cfg).await;
     let Some(cluster) = cluster else {
         return Ok(());
     };

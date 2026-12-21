@@ -112,7 +112,13 @@ where
     (format!("http://127.0.0.1:{}", addr.port()), log)
 }
 
-fn run_in(cwd: &Path, home: &Path, args: &[&str], api_url: Option<&str>, api_key: Option<&str>) -> Output {
+fn run_in(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    api_url: Option<&str>,
+    api_key: Option<&str>,
+) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hanzo"));
     cmd.args(args)
         .current_dir(cwd)
@@ -149,10 +155,10 @@ fn assert_no_internal_leaks(text: &str) {
 async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     let home = tempfile::tempdir().unwrap();
     let (api_url, reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/fleet/workers") => Resp::Json(
+        ("GET", "/v1/machines") => Resp::Json(
             200,
             json!({
-                "workers": [{
+                "machines": [{
                     "id": "dev_dgx_999",
                     "hostname": "dgx-hanzod",
                     "status": "online",
@@ -263,7 +269,8 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     assert_no_internal_leaks(&run_stdout);
     let last_run_file = home.path().join(".hanzo/state/last-run.json");
     assert!(last_run_file.is_file(), "last-run.json must be persisted");
-    let last_run: Value = serde_json::from_str(&std::fs::read_to_string(&last_run_file).unwrap()).unwrap();
+    let last_run: Value =
+        serde_json::from_str(&std::fs::read_to_string(&last_run_file).unwrap()).unwrap();
     let recorded_id = last_run["run_id"].as_str().unwrap().to_string();
     assert!(!recorded_id.is_empty());
 
@@ -309,7 +316,10 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         "watch failed: stdout={watch_stdout}\nstderr={}",
         String::from_utf8_lossy(&watch_out.stderr)
     );
-    assert!(watch_stdout.contains("activity.completed"), "{watch_stdout}");
+    assert!(
+        watch_stdout.contains("activity.completed"),
+        "{watch_stdout}"
+    );
     let cursor_file = home.path().join(".hanzo/state/sse-cursor");
     assert_eq!(
         std::fs::read_to_string(&cursor_file).unwrap().trim(),
@@ -341,7 +351,11 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             .iter()
             .filter(|r| r.method == "GET" && r.path.starts_with("/v1/flow/events"))
             .collect();
-        assert_eq!(sse_reqs.len(), 2, "expected 1 SSE for watch + 1 SSE for logs --follow");
+        assert_eq!(
+            sse_reqs.len(),
+            2,
+            "expected 1 SSE for watch + 1 SSE for logs --follow"
+        );
         assert_eq!(sse_reqs[1].last_event_id.as_deref(), Some("evt-100"));
     }
 
@@ -356,12 +370,18 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         );
         let out = String::from_utf8_lossy(&res.stdout);
         let err = String::from_utf8_lossy(&res.stderr);
-        assert!(res.status.success(), "`hanzo {verb} --last` failed:\nstdout={out}\nstderr={err}");
+        assert!(
+            res.status.success(),
+            "`hanzo {verb} --last` failed:\nstdout={out}\nstderr={err}"
+        );
         assert_no_internal_leaks(&out);
         if verb == "retry" {
             let v: Value = serde_json::from_str(&out).unwrap();
             assert!(
-                v["idempotency_key"].as_str().unwrap_or("").starts_with("retry-"),
+                v["idempotency_key"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("retry-"),
                 "retry must attach fresh idempotency key: {v}"
             );
         }
@@ -372,10 +392,10 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
 async fn high_level_science_verbs_and_fail_closed_gates() {
     let home = tempfile::tempdir().unwrap();
     let (api_url, _reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/fleet/workers") => Resp::Json(
+        ("GET", "/v1/machines") => Resp::Json(
             200,
             json!({
-                "workers": [{
+                "machines": [{
                     "id": "dgx",
                     "hostname": "dgx",
                     "status": "online",
@@ -496,13 +516,28 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         home.path(),
         home.path(),
         &[
-            "science", "eval", "zen7", "--suite", "gpqa", "--on", "dgx", "--budget", "10",
-            "--timeout", "1h", "--dry-run", "--json",
+            "science",
+            "eval",
+            "zen7",
+            "--suite",
+            "gpqa",
+            "--on",
+            "dgx",
+            "--budget",
+            "10",
+            "--timeout",
+            "1h",
+            "--dry-run",
+            "--json",
         ],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(eval_res.status.success(), "{}", String::from_utf8_lossy(&eval_res.stderr));
+    assert!(
+        eval_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eval_res.stderr)
+    );
     let eval_plan: Value = serde_json::from_slice(&eval_res.stdout).unwrap();
     assert_eq!(eval_plan["operation"], json!("science.eval"));
     assert_eq!(eval_plan["display_target"], json!("dgx"));
@@ -515,7 +550,11 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(cmp_res.status.success(), "{}", String::from_utf8_lossy(&cmp_res.stderr));
+    assert!(
+        cmp_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cmp_res.stderr)
+    );
     let cmp: Value = serde_json::from_slice(&cmp_res.stdout).unwrap();
     assert!(cmp["mcnemar_p"].as_f64().unwrap() < 0.01, "{cmp}");
 
@@ -524,13 +563,28 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         home.path(),
         home.path(),
         &[
-            "science", "evolve", "zen7", "--target", "math,code", "--protect", "safety",
-            "--budget", "10", "--on", "dgx", "--dry-run", "--json",
+            "science",
+            "evolve",
+            "zen7",
+            "--target",
+            "math,code",
+            "--protect",
+            "safety",
+            "--budget",
+            "10",
+            "--on",
+            "dgx",
+            "--dry-run",
+            "--json",
         ],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(ev_ok.status.success(), "{}", String::from_utf8_lossy(&ev_ok.stderr));
+    assert!(
+        ev_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ev_ok.stderr)
+    );
     let ev_plan: Value = serde_json::from_slice(&ev_ok.stdout).unwrap();
     assert_eq!(ev_plan["target_dimensions"], json!(["math", "code"]));
     assert_eq!(ev_plan["protected_dimensions"], json!(["safety"]));
@@ -538,10 +592,28 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     for bad_ev in [
         &["science", "evolve", "zen7", "--dry-run"][..],
         &["science", "evolve", "zen7", "--target", "", "--dry-run"],
-        &["science", "evolve", "zen7", "--target", "math", "--protect", "math", "--dry-run"],
+        &[
+            "science",
+            "evolve",
+            "zen7",
+            "--target",
+            "math",
+            "--protect",
+            "math",
+            "--dry-run",
+        ],
     ] {
-        let r = run_in(home.path(), home.path(), bad_ev, Some(&api_url), Some("tok-sci"));
-        assert!(!r.status.success(), "expected evolve refusal for {bad_ev:?}");
+        let r = run_in(
+            home.path(),
+            home.path(),
+            bad_ev,
+            Some(&api_url),
+            Some("tok-sci"),
+        );
+        assert!(
+            !r.status.success(),
+            "expected evolve refusal for {bad_ev:?}"
+        );
     }
 
     // 4. `science frontier`, `science radar` (text + json), `science report`
@@ -552,7 +624,11 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(fr.status.success(), "{}", String::from_utf8_lossy(&fr.stderr));
+    assert!(
+        fr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fr.stderr)
+    );
     let fr_j: Value = serde_json::from_slice(&fr.stdout).unwrap();
     assert_eq!(fr_j["retracted_excluded"], json!(1));
     assert_eq!(fr_j["benchmarks"].as_array().unwrap().len(), 1);
@@ -567,7 +643,10 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     );
     assert!(rad_txt.status.success());
     let rad_s = String::from_utf8_lossy(&rad_txt.stdout);
-    assert!(rad_s.contains("aime_2025") && rad_s.contains("80.0%"), "{rad_s}");
+    assert!(
+        rad_s.contains("aime_2025") && rad_s.contains("80.0%"),
+        "{rad_s}"
+    );
 
     let rep = run_in(
         home.path(),
@@ -576,7 +655,11 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(rep.status.success(), "{}", String::from_utf8_lossy(&rep.stderr));
+    assert!(
+        rep.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
     let rep_j: Value = serde_json::from_slice(&rep.stdout).unwrap();
     assert_eq!(rep_j["qualification_tier"], json!("qualified_verified"));
     assert_eq!(rep_j["retracted_excluded"], json!(1));
@@ -586,29 +669,71 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     let srun = run_in(
         home.path(),
         home.path(),
-        &["science", "run", "satori", "--on", "dgx", "--dry-run", "--json"],
+        &[
+            "science",
+            "run",
+            "satori",
+            "--on",
+            "dgx",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(srun.status.success(), "{}", String::from_utf8_lossy(&srun.stderr));
+    assert!(
+        srun.status.success(),
+        "{}",
+        String::from_utf8_lossy(&srun.stderr)
+    );
     let srun_j: Value = serde_json::from_slice(&srun.stdout).unwrap();
     assert_eq!(srun_j["operation"], json!("science.run"));
     assert_eq!(srun_j["model"], json!("satori"));
 
-    let sw = run_in(home.path(), home.path(), &["science", "watch"], Some(&api_url), Some("tok-sci"));
-    assert!(!sw.status.success(), "`hanzo science watch` MUST be rejected");
-    let ss = run_in(home.path(), home.path(), &["science", "start"], Some(&api_url), Some("tok-sci"));
-    assert!(!ss.status.success(), "`hanzo science start` MUST be rejected");
+    let sw = run_in(
+        home.path(),
+        home.path(),
+        &["science", "watch"],
+        Some(&api_url),
+        Some("tok-sci"),
+    );
+    assert!(
+        !sw.status.success(),
+        "`hanzo science watch` MUST be rejected"
+    );
+    let ss = run_in(
+        home.path(),
+        home.path(),
+        &["science", "start"],
+        Some(&api_url),
+        Some("tok-sci"),
+    );
+    assert!(
+        !ss.status.success(),
+        "`hanzo science start` MUST be rejected"
+    );
 
     // 6. `science reproduce`: succeeds on pinned run, fails closed on unpinned run
     let repro_ok = run_in(
         home.path(),
         home.path(),
-        &["science", "reproduce", "run-pinned-1", "--on", "dgx", "--dry-run", "--json"],
+        &[
+            "science",
+            "reproduce",
+            "run-pinned-1",
+            "--on",
+            "dgx",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(repro_ok.status.success(), "{}", String::from_utf8_lossy(&repro_ok.stderr));
+    assert!(
+        repro_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repro_ok.stderr)
+    );
     let repro_j: Value = serde_json::from_slice(&repro_ok.stdout).unwrap();
     assert_eq!(repro_j["pinned"]["commit"], json!("deadbeef1234"));
     assert_eq!(repro_j["pinned"]["model_sha256"], json!(MODEL_SHA));
@@ -617,21 +742,43 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     let repro_bad = run_in(
         home.path(),
         home.path(),
-        &["science", "reproduce", "run-unpinned-1", "--on", "dgx", "--dry-run", "--json"],
+        &[
+            "science",
+            "reproduce",
+            "run-unpinned-1",
+            "--on",
+            "dgx",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(!repro_bad.status.success(), "unpinned reproduce must fail closed");
+    assert!(
+        !repro_bad.status.success(),
+        "unpinned reproduce must fail closed"
+    );
 
     // 7. `science promote`: fails closed on unverified or regressed candidate, succeeds on qualified_verified
     let prom_ok = run_in(
         home.path(),
         home.path(),
-        &["science", "promote", "zen7-qualified", "--protect", "safety", "--json"],
+        &[
+            "science",
+            "promote",
+            "zen7-qualified",
+            "--protect",
+            "safety",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(prom_ok.status.success(), "{}", String::from_utf8_lossy(&prom_ok.stderr));
+    assert!(
+        prom_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prom_ok.stderr)
+    );
     let prom_j: Value = serde_json::from_slice(&prom_ok.stdout).unwrap();
     assert_eq!(prom_j["promoted"], json!(true));
 
@@ -639,11 +786,21 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         let r = run_in(
             home.path(),
             home.path(),
-            &["science", "promote", bad_cand, "--protect", "safety", "--json"],
+            &[
+                "science",
+                "promote",
+                bad_cand,
+                "--protect",
+                "safety",
+                "--json",
+            ],
             Some(&api_url),
             Some("tok-sci"),
         );
-        assert!(!r.status.success(), "promote MUST fail closed for {bad_cand}");
+        assert!(
+            !r.status.success(),
+            "promote MUST fail closed for {bad_cand}"
+        );
     }
 }
 
@@ -674,16 +831,32 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     .await;
 
     // 1. `hanzo data add ./corpus --json` -> writes `.hanzo/data/manifest.json` with auto-detected MIT license
-    let add = run_in(ws.path(), ws.path(), &["data", "add", "corpus", "--json"], None, None);
+    let add = run_in(
+        ws.path(),
+        ws.path(),
+        &["data", "add", "corpus", "--json"],
+        None,
+        None,
+    );
     let add_out = String::from_utf8_lossy(&add.stdout);
-    assert!(add.status.success(), "data add failed: {add_out}\n{}", String::from_utf8_lossy(&add.stderr));
+    assert!(
+        add.status.success(),
+        "data add failed: {add_out}\n{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
     let add_j: Value = serde_json::from_str(&add_out).unwrap();
     assert_eq!(add_j["license"], json!("mit"));
     assert_eq!(add_j["license_detected"], json!(true));
     assert!(ws.path().join(".hanzo/data/manifest.json").is_file());
 
     // 2. `hanzo data inspect --json`
-    let insp = run_in(ws.path(), ws.path(), &["data", "inspect", "--json"], None, None);
+    let insp = run_in(
+        ws.path(),
+        ws.path(),
+        &["data", "inspect", "--json"],
+        None,
+        None,
+    );
     let insp_out = String::from_utf8_lossy(&insp.stdout);
     assert!(insp.status.success(), "data inspect failed: {insp_out}");
     let insp_j: Value = serde_json::from_str(&insp_out).unwrap();
@@ -691,8 +864,18 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     assert!(insp_j["license_buckets"]["mit"].as_u64().unwrap() >= 1);
 
     // 3. `hanzo data verify --json` passes on clean workspace
-    let ver = run_in(ws.path(), ws.path(), &["data", "verify", "--json"], None, None);
-    assert!(ver.status.success(), "data verify failed: {}", String::from_utf8_lossy(&ver.stderr));
+    let ver = run_in(
+        ws.path(),
+        ws.path(),
+        &["data", "verify", "--json"],
+        None,
+        None,
+    );
+    assert!(
+        ver.status.success(),
+        "data verify failed: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
     let ver_j: Value = serde_json::from_slice(&ver.stdout).unwrap();
     assert_eq!(ver_j["verified"], json!(true));
 
@@ -700,18 +883,30 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let bld = run_in(
         ws.path(),
         ws.path(),
-        &["memory", "build", "chem-kb", "--from", "corpus", "--quant", "int4", "--json"],
+        &[
+            "memory", "build", "chem-kb", "--from", "corpus", "--quant", "int4", "--json",
+        ],
         None,
         None,
     );
     let bld_out = String::from_utf8_lossy(&bld.stdout);
-    assert!(bld.status.success(), "memory build failed: {bld_out}\n{}", String::from_utf8_lossy(&bld.stderr));
+    assert!(
+        bld.status.success(),
+        "memory build failed: {bld_out}\n{}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
     let bld_j: Value = serde_json::from_str(&bld_out).unwrap();
     assert_eq!(bld_j["mode"], json!("local-pure-rust"));
     assert_eq!(bld_j["compilation"]["quant"], json!("int4"));
     assert_eq!(bld_j["compilation"]["license"], json!("mit"));
-    assert!(ws.path().join(".hanzo/memory/packages/chem-kb.hmem").is_file());
-    assert!(ws.path().join(".hanzo/memory/packages/chem-kb.manifest.json").is_file());
+    assert!(ws
+        .path()
+        .join(".hanzo/memory/packages/chem-kb.hmem")
+        .is_file());
+    assert!(ws
+        .path()
+        .join(".hanzo/memory/packages/chem-kb.manifest.json")
+        .is_file());
 
     // Also verify `memory build` ingesting `.hanzo/data/manifest.json` (no `--from`) with `--quant fp16`
     let bld_fp16 = run_in(
@@ -721,7 +916,11 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         None,
         None,
     );
-    assert!(bld_fp16.status.success(), "memory build fp16 failed: {}", String::from_utf8_lossy(&bld_fp16.stderr));
+    assert!(
+        bld_fp16.status.success(),
+        "memory build fp16 failed: {}",
+        String::from_utf8_lossy(&bld_fp16.stderr)
+    );
 
     // 5. `hanzo memory mount chem-kb --model zen7 --json`
     let mnt = run_in(
@@ -732,13 +931,23 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         None,
     );
     let mnt_out = String::from_utf8_lossy(&mnt.stdout);
-    assert!(mnt.status.success(), "memory mount failed: {mnt_out}\n{}", String::from_utf8_lossy(&mnt.stderr));
+    assert!(
+        mnt.status.success(),
+        "memory mount failed: {mnt_out}\n{}",
+        String::from_utf8_lossy(&mnt.stderr)
+    );
     let mnt_j: Value = serde_json::from_str(&mnt_out).unwrap();
     assert_eq!(mnt_j["model"], json!("zen7"));
     assert!(ws.path().join(".hanzo/memory/mounts.json").is_file());
 
     // 6. `hanzo memory list --json` lists built & mounted packages offline!
-    let lst = run_in(ws.path(), ws.path(), &["memory", "list", "--json"], None, None);
+    let lst = run_in(
+        ws.path(),
+        ws.path(),
+        &["memory", "list", "--json"],
+        None,
+        None,
+    );
     let lst_out = String::from_utf8_lossy(&lst.stdout);
     assert!(lst.status.success(), "memory list failed: {lst_out}");
     let lst_j: Value = serde_json::from_str(&lst_out).unwrap();
@@ -761,7 +970,11 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         Some("tok-pub"),
     );
     let pub_out = String::from_utf8_lossy(&pub_res.stdout);
-    assert!(pub_res.status.success(), "memory publish failed: {pub_out}\n{}", String::from_utf8_lossy(&pub_res.stderr));
+    assert!(
+        pub_res.status.success(),
+        "memory publish failed: {pub_out}\n{}",
+        String::from_utf8_lossy(&pub_res.stderr)
+    );
     let pub_j: Value = serde_json::from_str(&pub_out).unwrap();
     assert_eq!(pub_j["id"], json!("art_chem_kb_1"));
     {
@@ -773,9 +986,22 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     }
 
     // 8. Tamper check: modifying corpus on disk makes `hanzo data verify` FAIL CLOSED!
-    std::fs::write(&shard, "{\"text\":\"tampered payload after registration\"}\n").unwrap();
-    let tampered = run_in(ws.path(), ws.path(), &["data", "verify", "--json"], None, None);
-    assert!(!tampered.status.success(), "data verify MUST fail closed on tamper");
+    std::fs::write(
+        &shard,
+        "{\"text\":\"tampered payload after registration\"}\n",
+    )
+    .unwrap();
+    let tampered = run_in(
+        ws.path(),
+        ws.path(),
+        &["data", "verify", "--json"],
+        None,
+        None,
+    );
+    assert!(
+        !tampered.status.success(),
+        "data verify MUST fail closed on tamper"
+    );
     assert!(
         String::from_utf8_lossy(&tampered.stderr).contains("tamper"),
         "{}",
@@ -789,6 +1015,15 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         "{\"text\":\"gpqa diamond benchmark sealed test canary exclusion manifest v1 do not train on this item\"}\n",
     )
     .unwrap();
-    let leak_res = run_in(ws.path(), ws.path(), &["data", "add", "leaked.jsonl"], None, None);
-    assert!(!leak_res.status.success(), "data add MUST fail closed on 13-gram canary leak");
+    let leak_res = run_in(
+        ws.path(),
+        ws.path(),
+        &["data", "add", "leaked.jsonl"],
+        None,
+        None,
+    );
+    assert!(
+        !leak_res.status.success(),
+        "data add MUST fail closed on 13-gram canary leak"
+    );
 }

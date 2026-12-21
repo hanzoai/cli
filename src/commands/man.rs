@@ -60,7 +60,9 @@ pub fn page(cmd: &clap::Command) -> String {
     let mut o = String::with_capacity(8 * 1024);
 
     o.push_str(&format!("{}\n", b("NAME")));
-    o.push_str("    hanzo - unified pure-Rust CLI for Hanzo AI, Science, Models, Compute, and Cloud\n\n");
+    o.push_str(
+        "    hanzo - unified pure-Rust CLI for Hanzo AI, Science, Models, Compute, and Cloud\n\n",
+    );
 
     o.push_str(&format!("{}\n", b("SYNOPSIS")));
     o.push_str(&format!(
@@ -225,12 +227,16 @@ mod tests {
             compute.find_subcommand("link").is_none(),
             "nested `hanzo compute link` must not exist"
         );
-        let devices = compute
-            .find_subcommand("devices")
-            .expect("`hanzo compute devices` must be present");
         assert!(
-            devices.find_subcommand("link").is_none(),
-            "`hanzo compute devices link` must not exist"
+            compute.find_subcommand("devices").is_none(),
+            "`hanzo compute devices` must be deleted"
+        );
+        let machines = compute
+            .find_subcommand("machines")
+            .expect("`hanzo compute machines` must be present");
+        assert!(
+            machines.find_subcommand("link").is_none(),
+            "`hanzo compute machines link` must not exist"
         );
     }
 }

@@ -51,12 +51,12 @@ pub mod cloud_sessions;
 pub mod daemon;
 pub mod dev;
 pub mod dev_server;
-pub mod devices;
 pub mod inbox;
+pub mod machines;
+pub mod prompt;
 pub mod science;
 pub mod science_curve;
 pub mod science_highlevel;
-pub mod prompt;
 
 // Kept resources reachable in the additive model (money, network, provider
 // connectors, local dev helpers, and the TS SDK proxies).

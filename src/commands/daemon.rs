@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commands::product::envelope_error;
-use crate::commands::{devices, genesis, host, network, participation};
+use crate::commands::{genesis, host, machines, network, participation};
 use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, store};
 
@@ -390,20 +390,14 @@ pub async fn run_turn(
 }
 
 fn read_existing_node_id() -> Option<String> {
-    let dir = dirs::config_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?
-        .join("hanzo");
-    let key_path = dir.join("source-key.ed25519");
-    if !key_path.is_file() {
-        return None;
-    }
+    let key_path = crate::paths::existing_machine_key_path()?;
     let pkcs8 = std::fs::read(&key_path).ok()?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
-    Some(devices::host::node_id(&kp))
+    Some(machines::host::node_id(&kp))
 }
 
 fn read_local_participation() -> Option<participation::ParticipationRecord> {
-    let path = host::data_dir_path().ok()?.join("participation.json");
+    let path = crate::paths::resolve_existing_node_file("participation.json");
     if !path.is_file() {
         return None;
     }
@@ -412,7 +406,7 @@ fn read_local_participation() -> Option<participation::ParticipationRecord> {
 }
 
 fn read_local_contribution() -> Option<genesis::ContributionPolicy> {
-    let path = host::data_dir_path().ok()?.join("contribution.json");
+    let path = crate::paths::resolve_existing_node_file("contribution.json");
     if !path.is_file() {
         return None;
     }
@@ -421,10 +415,7 @@ fn read_local_contribution() -> Option<genesis::ContributionPolicy> {
 }
 
 fn read_local_prover_summary() -> (usize, usize, Option<String>) {
-    let Ok(dir) = host::data_dir_path() else {
-        return (0, 0, None);
-    };
-    let receipts_file = dir.join("receipts.jsonl");
+    let receipts_file = crate::paths::resolve_existing_node_file("receipts.jsonl");
     let mut receipts: Vec<participation::ComputeReceipt> = Vec::new();
     if receipts_file.is_file() {
         if let Ok(raw) = std::fs::read_to_string(&receipts_file) {
@@ -435,7 +426,7 @@ fn read_local_prover_summary() -> (usize, usize, Option<String>) {
             }
         }
     }
-    let ledger_file = dir.join("receipt-nonces.json");
+    let ledger_file = crate::paths::resolve_existing_node_file("receipt-nonces.json");
     let verified_nonces = if ledger_file.is_file() {
         std::fs::read_to_string(&ledger_file)
             .ok()

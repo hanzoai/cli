@@ -26,9 +26,7 @@ pub fn build(config: &Config) -> hanzo_event::Telemetry {
         return hanzo_event::Telemetry::disabled();
     }
     let api = network::active(config).api;
-    let dir = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("hanzo");
+    let dir = crate::paths::telemetry_dir();
     let distinct_id = hanzo_event::device_id(&dir);
     let bearer = store::active(config, DEFAULT_BRAND)
         .and_then(|id| store::token_for(config, DEFAULT_BRAND, &id).ok().flatten())

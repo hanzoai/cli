@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::project::{discover_cwd_project, LoadedProject, ReproducibilityPin};
 
-const FLEET_WORKERS_PATH: &str = "/v1/fleet/workers";
+const MACHINES_PATH: &str = "/v1/machines";
 const ONLINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
 
 // ── Execution Target Algebra ─────────────────────────────────────────────────
@@ -88,9 +88,7 @@ pub fn parse_exec_target(raw: &str) -> Result<ExecTarget> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        bail!(
-            "invalid machine target {trimmed:?}; expected auto, local, cloud, or a machine name"
-        );
+        bail!("invalid machine target {trimmed:?}; expected auto, local, cloud, or a machine name");
     }
     let clean = trimmed.strip_suffix("-hanzod").unwrap_or(trimmed);
     if clean.is_empty() {
@@ -162,7 +160,9 @@ pub fn parse_budget_usd(raw: &str) -> Result<f64> {
         rest
     };
     if num_str.is_empty() || num_str.starts_with('$') || num_str.starts_with('-') {
-        bail!("invalid USD budget {raw:?}; expected positive amount like 10, 10.50, 10 USD, or $10");
+        bail!(
+            "invalid USD budget {raw:?}; expected positive amount like 10, 10.50, 10 USD, or $10"
+        );
     }
     let val: f64 = num_str.parse().map_err(|_| {
         anyhow!(
@@ -710,7 +710,11 @@ fn parse_bytes_to_gib(val: &Value) -> u64 {
         Value::Number(n) => n
             .as_u64()
             .map(|b| b / (1024 * 1024 * 1024))
-            .or_else(|| n.as_f64().filter(|f| *f > 0.0).map(|f| (f / 1024.0_f64.powi(3)).floor() as u64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| *f > 0.0)
+                    .map(|f| (f / 1024.0_f64.powi(3)).floor() as u64)
+            })
             .unwrap_or(0),
         Value::String(s) => parse_vram_gib(s).unwrap_or(0),
         _ => 0,
@@ -718,7 +722,14 @@ fn parse_bytes_to_gib(val: &Value) -> u64 {
 }
 
 fn extract_gib_field(obj: &Map<String, Value>) -> u64 {
-    for key in ["vram_gib", "vramGib", "vram_gb", "vramGb", "memory_gb", "memoryGb"] {
+    for key in [
+        "vram_gib",
+        "vramGib",
+        "vram_gb",
+        "vramGb",
+        "memory_gb",
+        "memoryGb",
+    ] {
         if let Some(v) = obj.get(key) {
             if let Some(n) = v.as_u64().filter(|&x| x > 0) {
                 return n;
@@ -785,22 +796,33 @@ fn infer_worker_backend(obj: &Map<String, Value>, gpus: &[Value]) -> String {
         {
             return "CUDA".to_string();
         }
-        if text.contains("apple") || text.contains("metal") || text.contains("m1") || text.contains("m2") || text.contains("m3") || text.contains("m4") {
+        if text.contains("apple")
+            || text.contains("metal")
+            || text.contains("m1")
+            || text.contains("m2")
+            || text.contains("m3")
+            || text.contains("m4")
+        {
             return "METAL".to_string();
         }
-        if text.contains("amd") || text.contains("radeon") || text.contains("strix") || text.contains("rocm") || text.contains("mi300") {
+        if text.contains("amd")
+            || text.contains("radeon")
+            || text.contains("strix")
+            || text.contains("rocm")
+            || text.contains("mi300")
+        {
             return "ROCM".to_string();
         }
     }
     "CPU".to_string()
 }
 
-/// Parse `/v1/fleet/workers` JSON into sanitized `WorkerNode` entries.
+/// Parse `/v1/machines` JSON into sanitized `WorkerNode` entries.
 pub fn workers_from_fleet_json(val: &Value) -> Vec<WorkerNode> {
     let rows: Vec<&Value> = if let Some(arr) = val.as_array() {
         arr.iter().collect()
     } else if let Some(obj) = val.as_object() {
-        ["workers", "data", "machines"]
+        ["machines", "workers", "data"]
             .iter()
             .find_map(|k| obj.get(*k).and_then(Value::as_array))
             .map(|a| a.iter().collect())
@@ -814,9 +836,11 @@ pub fn workers_from_fleet_json(val: &Value) -> Vec<WorkerNode> {
         let Some(obj) = raw.as_object() else {
             continue;
         };
-        let human_name = ["hostname", "name", "label", "id"]
-            .iter()
-            .find_map(|k| obj.get(*k).and_then(Value::as_str).and_then(sanitize_human_name));
+        let human_name = ["hostname", "name", "label", "id"].iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .and_then(sanitize_human_name)
+        });
         let Some(name) = human_name else {
             continue;
         };
@@ -835,6 +859,7 @@ pub fn workers_from_fleet_json(val: &Value) -> Vec<WorkerNode> {
 
         let status = obj
             .get("status")
+            .or_else(|| obj.get("state"))
             .and_then(Value::as_str)
             .unwrap_or("offline")
             .trim()
@@ -1031,7 +1056,9 @@ fn plan_for_local(req: &PlacementRequest, local: &LocalCapabilities) -> Placemen
         mode: PlacementMode::Local,
         display_target: "local".to_string(),
         backend: local.backend.clone(),
-        vram_gib: req.vram_gib.or((local.vram_gib > 0).then_some(local.vram_gib)),
+        vram_gib: req
+            .vram_gib
+            .or((local.vram_gib > 0).then_some(local.vram_gib)),
         gpu_count: req.gpu.or((local.gpu_count > 0).then_some(local.gpu_count)),
         budget_usd: req.budget_usd,
         timeout_secs: req.timeout_secs,
@@ -1051,8 +1078,12 @@ fn plan_for_node(req: &PlacementRequest, worker: &WorkerNode) -> PlacementPlan {
         mode: PlacementMode::Node,
         display_target: worker.name.clone(),
         backend: worker.backend.clone(),
-        vram_gib: req.vram_gib.or((worker.vram_gib > 0).then_some(worker.vram_gib)),
-        gpu_count: req.gpu.or((worker.gpu_count > 0).then_some(worker.gpu_count)),
+        vram_gib: req
+            .vram_gib
+            .or((worker.vram_gib > 0).then_some(worker.vram_gib)),
+        gpu_count: req
+            .gpu
+            .or((worker.gpu_count > 0).then_some(worker.gpu_count)),
         budget_usd: req.budget_usd,
         timeout_secs: req.timeout_secs,
         detach: req.detach,
@@ -1151,9 +1182,7 @@ pub fn resolve_placement(
 
         ExecTarget::Node(name) => {
             if !authorized {
-                bail!(
-                    "placement on machine `{name}` requires authentication — run `hanzo login`"
-                );
+                bail!("placement on machine `{name}` requires authentication — run `hanzo login`");
             }
             let Some(worker) = workers.iter().find(|w| w.name.eq_ignore_ascii_case(name)) else {
                 let online_names: Vec<&str> = workers
@@ -1172,7 +1201,10 @@ pub fn resolve_placement(
                 );
             };
             if !worker.authorized {
-                bail!("not authorized to run workloads on machine `{}`", worker.name);
+                bail!(
+                    "not authorized to run workloads on machine `{}`",
+                    worker.name
+                );
             }
             if !worker.online {
                 bail!("machine `{}` is offline", worker.name);
@@ -1209,10 +1241,9 @@ pub fn resolve_placement(
                             return Ok(plan_for_cloud(req));
                         }
                         Ok(ExecTarget::Node(node_name)) if authorized => {
-                            if let Some(worker) = workers
-                                .iter()
-                                .find(|w| w.name.eq_ignore_ascii_case(&node_name) && worker_fits(w, req))
-                            {
+                            if let Some(worker) = workers.iter().find(|w| {
+                                w.name.eq_ignore_ascii_case(&node_name) && worker_fits(w, req)
+                            }) {
                                 return Ok(plan_for_node(req, worker));
                             }
                         }
@@ -1260,15 +1291,15 @@ pub fn resolve_placement(
     }
 }
 
-/// Query `/v1/fleet/workers` through `seam` and return sanitized `WorkerNode`s.
+/// Query `/v1/machines` through `seam` and return sanitized `WorkerNode`s.
 pub async fn fetch_fleet_workers(seam: &Seam) -> Result<Vec<WorkerNode>> {
     let val = seam
         .send_json(
             Method::GET,
-            FLEET_WORKERS_PATH,
+            MACHINES_PATH,
             &[],
             None,
-            "discover fleet workers",
+            "discover compute machines",
         )
         .await?;
     Ok(workers_from_fleet_json(&val))
@@ -1354,11 +1385,7 @@ pub fn emit_plan(plan: &PlacementPlan, as_json: bool) -> Result<()> {
         if let Some(t) = plan.timeout_secs {
             details.push(format!("timeout={t}s"));
         }
-        println!(
-            "Dry-run plan [{}]: {}",
-            plan.operation,
-            details.join(", ")
-        );
+        println!("Dry-run plan [{}]: {}", plan.operation, details.join(", "));
     }
     Ok(())
 }
@@ -1525,18 +1552,7 @@ mod tests {
         assert!((parse_budget_usd("$10.25 USD").unwrap() - 10.25).abs() < 1e-9);
 
         for bad in [
-            "",
-            "0",
-            "0.0",
-            "-10",
-            "-$10",
-            "$-10",
-            "$$10",
-            "NaN",
-            "inf",
-            "-inf",
-            "10 EUR",
-            "free",
+            "", "0", "0.0", "-10", "-$10", "$-10", "$$10", "NaN", "inf", "-inf", "10 EUR", "free",
         ] {
             assert!(
                 parse_budget_usd(bad).is_err(),
@@ -1612,7 +1628,9 @@ mod tests {
         assert_eq!(parsed.exec.vram_gib().unwrap(), Some(64));
         assert_eq!(parsed.exec.budget_usd().unwrap(), Some(10.0));
         assert_eq!(parsed.exec.timeout_secs().unwrap(), Some(7200));
-        assert!(parsed.exec.detach && !parsed.exec.watch && parsed.exec.json && parsed.exec.dry_run);
+        assert!(
+            parsed.exec.detach && !parsed.exec.watch && parsed.exec.json && parsed.exec.dry_run
+        );
     }
 
     #[test]
@@ -1646,8 +1664,8 @@ mod tests {
         assert_no_internal_leaks(&serde_json::to_string_pretty(&cloud_plan).unwrap());
 
         // Auto uses local when fleet is empty/unauthenticated and local satisfies requirements.
-        let local_auto = resolve_placement(&base_req(ExecTarget::Auto), &[], &local_small, false)
-            .unwrap();
+        let local_auto =
+            resolve_placement(&base_req(ExecTarget::Auto), &[], &local_small, false).unwrap();
         assert_eq!(local_auto.mode, PlacementMode::Local);
         assert_eq!(local_auto.display_target, "local");
 
@@ -1657,7 +1675,10 @@ mod tests {
         let err = resolve_placement(&local_too_big, &workers, &local_small, true)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("16 GiB VRAM") && err.contains("64 GiB"), "{err}");
+        assert!(
+            err.contains("16 GiB VRAM") && err.contains("64 GiB"),
+            "{err}"
+        );
         assert_no_internal_leaks(&err);
 
         // Named node happy path + zero internal ID/queue leak in serialized JSON.
@@ -1675,25 +1696,41 @@ mod tests {
         assert_no_internal_leaks(&dgx_json);
 
         // Offline node refusal.
-        let offline_err = resolve_placement(&base_req(ExecTarget::Node("ra".into())), &workers, &local_none, true)
-            .unwrap_err()
-            .to_string();
+        let offline_err = resolve_placement(
+            &base_req(ExecTarget::Node("ra".into())),
+            &workers,
+            &local_none,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(offline_err.contains("offline"), "{offline_err}");
         assert_no_internal_leaks(&offline_err);
 
         // Unauthorized node refusal (both worker-level and session-level).
-        let unauth_worker =
-            resolve_placement(&base_req(ExecTarget::Node("locked".into())), &workers, &local_none, true)
-                .unwrap_err()
-                .to_string();
+        let unauth_worker = resolve_placement(
+            &base_req(ExecTarget::Node("locked".into())),
+            &workers,
+            &local_none,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(unauth_worker.contains("not authorized"), "{unauth_worker}");
         assert_no_internal_leaks(&unauth_worker);
 
-        let unauth_session =
-            resolve_placement(&base_req(ExecTarget::Node("dgx".into())), &workers, &local_none, false)
-                .unwrap_err()
-                .to_string();
-        assert!(unauth_session.contains("authentication"), "{unauth_session}");
+        let unauth_session = resolve_placement(
+            &base_req(ExecTarget::Node("dgx".into())),
+            &workers,
+            &local_none,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unauth_session.contains("authentication"),
+            "{unauth_session}"
+        );
         assert_no_internal_leaks(&unauth_session);
 
         // Cloud unauthorized refusal.
@@ -1710,7 +1747,10 @@ mod tests {
         let vram_err = resolve_placement(&dgx_vram, &workers, &local_none, true)
             .unwrap_err()
             .to_string();
-        assert!(vram_err.contains("128 GiB VRAM") && vram_err.contains("256 GiB"), "{vram_err}");
+        assert!(
+            vram_err.contains("128 GiB VRAM") && vram_err.contains("256 GiB"),
+            "{vram_err}"
+        );
         assert_no_internal_leaks(&vram_err);
     }
 

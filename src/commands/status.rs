@@ -62,7 +62,7 @@ type Problem = (&'static str, String, String);
 
 pub(crate) const CLUSTERS_ROUTE: &str = "/v1/compute/k8s/clusters";
 pub(crate) const APPS_ROUTE: &str = "/v1/deploy/applications";
-pub(crate) const WORKERS_ROUTE: &str = "/v1/fleet/workers";
+pub(crate) const WORKERS_ROUTE: &str = "/v1/machines";
 pub(crate) const SANDBOXES_ROUTE: &str = "/v1/sandbox";
 
 pub async fn run(cfg: &mut Config, infer_only: bool, local_only: bool) -> Result<()> {
@@ -99,7 +99,7 @@ pub async fn run(cfg: &mut Config, infer_only: bool, local_only: bool) -> Result
     let (clusters, apps, nodes) = tokio::join!(
         read_surface(&seam, CLUSTERS_ROUTE, "clusters"),
         read_surface(&seam, APPS_ROUTE, "items"),
-        read_surface(&seam, WORKERS_ROUTE, "workers"),
+        read_surface(&seam, WORKERS_ROUTE, "machines"),
     );
 
     if clusters.is_err() && apps.is_err() && nodes.is_err() {
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn canonical_status_and_sandbox_list_routes_and_org_table() {
         assert_eq!(CLUSTERS_ROUTE, "/v1/compute/k8s/clusters");
-        assert_eq!(WORKERS_ROUTE, "/v1/fleet/workers");
+        assert_eq!(WORKERS_ROUTE, "/v1/machines");
         assert_eq!(SANDBOXES_ROUTE, "/v1/sandbox");
 
         assert_eq!(

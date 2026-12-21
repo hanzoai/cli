@@ -363,7 +363,7 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     assert!(opts.private);
     assert!(opts.once);
     assert!(opts.json);
-    assert!(opts.has_explicit_device_flags());
+    assert!(opts.has_explicit_machine_flags());
 
     let host = opts.host_opts();
     assert_eq!(host.name.as_deref(), Some("evo"));
@@ -384,7 +384,7 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     };
     assert!(!bare_opts.private);
     assert!(!bare_opts.once);
-    assert!(!bare_opts.has_explicit_device_flags());
+    assert!(!bare_opts.has_explicit_machine_flags());
 
     // `hanzo link 3000` publishes a local port directly over Hanzo ZT.
     let port_link =
@@ -405,7 +405,9 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     // Nested duplicates and legacy host/dial ceremony are gone (strict one-way).
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "link"]).is_err());
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link"]).is_err());
-    assert!(crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link", "--private"]).is_err());
+    assert!(
+        crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link", "--private"]).is_err()
+    );
     assert!(crate::Cli::try_parse_from(["hanzo", "link", "host", "ssh", "127.0.0.1:22"]).is_err());
     assert!(crate::Cli::try_parse_from(["hanzo", "link", "dial", "git.hanzo", "2222"]).is_err());
 }

@@ -204,27 +204,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 port,
                 user,
                 signer,
-                install,
                 args,
             }) => {
-                commands::link::connect_ssh(
-                    &mut config,
-                    machine,
-                    port,
-                    user,
-                    signer,
-                    install,
-                    args,
-                )
-                .await?;
+                commands::link::connect_ssh(&mut config, machine, port, user, signer, args).await?;
             }
-            Some(LinkCommands::Git {
-                port,
-                host,
-                signer,
-                install,
-            }) => {
-                commands::link::connect_git(&mut config, port, host, signer, install).await?;
+            Some(LinkCommands::Git { port, host, signer }) => {
+                commands::link::connect_git(&mut config, port, host, signer).await?;
             }
             Some(LinkCommands::Ls { signer }) => {
                 commands::link::status(&mut config, signer).await?
@@ -643,7 +628,9 @@ async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> 
 
 async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config) -> Result<()> {
     match command {
-        ComputeCommands::Devices(args) => commands::devices::run(config, args).await,
+        ComputeCommands::Machines(args) => commands::machines::run(config, args).await,
+        ComputeCommands::Cpus(args) => commands::machines::run_cpus(config, args).await,
+        ComputeCommands::Gpus(args) => commands::machines::run_gpus(config, args).await,
         ComputeCommands::Fleet(args) => {
             commands::science::run(
                 config,

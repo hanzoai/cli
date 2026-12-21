@@ -357,9 +357,13 @@ pub(crate) enum BotCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ComputeCommands {
-    /// Fleet devices, provider accounts, usage, and target selection
-    Devices(commands::devices::DevicesArgs),
-    /// Discover linked compute fleet workers (`/v1/fleet/workers`)
+    /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/machines`)
+    Machines(commands::machines::MachinesArgs),
+    /// Available CPU pools and hosts (`/v1/cpus`)
+    Cpus(commands::machines::CpusArgs),
+    /// Available GPUs across linked and cloud machines (`/v1/gpus`)
+    Gpus(commands::machines::GpusArgs),
+    /// Discover linked compute fleet machines (`/v1/machines`)
     Fleet(commands::science::MachinesArgs),
     /// Manage the local microVM (`start|stop|resize|status`) or pass args through to `hanzo-vm`
     #[command(disable_help_flag = true)]
@@ -450,8 +454,6 @@ pub(crate) enum LinkCommands {
         user: Option<String>,
         #[command(flatten)]
         signer: commands::link::Signer,
-        #[command(flatten)]
-        install: commands::link::Install,
         /// Additional arguments forwarded to `ssh` when connecting to a machine
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -466,8 +468,6 @@ pub(crate) enum LinkCommands {
         host: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
-        #[command(flatten)]
-        install: commands::link::Install,
     },
     /// List active Hanzo ZT linked services and machine link status
     Ls {
@@ -481,13 +481,9 @@ pub(crate) enum LinkCommands {
         signer: commands::link::Signer,
     },
     /// Grant a local folder to cloud coding runs
-    Grant {
-        folder: PathBuf,
-    },
+    Grant { folder: PathBuf },
     /// Revoke a granted local folder
-    Revoke {
-        folder: PathBuf,
-    },
+    Revoke { folder: PathBuf },
     /// List folders granted to cloud coding runs
     Folders,
     /// Inspect, export, diff, and sync `~/.hanzo/dev/AGENTS.md` across linked machines
@@ -540,7 +536,7 @@ pub(crate) enum SandboxCommands {
         #[arg(long, default_value = "local")]
         node: String,
     },
-    /// Show the models the fleet's engines report on `/v1/devices`
+    /// Show the models the fleet's engines report on `/v1/machines`
     Models,
     /// Pull model weights targeting a specific node
     Pull {
@@ -851,9 +847,15 @@ pub(crate) enum CloudCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ServiceCommands {
-    Start { name: String },
-    Stop { name: String },
-    Restart { name: String },
+    Start {
+        name: String,
+    },
+    Stop {
+        name: String,
+    },
+    Restart {
+        name: String,
+    },
     List {
         #[arg(long)]
         json: bool,
@@ -862,8 +864,12 @@ pub(crate) enum ServiceCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum AppCommands {
-    Start { name: Option<String> },
-    Stop { name: Option<String> },
+    Start {
+        name: Option<String>,
+    },
+    Stop {
+        name: Option<String>,
+    },
     List {
         #[arg(long)]
         json: bool,
@@ -933,7 +939,9 @@ pub(crate) enum UpCommands {
 pub(crate) enum NetworkCommands {
     List,
     Current,
-    Use { name: String },
+    Use {
+        name: String,
+    },
     Status {
         #[arg(long)]
         json: bool,

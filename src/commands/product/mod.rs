@@ -179,11 +179,12 @@ fn absorb_node(mut local: Command, node: &Node) -> Command {
 }
 
 /// Distinct product names in `OPS`, stable order.
+/// Excludes retired `"devices"` (hard-cutover to `/v1/machines`, `/v1/cpus`, `/v1/gpus`).
 fn product_names() -> Vec<&'static str> {
     let mut seen = std::collections::HashSet::new();
     OPS.iter()
         .map(|o| o.product)
-        .filter(|p| seen.insert(*p))
+        .filter(|p| *p != "devices" && seen.insert(*p))
         .collect()
 }
 

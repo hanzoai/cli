@@ -161,22 +161,19 @@ fn home_dir_resolved() -> PathBuf {
 }
 
 fn candidate_credential_paths() -> Vec<PathBuf> {
-    let home = home_dir_resolved();
+    let hanzo_home = crate::paths::hanzo_home();
     let mut paths = vec![
-        home.join(".hanzo").join("credentials"),
-        home.join(".hanzo").join("credentials.json"),
-        home.join(".hanzo").join("tokens.json"),
-        home.join(".hanzo").join("auth.json"),
+        hanzo_home.join("credentials"),
+        hanzo_home.join("credentials.json"),
+        hanzo_home.join("tokens.json"),
+        hanzo_home.join("auth.json"),
+        hanzo_home.join("auth").join("source-key.ed25519"),
     ];
-    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        paths.push(PathBuf::from(xdg_data).join("hanzo").join("credentials"));
-    } else if let Some(data) = dirs::data_local_dir() {
-        paths.push(data.join("hanzo").join("credentials"));
+    for dir in crate::paths::legacy_data_dirs() {
+        paths.push(dir.join("credentials"));
     }
-    if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        paths.push(PathBuf::from(xdg_cfg).join("hanzo").join("credentials"));
-    } else if let Some(cfg_dir) = dirs::config_dir() {
-        paths.push(cfg_dir.join("hanzo").join("credentials"));
+    for dir in crate::paths::legacy_config_dirs() {
+        paths.push(dir.join("credentials"));
     }
     let mut dedup = Vec::new();
     for p in paths {
@@ -214,7 +211,11 @@ pub(crate) fn check_credential_permissions(paths: &[PathBuf], fix: bool) -> Diag
                         Err(e) => repair_errors.push(format!("{}: {e}", path.display())),
                     }
                 } else {
-                    permissive.push(format!("{} (mode {:04o}, expected 0600)", path.display(), mode));
+                    permissive.push(format!(
+                        "{} (mode {:04o}, expected 0600)",
+                        path.display(),
+                        mode
+                    ));
                 }
             }
         }
@@ -246,7 +247,10 @@ pub(crate) fn check_credential_permissions(paths: &[PathBuf], fix: bool) -> Diag
                 id: "auth.credentials_permissions".into(),
                 category: "auth".into(),
                 status: DiagnosticStatus::Warn,
-                summary: format!("{} credential file(s) have overly permissive permissions", permissive.len()),
+                summary: format!(
+                    "{} credential file(s) have overly permissive permissions",
+                    permissive.len()
+                ),
                 fixable: true,
                 fixed: false,
                 detail: format!(
@@ -289,9 +293,7 @@ fn is_valid_sse_cursor_bytes(bytes: &[u8]) -> bool {
         && !trimmed.contains('\n')
         && !trimmed.contains('\r')
         && trimmed.len() <= 512
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_graphic())
+        && trimmed.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Inspect (and optionally repair) `~/.hanzo` and `~/.hanzo/state` directory
@@ -346,7 +348,10 @@ pub(crate) fn check_permissions_and_state(
                 });
             }
         } else {
-            let names: Vec<String> = missing_dirs.iter().map(|d| d.display().to_string()).collect();
+            let names: Vec<String> = missing_dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect();
             checks.push(DiagnosticCheck {
                 id: "permissions.state_dir".into(),
                 category: "permissions".into(),
@@ -370,10 +375,8 @@ pub(crate) fn check_permissions_and_state(
                     let mode = meta.permissions().mode() & 0o777;
                     if (mode & 0o022) != 0 {
                         if fix {
-                            let _ = std::fs::set_permissions(
-                                d,
-                                std::fs::Permissions::from_mode(0o700),
-                            );
+                            let _ =
+                                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
                         }
                         bad.push(format!("{} ({mode:04o})", d.display()));
                     }
@@ -620,7 +623,8 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
             summary: format!("IAM access token expired ({who})"),
             fixable: false,
             fixed: false,
-            detail: "Access token is expired. Run 'hanzo login' to refresh your Hanzo IAM session.".into(),
+            detail: "Access token is expired. Run 'hanzo login' to refresh your Hanzo IAM session."
+                .into(),
         });
     } else if offline {
         let who = active_id
@@ -692,7 +696,8 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
                     summary: "Unable to verify IAM session against API".into(),
                     fixable: false,
                     fixed: false,
-                    detail: "API unreachable or timed out; run 'hanzo login' or check network".into(),
+                    detail: "API unreachable or timed out; run 'hanzo login' or check network"
+                        .into(),
                 });
             }
         }
@@ -722,7 +727,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             summary: "Skipped fleet devices check in offline mode".into(),
             fixable: false,
             fixed: false,
-            detail: "Pass without --offline to probe /v1/fleet/workers".into(),
+            detail: "Pass without --offline to probe /v1/machines".into(),
         };
     }
     let probed = tokio::time::timeout(Duration::from_secs(4), async {
@@ -757,7 +762,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                 fixable: false,
                 fixed: false,
                 detail: if online.is_empty() {
-                    "No online workers reported by /v1/fleet/workers".into()
+                    "No online machines reported by /v1/machines".into()
                 } else {
                     format!("Online workers: {}", online.join(", "))
                 },
@@ -770,13 +775,13 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             summary: "Linked fleet check requires authentication".into(),
             fixable: false,
             fixed: false,
-            detail: "Run 'hanzo login' to query /v1/fleet/workers".into(),
+            detail: "Run 'hanzo login' to query /v1/machines".into(),
         },
         Ok(Err(e)) => DiagnosticCheck {
             id: "devices.fleet".into(),
             category: "devices".into(),
             status: DiagnosticStatus::Warn,
-            summary: "Could not reach /v1/fleet/workers".into(),
+            summary: "Could not reach /v1/machines".into(),
             fixable: false,
             fixed: false,
             detail: format!("{e:#}"),
@@ -788,7 +793,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             summary: "Fleet worker probe timed out".into(),
             fixable: false,
             fixed: false,
-            detail: "GET /v1/fleet/workers timed out after 4s".into(),
+            detail: "GET /v1/machines timed out after 4s".into(),
         },
     }
 }
@@ -847,7 +852,10 @@ async fn check_models(offline: bool) -> DiagnosticCheck {
             summary: format!("Model cache checked ({cache_note}); engine probe skipped offline"),
             fixable: false,
             fixed: false,
-            detail: format!("Engine identity endpoint: {}/v1/learning/identity", engine_url.trim_end_matches('/')),
+            detail: format!(
+                "Engine identity endpoint: {}/v1/learning/identity",
+                engine_url.trim_end_matches('/')
+            ),
         };
     }
 
@@ -951,10 +959,8 @@ async fn check_runtimes(verify_releases: bool) -> Vec<DiagnosticCheck> {
                     {
                         match verify(&path, bin, vrepo, signer).await {
                             Ok(true) => {
-                                check.detail = format!(
-                                    "{} (provenance-verified release)",
-                                    path.display()
-                                );
+                                check.detail =
+                                    format!("{} (provenance-verified release)", path.display());
                             }
                             Ok(false) => {
                                 check.status = DiagnosticStatus::Warn;
@@ -977,7 +983,10 @@ async fn check_runtimes(verify_releases: bool) -> Vec<DiagnosticCheck> {
                     id,
                     category: "runtimes".into(),
                     status: DiagnosticStatus::Warn,
-                    summary: format!("{name}: installed at {}, version probe failed", path.display()),
+                    summary: format!(
+                        "{name}: installed at {}, version probe failed",
+                        path.display()
+                    ),
                     fixable: false,
                     fixed: false,
                     detail: format!("Could not read `{}` --version", path.display()),
@@ -997,7 +1006,7 @@ async fn check_endpoints(cfg: &Config, offline: bool) -> Vec<DiagnosticCheck> {
 
     let probes = [
         ("endpoints.flow", "Flow", "/v1/flow/status"),
-        ("endpoints.fleet", "Fleet", "/v1/fleet/workers"),
+        ("endpoints.machines", "Machines", "/v1/machines"),
         ("endpoints.research", "Research", "/v1/research/runs"),
     ];
 
@@ -1081,12 +1090,7 @@ async fn check_endpoints(cfg: &Config, offline: bool) -> Vec<DiagnosticCheck> {
 fn check_project() -> DiagnosticCheck {
     match runtime::discover_cwd_project() {
         Ok(Some(loaded)) => {
-            let name = loaded
-                .config
-                .project
-                .name
-                .as_deref()
-                .unwrap_or("unnamed");
+            let name = loaded.config.project.name.as_deref().unwrap_or("unnamed");
             DiagnosticCheck {
                 id: "project.config".into(),
                 category: "project".into(),
@@ -1470,12 +1474,11 @@ pub(crate) fn diagnose_beat_log(
     }
     if saw_auth_failure {
         #[cfg(target_os = "macos")]
-        let restart =
-            "launchctl kickstart -k gui/$(id -u)/com.ai.hanzo.beat gui/$(id -u)/ai.hanzo.hanzod";
+        let restart = "launchctl kickstart -k gui/$(id -u)/ai.hanzo.hanzod";
         #[cfg(not(target_os = "macos"))]
-        let restart = "restart your hanzo beat / hanzod service";
+        let restart = "restart your hanzod service";
         out.push(format!(
-            "WARN Machine Link: recent beat/hanzod logs show auth failure (401 / refresh error) — run `hanzo login` then `{restart}`"
+            "WARN Machine Link: recent hanzod logs show auth failure (401 / refresh error) — run `hanzo login` then `{restart}`"
         ));
     }
     out
@@ -1541,9 +1544,11 @@ mod tests {
         assert!(TOOLS
             .iter()
             .any(|(name, _, repo, _)| *name == "hanzo" && *repo == "hanzoai/cli"));
-        assert!(!TOOLS
-            .iter()
-            .any(|(name, bin, repo, _)| *name == "hanzo-gen" || *bin == "gen" || *repo == "hanzoai/gen"));
+        assert!(
+            !TOOLS.iter().any(|(name, bin, repo, _)| *name == "hanzo-gen"
+                || *bin == "gen"
+                || *repo == "hanzoai/gen")
+        );
         assert!(!TOOLS
             .iter()
             .any(|(name, bin, repo, _)| *name == "dev" || *bin == "dev" || *repo == "hanzoai/dev"));

@@ -100,24 +100,25 @@ fn local_wire(addr: &str) -> Result<Origin> {
     Ok(Origin::Local(format!("http://{addr}")))
 }
 
-/// The daemon's ZAP socket, `<data>/hanzo/hanzod.zap.sock` (or `$HANZO_DATA_DIR/hanzod.zap.sock`).
+/// The daemon's ZAP socket, `~/.hanzo/node/hanzod.zap.sock` (or `$HANZO_DATA_DIR/hanzod.zap.sock`),
+/// with safe legacy read fallback to `~/.local/share/hanzo/hanzod.zap.sock`.
 /// Read-only path calculation — never creates directories as a side effect.
 #[cfg(unix)]
 pub fn zap_socket() -> Result<PathBuf> {
-    Ok(data_dir_path()?.join("hanzod.zap.sock"))
+    Ok(crate::paths::resolve_existing_node_file("hanzod.zap.sock"))
 }
 
-/// The daemon's pidfile path (`<data>/hanzo/hanzod.pid`). Read-only.
+/// The daemon's pidfile path (`~/.hanzo/node/hanzod.pid`, with safe legacy fallback). Read-only.
 pub(crate) fn pid_path() -> Result<PathBuf> {
-    Ok(data_dir_path()?.join("hanzod.pid"))
+    Ok(crate::paths::resolve_existing_node_file("hanzod.pid"))
 }
 
 /// Effective loopback HTTP address for `hanzod` (reads `http_addr` from
-/// `<data>/hanzod.json` if present, matching `hanzod/src/main.rs`).
+/// `~/.hanzo/node/hanzod.json` or legacy `~/.local/share/hanzo/hanzod.json`).
 pub(crate) fn http_addr() -> String {
-    data_dir_path()
+    let path = crate::paths::resolve_existing_node_file("hanzod.json");
+    std::fs::read(path)
         .ok()
-        .and_then(|d| std::fs::read(d.join("hanzod.json")).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| {
             v.get("http_addr")
@@ -848,20 +849,12 @@ fn retire(dir: &Path, is_shared: fn(&str) -> bool) -> Result<bool> {
     Ok(true)
 }
 
-/// `$HANZO_DATA_DIR` or `<data_local_dir>/hanzo` — read-only path matching `hanzod/src/paths.rs`.
+/// `$HANZO_DATA_DIR` or `~/.hanzo/node` (`$HANZO_HOME/node`) — read-only path matching `hanzod/src/paths.rs`.
 pub(crate) fn data_dir_path() -> Result<PathBuf> {
-    if let Ok(override_dir) = std::env::var("HANZO_DATA_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-    Ok(dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("hanzo"))
+    Ok(crate::paths::node_dir_path())
 }
 
-/// `${XDG_DATA_HOME}/hanzo` (or `$HANZO_DATA_DIR`) — the daemon's socket, pid and log.
+/// `~/.hanzo/node` (or `$HANZO_DATA_DIR`) — the daemon's socket, pid and log.
 pub(crate) fn data_dir() -> Result<PathBuf> {
     let dir = data_dir_path()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
