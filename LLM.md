@@ -475,8 +475,19 @@ whatever holds the GPU (nvidia compute-app pids and their parents) plus
 :8000/:30000, read as vLLM or SGLang Prometheus. Cloud reads run on their own task
 with a 10s ceiling: a slow API never stalls the local board.
 
-**The fleet table** (`commands/monitor.rs`: `hanzo status --infer`, `hanzo engine
-status`, `hanzo sandbox models`, the `hanzo up` board's Models/Usage pages) is `GET /v1/devices` read
+**The local engine** (`commands/engine.rs`): `hanzo model status|load|unload|swap` are this
+machine's hanzod over its ZAP socket (`/v1/ai/status`, `/identity`, `/load`, `/unload`,
+`/swap`), signed in as the caller. `status` prints who holds the GPU lease (and who waits),
+the loaded model and its `base_model_sha256`, and `--json` the raw reply. `swap --version <v>
+--checkpoint <dir> [--sha256 <hex>] [--drain <secs>] [--wait-memory <secs>]` has hanzod drain,
+stop, start and verify the new engine against what it says about itself, and restore the old
+one if it does not match; `--wait-memory` lets the start wait for unified memory instead of
+being refused. A swap waits as long as two engine boots, so it carries its own timeout, not
+the 10 s of the lifecycle calls. There is no top-level `engine` command (the grammar bans it);
+the fleet view is `hanzo compute status --infer`.
+
+**The fleet table** (`commands/monitor.rs`: `hanzo status --infer`,
+`hanzo sandbox models`, the `hanzo up` board's Models/Usage pages) is `GET /v1/devices` read
 through `devices::open` + `devices::fetch_devices`, the same path as `hanzo devices
 list`: signed out, it fails with that command's sentence and exits non-zero (the
 board shows the sentence instead). One `NodeStats` per record (`node_stats`): name,

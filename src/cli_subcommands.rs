@@ -175,6 +175,33 @@ pub(crate) enum ModelCommands {
         #[arg(long)]
         json: bool,
     },
+    /// The engine this machine's hanzod runs: what it serves, which build, the lease on the GPU
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the engine, or move it onto another model
+    Load { model: Option<String> },
+    /// Stop the engine, and keep it stopped until `load` or `swap`
+    Unload,
+    /// Drain, stop, start another build or checkpoint, verify it; on failure the old one returns
+    Swap {
+        /// The build to run: `hanzo-engine-<VERSION>` beside the one in use
+        #[arg(long)]
+        version: Option<String>,
+        /// The checkpoint directory the primary model of the engine config is moved onto
+        #[arg(long, value_name = "DIR")]
+        checkpoint: Option<String>,
+        /// The base_model_sha256 the new engine must report
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Seconds to wait for requests in flight before giving up (the engine is then untouched)
+        #[arg(long, value_name = "SECS")]
+        drain: Option<u64>,
+        /// Seconds to wait for unified memory to be admitted; nothing running is stopped to make room
+        #[arg(long = "wait-memory", value_name = "SECS")]
+        wait_memory: Option<u64>,
+    },
 }
 
 // ── `hanzo memory` ───────────────────────────────────────────────────────────

@@ -1152,6 +1152,47 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["model", "status"],
+            "Show the engine this machine's hanzod runs: model, weights digest, build, GPU lease",
+            obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
+            &["model:read"],
+            true,
+            false,
+        ),
+        builtin(
+            &["model", "load"],
+            "Start this machine's engine, or move it onto another model",
+            obj_schema(json!({ "model": { "type": "string" } }), &[]),
+            &["model:write"],
+            true,
+            false,
+        ),
+        builtin(
+            &["model", "unload"],
+            "Stop this machine's engine and keep it stopped until load or swap",
+            obj_schema(json!({}), &[]),
+            &["model:write"],
+            true,
+            false,
+        ),
+        builtin(
+            &["model", "swap"],
+            "Drain, stop, start another engine build or checkpoint and verify it; the old one returns on failure",
+            obj_schema(
+                json!({
+                    "version": { "type": "string" },
+                    "checkpoint": { "type": "string" },
+                    "sha256": { "type": "string" },
+                    "drain": { "type": "integer" },
+                    "wait_memory": { "type": "integer" }
+                }),
+                &[],
+            ),
+            &["model:write"],
+            true,
+            false,
+        ),
+        builtin(
             &["data", "list"],
             "List registered datasets and provenance manifests",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),

@@ -555,6 +555,19 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
             }
             Ok(())
         }
+        ModelCommands::Status { json } => commands::engine::status(config, json).await,
+        ModelCommands::Load { model } => commands::engine::load(config, model).await,
+        ModelCommands::Unload => commands::engine::unload(config).await,
+        ModelCommands::Swap {
+            version,
+            checkpoint,
+            sha256,
+            drain,
+            wait_memory,
+        } => {
+            let swap = commands::engine::Swap { version, checkpoint, sha256, drain, wait_memory };
+            commands::engine::swap(config, swap).await
+        }
     }
 }
 
