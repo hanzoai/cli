@@ -11,7 +11,19 @@ pub(crate) struct KubeAuth {
     pub(crate) ca_pem: Option<Vec<u8>>,
     pub(crate) client_pem: Option<Vec<u8>>,
     pub(crate) bearer_token: Option<String>,
-    pub(crate) insecure_skip_tls: bool,
+}
+
+fn is_loopback_http(server: &str) -> bool {
+    let Some(rest) = server.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 #[derive(Clone)]
@@ -106,6 +118,11 @@ impl KubeClient {
             .get("insecure-skip-tls-verify")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        if insecure_skip_tls && !is_loopback_http(&server) {
+            bail!(
+                "refusing insecure-skip-tls-verify for kubeconfig server {server}; supply certificate-authority-data or certificate-authority"
+            );
+        }
 
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -126,7 +143,7 @@ impl KubeClient {
                     std::fs::read(path)
                         .with_context(|| format!("reading kubeconfig CA file {path}"))?,
                 ),
-                None if insecure_skip_tls => None,
+                None if is_loopback_http(&server) => None,
                 None => bail!("kubeconfig missing certificate-authority-data"),
             },
         };
@@ -198,7 +215,6 @@ impl KubeClient {
                 ca_pem,
                 client_pem,
                 bearer_token,
-                insecure_skip_tls,
             },
             resolved_ctx,
             default_ns,
@@ -237,9 +253,6 @@ impl KubeClient {
             .use_rustls_tls()
             .pool_idle_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(8));
-        if auth.insecure_skip_tls {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
         if let Some(ca_bytes) = &auth.ca_pem {
             let ca = reqwest::Certificate::from_pem(ca_bytes)
                 .context("loading kubeconfig CA certificate")
