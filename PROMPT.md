@@ -79,7 +79,7 @@ All Hanzo-controlled inference via `api.hanzo.ai` or configured local Hanzo rout
 `https://api.hanzo.ai` is canonical. `/v1/` only; no `/api/`, unnecessary per-app API hosts/gateways, or v2. Generated contracts govern CLI/MCP/SDK/API. Discover operations, don't guess. Native services use approved ZAP transport; Windows uses supported IPC instead of assumed Unix sockets. UI/IAM/KMS/operator hosts are distinct from public API authority.
 
 ## IAM
-Hanzo IAM (`hanzo.ai`) owns all authentication, tokens, sessions, SSO, recovery, verification. Native ZAP/IAM integration; no bespoke auth, passwords, OTP, middleware, or competing gates. Apps: `<org>-<app>`.
+Hanzo IAM (`hanzo.id`) owns all authentication, tokens, sessions, SSO, recovery, verification. Native ZAP/IAM integration; no bespoke auth, passwords, OTP, middleware, or competing gates. Apps: `<org>-<app>`.
 
 *SuperAdmin ⇔ IAM-validated `owner == "admin"`* in reserved org; one predicate everywhere. Org `isAdmin` ≠ SuperAdmin. Provision named privileged users through IAM, never promote from brand org. Least privilege, separation of duties, audits. No shared/default/predictable bootstrap credentials in prompts or source.
 
@@ -98,7 +98,7 @@ CI: root `hanzo.yml`, Hanzo git fleet; cluster BuildKit runners (`hanzo-build`),
 
 Kubernetes-first, Dockerless UDE: `hanzo up` for developers; approved operator/CI manages clusters. DOKS clusters: `hanzo-k8s`, `lux-k8s`, `zoo-k8s`; approved `hanzoai/ingress`, `static`, `gateway`, not nginx/caddy substitutes. Verify target and authorization.
 
-LAN mesh: `spark` (GB10), `halo` (Strix Halo; formerly `evo`); discover live status. Production traffic may run there. Keep root disk below 85%; avoid heavy local builds. Unix-only `nice`/`ionice` when appropriate, never universal. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
+LAN mesh: `dgx` (GB10) and `evo` (Strix Halo); discover live status. Production traffic may run there. Keep root disk below 85%; avoid heavy local builds. Unix-only `nice`/`ionice` when appropriate, never universal. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
 
 ## Science
 One ledger: `/v1/research`, composed by `/v1/science`. Every build, test, eval and benchmark runs as a managed job and files there, from any agent on any machine, through the same tools: MCP `research`, `hanzo-research dispatch|jobs|ledger|post|sync`, `hanzo science`, `hanzo research`.
