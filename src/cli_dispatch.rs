@@ -73,6 +73,35 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 }
                 commands::auth::token(&mut config, &brand).await?
             }
+            AuthCommands::SshCert {
+                brand,
+                network,
+                key,
+                ttl,
+                audience,
+                source_address,
+                issuer,
+                configure_ssh,
+                json,
+            } => {
+                if let Some(network) = network {
+                    commands::network::bind(&mut config, &network)?;
+                }
+                commands::auth::ssh_cert(
+                    &mut config,
+                    &brand,
+                    commands::auth::SshCertOptions {
+                        key_path: key,
+                        ttl,
+                        audience,
+                        source_address,
+                        issuer,
+                        configure_ssh,
+                        json,
+                    },
+                )
+                .await?
+            }
             AuthCommands::Other(words) => return Err(commands::verb::refuse("auth", &words)),
         },
         Commands::Pull { model, node } => commands::engine::pull(&model, &node).await?,
