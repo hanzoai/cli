@@ -1,5 +1,5 @@
-//! Core CLI parsing, strict 25-command grammar conformance, zero-bridge purity,
-//! coding-session backend selection, auth, compute, and model weights tests.
+//! Core CLI parsing, strict 26-command grammar conformance, zero-bridge purity,
+//! coding-session backend selection, auth, compute, link, and model weights tests.
 
 use crate::*;
 use clap::{CommandFactory, Parser};
@@ -13,7 +13,7 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_3_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_4_onboarding_verbs() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
@@ -23,10 +23,10 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_3_onboarding_v
         "compute", "cloud", "auth", "config",
         // 8 universal lifecycle verbs
         "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
-        // 3 onboarding verbs
-        "login", "init", "doctor",
+        // 4 onboarding & connection verbs
+        "login", "init", "link", "doctor",
     ];
-    assert_eq!(expected.len(), 25);
+    assert_eq!(expected.len(), 26);
 
     let hand_names: Vec<&str> = hand.get_subcommands().map(clap::Command::get_name).collect();
     let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
@@ -36,13 +36,13 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_3_onboarding_v
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 25"
+        "hand-written top-level commands must match exact 26"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 25 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 26 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 25);
+    assert_eq!(merged.get_subcommands().count(), 26);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -81,7 +81,7 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_3_onboarding_v
 
     // Legacy top-level duplicates/shims must NOT exist.
     for gone in [
-        "gen", "daemon", "research", "devices", "link", "eval", "learn", "weights", "mcp",
+        "gen", "daemon", "research", "devices", "eval", "learn", "weights", "mcp",
         "engine", "pull", "up", "down", "start", "restart", "reset", "status", "version",
         "sandbox", "vm", "k8s", "runner", "service", "app", "bot", "inbox", "prompt", "rsi",
         "wsp", "autopilot", "desktop", "code", "network", "wallet", "chain", "kms", "release",
@@ -91,6 +91,15 @@ fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_3_onboarding_v
             "legacy top-level command `{gone}` must be gone"
         );
     }
+    // Nested `hanzo compute link` must NOT exist (top-level `hanzo link` is the one way).
+    assert!(
+        merged
+            .find_subcommand("compute")
+            .expect("compute")
+            .find_subcommand("link")
+            .is_none(),
+        "nested `hanzo compute link` must be gone"
+    );
 
     // `hanzo watch` is the SOLE watch command — no `science watch` or `science curve watch`.
     let science = merged.find_subcommand("science").expect("science");
@@ -515,8 +524,8 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     assert_eq!(path(&m), ["auth", "login"]);
     assert_eq!(m.get_one::<String>("org").map(String::as_str), Some("admin"));
     assert_eq!(
-        path(&parse("--as admin compute link status")),
-        ["compute", "link", "status"]
+        path(&parse("--as admin link ls")),
+        ["link", "ls"]
     );
     let m = parse("--as admin claude status");
     assert!(path(&m).is_empty());
@@ -532,21 +541,30 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     assert_eq!(args, ["run", "--cpus", "2", "echo", "hi"]);
 
     for good in [
-        ["hanzo", "compute", "link", "--shell", "bash", "--read-only"].as_slice(),
-        ["hanzo", "compute", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
-        ["hanzo", "compute", "link", "dial", "k8s.hanzo", "26443", "--install"].as_slice(),
-        ["hanzo", "compute", "link", "status"].as_slice(),
-        ["hanzo", "compute", "link", "rm", "engine"].as_slice(),
-        ["hanzo", "compute", "link", "grant", "/home/me/site"].as_slice(),
-        ["hanzo", "compute", "link", "revoke", "site"].as_slice(),
-        ["hanzo", "compute", "link", "folders"].as_slice(),
+        ["hanzo", "link"].as_slice(),
+        ["hanzo", "link", "--shell", "bash", "--read-only"].as_slice(),
+        ["hanzo", "link", "3000"].as_slice(),
+        ["hanzo", "link", "127.0.0.1:8080", "--name", "web"].as_slice(),
+        ["hanzo", "link", "ssh"].as_slice(),
+        ["hanzo", "link", "ssh", "dgx"].as_slice(),
+        ["hanzo", "link", "ssh", "--port", "2222", "--install"].as_slice(),
+        ["hanzo", "link", "git"].as_slice(),
+        ["hanzo", "link", "git", "--port", "2222", "--install"].as_slice(),
+        ["hanzo", "link", "ls"].as_slice(),
+        ["hanzo", "link", "rm", "engine"].as_slice(),
+        ["hanzo", "link", "grant", "/home/me/site"].as_slice(),
+        ["hanzo", "link", "revoke", "site"].as_slice(),
+        ["hanzo", "link", "folders"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(good).is_ok(), "{good:?}");
     }
     for bad in [
+        ["hanzo", "compute", "link"].as_slice(),
+        ["hanzo", "compute", "link", "status"].as_slice(),
         ["hanzo", "compute", "devices", "link"].as_slice(),
-        ["hanzo", "compute", "link", "host", "engine"].as_slice(),
-        ["hanzo", "compute", "link", "dial", "k8s.hanzo", "0"].as_slice(),
+        ["hanzo", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
+        ["hanzo", "link", "dial", "k8s.hanzo", "26443"].as_slice(),
+        ["hanzo", "link", "0"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} should fail");
     }

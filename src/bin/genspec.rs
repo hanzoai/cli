@@ -82,6 +82,18 @@ use serde_json::{json, Map, Value};
 // ad-hoc `reqwest::get` fails where the CLI connects fine.
 use hanzo_client::tls_client;
 
+// Single unified Operation Registry & multi-surface emitters (shared directly
+// with `hanzo` and `driftgate` — zero second definition of the command surface).
+#[path = "../commands/product/op.rs"]
+mod op;
+#[allow(unused_imports)]
+use op::{Field, Op, Ty};
+#[path = "../commands/product/generated.rs"]
+#[allow(dead_code)]
+mod generated;
+#[path = "../commands/product/emit.rs"]
+mod emit;
+
 const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 fn segs(p: &str) -> Vec<&str> {
@@ -305,9 +317,10 @@ fn reachable(paths: &Map<String, Value>, schemas: &Map<String, Value>) -> BTreeS
 }
 
 struct Args {
-    registry: String,
+    registry: Option<String>,
     out: PathBuf,
     check: bool,
+    emit_parity_check: bool,
 }
 
 fn args() -> Args {
@@ -315,6 +328,7 @@ fn args() -> Args {
     let mut registry = std::env::var("HANZO_REGISTRY").ok();
     let mut out = manifest.join("spec/cloud.json");
     let mut check = false;
+    let mut emit_parity_check = false;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -322,6 +336,11 @@ fn args() -> Args {
         let flag = argv[i].clone();
         if flag == "--check" {
             check = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--emit-parity-check" {
+            emit_parity_check = true;
             i += 1;
             continue;
         }
@@ -333,27 +352,24 @@ fn args() -> Args {
             "--registry" => registry = Some(val),
             "--out" => out = PathBuf::from(val),
             other => panic!(
-                "usage: genspec --registry <url|path> [--out <path>] [--check]\nunknown: {other}"
+                "usage: genspec --registry <url|path> [--out <path>] [--check] | --emit-parity-check\nunknown: {other}"
             ),
         }
         i += 2;
     }
-    // NO DEFAULT. A default would have to name a host, and a host cannot say
-    // which deploy it was — every stale capture ever committed satisfied
-    // "provenance names the wire". The document is passed BY VALUE at the ref
-    // `.spec-lock` records; `make spec` fetches it and sets HANZO_REGISTRY.
-    let registry = registry.unwrap_or_else(|| {
+    if !emit_parity_check && registry.is_none() {
         panic!(
             "genspec: no document. Pass --registry <url|path> or set HANZO_REGISTRY to \
              hanzoai/cloud's openapi.yaml AT A RELEASE REF — `make spec` does both from .spec-lock. \
              There is deliberately no default: api.hanzo.ai names a host, and a host cannot say \
              which deploy a capture describes."
-        )
-    });
+        );
+    }
     Args {
         registry,
         out,
         check,
+        emit_parity_check,
     }
 }
 
@@ -399,7 +415,24 @@ async fn read_registry(src: &str) -> (Value, String) {
 #[tokio::main]
 async fn main() {
     let a = args();
-    let (registry, digest) = read_registry(&a.registry).await;
+    if a.emit_parity_check {
+        let reg = op::OperationRegistry::canonical();
+        match emit::verify_parity(&reg) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).expect("encode parity report")
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("genspec --emit-parity-check: FAILED — {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let registry_arg = a.registry.as_deref().expect("registry checked in args()");
+    let (registry, digest) = read_registry(registry_arg).await;
     let reg = Registry::read(&registry);
 
     // WHAT the document is, not WHERE this run happened to read it. A provenance
@@ -522,7 +555,7 @@ async fn main() {
             eprintln!(
                 "genspec --check: {} is current with {} ({} bytes)",
                 a.out.display(),
-                a.registry,
+                registry_arg,
                 bytes.len()
             );
             return;

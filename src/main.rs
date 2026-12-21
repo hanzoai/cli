@@ -58,7 +58,7 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 14 canonical nouns + 8 universal lifecycle verbs + 3 onboarding verbs (25 total).
+/// 14 canonical nouns + 8 universal lifecycle verbs + 4 onboarding/connection verbs (26 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
@@ -241,7 +241,7 @@ enum Commands {
         json: bool,
     },
 
-    // ── 3 Onboarding Verbs ───────────────────────────────────────────────────
+    // ── 4 Onboarding & Connection Verbs ──────────────────────────────────────
     /// Sign in with Hanzo IAM (or another provider via `--provider`)
     Login {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
@@ -265,6 +265,18 @@ enum Commands {
         force: bool,
         #[command(flatten)]
         memory: commands::init::MemoryArgs,
+    },
+
+    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Link {
+        /// Optional local port or URL to publish over Hanzo ZT (e.g. `3000`, `127.0.0.1:8080`)
+        #[arg(value_parser = parse_link_target)]
+        target: Option<String>,
+        #[command(subcommand)]
+        command: Option<LinkCommands>,
+        #[command(flatten)]
+        opts: commands::link::LinkOpts,
     },
 
     /// Check auth, devices, GPU, models, runtimes, endpoints, project, and permissions (`--fix`, `--json`)

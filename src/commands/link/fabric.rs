@@ -52,8 +52,131 @@ pub struct Install {
     pub system: bool,
 }
 
+/// `hanzo link ssh [MACHINE] [--port PORT] [-l USER] [--install]` — enable IAM-secured
+/// `ssh.zt` automatically (or connect directly to a remote machine over Hanzo ZT).
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_ssh(
+    cfg: &mut Config,
+    machine: Option<String>,
+    port: u16,
+    user: Option<String>,
+    signer: Signer,
+    install: Install,
+    args: Vec<String>,
+) -> Result<()> {
+    if let Some(target_machine) = machine {
+        return crate::commands::ssh::run(
+            cfg,
+            target_machine,
+            user,
+            crate::commands::ssh::Via::Zt,
+            args,
+        )
+        .await;
+    }
+    let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
+    let target = format!("127.0.0.1:{port}");
+    let dns = self::publish(&caller, "ssh", &target).await?;
+    println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
+    let what = format!("host IAM-secured ssh.zt on 127.0.0.1:{port}");
+    tunnel(
+        cfg,
+        &signer,
+        &install,
+        "ssh",
+        what,
+        zt::Mode::Host,
+        vec!["ssh".into(), "--port".into(), port.to_string()],
+    )
+    .await
+}
+
+/// `hanzo link git [--port PORT] [--host] [--install]` — configure and connect PQ `git.zt`
+/// automatically over Hanzo ZT (or host local git over ZT with `--host`).
+pub async fn connect_git(
+    cfg: &mut Config,
+    port: u16,
+    host_mode: bool,
+    signer: Signer,
+    install: Install,
+) -> Result<()> {
+    if host_mode {
+        let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
+        let target = format!("127.0.0.1:{port}");
+        let dns = self::publish(&caller, "git", &target).await?;
+        println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
+        let what = format!("host PQ git.zt on 127.0.0.1:{port}");
+        return tunnel(
+            cfg,
+            &signer,
+            &install,
+            "git",
+            what,
+            zt::Mode::Host,
+            vec!["git".into(), "--host".into(), "--port".into(), port.to_string()],
+        )
+        .await;
+    }
+    ensure_git_zt_ssh_config(port)?;
+    let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
+    let fqn = caller.scope("git.hanzo")?;
+    let who = format!("{}/{}", caller.who.owner, caller.who.name);
+    let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
+        anyhow!(
+            "{who} has no identity on Hanzo ZT — run `hanzo link` first to join the fabric"
+        )
+    })?;
+    let checked = session.dial_only(&who).await;
+    session.close().await;
+    checked?;
+    let what = format!("connect PQ git.zt ({fqn}) on 127.0.0.1:{port}");
+    tunnel(
+        cfg,
+        &signer,
+        &install,
+        "git",
+        what,
+        zt::Mode::Proxy { service: fqn, port },
+        vec!["git".into(), "--port".into(), port.to_string()],
+    )
+    .await
+}
+
+/// Idempotently ensure a `Host git.zt` stanza exists in `~/.ssh/config` pointing at
+/// `127.0.0.1:<port>` so `git clone git@git.zt:org/repo.git` works with zero ceremony.
+pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).context("creating ~/.ssh")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let cfg_path = ssh_dir.join("config");
+    let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == "Host git.zt") {
+        return Ok(());
+    }
+    let block = format!(
+        "\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
+    );
+    let mut updated = existing;
+    updated.push_str(&block);
+    std::fs::write(&cfg_path, updated).context("writing ~/.ssh/config")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 /// `hanzo link host [NAME HOST:PORT]` — host this identity's services on the
 /// network. With a name, publish it first and take its host role.
+#[allow(dead_code)]
 pub async fn host(
     cfg: &mut Config,
     publish: Option<(String, String)>,
@@ -132,6 +255,7 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
 }
 
 /// `hanzo link dial SERVICE PORT` — carry local `PORT` to a service.
+#[allow(dead_code)]
 pub async fn dial(
     cfg: &mut Config,
     service: String,

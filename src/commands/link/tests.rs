@@ -332,7 +332,6 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
 
     let parsed = crate::Cli::try_parse_from([
         "hanzo",
-        "compute",
         "link",
         "--name",
         "evo",
@@ -343,14 +342,17 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
         "--once",
         "--json",
     ])
-    .expect("hanzo compute link accepts moved device-host flags");
+    .expect("top-level hanzo link accepts moved device-host flags");
 
-    let Some(crate::Commands::Compute {
-        command: crate::ComputeCommands::Link { command, opts },
+    let Some(crate::Commands::Link {
+        target,
+        command,
+        opts,
     }) = parsed.command
     else {
-        panic!("expected Commands::Compute(ComputeCommands::Link)");
+        panic!("expected Commands::Link");
     };
+    assert!(target.is_none());
     assert!(command.is_none());
     assert_eq!(opts.name.as_deref(), Some("evo"));
     assert_eq!(
@@ -370,27 +372,40 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     assert!(host.json);
     assert!(host.share_providers);
 
-    // Bare `hanzo compute link` defaults to org share (`private == false`) and no explicit device flags.
-    let bare = crate::Cli::try_parse_from(["hanzo", "compute", "link"])
-        .expect("bare hanzo compute link parses");
-    let Some(crate::Commands::Compute {
-        command:
-            crate::ComputeCommands::Link {
-                command: None,
-                opts: bare_opts,
-            },
+    // Bare `hanzo link` defaults to org share (`private == false`) and no explicit device flags.
+    let bare = crate::Cli::try_parse_from(["hanzo", "link"]).expect("bare hanzo link parses");
+    let Some(crate::Commands::Link {
+        target: None,
+        command: None,
+        opts: bare_opts,
     }) = bare.command
     else {
-        panic!("expected bare ComputeCommands::Link");
+        panic!("expected bare Commands::Link");
     };
     assert!(!bare_opts.private);
     assert!(!bare_opts.once);
     assert!(!bare_opts.has_explicit_device_flags());
 
-    // Flags conflict cleanly with subcommands (`args_conflicts_with_subcommands = true`).
-    assert!(crate::Cli::try_parse_from(["hanzo", "compute", "link", "--private", "status"]).is_err());
+    // `hanzo link 3000` publishes a local port directly over Hanzo ZT.
+    let port_link =
+        crate::Cli::try_parse_from(["hanzo", "link", "3000"]).expect("hanzo link 3000 parses");
+    let Some(crate::Commands::Link {
+        target: Some(port),
+        command: None,
+        ..
+    }) = port_link.command
+    else {
+        panic!("expected Commands::Link with port target");
+    };
+    assert_eq!(port, "3000");
 
-    // Duplicate `hanzo compute devices link` and top-level `hanzo link` are gone (no alias, no shim).
+    // Flags conflict cleanly with subcommands (`args_conflicts_with_subcommands = true`).
+    assert!(crate::Cli::try_parse_from(["hanzo", "link", "--private", "ls"]).is_err());
+
+    // Nested duplicates and legacy host/dial ceremony are gone (strict one-way).
+    assert!(crate::Cli::try_parse_from(["hanzo", "compute", "link"]).is_err());
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link"]).is_err());
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link", "--private"]).is_err());
+    assert!(crate::Cli::try_parse_from(["hanzo", "link", "host", "ssh", "127.0.0.1:22"]).is_err());
+    assert!(crate::Cli::try_parse_from(["hanzo", "link", "dial", "git.hanzo", "2222"]).is_err());
 }

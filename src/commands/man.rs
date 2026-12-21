@@ -1,8 +1,9 @@
 //! The root man page — what `hanzo --help` prints.
 //!
-//! Renders strictly the 25 canonical top-level commands read directly off the
-//! Clap parser: 14 canonical nouns, 8 universal lifecycle verbs, and 3 onboarding
-//! verbs. Generated cloud products live cleanly beneath `hanzo cloud <product>`.
+//! Renders strictly the 26 canonical top-level commands read directly off the
+//! Clap parser: 14 canonical nouns, 8 universal lifecycle verbs, and 4 onboarding
+//! & connection verbs (`login`, `init`, `link`, `doctor`). Generated cloud
+//! products live cleanly beneath `hanzo cloud <product>`.
 
 use colored::Colorize;
 
@@ -15,7 +16,7 @@ pub const LIFECYCLE_VERBS: &[&str] = &[
     "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
 ];
 
-pub const ONBOARDING_VERBS: &[&str] = &["login", "init", "doctor"];
+pub const ONBOARDING_VERBS: &[&str] = &["login", "init", "link", "doctor"];
 
 fn b(s: &str) -> String {
     s.bold().to_string()
@@ -50,7 +51,7 @@ fn about_of(cmd: &clap::Command, name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Render the consolidated root man page for the 25 canonical top-level commands.
+/// Render the consolidated root man page for the 26 canonical top-level commands.
 pub fn page(cmd: &clap::Command) -> String {
     let mut cmd = cmd.clone();
     cmd.build();
@@ -81,7 +82,7 @@ pub fn page(cmd: &clap::Command) -> String {
         "    The hanzo CLI consolidates development, research, model weights, datasets,\n\
          \x20   HMEM memory banks, agents, compute fleets, and cloud products into one\n\
          \x20   orthogonal pure-Rust grammar: 14 canonical nouns, 8 lifecycle verbs, and\n\
-         \x20   3 onboarding verbs.\n\n\
+         \x20   4 onboarding/connection verbs.\n\n\
          \x20   `hanzo` on its own starts an AI coding session (`hanzo dev` is the same).\n\
          \x20   Sign in with `hanzo login` (or `hanzo auth login`); stream live events with\n\
          \x20   `hanzo watch`; inspect cloud products under `hanzo cloud`.\n\n",
@@ -164,7 +165,7 @@ mod tests {
             .chain(ONBOARDING_VERBS.iter())
             .copied()
             .collect();
-        assert_eq!(expected.len(), 25);
+        assert_eq!(expected.len(), 26);
 
         let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
         let actual_set: std::collections::BTreeSet<&str> = merged
@@ -172,7 +173,7 @@ mod tests {
             .map(clap::Command::get_name)
             .collect();
         assert_eq!(actual_set, expected_set);
-        assert_eq!(merged.get_subcommands().count(), 25);
+        assert_eq!(merged.get_subcommands().count(), 26);
 
         for name in &expected {
             let sub = hand.find_subcommand(name).expect("command exists");
@@ -211,14 +212,18 @@ mod tests {
     }
 
     #[test]
-    fn hanzo_compute_link_is_the_only_link_command() {
+    fn hanzo_link_is_the_only_link_command() {
         let hand = crate::Cli::command();
+        assert!(
+            hand.find_subcommand("link").is_some(),
+            "top-level `hanzo link` must be present"
+        );
         let compute = hand
             .find_subcommand("compute")
             .expect("`hanzo compute` must be present");
         assert!(
-            compute.find_subcommand("link").is_some(),
-            "`hanzo compute link` must be present"
+            compute.find_subcommand("link").is_none(),
+            "nested `hanzo compute link` must not exist"
         );
         let devices = compute
             .find_subcommand("devices")

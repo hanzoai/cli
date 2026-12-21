@@ -90,5 +90,7 @@ test:
       HOME="$tmp" make test
       left=$(find "$tmp" -mindepth 1 | head -20)
       [ -z "$left" ] || { echo "::error::the test suite wrote into HOME:"; echo "$left"; exit 1; }
+  - name: operation-parity
+    run: cargo test --locked --test release5_operation_parity
   - name: clippy
     run: rustup component add clippy && cargo clippy --locked --all-targets -- -D warnings

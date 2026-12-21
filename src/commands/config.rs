@@ -11,7 +11,65 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
+use crate::commands::product::{emit, OperationRegistry};
 use crate::config::Config;
+
+/// Output surface format for `hanzo config schema`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaFormat {
+    #[value(name = "mcp")]
+    Mcp,
+    #[value(name = "json-schema")]
+    JsonSchema,
+    #[value(name = "openapi")]
+    Openapi,
+    #[value(name = "python-sdk")]
+    PythonSdk,
+    #[value(name = "desktop")]
+    Desktop,
+    #[value(name = "docs")]
+    Docs,
+}
+
+/// `hanzo config schema [--format ...] [--capabilities ...]` — emit schemas
+/// deterministically from the single unified `OperationRegistry`.
+pub fn schema(format: SchemaFormat, capabilities: &[String]) -> Result<()> {
+    let registry = if capabilities.is_empty() {
+        OperationRegistry::canonical()
+    } else {
+        OperationRegistry::surface_for_capabilities(capabilities)
+    };
+    match format {
+        SchemaFormat::Mcp => {
+            println!("{}", serde_json::to_string_pretty(&emit::emit_mcp_tools(&registry))?);
+        }
+        SchemaFormat::JsonSchema => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&emit::emit_json_schema(&registry))?
+            );
+        }
+        SchemaFormat::Openapi => {
+            println!("{}", serde_json::to_string_pretty(&emit::emit_openapi(&registry))?);
+        }
+        SchemaFormat::PythonSdk => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&emit::emit_python_sdk_manifest(&registry))?
+            );
+        }
+        SchemaFormat::Desktop => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&emit::emit_desktop_actions(&registry))?
+            );
+        }
+        SchemaFormat::Docs => {
+            print!("{}", emit::emit_docs_markdown(&registry));
+        }
+    }
+    Ok(())
+}
 
 /// `hanzo config list` — the whole config as pretty TOML.
 pub fn list(cfg: &Config) -> Result<()> {

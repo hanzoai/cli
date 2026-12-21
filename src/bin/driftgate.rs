@@ -151,7 +151,6 @@ use curation::{Curated, Instead};
 // `hanzo` reads the rest of every row. Two readers of one value legitimately use
 // different halves of it, which is what `dead_code` cannot know.
 #[path = "../commands/product/op.rs"]
-#[allow(dead_code)]
 mod op;
 #[allow(unused_imports)] // `Field` and `Ty` are used BY `generated` through `super::`.
 use op::{Field, Op, Ty};
@@ -173,8 +172,8 @@ const NONSENSE: &str = "zzq9-no-such-route";
 const CONFIRM: usize = 3;
 
 /// How many served products the curation table had to excuse the last time
-/// anyone looked (`link` -> `auth link`; `git` and `ci` are flat top-level commands).
-const EXCUSED: usize = 1;
+/// anyone looked (`link`, `git`, `ci`, and `cd` are all flat top-level commands).
+const EXCUSED: usize = 0;
 
 /// Routes cloud's own live table names and cloud's own host answers 404 to — a
 /// route registered with a dead mount behind it. A CEILING, not an equality, and
