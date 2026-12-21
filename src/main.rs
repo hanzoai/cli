@@ -102,6 +102,10 @@ enum Commands {
     #[command(alias = "device")]
     Devices(commands::devices::DevicesArgs),
 
+    /// Manage org GPUs, inspect availability, view the GPU queue, and run GPU workloads (`/v1/gpus`)
+    #[command(visible_alias = "gpus")]
+    Gpu(commands::gpu::GpuArgs),
+
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
@@ -452,11 +456,7 @@ enum Commands {
     },
 
     /// Live telemetry inspector and cluster dashboard for GPU inference cluster & models
-    #[command(
-        visible_alias = "top",
-        visible_alias = "gpu",
-        visible_alias = "telemetry"
-    )]
+    #[command(visible_alias = "top", visible_alias = "telemetry")]
     Monitor(commands::monitor::Args),
 
     /// Print the CLI version
