@@ -7,8 +7,8 @@ use ratatui::{
 };
 
 use super::{
-    age, canonical_os_arch, dim, gpu_name, mem_pct, now, panel, tokens, Board, Pane, Reading, Unit,
-    BORDER, BORDER_FOCUS, DIM, SOFT,
+    age, canonical_os_arch, dim, mem_pct, now, panel, tokens, Board, Pane, Reading, Unit, BORDER,
+    BORDER_FOCUS, DIM, SOFT,
 };
 use crate::commands::console::fuzzy::Query;
 use crate::commands::console::lens::{self, lit};
@@ -221,12 +221,12 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         let off = caps.is_some_and(|c| c.gpu_off());
         let gpu: String = match (off, u.spec.gpus.is_empty()) {
             (true, true) => "off".into(),
-            (true, false) => format!("off · {}", gpu_name(&u.spec))
-                .chars()
-                .take(gw - 1)
-                .collect(),
+            (true, false) => format!(
+                "off · {}",
+                super::gpu_display(&u.spec, gw.saturating_sub(7))
+            ),
             (false, true) => "—".into(),
-            (false, false) => gpu_name(&u.spec).chars().take(gw - 1).collect(),
+            (false, false) => super::gpu_display(&u.spec, gw - 1),
         };
         let cap: String = caps
             .map(|c| c.held())
