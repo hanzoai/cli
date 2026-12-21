@@ -9,7 +9,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -120,40 +120,65 @@ fn probe_live_model_id(engine_url: &str, requested: &str) -> String {
     wanted.to_string()
 }
 
-/// Ensure `~/.hanzo/bot-local` holds a valid `bot.json` and compact workspace wired to
-/// the local `hanzo-engine` OpenAI-compatible endpoint (`http://127.0.0.1:1234/v1`).
-pub fn ensure_local_bot_state(
-    model: &str,
-    engine_url: &str,
-    gateway_port: u16,
-) -> Result<(PathBuf, PathBuf, String)> {
-    let resolved_model = probe_live_model_id(model_engine_url(engine_url), model);
-    let state_dir = dirs::home_dir()
-        .context("no home directory")?
-        .join(".hanzo")
-        .join("bot-local");
-    let workspace_dir = state_dir.join("workspace");
-    std::fs::create_dir_all(&workspace_dir)
-        .with_context(|| format!("creating {}", workspace_dir.display()))?;
-
-    let soul_path = workspace_dir.join("SOUL.md");
-    let canonical_soul = crate::commands::prompt::HANZO_PROMPT;
-    let should_write_soul = match std::fs::read_to_string(&soul_path) {
-        Ok(existing) => {
-            existing.starts_with("# Hanzo Local Bot") || !existing.contains("# Hanzo Rules")
+/// Load or create a per-install 256-bit random gateway bearer token at `<state_dir>/gateway.token`
+/// (mode 0600 on Unix) so the local bot gateway never runs unauthenticated.
+fn ensure_gateway_token(state_dir: &Path) -> Result<String> {
+    let token_path = state_dir.join("gateway.token");
+    if let Ok(existing) = std::fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Ok(trimmed.to_string());
         }
-        Err(_) => true,
-    };
-    if should_write_soul {
-        std::fs::write(&soul_path, canonical_soul)?;
     }
+    let mut raw = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw)
+        .map_err(|_| anyhow!("failed to generate random gateway token"))?;
+    let mut token = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut token, "{b:02x}");
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&token_path)
+            .with_context(|| format!("creating {}", token_path.display()))?;
+        f.write_all(token.as_bytes())
+            .with_context(|| format!("writing {}", token_path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&token_path, &token)
+            .with_context(|| format!("writing {}", token_path.display()))?;
+    }
+    Ok(token)
+}
 
-    let base_v1 = format!("{}/v1", model_engine_url(engine_url));
-    let cfg_json = json!({
+fn build_local_bot_config(
+    workspace_dir: &Path,
+    resolved_model: &str,
+    base_v1: &str,
+    gateway_port: u16,
+    gateway_token: &str,
+) -> Value {
+    json!({
         "gateway": {
             "mode": "local",
             "port": gateway_port,
-            "auth": { "mode": "none" },
+            "auth": {
+                "mode": "token",
+                "token": gateway_token
+            },
             "controlUi": {
                 "allowedOrigins": [
                     "http://localhost:5173",
@@ -161,8 +186,8 @@ pub fn ensure_local_bot_state(
                     format!("http://localhost:{gateway_port}"),
                     format!("http://127.0.0.1:{gateway_port}")
                 ],
-                "allowInsecureAuth": true,
-                "dangerouslyDisableDeviceAuth": true,
+                "allowInsecureAuth": false,
+                "dangerouslyDisableDeviceAuth": false,
                 "basePath": "/__bot__"
             }
         },
@@ -193,11 +218,84 @@ pub fn ensure_local_bot_state(
                 }
             }
         }
-    });
+    })
+}
+
+fn build_gateway_argv(port: u16, force: bool) -> Vec<String> {
+    let mut argv = vec![
+        "gateway".to_string(),
+        "--allow-unconfigured".to_string(),
+        "--auth".to_string(),
+        "token".to_string(),
+        "--bind".to_string(),
+        "loopback".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    if force {
+        argv.push("--force".to_string());
+    }
+    argv
+}
+
+/// Ensure `~/.hanzo/bot-local` holds a valid `bot.json` and compact workspace wired to
+/// the local `hanzo-engine` OpenAI-compatible endpoint (`http://127.0.0.1:1234/v1`).
+pub fn ensure_local_bot_state(
+    model: &str,
+    engine_url: &str,
+    gateway_port: u16,
+) -> Result<(PathBuf, PathBuf, String)> {
+    let resolved_model = probe_live_model_id(model_engine_url(engine_url), model);
+    let state_dir = dirs::home_dir()
+        .context("no home directory")?
+        .join(".hanzo")
+        .join("bot-local");
+    let workspace_dir = state_dir.join("workspace");
+    std::fs::create_dir_all(&workspace_dir)
+        .with_context(|| format!("creating {}", workspace_dir.display()))?;
+
+    let soul_path = workspace_dir.join("SOUL.md");
+    let canonical_soul = crate::commands::prompt::HANZO_PROMPT;
+    let should_write_soul = match std::fs::read_to_string(&soul_path) {
+        Ok(existing) => {
+            existing.starts_with("# Hanzo Local Bot") || !existing.contains("# Hanzo Rules")
+        }
+        Err(_) => true,
+    };
+    if should_write_soul {
+        std::fs::write(&soul_path, canonical_soul)?;
+    }
+
+    let gateway_token = ensure_gateway_token(&state_dir)?;
+    let base_v1 = format!("{}/v1", model_engine_url(engine_url));
+    let cfg_json = build_local_bot_config(
+        &workspace_dir,
+        &resolved_model,
+        &base_v1,
+        gateway_port,
+        &gateway_token,
+    );
 
     let cfg_path = state_dir.join("bot.json");
-    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json)?)
-        .with_context(|| format!("writing {}", cfg_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&cfg_path)
+            .with_context(|| format!("creating {}", cfg_path.display()))?;
+        f.write_all(&serde_json::to_vec_pretty(&cfg_json)?)
+            .with_context(|| format!("writing {}", cfg_path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json)?)
+            .with_context(|| format!("writing {}", cfg_path.display()))?;
+    }
 
     Ok((state_dir, cfg_path, resolved_model))
 }
@@ -336,25 +434,15 @@ pub async fn gateway(
         format!("http://127.0.0.1:{port}/__bot__").underline()
     );
 
-    let mut argv = vec![
-        "gateway".to_string(),
-        "--allow-unconfigured".to_string(),
-        "--auth".to_string(),
-        "none".to_string(),
-        "--bind".to_string(),
-        "loopback".to_string(),
-        "--port".to_string(),
-        port.to_string(),
-    ];
-    if force {
-        argv.push("--force".to_string());
-    }
+    let gateway_token = ensure_gateway_token(&state_dir)?;
+    let argv = build_gateway_argv(port, force);
     let envs = vec![
         ("BOT_STATE_DIR".to_string(), state_dir.display().to_string()),
         (
             "BOT_CONFIG_PATH".to_string(),
             cfg_path.display().to_string(),
         ),
+        ("BOT_GATEWAY_TOKEN".to_string(), gateway_token),
     ];
     let title = format!("hanzo bot gateway :{port} ({resolved_model})");
     launch::exec_linked(cfg, "bot", &title, &bin, &argv, envs).await
@@ -729,5 +817,40 @@ mod tests {
         let noisy = "[wallet-deduct] usage={\"input\":0,\"output\":0}\n{\"payloads\":[{\"text\":\"Hello!\"}]}";
         let v = extract_json_object(noisy).unwrap();
         assert_eq!(v["payloads"][0]["text"], "Hello!");
+    }
+
+    #[test]
+    fn local_bot_config_enforces_token_auth_and_forbids_insecure_bypasses() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok1 = ensure_gateway_token(dir.path()).unwrap();
+        assert_eq!(tok1.len(), 64, "token must be 256-bit hex");
+        let tok2 = ensure_gateway_token(dir.path()).unwrap();
+        assert_eq!(tok1, tok2, "existing gateway token must be reused");
+
+        let cfg = build_local_bot_config(
+            dir.path(),
+            "zen-nano",
+            "http://127.0.0.1:1234/v1",
+            19001,
+            &tok1,
+        );
+        assert_eq!(cfg["gateway"]["auth"]["mode"], "token");
+        assert_eq!(cfg["gateway"]["auth"]["token"], tok1);
+        assert_eq!(cfg["gateway"]["controlUi"]["allowInsecureAuth"], false);
+        assert_eq!(
+            cfg["gateway"]["controlUi"]["dangerouslyDisableDeviceAuth"],
+            false
+        );
+
+        let argv = build_gateway_argv(19001, false);
+        assert!(
+            !argv.contains(&"none".to_string()),
+            "gateway argv must never disable auth"
+        );
+        let auth_idx = argv
+            .iter()
+            .position(|a| a == "--auth")
+            .expect("--auth flag required");
+        assert_eq!(argv.get(auth_idx + 1).map(String::as_str), Some("token"));
     }
 }
