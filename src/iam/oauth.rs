@@ -558,6 +558,61 @@ pub async fn spend(origin: &str, held: &TokenSet) -> Result<TokenSet> {
     }
 }
 
+/// RFC 8693 OAuth 2.0 Token Exchange grant type.
+pub const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+/// RFC 8693 access-token subject token type.
+pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+/// Exchange an active access token for one scoped to `audience` via RFC 8693
+/// (`POST {origin}/v1/iam/oauth/token`).
+///
+/// If `access_token` already carries `audience` in its `aud` claim, returns it
+/// directly without a network round-trip.
+pub async fn exchange_for_audience(
+    origin: &str,
+    access_token: &str,
+    audience: &str,
+) -> Result<String> {
+    let audience = audience.trim();
+    if audience.is_empty() {
+        bail!("resource/audience must not be empty");
+    }
+    if identity::has_audience(access_token, audience) {
+        return Ok(access_token.to_string());
+    }
+    let url = paths::iam_url(origin, TOKEN);
+    let resp = tls_builder()
+        .timeout(REFRESH_TIMEOUT)
+        .build()
+        .context("building the IAM client")?
+        .post(&url)
+        .form(&[
+            ("grant_type", TOKEN_EXCHANGE_GRANT_TYPE),
+            ("subject_token", access_token),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("audience", audience),
+        ])
+        .send()
+        .await
+        .with_context(|| format!("calling IAM token exchange at {url}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("token exchange for audience `{audience}` failed ({status}): {body}");
+    }
+    #[derive(Deserialize)]
+    struct ExchangeResponse {
+        access_token: String,
+    }
+    let parsed: ExchangeResponse = serde_json::from_str(&body)
+        .context("parsing token exchange response (missing `access_token`)")?;
+    let token = parsed.access_token.trim().to_string();
+    if token.is_empty() {
+        bail!("IAM token exchange returned an empty access_token");
+    }
+    Ok(token)
+}
+
 /// End the session AT THE SERVER (RFC 7009): revoking a refresh token deletes its
 /// whole rotation family, so nothing can be minted from it again.
 ///

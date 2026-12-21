@@ -136,6 +136,39 @@ pub fn party(access_token: &str) -> Option<String> {
         .filter(|client| !client.trim().is_empty())
 }
 
+/// Whether `access_token`'s `aud` claim already includes `audience`.
+///
+/// Same unverified local decode as [`party`]: used only to decide whether an
+/// RFC 8693 token exchange can be skipped; the target resource server verifies
+/// the signature and `aud` claim authoritatively.
+pub fn has_audience(access_token: &str, audience: &str) -> bool {
+    let audience = audience.trim();
+    if audience.is_empty() {
+        return false;
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Aud {
+        One(String),
+        Many(Vec<String>),
+    }
+    #[derive(Deserialize)]
+    struct AudClaim {
+        aud: Option<Aud>,
+    }
+    let Some(raw) = payload(access_token) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<AudClaim>(&raw) else {
+        return false;
+    };
+    match claims.aud {
+        Some(Aud::One(aud)) => aud == audience,
+        Some(Aud::Many(auds)) => auds.iter().any(|a| a == audience),
+        None => false,
+    }
+}
+
 /// A JWT's claims segment, decoded. `None` for anything that is not one.
 ///
 /// JWT payloads are base64url WITHOUT padding (RFC 7515 §2); a padded encoder is
@@ -417,5 +450,21 @@ mod tests {
         assert_eq!(orgs(&tok), vec!["hanzo", "carbon-district", "lux"]);
         assert!(orgs(&jwt("hanzo", "james")).is_empty());
         assert!(orgs("hk-not-a-jwt").is_empty());
+    }
+
+    #[test]
+    fn has_audience_matches_string_and_array_claims() {
+        let single = claims_jwt(r#"{"owner":"hanzo","name":"z","aud":"hanzo-git"}"#);
+        assert!(has_audience(&single, "hanzo-git"));
+        assert!(!has_audience(&single, "hanzo-cli"));
+        assert!(!has_audience(&single, ""));
+
+        let multi = claims_jwt(r#"{"owner":"hanzo","name":"z","aud":["hanzo-cli","hanzo-git"]}"#);
+        assert!(has_audience(&multi, "hanzo-git"));
+        assert!(has_audience(&multi, "hanzo-cli"));
+        assert!(!has_audience(&multi, "other"));
+
+        assert!(!has_audience(&jwt("hanzo", "z"), "hanzo-git"));
+        assert!(!has_audience("not-a-jwt", "hanzo-git"));
     }
 }

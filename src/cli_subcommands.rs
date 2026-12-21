@@ -1205,6 +1205,54 @@ pub(crate) enum AuthCommands {
         brand: String,
         #[arg(long)]
         network: Option<String>,
+        /// Target audience/resource (exchanges via RFC 8693 when needed, e.g. `hanzo-git`)
+        #[arg(long, value_name = "AUD")]
+        resource: Option<String>,
+        /// Hanzo API base URL for RFC 8693 token exchange
+        #[arg(long = "api-url", env = "HANZO_API_URL", default_value = commands::auth::DEFAULT_API_URL)]
+        api_url: String,
+    },
+    /// Mint a short-lived OpenSSH user certificate via Hanzo IAM
+    #[command(name = "ssh-cert")]
+    SshCert {
+        /// Path to SSH public key (default: ~/.ssh/id_ed25519.pub)
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+        /// Path to write the signed certificate (default: ~/.ssh/hanzo-cert.pub)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Certificate lifetime (default: 8h, max: 24h)
+        #[arg(long, value_name = "DUR", default_value = commands::auth::DEFAULT_SSH_CERT_TTL)]
+        ttl: String,
+        /// Optional CIDR source-address critical option (e.g. 203.0.113.0/24)
+        #[arg(long = "source-address", value_name = "CIDR")]
+        source_address: Option<String>,
+        /// Target audience/resource for the certificate token
+        #[arg(long, value_name = "AUD", default_value = commands::auth::DEFAULT_GIT_RESOURCE)]
+        resource: String,
+        /// Hanzo API base URL
+        #[arg(long = "api-url", env = "HANZO_API_URL", default_value = commands::auth::DEFAULT_API_URL)]
+        api_url: String,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        /// Suppress stdout output on success
+        #[arg(long)]
+        quiet: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Git credential helper for factory.hanzo.ai and git.hanzo.ai
+    #[command(name = "git-credential")]
+    GitCredential {
+        /// Git credential operation (`get`, `store`, or `erase`)
+        #[arg(value_enum)]
+        operation: commands::auth::GitCredentialOp,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        /// Hanzo API base URL for RFC 8693 token exchange
+        #[arg(long = "api-url", env = "HANZO_API_URL", default_value = commands::auth::DEFAULT_API_URL)]
+        api_url: String,
     },
     /// Manage SSH public keys via Hanzo IAM (`list`, `add`, `delete`)
     #[command(name = "ssh-key")]
