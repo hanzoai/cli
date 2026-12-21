@@ -34,6 +34,16 @@ impl GpuBackend {
             Self::Rocm => "rocm",
         }
     }
+
+    /// Canonical uppercase backend identifier expected by `hanzod`'s `tasks_worker`
+    /// (`hardware.rs` / `claim.rs`) in `input.required_backend`.
+    pub fn as_worker_str(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA",
+            Self::Metal => "METAL",
+            Self::Rocm => "ROCM",
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +160,7 @@ pub enum GpuCommand {
         /// Schedule execution only when a matching GPU is idle
         #[arg(long = "when-idle")]
         when_idle: bool,
-        /// Optional activity/workload type (e.g. `train`, `eval`, `bench`, `render`)
+        /// Optional activity/workload type (defaults to `hanzod.run`; e.g. `research.bench`, `fn.run`)
         #[arg(long = "type", value_name = "TYPE")]
         act_type: Option<String>,
         /// Emit raw JSON
@@ -351,11 +361,45 @@ fn format_number(n: f64) -> String {
     }
 }
 
-fn json_number(n: f64) -> Value {
-    if n.fract().abs() < f64::EPSILON && n >= 0.0 && n <= (u64::MAX as f64) {
-        json!(n as u64)
+pub(crate) const DEFAULT_RUN_TYPE: &str = "hanzod.run";
+
+/// Formats CLI command tokens into the single shell command string read by `hanzod`'s
+/// `tasks_worker` (`claim.rs`: `input.get("command").and_then(Value::as_str)`), which
+/// executes via `/bin/sh -lc`.
+///
+/// - A single argument (`hanzo gpu run -- nvidia-smi` or
+///   `hanzo gpu run -- "python3 eval.py && echo done"`) is preserved verbatim after trimming.
+/// - Multiple arguments (`hanzo gpu run -- python3 train.py --msg "hello world"`) are
+///   POSIX single-quoted as needed and space-joined so argv boundaries survive `/bin/sh -lc`.
+pub(crate) fn format_shell_command(command: &[String]) -> Result<String> {
+    if command.is_empty() {
+        bail!("a command is required after `--` (e.g. `hanzo gpu run -- nvidia-smi`)");
+    }
+    if command.len() == 1 {
+        let trimmed = command[0].trim();
+        if trimmed.is_empty() {
+            bail!("a non-empty command is required after `--`");
+        }
+        return Ok(trimmed.to_string());
+    }
+    if command[0].trim().is_empty() {
+        bail!("a non-empty command is required after `--`");
+    }
+    Ok(command
+        .iter()
+        .map(|arg| shell_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:=,@%".contains(&b))
+    {
+        s.to_string()
     } else {
-        json!(n)
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -430,29 +474,43 @@ pub(crate) fn build_run_body(
     act_type: Option<&str>,
     command: &[String],
 ) -> Result<Value> {
-    if command.is_empty() {
-        bail!("a command is required after `--` (e.g. `hanzo gpu run -- nvidia-smi`)");
-    }
-    let mut body = Map::new();
-    body.insert("command".to_string(), json!(command));
-    if let Some(g) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("gpu".to_string(), json!(g));
-    }
+    let cmd = format_shell_command(command)?;
+
+    let mut input = Map::new();
+    input.insert("command".to_string(), Value::String(cmd));
     if let Some(b) = backend {
-        body.insert("backend".to_string(), json!(b.as_str()));
+        input.insert(
+            "required_backend".to_string(),
+            Value::String(b.as_worker_str().to_string()),
+        );
     }
     if let Some(gb) = memory_gb {
         if !gb.is_finite() || gb <= 0.0 {
             bail!("--memory-gb must be positive");
         }
-        body.insert("memory_gb".to_string(), json_number(gb));
+        // `hanzod` decodes `input.memory_gb` via `Value::as_u64()` (whole GiB).
+        // Round fractional requests UP so memory admission never under-reserves.
+        let whole_gb = gb.ceil() as u64;
+        input.insert("memory_gb".to_string(), json!(whole_gb));
     }
     if when_idle {
-        body.insert("when_idle".to_string(), Value::Bool(true));
+        input.insert("when_idle_only".to_string(), Value::Bool(true));
     }
-    if let Some(t) = act_type.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("type".to_string(), json!(t));
+
+    let job_type = act_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RUN_TYPE);
+
+    let mut body = Map::new();
+    body.insert("type".to_string(), Value::String(job_type.to_string()));
+    if let Some(g) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("gpu".to_string(), Value::String(g.to_string()));
     }
+    if when_idle {
+        body.insert("when_idle_only".to_string(), Value::Bool(true));
+    }
+    body.insert("input".to_string(), Value::Object(input));
     Ok(Value::Object(body))
 }
 

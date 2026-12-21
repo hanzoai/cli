@@ -281,32 +281,50 @@ fn list_and_queue_queries_and_paths_build_cleanly() {
 }
 
 #[test]
-fn build_run_body_serializes_expected_fields_and_omits_unset() {
+fn build_run_body_serializes_canonical_cloud_and_hanzod_envelope() {
     let minimal = build_run_body(None, None, None, false, None, &["nvidia-smi".into()])
         .expect("minimal run body");
-    assert_eq!(minimal, json!({ "command": ["nvidia-smi"] }));
+    assert_eq!(
+        minimal,
+        json!({
+            "type": "hanzod.run",
+            "input": {
+                "command": "nvidia-smi"
+            }
+        })
+    );
 
     let full = build_run_body(
         Some(" dgx:0 "),
         Some(GpuBackend::Cuda),
         Some(80.0),
         true,
-        Some(" train "),
-        &["python3".into(), "train.py".into(), "--fp16".into()],
+        Some(" research.bench "),
+        &[
+            "python3".into(),
+            "train.py".into(),
+            "--fp16".into(),
+            "--note".into(),
+            "hello world".into(),
+        ],
     )
     .expect("full run body");
     assert_eq!(
         full,
         json!({
-            "command": ["python3", "train.py", "--fp16"],
+            "type": "research.bench",
             "gpu": "dgx:0",
-            "backend": "cuda",
-            "memory_gb": 80,
-            "when_idle": true,
-            "type": "train"
+            "when_idle_only": true,
+            "input": {
+                "command": "python3 train.py --fp16 --note 'hello world'",
+                "required_backend": "CUDA",
+                "memory_gb": 80,
+                "when_idle_only": true
+            }
         })
     );
 
+    // Fractional memory rounds UP to whole GiB u64 (required by hanzod's Value::as_u64).
     let fractional = build_run_body(
         None,
         Some(GpuBackend::Rocm),
@@ -319,14 +337,105 @@ fn build_run_body_serializes_expected_fields_and_omits_unset() {
     assert_eq!(
         fractional,
         json!({
-            "command": ["rocminfo"],
-            "backend": "rocm",
-            "memory_gb": 24.5
+            "type": "hanzod.run",
+            "input": {
+                "command": "rocminfo",
+                "required_backend": "ROCM",
+                "memory_gb": 25
+            }
         })
     );
 
+    // Single pre-composed shell command stays verbatim; single quotes in multi-arg commands are escaped.
+    let pipeline = build_run_body(
+        None,
+        Some(GpuBackend::Metal),
+        Some(16.0),
+        false,
+        None,
+        &["python3 eval.py && echo done".into()],
+    )
+    .expect("pipeline command");
+    assert_eq!(pipeline["input"]["command"], "python3 eval.py && echo done");
+    assert_eq!(pipeline["input"]["required_backend"], "METAL");
+    assert_eq!(pipeline["input"]["memory_gb"], 16);
+
+    let quoted = format_shell_command(&[
+        "python3".into(),
+        "-c".into(),
+        "print('ok')".into(),
+        "".into(),
+    ])
+    .expect("quoted command");
+    assert_eq!(quoted, r#"python3 -c 'print('\''ok'\'')' ''"#);
+
     assert!(build_run_body(None, None, None, false, None, &[]).is_err());
+    assert!(build_run_body(None, None, None, false, None, &["   ".into()]).is_err());
     assert!(build_run_body(None, None, Some(0.0), false, None, &["echo".into()]).is_err());
+    assert!(build_run_body(None, None, Some(-4.0), false, None, &["echo".into()]).is_err());
+}
+
+#[test]
+fn build_run_body_matches_cloud_gpu_run_req_and_hanzod_tasks_worker_contract() {
+    // Mirror of hanzoai/cloud apps/compute/gpu_queue.go:gpuRunReq (deny_unknown_fields proves
+    // ZERO fields emitted by `build_run_body` are silently dropped by Go's JSON decoder).
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CloudGpuRunReq {
+        #[serde(rename = "type")]
+        act_type: String,
+        #[serde(default)]
+        gpu: Option<String>,
+        #[serde(default)]
+        when_idle_only: bool,
+        input: Value,
+    }
+
+    let body = build_run_body(
+        Some("dev_11111111111111111111111111111111:0"),
+        Some(GpuBackend::Cuda),
+        Some(48.0),
+        true,
+        None,
+        &["python3".into(), "bench.py".into(), "--batch-size".into(), "32".into()],
+    )
+    .expect("canonical gpu run body");
+
+    let wire = serde_json::to_string(&body).expect("serialize wire JSON");
+    let decoded: CloudGpuRunReq =
+        serde_json::from_str(&wire).expect("every top-level field must match cloud gpuRunReq");
+
+    assert_eq!(decoded.act_type, "hanzod.run");
+    assert_eq!(
+        decoded.gpu.as_deref(),
+        Some("dev_11111111111111111111111111111111:0")
+    );
+    assert!(decoded.when_idle_only);
+
+    // Exact assertions matching hanzoai/node daemon/src/tasks_worker/claim.rs:
+    // - command: input.get("command").and_then(Value::as_str)
+    // - required_backend: input.get("required_backend").and_then(Value::as_str) (CUDA/METAL/ROCM)
+    // - memory_gb: input.get("memory_gb").and_then(Value::as_u64) (whole GiB)
+    // - when_idle_only: input.get("when_idle_only").and_then(Value::as_bool)
+    assert_eq!(
+        decoded.input.get("command").and_then(Value::as_str),
+        Some("python3 bench.py --batch-size 32")
+    );
+    assert_eq!(
+        decoded
+            .input
+            .get("required_backend")
+            .and_then(Value::as_str),
+        Some("CUDA")
+    );
+    assert_eq!(
+        decoded.input.get("memory_gb").and_then(Value::as_u64),
+        Some(48)
+    );
+    assert_eq!(
+        decoded.input.get("when_idle_only").and_then(Value::as_bool),
+        Some(true)
+    );
 }
 
 #[test]
@@ -463,11 +572,14 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     assert_eq!(
         req_body,
         json!({
-            "command": ["python3", "eval.py"],
-            "backend": "cuda",
-            "memory_gb": 64,
-            "when_idle": true,
-            "type": "eval"
+            "type": "eval",
+            "when_idle_only": true,
+            "input": {
+                "command": "python3 eval.py",
+                "required_backend": "CUDA",
+                "memory_gb": 64,
+                "when_idle_only": true
+            }
         })
     );
 
