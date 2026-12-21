@@ -288,17 +288,18 @@ pub enum ScienceCommand {
     Status(StatusArgs),
     /// The evidence ledger (`GET /v1/research/evidence`)
     Ledger(LedgerArgs),
-    /// Create a program, a study, a hypothesis or a benchmark run
-    Start {
-        #[command(subcommand)]
-        what: StartAction,
-    },
+    /// Start, pre-register, or dispatch a science run (`hanzo science run <target>`)
+    Run(Box<RunCreateArgs>),
     /// Dispatch a managed Science job (`/v1/flow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
     Dispatch(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
-    /// Compare baseline vs candidate runs or paired benchmark arms (`GET /v1/science/compare`)
+    /// Compare two models/runs with paired McNemar & Wilson 95% CI (`/v1/science/compare`)
     Compare {
+        /// Baseline model or run ID
+        a: Option<String>,
+        /// Candidate model or run ID
+        b: Option<String>,
         #[arg(long)]
         study: Option<String>,
         #[arg(long)]
@@ -314,6 +315,16 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Render frontier gap vs SOTA across canonical benchmarks from `/v1/research/runs`
+    Frontier(crate::commands::science_highlevel::FrontierArgs),
+    /// Render N-dimensional capability radar breakdown and dataset coverage from `/v1/research/runs`
+    Radar(crate::commands::science_highlevel::RadarArgs),
+    /// Generate provenance-pinned scientific report with qualification tier, Wilson CI, and retracted exclusion
+    Report(crate::commands::science_highlevel::ReportArgs),
+    /// Fetch pinned provenance from `/v1/research/runs/{id}` and replay with exact verification
+    Reproduce(Box<crate::commands::science_highlevel::ReproduceArgs>),
+    /// Fail-closed candidate promotion gate (`qualified_verified`, provenance verified, zero protected regression)
+    Promote(crate::commands::science_highlevel::PromoteArgs),
     /// Correlate and rank agent models & harnesses head-to-head (`GET /v1/science/correlate`, fallback `/v1/research/correlate`)
     Correlate {
         #[arg(long = "experiment-group")]
@@ -418,64 +429,6 @@ pub enum ArtifactsCommand {
 // chain, and in a debug build every inline field of an enum lengthens that frame; the
 // default 2 MiB test stack has room for little of it.
 
-#[derive(Args, Debug, Clone)]
-pub struct ProgramCreateArgs {
-    #[arg(long)]
-    pub id: String,
-    #[arg(long)]
-    pub name: String,
-    #[arg(long, default_value = "")]
-    pub description: String,
-    #[arg(long)]
-    pub lead: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct StudyCreateArgs {
-    #[arg(long)]
-    pub id: String,
-    #[arg(long)]
-    pub title: String,
-    #[arg(long)]
-    pub question: String,
-    #[arg(long, default_value = "exploratory")]
-    pub mode: String,
-    #[arg(long)]
-    pub program: Option<String>,
-    #[arg(long)]
-    pub finding: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct HypothesisCreateArgs {
-    #[arg(long)]
-    pub statement: String,
-    #[arg(long = "null")]
-    pub null_hypothesis: String,
-    #[arg(long = "gate")]
-    pub gate_ref: String,
-    #[arg(long = "dataset", value_delimiter = ',')]
-    pub datasets: Vec<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum StartAction {
-    /// Register or update a research program charter
-    Program(ProgramCreateArgs),
-    /// Create a study with an explicit StudyMode
-    Study(StudyCreateArgs),
-    /// Pre-register a falsifiable hypothesis
-    Hypothesis(HypothesisCreateArgs),
-    /// Pre-register, record, or Factory-dispatch a benchmark run
-    Run(Box<RunCreateArgs>),
-}
-
 #[derive(Subcommand, Debug, Clone)]
 pub enum ProtocolAction {
     /// Show the HIP-1400/Science conformance manifest
@@ -519,8 +472,14 @@ pub enum JobsAction {
 #[derive(Args, Debug, Clone, Default)]
 pub struct EvolveArgs {
     /// Target model, checkpoint, or genome identifier (e.g. `zen7`)
-    #[arg(id = "evolve_target", value_name = "TARGET")]
+    #[arg(id = "evolve_model", value_name = "MODEL")]
     pub target: Option<String>,
+    /// Target optimization dimensions (comma-separated, e.g. `math,code`; required, fails closed if empty)
+    #[arg(long = "target", value_delimiter = ',')]
+    pub target_dims: Vec<String>,
+    /// Protected dimensions enforced with zero-regression gate (comma-separated, e.g. `safety,reasoning`)
+    #[arg(long = "protect", value_delimiter = ',')]
+    pub protect_dims: Vec<String>,
     /// Science study ID to associate with the evolutionary loop
     #[arg(long)]
     pub study: Option<String>,
@@ -540,12 +499,15 @@ pub struct EvolveArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct RunCreateArgs {
+    /// Target experiment, benchmark, or program to run (e.g. `satori`, `zen7`)
+    #[arg(id = "run_target", value_name = "TARGET")]
+    pub target: Option<String>,
     #[arg(long)]
     pub id: Option<String>,
     #[arg(long)]
-    pub study: String,
+    pub study: Option<String>,
     #[arg(long)]
-    pub benchmark: String,
+    pub benchmark: Option<String>,
     #[arg(long)]
     pub candidate: Option<String>,
     #[arg(long, default_value = "confirmatory")]
@@ -1120,7 +1082,7 @@ fn confined_science_route(token: &str, path: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_with_fallback(
+pub(crate) async fn send_with_fallback(
     seam: &Seam,
     method: Method,
     science_path: &str,
@@ -2999,6 +2961,12 @@ async fn dispatch_single_gpu_activity(
             None => Value::Null,
         },
     );
+    let _ = runtime::jobs::record_last_run(
+        &resolved_id,
+        ns,
+        Some(machine_name),
+        opts.activity_type.as_deref().unwrap_or(DEFAULT_ACTIVITY_TYPE),
+    );
     Ok(Value::Object(out))
 }
 
@@ -3684,6 +3652,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Evolve(evolve_args)) => {
             let EvolveArgs {
                 target,
+                target_dims,
+                protect_dims,
                 study,
                 benchmark,
                 generations,
@@ -3691,11 +3661,27 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 exec,
             } = *evolve_args;
             let as_json = exec.json || default_json;
+            let (clean_targets, clean_protects) =
+                crate::commands::science_highlevel::validate_evolve_dimensions(
+                    &target_dims,
+                    &protect_dims,
+                )?;
             let model_name = target.or_else(|| exec.model.clone());
             let req = exec.to_request("science.evolve", model_name.clone(), false)?;
             let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
             if exec.dry_run {
-                return runtime::emit_plan(&plan, as_json);
+                if as_json {
+                    let mut v = serde_json::to_value(&plan)?;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("target_dimensions".to_string(), json!(clean_targets));
+                        obj.insert("protected_dimensions".to_string(), json!(clean_protects));
+                        obj.insert("generations".to_string(), json!(generations));
+                        obj.insert("population".to_string(), json!(population));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                    return Ok(());
+                }
+                return runtime::emit_plan(&plan, false);
             }
             if matches!(plan.mode, PlacementMode::Local) {
                 bail!(
@@ -3707,8 +3693,12 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
             };
             let mut cmd = format!(
-                "hanzo science evolve --generations {generations} --population {population}"
+                "hanzo science evolve --target {} --generations {generations} --population {population}",
+                clean_targets.join(",")
             );
+            if !clean_protects.is_empty() {
+                cmd.push_str(&format!(" --protect {}", clean_protects.join(",")));
+            }
             if let Some(m) = model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cmd.push_str(&format!(" {m}"));
             }
@@ -3895,303 +3885,287 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             .await?;
             emit(&apply_limit(val, opts.limit), opts.json || default_json)
         }
-        Some(ScienceCommand::Start { what }) => match what {
-            StartAction::Program(ProgramCreateArgs {
+        Some(ScienceCommand::Run(create_args)) => {
+            let as_json = default_json;
+            let RunCreateArgs {
+                target,
                 id,
-                name,
-                description,
-                lead,
-                json: j,
-            }) => {
-                let body = json!({
-                    "id": id,
-                    "name": name,
-                    "description": description,
-                    "lead": lead,
-                });
-                let val = seam
-                    .send_json(
-                        Method::POST,
-                        "/v1/science/programs",
-                        &[],
-                        Some(body),
-                        "create Hanzo Science program",
-                    )
-                    .await?;
-                emit(&val, default_json || j)
-            }
-            StartAction::Study(StudyCreateArgs {
-                id,
-                title,
-                question,
+                study,
+                benchmark,
+                candidate,
                 mode,
-                program,
-                finding,
-                json: j,
-            }) => {
-                if !STUDY_MODES.contains(&mode.trim()) {
-                    bail!(
-                        "invalid study mode {:?}; must be one of: {}",
-                        mode,
-                        STUDY_MODES.join(", ")
-                    );
+                split,
+                expected_questions,
+                answered,
+                agent_model,
+                agent_harness,
+                mcp_client,
+                experiment_group,
+                retry,
+                dispatch,
+                kind,
+                repo,
+                git_ref,
+                budget_micro_usd,
+                timeout_seconds,
+                idempotency_key,
+                pool,
+                command,
+                notes,
+                exec,
+            } = *create_args;
+            let j = exec.json;
+            let target_opt = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let study_opt = study
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let bench_opt = benchmark
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // High-level ergonomic `hanzo science run <target>` (e.g. `hanzo science run satori`)
+            if let (Some(tgt), None, None) = (&target_opt, &study_opt, &bench_opt) {
+                crate::commands::science_highlevel::ensure_valid_study_mode(&mode)?;
+                let req = exec.to_request("science.run", Some(tgt.clone()), false)?;
+                let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+                if exec.dry_run {
+                    return runtime::emit_plan(&plan, as_json || j);
                 }
-                let science_body = json!({
-                    "id": id,
-                    "title": title,
-                    "question": question,
-                    "mode": mode,
-                    "program": program,
-                    "finding": finding,
-                });
-                let fallback_body = json!({
-                    "studies": [{
-                        "id": id,
-                        "title": title,
-                        "question": format!("[mode={mode}] {question}"),
-                        "finding": finding.unwrap_or_default(),
-                    }]
-                });
-                let val = send_with_fallback(
+                let run_cmd = command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("hanzo science run {tgt}"));
+                let out = dispatch_gpu_queue(
                     &seam,
-                    Method::POST,
-                    "/v1/science/studies",
-                    &[],
-                    Some(science_body),
-                    "/v1/research/studies",
-                    &[],
-                    Some(fallback_body),
-                    "create science study",
+                    &GpuQueueDispatchOptions {
+                        command: run_cmd,
+                        target: plan.dispatch_target(),
+                        min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                        max_compute_seconds: timeout_seconds.or(plan.timeout_secs),
+                        activity_type: Some("research.bench".to_string()),
+                        namespace: Some(DEFAULT_JOBS_NAMESPACE.to_string()),
+                        study_id: Some(tgt.clone()),
+                        idempotency_key: non_empty_opt(idempotency_key),
+                        wait: plan.watch && !plan.detach,
+                        wait_timeout_seconds: timeout_seconds.or(plan.timeout_secs),
+                        ..Default::default()
+                    },
                 )
                 .await?;
-                emit(&val, default_json || j)
+                let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                let _ = runtime::jobs::record_last_run(
+                    &receipt.run_id,
+                    DEFAULT_JOBS_NAMESPACE,
+                    Some(&plan.display_target),
+                    "science.run",
+                );
+                return runtime::emit_receipt(&receipt, as_json || j);
             }
-            StartAction::Hypothesis(HypothesisCreateArgs {
-                statement,
-                null_hypothesis,
-                gate_ref,
-                datasets,
-                json: j,
-            }) => {
-                let body = json!({
-                    "statement": statement,
-                    "null_hypothesis": null_hypothesis,
-                    "gate_ref": gate_ref,
-                    "dataset_refs": datasets,
-                });
-                let val = send_with_fallback(
-                    &seam,
-                    Method::POST,
-                    "/v1/science/hypotheses",
-                    &[],
-                    Some(body.clone()),
-                    "/v1/research/hypotheses",
-                    &[],
-                    Some(body),
-                    "register science hypothesis",
+
+            let study = study_opt.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "pass a target (e.g. `hanzo science run satori`) or `--study <ID> --benchmark <ID>`"
                 )
-                .await?;
-                emit(&val, default_json || j)
+            })?;
+            let benchmark = bench_opt.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`--benchmark <ID>` is required when `--study` is specified (and must differ from `--study`)"
+                )
+            })?;
+            validate_run_identity(&study, &benchmark, &mode)?;
+            if exec.dry_run {
+                let req = exec.to_request(
+                    "science.run",
+                    target_opt
+                        .clone()
+                        .or_else(|| candidate.clone())
+                        .or_else(|| agent_model.clone()),
+                    false,
+                )?;
+                let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+                return runtime::emit_plan(&plan, as_json || j);
             }
-            StartAction::Run(create_args) => {
-                let as_json = default_json;
-                let RunCreateArgs {
-                        id,
+            let budget_micro_usd = budget_micro_usd.or(exec.budget_micro_usd()?);
+            let timeout_seconds = timeout_seconds.or(exec.timeout_secs()?);
+            let env_or = |opt: Option<String>, keys: &[&str]| -> Option<String> {
+                opt.filter(|s| !s.trim().is_empty()).or_else(|| {
+                    keys.iter()
+                        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+                })
+            };
+            let agent_model = env_or(agent_model, &["HANZO_AGENT_MODEL", "AGENT_MODEL"]);
+            let agent_harness = env_or(agent_harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
+            let mcp_client = env_or(mcp_client, &["HANZO_MCP_CLIENT"])
+                .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
+            let experiment_group = env_or(experiment_group, &["HANZO_EXPERIMENT_GROUP"]);
+
+            let run_id = id.unwrap_or_else(|| {
+                let ts_ms = chrono::Utc::now().timestamp_millis();
+                let pid = std::process::id();
+                let model_slug = agent_model
+                    .as_deref()
+                    .map(|m| {
+                        m.chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() {
+                                    c.to_ascii_lowercase()
+                                } else {
+                                    '-'
+                                }
+                            })
+                            .collect::<String>()
+                            .trim_matches('-')
+                            .to_string()
+                    })
+                    .filter(|s| !s.is_empty());
+                match model_slug {
+                    Some(ms) => format!(
+                        "{}-{}-{}-{}-{}",
                         study,
-                        benchmark,
-                        candidate,
-                        mode,
-                        split,
-                        expected_questions,
-                        answered,
-                        agent_model,
-                        agent_harness,
-                        mcp_client,
-                        experiment_group,
-                        retry,
-                        dispatch,
-                        kind,
-                        repo,
-                        git_ref,
+                        benchmark.replace('.', "-"),
+                        ms,
+                        ts_ms,
+                        pid
+                    ),
+                    None => format!(
+                        "{}-{}-{}-{}",
+                        study,
+                        benchmark.replace('.', "-"),
+                        ts_ms,
+                        pid
+                    ),
+                }
+            });
+            let science_body = json!({
+                "run_id": run_id,
+                "study_id": study,
+                "benchmark_id": benchmark,
+                "candidate_id": candidate,
+                "mode": mode,
+                "split": split,
+                "expected_questions": expected_questions,
+                "answered": answered,
+                "agent_model": agent_model,
+                "agent_harness": agent_harness,
+                "mcp_client": mcp_client,
+                "experiment_group": experiment_group,
+                "retry": retry,
+                "dispatch": dispatch,
+                "execution_pool": pool,
+                "command": command,
+                "notes": notes,
+            });
+            let completion = if dispatch {
+                "pending"
+            } else if expected_questions > 0 && answered >= expected_questions {
+                "complete"
+            } else {
+                "partial"
+            };
+            let mut fb_run = json!({
+                "id": run_id,
+                "study": study,
+                "benchmark": benchmark,
+                "split": split,
+                "questions": expected_questions,
+                "answered": if dispatch { 0 } else { answered },
+                "completion": completion,
+                "mcp_client": mcp_client,
+                "notes": format!("mode={mode} | {}", notes.unwrap_or_default()),
+            });
+            if let Some(c) = candidate {
+                fb_run["candidate"] = json!(c);
+            }
+            if let Some(m) = agent_model {
+                fb_run["agent_model"] = json!(m);
+            }
+            if let Some(h) = agent_harness {
+                fb_run["agent_harness"] = json!(h);
+            }
+            if let Some(g) = experiment_group {
+                fb_run["experiment_group"] = json!(g);
+            }
+            if dispatch {
+                let live_token = seam.current_token()?;
+                if confined_science_route(&live_token, "/v1/research/dispatch") {
+                    let cmd = command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--command is required when dispatching a confined science run via /v1/research/dispatch"
+                            )
+                        })?
+                        .to_string();
+                    let req = ResearchDispatchRequest {
+                        kind: kind.unwrap_or_else(|| "bench".to_string()),
+                        repo: non_empty_opt(repo),
+                        git_ref: non_empty_opt(git_ref),
+                        command: cmd,
+                        study_id: Some(study.clone()),
+                        experiment_id: Some(run_id.clone()),
                         budget_micro_usd,
                         timeout_seconds,
-                        idempotency_key,
-                        pool,
-                        command,
-                        notes,
-                        exec,
-                    } = *create_args;
-                    let j = exec.json;
-                    validate_run_identity(&study, &benchmark, &mode)?;
-                    if exec.dry_run {
-                        let req = exec.to_request(
-                            "science.run",
-                            candidate.clone().or_else(|| agent_model.clone()),
-                            false,
-                        )?;
-                        let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
-                        return runtime::emit_plan(&plan, as_json || j);
-                    }
-                    let budget_micro_usd = budget_micro_usd.or(exec.budget_micro_usd()?);
-                    let timeout_seconds = timeout_seconds.or(exec.timeout_secs()?);
-                    let env_or = |opt: Option<String>, keys: &[&str]| -> Option<String> {
-                        opt.filter(|s| !s.trim().is_empty()).or_else(|| {
-                            keys.iter().find_map(|k| {
-                                std::env::var(k).ok().filter(|v| !v.trim().is_empty())
-                            })
-                        })
+                        idempotency_key: non_empty_opt(idempotency_key),
                     };
-                    let agent_model = env_or(agent_model, &["HANZO_AGENT_MODEL", "AGENT_MODEL"]);
-                    let agent_harness =
-                        env_or(agent_harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
-                    let mcp_client = env_or(mcp_client, &["HANZO_MCP_CLIENT"])
-                        .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
-                    let experiment_group = env_or(experiment_group, &["HANZO_EXPERIMENT_GROUP"]);
-
-                    let run_id = id.unwrap_or_else(|| {
-                        let ts_ms = chrono::Utc::now().timestamp_millis();
-                        let pid = std::process::id();
-                        let model_slug = agent_model
-                            .as_deref()
-                            .map(|m| {
-                                m.chars()
-                                    .map(|c| {
-                                        if c.is_ascii_alphanumeric() {
-                                            c.to_ascii_lowercase()
-                                        } else {
-                                            '-'
-                                        }
-                                    })
-                                    .collect::<String>()
-                                    .trim_matches('-')
-                                    .to_string()
-                            })
-                            .filter(|s| !s.is_empty());
-                        match model_slug {
-                            Some(ms) => format!(
-                                "{}-{}-{}-{}-{}",
-                                study,
-                                benchmark.replace('.', "-"),
-                                ms,
-                                ts_ms,
-                                pid
-                            ),
-                            None => format!(
-                                "{}-{}-{}-{}",
-                                study,
-                                benchmark.replace('.', "-"),
-                                ts_ms,
-                                pid
-                            ),
-                        }
-                    });
-                    let science_body = json!({
-                        "run_id": run_id,
-                        "study_id": study,
-                        "benchmark_id": benchmark,
-                        "candidate_id": candidate,
-                        "mode": mode,
-                        "split": split,
-                        "expected_questions": expected_questions,
-                        "answered": answered,
-                        "agent_model": agent_model,
-                        "agent_harness": agent_harness,
-                        "mcp_client": mcp_client,
-                        "experiment_group": experiment_group,
-                        "retry": retry,
-                        "dispatch": dispatch,
-                        "execution_pool": pool,
-                        "command": command,
-                        "notes": notes,
-                    });
-                    let completion = if dispatch {
-                        "pending"
-                    } else if expected_questions > 0 && answered >= expected_questions {
-                        "complete"
-                    } else {
-                        "partial"
-                    };
-                    let mut fb_run = json!({
-                        "id": run_id,
-                        "study": study,
-                        "benchmark": benchmark,
-                        "split": split,
-                        "questions": expected_questions,
-                        "answered": if dispatch { 0 } else { answered },
-                        "completion": completion,
-                        "mcp_client": mcp_client,
-                        "notes": format!("mode={mode} | {}", notes.unwrap_or_default()),
-                    });
-                    if let Some(c) = candidate {
-                        fb_run["candidate"] = json!(c);
-                    }
-                    if let Some(m) = agent_model {
-                        fb_run["agent_model"] = json!(m);
-                    }
-                    if let Some(h) = agent_harness {
-                        fb_run["agent_harness"] = json!(h);
-                    }
-                    if let Some(g) = experiment_group {
-                        fb_run["experiment_group"] = json!(g);
-                    }
-                    // The canonical research fallback records rows; it does NOT
-                    // dispatch work. Confined science sessions dispatch through
-                    // narrowly authorized POST /v1/research/dispatch and never hit
-                    // /v1/science/runs or raw CI/train routes.
-                    if dispatch {
-                        let live_token = seam.current_token()?;
-                        if confined_science_route(&live_token, "/v1/research/dispatch") {
-                            let cmd = command
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "--command is required when dispatching a confined science run via /v1/research/dispatch"
-                                    )
-                                })?
-                                .to_string();
-                            let req = ResearchDispatchRequest {
-                                kind: kind.unwrap_or_else(|| "bench".to_string()),
-                                repo: non_empty_opt(repo),
-                                git_ref: non_empty_opt(git_ref),
-                                command: cmd,
-                                study_id: Some(study.clone()),
-                                experiment_id: Some(run_id.clone()),
-                                budget_micro_usd,
-                                timeout_seconds,
-                                idempotency_key: non_empty_opt(idempotency_key),
-                            };
-                            let receipt = dispatch_research_job(&seam, &req).await?;
-                            return emit(&serde_json::to_value(receipt)?, as_json || j);
-                        }
-                        let val = seam
-                            .send_json(
-                                Method::POST,
-                                "/v1/science/runs",
-                                &[],
-                                Some(science_body),
-                                "dispatch science run",
-                            )
-                            .await?;
-                        return emit(&val, as_json || j);
-                    }
-                    let fallback_body = json!({ "runs": [fb_run] });
-                    let val = send_with_fallback(
-                        &seam,
+                    let receipt = dispatch_research_job(&seam, &req).await?;
+                    let _ = runtime::jobs::record_last_run(
+                        &receipt.id,
+                        DEFAULT_JOBS_NAMESPACE,
+                        None,
+                        "science.run",
+                    );
+                    return emit(&serde_json::to_value(receipt)?, as_json || j);
+                }
+                let val = seam
+                    .send_json(
                         Method::POST,
                         "/v1/science/runs",
                         &[],
                         Some(science_body),
-                        "/v1/research/runs",
-                        &[],
-                        Some(fallback_body),
-                        "record or dispatch science run",
+                        "dispatch science run",
                     )
                     .await?;
-                    emit(&val, as_json || j)
-                }
-        },
+                let _ = runtime::jobs::record_last_run(
+                    &run_id,
+                    DEFAULT_JOBS_NAMESPACE,
+                    None,
+                    "science.run",
+                );
+                return emit(&val, as_json || j);
+            }
+            let fallback_body = json!({ "runs": [fb_run] });
+            let val = send_with_fallback(
+                &seam,
+                Method::POST,
+                "/v1/science/runs",
+                &[],
+                Some(science_body),
+                "/v1/research/runs",
+                &[],
+                Some(fallback_body),
+                "record or dispatch science run",
+            )
+            .await?;
+            let _ = runtime::jobs::record_last_run(
+                &run_id,
+                DEFAULT_JOBS_NAMESPACE,
+                None,
+                "science.run",
+            );
+            emit(&val, as_json || j)
+        }
         Some(ScienceCommand::Machines(MachinesArgs {
             exclude_busy,
             include_offline,
@@ -4287,6 +4261,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Eval(_)) | Some(ScienceCommand::Evolve(_)) => unreachable!(),
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {
+            a,
+            b,
             study,
             baseline,
             candidate,
@@ -4295,51 +4271,35 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             model_b,
             json,
         }) => {
-            let mut q = Vec::new();
-            if let Some(v) = &study {
-                q.push(("study".to_string(), v.clone()));
-            }
-            if let Some(v) = &baseline {
-                q.push(("baseline".to_string(), v.clone()));
-            }
-            if let Some(v) = &candidate {
-                q.push(("candidate".to_string(), v.clone()));
-            }
-            if let Some(v) = &benchmark {
-                q.push(("benchmark".to_string(), v.clone()));
-            }
-            if let Some(v) = &model_a {
-                q.push(("model_a".to_string(), v.clone()));
-            }
-            if let Some(v) = &model_b {
-                q.push(("model_b".to_string(), v.clone()));
-            }
-            let (fb_path, fb_q) =
-                if let (Some(b), Some(a), Some(mb)) = (&benchmark, &model_a, &model_b) {
-                    (
-                        "/v1/benchmark/compare",
-                        vec![
-                            ("benchmark".to_string(), b.clone()),
-                            ("a".to_string(), a.clone()),
-                            ("b".to_string(), mb.clone()),
-                        ],
-                    )
-                } else {
-                    ("/v1/research/compare", q.clone())
-                };
-            let val = send_with_fallback(
+            crate::commands::science_highlevel::run_compare(
                 &seam,
-                Method::GET,
-                "/v1/science/compare",
-                &q,
-                None,
-                fb_path,
-                &fb_q,
-                None,
-                "compare science runs",
+                a,
+                b,
+                study,
+                baseline,
+                candidate,
+                benchmark,
+                model_a,
+                model_b,
+                json || default_json,
             )
-            .await?;
-            emit(&val, json || default_json)
+            .await
+        }
+        Some(ScienceCommand::Frontier(fargs)) => {
+            crate::commands::science_highlevel::run_frontier(&seam, fargs, default_json).await
+        }
+        Some(ScienceCommand::Radar(rargs)) => {
+            crate::commands::science_highlevel::run_radar(&seam, rargs, default_json).await
+        }
+        Some(ScienceCommand::Report(rargs)) => {
+            crate::commands::science_highlevel::run_report(&seam, rargs, default_json).await
+        }
+        Some(ScienceCommand::Reproduce(rargs)) => {
+            crate::commands::science_highlevel::run_reproduce(cfg, &seam, *rargs, default_json)
+                .await
+        }
+        Some(ScienceCommand::Promote(pargs)) => {
+            crate::commands::science_highlevel::run_promote(&seam, pargs, default_json).await
         }
         Some(ScienceCommand::Correlate {
             experiment_group,
@@ -4535,19 +4495,6 @@ mod tests {
     fn parses_all_nine_science_subcommands() {
         let cases: &[&[&str]] = &[
             &["hanzo", "programs"],
-            &[
-                "hanzo",
-                "start",
-                "study",
-                "--id",
-                "s1",
-                "--title",
-                "T",
-                "--question",
-                "Q",
-                "--mode",
-                "confirmatory",
-            ],
             &["hanzo", "hypotheses"],
             &[
                 "hanzo",
@@ -4560,9 +4507,9 @@ mod tests {
                 "--mode",
                 "qualification",
             ],
+            &["hanzo", "run", "satori"],
             &[
                 "hanzo",
-                "start",
                 "run",
                 "--study",
                 "s1",
@@ -4578,6 +4525,23 @@ mod tests {
                 "arena-q4",
                 "--retry",
                 "--dispatch",
+            ],
+            &["hanzo", "compare", "zen7", "zen7-v2"],
+            &["hanzo", "frontier", "zen7", "--json"],
+            &["hanzo", "radar", "zen7", "--json"],
+            &["hanzo", "report", "zen7", "--json"],
+            &["hanzo", "reproduce", "run-1", "--dry-run", "--json"],
+            &["hanzo", "promote", "zen7-cand", "--protect", "safety", "--json"],
+            &[
+                "hanzo",
+                "evolve",
+                "zen7",
+                "--target",
+                "math,code",
+                "--protect",
+                "safety",
+                "--budget",
+                "10",
             ],
             &[
                 "hanzo",
@@ -5166,8 +5130,8 @@ mod tests {
             _ => None,
         };
         for old in [
-            "program", "study", "hypothesis", "run", "machine", "fleet", "job", "queue", "get",
-            "list", "ls", "create",
+            "program", "study", "hypothesis", "start", "watch", "machine", "fleet", "job", "queue",
+            "get", "list", "ls", "create",
         ] {
             assert!(word(&["hanzo", old]).is_some(), "`{old}` is no verb");
         }

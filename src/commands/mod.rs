@@ -54,6 +54,7 @@ pub mod devices;
 pub mod inbox;
 pub mod science;
 pub mod science_curve;
+pub mod science_highlevel;
 pub mod prompt;
 
 // Kept resources reachable in the additive model (money, network, provider

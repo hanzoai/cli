@@ -1,8 +1,10 @@
-//! Unified execution target, typed resource flags, placement resolver, and run receipts.
+//! Unified execution target, typed resource flags, placement resolver, run receipts,
+//! and resumable SSE run lifecycle (`/v1/flow` + `/v1/flow/events`).
 //!
 //! One algebraic model shared across `hanzo model`, `hanzo science`, `hanzo memory`,
-//! and `hanzo run` — zero duplicated flag definitions and zero leaked internal IDs.
+//! and all 8 lifecycle verbs — zero duplicated flag definitions and zero leaked internal IDs.
 
+pub mod jobs;
 pub mod target;
 
 pub use target::{

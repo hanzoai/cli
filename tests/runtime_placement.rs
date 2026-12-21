@@ -236,15 +236,16 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
         (
             "science evolve",
             vec![
-                "science", "evolve", "zen7", "--on", "dgx", "--gpu", "1", "--vram", "64GB",
-                "--budget", "$10", "--timeout", "1h30m", "--dry-run", "--json",
+                "science", "evolve", "zen7", "--target", "math,code", "--protect", "safety",
+                "--on", "dgx", "--gpu", "1", "--vram", "64GB", "--budget", "$10", "--timeout",
+                "1h30m", "--dry-run", "--json",
             ],
         ),
         (
-            "science start run",
+            "science run",
             vec![
-                "science", "start", "run", "--study", "st-1", "--benchmark", "gpqa", "--on",
-                "dgx", "--gpu", "1", "--vram", "64GB", "--dry-run", "--json",
+                "science", "run", "--study", "st-1", "--benchmark", "gpqa", "--on", "dgx",
+                "--gpu", "1", "--vram", "64GB", "--dry-run", "--json",
             ],
         ),
         (

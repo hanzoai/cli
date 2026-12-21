@@ -1,0 +1,836 @@
+//! Unified pure-Rust run lifecycle over `/v1/flow` + resumable SSE (`/v1/flow/events`).
+//!
+//! Zero polling loops, zero sleep loops, zero leaked internal device/queue identifiers.
+//! Persists the most recent run in `~/.hanzo/state/last-run.json` and the SSE resume
+//! cursor in `~/.hanzo/state/sse-cursor` for `Last-Event-ID` resumption.
+
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use hanzo_client::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::commands::product::{enc, Seam};
+use crate::commands::science;
+use crate::runtime::target::sanitize_human_name;
+
+pub const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
+pub const DEFAULT_FLOW_NAMESPACE: &str = "runs";
+
+pub const TERMINAL_FLOW_SSE_EVENTS: &[&str] = &[
+    "activity.completed",
+    "activity.failed",
+    "activity.canceled",
+    "activity.timedout",
+    "flow.completed",
+    "flow.failed",
+    "flow.canceled",
+];
+
+const TERMINAL_STATUS_TOKENS: &[&str] = &[
+    "completed",
+    "failed",
+    "canceled",
+    "cancelled",
+    "timed_out",
+    "timedout",
+    "stopped",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LastRunRecord {
+    pub run_id: String,
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub kind: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowRunSummary {
+    pub id: String,
+    pub run_id: String,
+    pub namespace: String,
+    pub status: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowSseEvent {
+    pub event: String,
+    pub id: Option<String>,
+    pub data: String,
+    pub kind: String,
+    pub namespace: String,
+    pub workflow_id: String,
+    pub run_id: String,
+    pub message: Option<String>,
+}
+
+impl FlowSseEvent {
+    pub fn is_terminal(&self) -> bool {
+        TERMINAL_FLOW_SSE_EVENTS.contains(&self.kind.as_str())
+    }
+
+    pub fn matches_target(&self, tracked: &HashSet<String>) -> bool {
+        if tracked.is_empty() {
+            return true;
+        }
+        tracked.contains(&self.workflow_id) || tracked.contains(&self.run_id)
+    }
+}
+
+fn jstr<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+#[derive(Default)]
+pub struct SseEventParser {
+    event: String,
+    id: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl SseEventParser {
+    pub fn feed_line(&mut self, line: &str) -> Option<FlowSseEvent> {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with(':') {
+            return None;
+        }
+        if line.is_empty() {
+            return self.flush();
+        }
+        if let Some(v) = line.strip_prefix("event:") {
+            self.event = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("id:") {
+            self.id = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("data:") {
+            self.data_lines
+                .push(v.strip_prefix(' ').unwrap_or(v).to_string());
+        }
+        None
+    }
+
+    pub fn flush(&mut self) -> Option<FlowSseEvent> {
+        if self.data_lines.is_empty() {
+            self.event.clear();
+            self.id = None;
+            return None;
+        }
+        let data = std::mem::take(&mut self.data_lines).join("\n");
+        let event = std::mem::take(&mut self.event);
+        let id = self.id.take();
+        let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+        let k = jstr(&v, &["kind", "type"]);
+        let msg = jstr(&v, &["line", "message", "log", "text", "output"]);
+        let wf = jstr(&v, &["workflow_id", "flow_id", "activityId", "id"]).to_string();
+        let rid = {
+            let r = jstr(&v, &["run_id", "runId"]);
+            if r.is_empty() {
+                wf.clone()
+            } else {
+                r.to_string()
+            }
+        };
+        Some(FlowSseEvent {
+            kind: if k.is_empty() {
+                event.clone()
+            } else {
+                k.to_string()
+            },
+            event,
+            id,
+            data,
+            namespace: jstr(&v, &["namespace"]).to_string(),
+            workflow_id: wf,
+            run_id: rid,
+            message: (!msg.is_empty()).then(|| msg.to_string()),
+        })
+    }
+}
+
+// ── Persistent Local State (`~/.hanzo/state/last-run.json` & `sse-cursor`) ───
+
+pub fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("HANZO_STATE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".hanzo")
+        .join("state")
+}
+
+pub fn last_run_path() -> PathBuf {
+    state_dir().join("last-run.json")
+}
+
+pub fn sse_cursor_path() -> PathBuf {
+    state_dir().join("sse-cursor")
+}
+
+fn write_atomic_text(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating state dir {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content)
+        .with_context(|| format!("writing state file {}", path.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("committing state file {}", path.display()))?;
+    Ok(())
+}
+
+/// Record the most recent run ID cleanly in `~/.hanzo/state/last-run.json`.
+pub fn record_last_run(
+    run_id: &str,
+    namespace: &str,
+    target: Option<&str>,
+    kind: &str,
+) -> Result<LastRunRecord> {
+    let run_id = run_id.trim();
+    if run_id.is_empty() {
+        bail!("cannot record empty run_id");
+    }
+    let ns = namespace.trim();
+    let ns = if ns.is_empty() || ns == "gpu-jobs" {
+        DEFAULT_FLOW_NAMESPACE
+    } else {
+        ns
+    };
+    let clean_target = target.and_then(sanitize_human_name);
+    let rec = LastRunRecord {
+        run_id: run_id.to_string(),
+        namespace: ns.to_string(),
+        target: clean_target,
+        kind: kind.trim().to_string(),
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    let body = serde_json::to_string_pretty(&rec)?;
+    write_atomic_text(&last_run_path(), &body)?;
+    Ok(rec)
+}
+
+/// Extract a run ID from a dispatch/flow JSON response and persist it.
+pub fn record_last_run_from_value(
+    val: &Value,
+    namespace: &str,
+    target: Option<&str>,
+    kind: &str,
+) -> Option<LastRunRecord> {
+    let id = val
+        .get("run_id")
+        .or_else(|| val.get("activityId"))
+        .or_else(|| val.get("runId"))
+        .or_else(|| val.get("id"))
+        .or_else(|| val.get("job_id"))
+        .or_else(|| {
+            val.get("jobs")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|j| {
+                    j.get("activityId")
+                        .or_else(|| j.get("runId"))
+                        .or_else(|| j.get("id"))
+                })
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    record_last_run(id, namespace, target, kind).ok()
+}
+
+pub fn load_last_run() -> Result<Option<LastRunRecord>> {
+    let path = last_run_path();
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let rec: LastRunRecord =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(rec))
+}
+
+/// Resolve an explicit ID or `--last` from `~/.hanzo/state/last-run.json`.
+pub fn resolve_run_target(
+    explicit_id: Option<&str>,
+    use_last: bool,
+    namespace_override: Option<&str>,
+) -> Result<(String, String)> {
+    let explicit = explicit_id.map(str::trim).filter(|s| !s.is_empty());
+    if use_last && explicit.is_some() {
+        bail!("cannot pass both an explicit ID and `--last`");
+    }
+    if use_last {
+        let Some(rec) = load_last_run()? else {
+            bail!(
+                "no previous run recorded in {} — run a workload first or pass an explicit ID",
+                last_run_path().display()
+            );
+        };
+        let ns = namespace_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&rec.namespace)
+            .to_string();
+        return Ok((rec.run_id, ns));
+    }
+    let Some(id) = explicit else {
+        bail!("run ID is required (or pass `--last` to target the most recent run)");
+    };
+    let ns = namespace_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_FLOW_NAMESPACE)
+        .to_string();
+    Ok((id.to_string(), ns))
+}
+
+pub fn load_sse_cursor() -> Option<String> {
+    let path = sse_cursor_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_sse_cursor(event_id: &str) -> Result<()> {
+    let trimmed = event_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    write_atomic_text(&sse_cursor_path(), trimmed)
+}
+
+// ── Resumable SSE Stream (`/v1/flow/events`, Zero Polling) ───────────────────
+
+/// Pure event-driven resumable SSE stream over `GET /v1/flow/events`.
+/// Sends `Last-Event-ID` from `~/.hanzo/state/sse-cursor` (when `persist_cursor`
+/// is true), persists every received event `id:` back to disk, and exits cleanly
+/// as soon as all tracked runs emit a terminal event (or on EOF/timeout).
+///
+/// Strictly ZERO polling loops and ZERO sleep calls.
+pub async fn stream_flow_events_resumable(
+    seam: &Seam,
+    namespace: &str,
+    tracked: &HashSet<String>,
+    timeout: Duration,
+    persist_cursor: bool,
+    mut on_event: impl FnMut(&FlowSseEvent),
+) -> Result<Vec<FlowSseEvent>> {
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+    let mut query = vec![format!("namespace={}", enc(namespace))];
+    if tracked.len() == 1 {
+        if let Some(only) = tracked.iter().next() {
+            query.push(format!("run_id={}", enc(only)));
+        }
+    }
+    let resume_id = if persist_cursor {
+        load_sse_cursor()
+    } else {
+        None
+    };
+    let mut resp = seam
+        .open_sse_resumable(
+            FLOW_EVENTS_PATH,
+            &query,
+            timeout.min(Duration::from_secs(30)),
+            resume_id.as_deref(),
+        )
+        .await?;
+
+    let (mut parser, mut buf, mut seen, mut rem_jobs) = (
+        SseEventParser::default(),
+        String::new(),
+        Vec::new(),
+        tracked.clone(),
+    );
+
+    let mut handle = |ev: FlowSseEvent| -> bool {
+        if persist_cursor {
+            if let Some(ref eid) = ev.id {
+                let _ = save_sse_cursor(eid);
+            }
+        }
+        if !ev.matches_target(tracked) {
+            return false;
+        }
+        on_event(&ev);
+        if ev.is_terminal() {
+            rem_jobs.remove(&ev.workflow_id);
+            rem_jobs.remove(&ev.run_id);
+        }
+        seen.push(ev);
+        !tracked.is_empty() && rem_jobs.is_empty()
+    };
+
+    'sse: loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, resp.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl) = buf.find('\n') {
+                    let line = buf[..nl].to_string();
+                    buf.drain(..=nl);
+                    if parser.feed_line(&line).is_some_and(&mut handle) {
+                        break 'sse;
+                    }
+                }
+            }
+            Ok(Ok(None)) => {
+                if let Some(ev) = (!buf.is_empty()).then(|| parser.feed_line(&buf)).flatten() {
+                    handle(ev);
+                }
+                if let Some(ev) = parser.flush() {
+                    handle(ev);
+                }
+                break;
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => break,
+        }
+    }
+    Ok(seen)
+}
+
+// ── `/v1/flow` Run Operations (Zero Internal Queue / Device Leaks) ───────────
+
+fn normalize_run_status(raw: &str) -> (String, bool) {
+    let lower = raw
+        .trim()
+        .strip_prefix("ACTIVITY_TASK_STATE_")
+        .unwrap_or(raw.trim())
+        .to_ascii_lowercase();
+    let is_terminal = TERMINAL_STATUS_TOKENS.iter().any(|t| lower == *t);
+    let label = match lower.as_str() {
+        "" | "scheduled" | "queued" | "pending" => "Queued",
+        "running" | "started" | "active" => "Running",
+        "completed" | "succeeded" | "done" => "Completed",
+        "failed" | "error" => "Failed",
+        "canceled" | "cancelled" => "Canceled",
+        "timed_out" | "timedout" => "TimedOut",
+        "paused" => "Paused",
+        _ => "Running",
+    };
+    (label.to_string(), !is_terminal)
+}
+
+fn clean_target_from_activity(item: &Value) -> Option<String> {
+    for key in ["target", "machine", "node", "hostname"] {
+        if let Some(s) = item.get(key).and_then(Value::as_str) {
+            if let Some(clean) = sanitize_human_name(s) {
+                return Some(clean);
+            }
+        }
+    }
+    if let Some(tq) = item.get("taskQueue").and_then(Value::as_str) {
+        let stripped = tq
+            .trim()
+            .strip_prefix("gpu:")
+            .or_else(|| tq.trim().strip_prefix("queue:"))
+            .unwrap_or(tq.trim());
+        let host = stripped.split('.').next().unwrap_or(stripped);
+        if let Some(clean) = sanitize_human_name(host) {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+/// Sanitize arbitrary `/v1/flow` JSON so no raw `dev_*`, `queue:*`, `gpu-jobs`,
+/// or `hanzod.run` strings ever leak into user output.
+pub fn sanitize_flow_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "taskQueue" || k == "device_id" || k == "deviceId" {
+                    if let Some(s) = v.as_str() {
+                        let stripped = s
+                            .trim()
+                            .strip_prefix("gpu:")
+                            .or_else(|| s.trim().strip_prefix("queue:"))
+                            .unwrap_or(s.trim());
+                        let host = stripped.split('.').next().unwrap_or(stripped);
+                        if let Some(clean) = sanitize_human_name(host) {
+                            out.insert("target".to_string(), json!(clean));
+                        }
+                    }
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_flow_value(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_flow_value).collect()),
+        Value::String(s) => {
+            if s.eq_ignore_ascii_case("gpu-jobs") {
+                json!(DEFAULT_FLOW_NAMESPACE)
+            } else {
+                json!(s)
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+pub async fn list_flow_runs(
+    seam: &Seam,
+    namespace: &str,
+    include_all: bool,
+) -> Result<Vec<FlowRunSummary>> {
+    let path = format!("/v1/flow/namespaces/{}/activities", enc(namespace));
+    let query = vec!["limit=100".to_string()];
+    let raw = seam
+        .send_json(Method::GET, &path, &query, None, "list flow runs")
+        .await?;
+    let items = raw
+        .get("activities")
+        .or_else(|| raw.get("runs"))
+        .or_else(|| raw.get("data"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut runs = Vec::new();
+    for item in items {
+        let id = jstr(&item, &["activityId", "id", "workflow_id"]).to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let run_id = {
+            let r = jstr(&item, &["runId", "run_id"]);
+            if r.is_empty() {
+                id.clone()
+            } else {
+                r.to_string()
+            }
+        };
+        let raw_status = jstr(&item, &["status", "state"]);
+        let (status, active) = normalize_run_status(raw_status);
+        if !include_all && !active {
+            continue;
+        }
+        let kind = item
+            .get("activityType")
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("type").and_then(Value::as_str))
+            .unwrap_or("run")
+            .to_string();
+        let target = clean_target_from_activity(&item);
+        runs.push(FlowRunSummary {
+            id,
+            run_id,
+            namespace: namespace.to_string(),
+            status,
+            kind,
+            target,
+            active,
+        });
+    }
+    Ok(runs)
+}
+
+pub async fn fetch_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
+    let path = format!(
+        "/v1/flow/namespaces/{}/activities/{}/{}",
+        enc(namespace),
+        enc(id),
+        enc(id)
+    );
+    let raw = seam
+        .send_json(Method::GET, &path, &[], None, "fetch flow run")
+        .await?;
+    Ok(sanitize_flow_value(&raw))
+}
+
+pub async fn cancel_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
+    let flow_path = format!(
+        "/v1/flow/namespaces/{}/activities/{}/{}/cancel",
+        enc(namespace),
+        enc(id),
+        enc(id)
+    );
+    let val = match seam
+        .send_json(
+            Method::POST,
+            &flow_path,
+            &[],
+            Some(json!({ "reason": "stopped via `hanzo stop`" })),
+            "cancel flow run",
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => science::cancel_research_dispatch(seam, id).await?,
+    };
+    Ok(sanitize_flow_value(&val))
+}
+
+pub async fn resume_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
+    let flow_path = format!("/v1/flow/namespaces/{}/activities", enc(namespace));
+    let resume_id = format!("{id}-resume-{:08x}", rand::random::<u32>());
+    let body = json!({
+        "id": resume_id,
+        "activityId": resume_id,
+        "runId": resume_id,
+        "type": "flow.resume",
+        "activityType": { "name": "flow.resume" },
+        "taskQueue": namespace,
+        "input": { "resume_id": id, "namespace": namespace },
+    });
+    let val = seam
+        .send_json(Method::POST, &flow_path, &[], Some(body), "resume flow run")
+        .await?;
+    let clean = sanitize_flow_value(&val);
+    let _ = record_last_run_from_value(&clean, namespace, None, "flow.resume")
+        .or_else(|| record_last_run(&resume_id, namespace, None, "flow.resume").ok());
+    Ok(clean)
+}
+
+pub async fn retry_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
+    let existing = fetch_flow_run(seam, namespace, id)
+        .await
+        .unwrap_or(Value::Null);
+    let nonce = rand::random::<u64>();
+    let retry_id = format!("{id}-retry-{:08x}", (nonce & 0xffff_ffff) as u32);
+    let idempotency_key = format!("retry-{id}-{nonce:016x}");
+    let post_path = format!("/v1/flow/namespaces/{}/activities", enc(namespace));
+    let activity_type = existing
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            existing
+                .get("activityType")
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("research.bench");
+    let body = json!({
+        "id": retry_id,
+        "activityId": retry_id,
+        "runId": retry_id,
+        "idempotencyKey": idempotency_key,
+        "type": activity_type,
+        "activityType": { "name": activity_type },
+        "taskQueue": namespace,
+        "input": {
+            "retry_of": id,
+            "idempotency_key": idempotency_key,
+            "previous_input": existing.get("input").cloned().unwrap_or(Value::Null),
+        },
+    });
+    let val = seam
+        .send_json(Method::POST, &post_path, &[], Some(body), "retry flow run")
+        .await?;
+    let mut clean = sanitize_flow_value(&val);
+    if let Some(obj) = clean.as_object_mut() {
+        obj.entry("idempotency_key".to_string())
+            .or_insert_with(|| json!(idempotency_key));
+        obj.entry("retry_of".to_string())
+            .or_insert_with(|| json!(id));
+    }
+    let _ = record_last_run_from_value(&clean, namespace, None, activity_type)
+        .or_else(|| record_last_run(&retry_id, namespace, None, activity_type).ok());
+    Ok(clean)
+}
+
+/// Stream logs for a `/v1/flow` run: fetches initial snapshot/logs, then if `follow`
+/// is true subscribes to resumable `/v1/flow/events` SSE (ZERO polling!).
+pub async fn stream_run_logs(
+    seam: &Seam,
+    namespace: &str,
+    id: &str,
+    follow: bool,
+    timeout: Duration,
+    as_json: bool,
+) -> Result<()> {
+    let initial = fetch_flow_run(seam, namespace, id).await.ok();
+    if let Some(ref snap) = initial {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(snap)?);
+        } else if let Some(logs) = snap.get("logs").and_then(Value::as_str) {
+            if !logs.is_empty() {
+                print!("{logs}");
+                if !logs.ends_with('\n') {
+                    println!();
+                }
+            }
+        } else if let Some(lines) = snap.get("lines").and_then(Value::as_array) {
+            for line in lines {
+                if let Some(s) = line.as_str() {
+                    println!("{s}");
+                }
+            }
+        } else if !follow {
+            println!("{}", serde_json::to_string_pretty(snap)?);
+        }
+    } else if !follow {
+        bail!("run {id:?} not found in namespace {namespace:?}");
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut tracked = HashSet::new();
+    tracked.insert(id.to_string());
+    stream_flow_events_resumable(seam, namespace, &tracked, timeout, true, |ev| {
+        if as_json {
+            println!(
+                "{}",
+                json!({
+                    "event": ev.event,
+                    "id": ev.id,
+                    "kind": ev.kind,
+                    "run_id": ev.run_id,
+                    "namespace": ev.namespace,
+                    "message": ev.message,
+                    "data": ev.data,
+                })
+            );
+        } else if let Some(ref msg) = ev.message {
+            println!("{msg}");
+        } else {
+            println!("[{}] {}", ev.kind, ev.run_id);
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn last_run_and_sse_cursor_persist_cleanly() {
+        let _g = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("HANZO_STATE_DIR", dir.path());
+
+        assert!(load_last_run().unwrap().is_none());
+        assert!(resolve_run_target(None, true, None).is_err());
+
+        let rec = record_last_run("run-42", "runs", Some("dgx"), "science.eval").unwrap();
+        assert_eq!(rec.run_id, "run-42");
+        assert_eq!(rec.namespace, "runs");
+        assert_eq!(rec.target.as_deref(), Some("dgx"));
+
+        let (id, ns) = resolve_run_target(None, true, None).unwrap();
+        assert_eq!((id.as_str(), ns.as_str()), ("run-42", "runs"));
+        assert!(resolve_run_target(Some("run-99"), true, None).is_err());
+
+        save_sse_cursor("evt-100").unwrap();
+        assert_eq!(load_sse_cursor().as_deref(), Some("evt-100"));
+
+        std::env::remove_var("HANZO_STATE_DIR");
+    }
+
+    #[test]
+    fn sanitize_flow_value_strips_internal_queues_and_device_ids() {
+        let raw = json!({
+            "activityId": "run-7",
+            "device_id": "dev_dgx_999",
+            "taskQueue": "queue:dgx.hanzod.run",
+            "namespace": "gpu-jobs",
+            "status": "ACTIVITY_TASK_STATE_RUNNING"
+        });
+        let clean = sanitize_flow_value(&raw);
+        let text = clean.to_string();
+        for forbidden in ["dev_", "queue:", "hanzod.run", "gpu-jobs"] {
+            assert!(!text.contains(forbidden), "leaked {forbidden} in {text}");
+        }
+        assert_eq!(clean["target"], json!("dgx"));
+        assert_eq!(clean["namespace"], json!("runs"));
+    }
+
+    #[tokio::test]
+    async fn resumable_sse_sends_last_event_id_and_persists_cursor_zero_polling() {
+        let _g = ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("HANZO_STATE_DIR", dir.path());
+        save_sse_cursor("evt-prev-9").unwrap();
+
+        let seen_last_event_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_ref = Arc::clone(&seen_last_event_id);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let hdr = head.lines().find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("last-event-id"))
+                        .map(|(_, v)| v.trim().to_string())
+                });
+                *seen_ref.lock().unwrap() = hdr;
+
+                let sse = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Cache-Control: no-cache\r\n",
+                    "Connection: close\r\n\r\n",
+                    "event: activity.log\n",
+                    "id: evt-10\n",
+                    "data: {\"kind\":\"activity.log\",\"namespace\":\"runs\",\"workflow_id\":\"run-7\",\"run_id\":\"run-7\",\"line\":\"step 1\"}\n\n",
+                    "event: activity.completed\n",
+                    "id: evt-11\n",
+                    "data: {\"kind\":\"activity.completed\",\"namespace\":\"runs\",\"workflow_id\":\"run-7\",\"run_id\":\"run-7\"}\n\n"
+                );
+                let _ = stream.write_all(sse.as_bytes()).await;
+            }
+        });
+
+        let seam = Seam::for_http_test(format!("http://127.0.0.1:{}", addr.port()), "tok", None);
+        let mut tracked = HashSet::new();
+        tracked.insert("run-7".to_string());
+        let events = stream_flow_events_resumable(
+            &seam,
+            "runs",
+            &tracked,
+            Duration::from_secs(5),
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen_last_event_id.lock().unwrap().as_deref(), Some("evt-prev-9"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].message.as_deref(), Some("step 1"));
+        assert!(events[1].is_terminal());
+        assert_eq!(load_sse_cursor().as_deref(), Some("evt-11"));
+
+        std::env::remove_var("HANZO_STATE_DIR");
+    }
+}

@@ -71,40 +71,69 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                     )
                     .await?;
                     let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                    let _ = runtime::jobs::record_last_run(
+                        &receipt.run_id,
+                        commands::watch::DEFAULT_FLOW_NAMESPACE,
+                        Some(&plan.display_target),
+                        "run",
+                    );
                     runtime::emit_receipt(&receipt, exec.json)?;
                     return Ok(());
                 }
             }
+            let slug: String = target
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .collect();
+            let local_run_id = format!(
+                "run-{}-{}",
+                slug.trim_matches('-'),
+                chrono::Utc::now().timestamp_millis()
+            );
+            let _ = runtime::jobs::record_last_run(
+                &local_run_id,
+                commands::watch::DEFAULT_FLOW_NAMESPACE,
+                Some("local"),
+                "run",
+            );
             resources::run_target(&mut config, target, args).await?
         }
-        Commands::Ps { json } => lifecycle::ps(json).await?,
+        Commands::Ps { all, json } => commands::lifecycle_verbs::ps(&mut config, all, json).await?,
         Commands::Logs {
             target,
+            last,
             follow,
             namespace,
             json,
-        } => commands::lifecycle_verbs::logs(&mut config, target, follow, namespace, json).await?,
+        } => {
+            commands::lifecycle_verbs::logs(&mut config, target, last, follow, namespace, json)
+                .await?
+        }
         Commands::Watch(args) => commands::watch::run(&mut config, args).await?,
         Commands::Stop {
             target,
+            last,
             namespace,
             json,
-        } => commands::lifecycle_verbs::stop(&mut config, target, namespace, json).await?,
+        } => commands::lifecycle_verbs::stop(&mut config, target, last, namespace, json).await?,
         Commands::Resume {
             id,
+            last,
             namespace,
             json,
-        } => commands::lifecycle_verbs::resume(&mut config, id, namespace, json).await?,
+        } => commands::lifecycle_verbs::resume(&mut config, id, last, namespace, json).await?,
         Commands::Retry {
             id,
+            last,
             namespace,
             json,
-        } => commands::lifecycle_verbs::retry(&mut config, id, namespace, json).await?,
+        } => commands::lifecycle_verbs::retry(&mut config, id, last, namespace, json).await?,
         Commands::Inspect {
             id,
+            last,
             namespace,
             json,
-        } => commands::lifecycle_verbs::inspect(&mut config, id, namespace, json).await?,
+        } => commands::lifecycle_verbs::inspect(&mut config, id, last, namespace, json).await?,
 
         // ── 3 Onboarding Verbs ───────────────────────────────────────────────
         Commands::Login {
