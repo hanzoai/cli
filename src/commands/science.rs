@@ -665,6 +665,46 @@ pub struct ResearchDispatchRequest {
     pub timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// The agent that filed the run, distinct from the person the token names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scientist: Option<Scientist>,
+}
+
+/// Which agent filed a record: the cloud keeps it beside the proposer it derives from the token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Scientist {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub protocol: String,
+}
+
+impl Scientist {
+    /// The agent named by `harness` and `model`, else by `HANZO_AGENT_*`; none when nothing names it.
+    pub fn named(harness: Option<String>, model: Option<String>) -> Option<Self> {
+        let pick = |given: Option<String>, keys: &[&str]| {
+            given
+                .into_iter()
+                .chain(keys.iter().filter_map(|k| std::env::var(k).ok()))
+                .map(|v| v.trim().to_string())
+                .find(|v| !v.is_empty())
+        };
+        let agent_id = pick(None, &["HANZO_AGENT_ID", "AGENT_ID"]);
+        let harness = pick(harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
+        let model = pick(model, &["HANZO_AGENT_MODEL", "AGENT_MODEL"]);
+        if agent_id.is_none() && harness.is_none() && model.is_none() {
+            return None;
+        }
+        Some(Self {
+            agent_id,
+            harness,
+            model,
+            protocol: "agent-attribution-v1".to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -791,6 +831,7 @@ impl DispatchJobArgs {
             budget_micro_usd: self.budget_micro_usd.or(self.exec.budget_micro_usd()?),
             timeout_seconds: self.timeout_seconds.or(self.exec.timeout_secs()?),
             idempotency_key: non_empty_opt(self.idempotency_key),
+            scientist: Scientist::named(None, None),
         };
         validate_dispatch_request(&req)?;
         Ok(req)
@@ -4263,6 +4304,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         budget_micro_usd,
                         timeout_seconds,
                         idempotency_key: non_empty_opt(idempotency_key),
+                        scientist: Scientist::named(agent_harness.clone(), agent_model.clone()),
                     };
                     let receipt = dispatch_research_job(&seam, &req).await?;
                     let _ = runtime::jobs::record_last_run(
@@ -5070,6 +5112,12 @@ mod tests {
             budget_micro_usd: Some(500_000),
             timeout_seconds: Some(900),
             idempotency_key: Some("idem-bench-1".to_string()),
+            scientist: Some(Scientist {
+                agent_id: None,
+                harness: Some("claude-code".to_string()),
+                model: Some("claude-sonnet-5-5".to_string()),
+                protocol: "agent-attribution-v1".to_string(),
+            }),
         };
         let receipt = dispatch_research_job(&seam, &req).await.unwrap();
         assert_eq!(receipt.id, "disp-001");
@@ -5098,6 +5146,10 @@ mod tests {
             assert_eq!(log[0].body["budget_micro_usd"], json!(500_000));
             assert_eq!(log[0].body["timeout_seconds"], json!(900));
             assert_eq!(log[0].body["idempotency_key"], json!("idem-bench-1"));
+            assert_eq!(
+                log[0].body["scientist"],
+                json!({"harness": "claude-code", "model": "claude-sonnet-5-5", "protocol": "agent-attribution-v1"})
+            );
         }
 
         // 2. Atomic rotation + duplicate idempotency_key returns deduplicated: true in 1 request
