@@ -1,239 +1,367 @@
-//! Top-level `Commands` dispatcher, keeping `src/main.rs` concise.
+//! Top-level `Commands` dispatcher for the consolidated 22-command Hanzo CLI.
 
 use anyhow::Result;
-use colored::*;
+use serde_json::json;
 
 use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
-use crate::{commands, config};
+use crate::commands::product::Seam;
+use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::{commands, config, iam};
 use crate::{
-    first_word, iam, warn, AppCommands, AuthCommands, BotCommands, ChainCommands, Commands,
-    ConfigCommands, ContributeCommands, EngineCommands, HostCommands, LinkCommands, MineCommands,
+    AgentCommands, AppCommands, AuthCommands, BotCommands, ChainCommands, CloudCommands, Commands,
+    ComputeCommands, ConfigCommands, ContributeCommands, HostCommands, LinkCommands, MineCommands,
     ModelCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
     ServiceCommands, SshKeyCommands, UpCommands, ValidateCommands, WalletCommands,
 };
 
 pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> Result<()> {
     match command {
-        Commands::Code => {
-            anyhow::bail!("`hanzo code` takes a code-index subcommand: `hanzo code --help`")
-        }
-
-        Commands::Desktop(args) => {
-            commands::dev::session(&mut config, args, Target::Desktop).await?
-        }
-        Commands::Daemon(args) => commands::daemon::run(&mut config, args).await?,
-        Commands::Devices(args) => commands::devices::run(&mut config, args).await?,
-        Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
-        Commands::Research(args) => commands::research::run(&mut config, args).await?,
-        Commands::Science(args) => commands::science::run(&mut config, args).await?,
-        Commands::Mcp { command, args } => commands::mcp::run(command, args)?,
-        Commands::Prompt(args) => commands::prompt::run(args).await?,
-
+        // ── 11 Canonical Nouns ───────────────────────────────────────────────
         Commands::Dev(args) => {
-            commands::dev::session(&mut config, args.dev("hanzo dev")?, Target::Repo).await?
+            commands::dev::session(&mut config, (*args).dev("hanzo dev")?, Target::Repo).await?
         }
-        Commands::Kms { command } => commands::kms::run(&config, command).await?,
-        Commands::Release { command } => commands::release::run(&config, command).await?,
-        Commands::Learn { args } => commands::learn::run(&mut config, args).await?,
-        Commands::Run { target, args } => resources::run_target(&mut config, target, args).await?,
-        Commands::Auth { command } => match command {
-            AuthCommands::Login {
-                brand,
-                provider,
-                token,
-                account,
-            } => commands::auth::login(&mut config, &brand, provider, token, account).await?,
-            AuthCommands::Logout {
-                identity,
-                brand,
-                all,
-            } => commands::auth::logout(&mut config, &brand, identity, all).await?,
-            AuthCommands::Whoami { brand, json } => {
-                commands::auth::whoami(&mut config, &brand, json).await?
-            }
-            AuthCommands::List { brand, json } => {
-                commands::auth::list(&mut config, &brand, json).await?
-            }
-            AuthCommands::Switch {
-                identity,
-                context_org,
-                clear_org,
-                brand,
-            } => commands::auth::switch_context(
-                &mut config,
-                &brand,
-                identity,
-                context_org,
-                clear_org,
-            )?,
-            AuthCommands::Token { brand, network } => {
-                if let Some(network) = network {
-                    commands::network::bind(&mut config, &network)?;
-                }
-                commands::auth::token(&mut config, &brand).await?
-            }
-            AuthCommands::Other(words) => return Err(commands::verb::refuse("auth", &words)),
-        },
-        Commands::Pull { model, node } => commands::engine::pull(&model, &node).await?,
-        Commands::Engine { command } => match command {
-            EngineCommands::Pull { model, node } => commands::engine::pull(&model, &node).await?,
-            EngineCommands::List => commands::engine::list()?,
-            EngineCommands::Serve {
-                model,
-                overlay,
-                passthrough,
-            } => commands::engine::serve(&config, model, overlay, passthrough).await?,
-            EngineCommands::Up => commands::engine::up().await?,
-            EngineCommands::Down => commands::engine::down().await?,
-            EngineCommands::Status => commands::engine::status(&mut config).await?,
-        },
-        Commands::Eval(args) => commands::eval::run(&mut config, args).await?,
-        Commands::Rsi(args) => commands::forward::rsi(args).await?,
-        Commands::Wsp(args) => commands::forward::wsp(args).await?,
-        Commands::Autopilot(args) => commands::forward::autopilot(args).await?,
-        Commands::Model { command } => match command {
-            ModelCommands::Pull { model, node } => resources::model_pull(&model, &node).await?,
-            ModelCommands::Run { model, prompt } => {
-                resources::model_run(&mut config, &model, prompt).await?
-            }
-            ModelCommands::List { json } => resources::model_list(json).await?,
-            ModelCommands::Serve {
-                model,
-                overlay,
-                passthrough,
-            } => commands::engine::serve(&config, model, overlay, passthrough).await?,
-        },
-        Commands::Weights { command } => commands::weights::run(command).await?,
+        Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
+        Commands::Science(args) => commands::science::run(&mut config, args).await?,
+        Commands::Model { command } => dispatch_model(command, &mut config).await?,
+        Commands::Data { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
-        Commands::Service { command } => {
-            match command.unwrap_or(ServiceCommands::List { json: false }) {
-                ServiceCommands::Start { name } => {
-                    resources::service_action(&mut config, "start", Some(&name), false).await?
-                }
-                ServiceCommands::Stop { name } => {
-                    resources::service_action(&mut config, "stop", Some(&name), false).await?
-                }
-                ServiceCommands::Restart { name } => {
-                    resources::service_action(&mut config, "restart", Some(&name), false).await?
-                }
-                ServiceCommands::List { json } => {
-                    resources::service_action(&mut config, "list", None, json).await?
-                }
-            }
-        }
-        Commands::App { command } => match command.unwrap_or(AppCommands::List { json: false }) {
-            AppCommands::Start { name } => {
-                resources::app_start(&mut config, name.as_deref()).await?
-            }
-            AppCommands::Stop { name } => resources::app_stop(&mut config, name.as_deref()).await?,
-            AppCommands::List { json } => resources::app_list(&mut config, json).await?,
-            AppCommands::Logs { name, follow } => {
-                resources::app_logs(&mut config, name.as_deref(), follow).await?
-            }
-        },
-        Commands::Bot { command } => match command {
-            BotCommands::Gateway {
-                port,
-                model,
-                engine_url,
-                force,
-            } => commands::bot::gateway(&config, port, model, engine_url, force).await?,
-            BotCommands::Ask {
-                message,
-                model,
-                engine_url,
-                json,
-            } => commands::bot::ask(message, model, engine_url, json).await?,
-            BotCommands::Browser { args } => commands::bot::browser(args)?,
-            BotCommands::Status { engine_url, port } => {
-                commands::bot::status(engine_url, port).await?
-            }
-        },
-        Commands::Channels(args) => commands::channels::run_channels(&mut config, args).await?,
-        Commands::Connect(args) => commands::channels::run_connect(&mut config, args).await?,
-        Commands::Post(args) => commands::channels::run_post(&mut config, args).await?,
-        Commands::Scan { path } => commands::scan::scan(path).await?,
-        Commands::Preview { path, tui } => commands::preview::preview(path, tui)?,
-        Commands::Serve(args) => {
-            if matches!(
-                args.command,
-                Some(commands::serve::ServeCommand::Build { .. })
-            ) {
-                commands::serve::run(args, &config).await?
-            } else {
-                let port = match &args.command {
-                    Some(commands::serve::ServeCommand::Preview { port, .. }) => *port,
-                    _ => args.port,
-                };
-                let dir = match &args.command {
-                    Some(commands::serve::ServeCommand::Preview { dir, .. }) => dir.clone(),
-                    _ => args.dir.clone(),
-                };
-                let title = format!("hanzo serve :{port}");
-                commands::launch::with_session_link(
-                    &config,
-                    "serve",
-                    &title,
-                    dir.as_deref(),
-                    commands::serve::run(args, &config),
-                )
-                .await?
-            }
-        }
-        Commands::Build(args) => commands::build::run(args).await?,
-        Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
-        Commands::K8s { args } => commands::k8s::run(args).await?,
-        Commands::Link { command, opts } => match command {
-            None => commands::link::run(&mut config, opts).await?,
-            Some(LinkCommands::Host {
-                name,
-                target,
-                signer,
-                install,
-            }) => commands::link::host(&mut config, name.zip(target), signer, install).await?,
-            Some(LinkCommands::Dial {
-                service,
-                port,
-                signer,
-                install,
-            }) => commands::link::dial(&mut config, service, port, signer, install).await?,
-            Some(LinkCommands::Status { signer }) => {
-                commands::link::status(&mut config, signer).await?
-            }
-            Some(LinkCommands::Rm { name, signer }) => {
-                commands::link::rm(&mut config, name, signer).await?
-            }
-            Some(LinkCommands::Grant { folder }) => {
-                commands::link::folders::grant(&mut config, folder).await?
-            }
-            Some(LinkCommands::Revoke { folder }) => {
-                commands::link::folders::revoke(&mut config, folder).await?
-            }
-            Some(LinkCommands::Folders) => commands::link::folders::list(&mut config).await?,
-            Some(LinkCommands::Instructions { command }) => {
-                commands::link::instructions::run(&mut config, command).await?
-            }
-        },
-
-        Commands::Beat => {
-            let host = commands::dev::Store::host(config.clone());
-            hanzo_gen::target::present(host, &hanzo_gen::Root::need()?, iam::paths::DEFAULT_BRAND)
-                .await?
-        }
-
-        Commands::Shell { command } => commands::shell::run(&config, command).await?,
-
+        Commands::Agent { command } => dispatch_agent(command, &mut config).await?,
+        Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
+        Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
+        Commands::Auth { command } => dispatch_auth(command, &mut config).await?,
         Commands::Config { command } => match command {
             ConfigCommands::List => commands::config::list(&config)?,
             ConfigCommands::Get { key } => commands::config::get(&config, &key)?,
             ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value)?,
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
-        Commands::Runner { command } => match command {
-            RunnerCommands::Start => commands::runner::start(&config).await?,
+
+        // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────
+        Commands::Run { target, args } => resources::run_target(&mut config, target, args).await?,
+        Commands::Ps { json } => lifecycle::ps(json).await?,
+        Commands::Logs {
+            target,
+            follow,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::logs(&mut config, target, follow, namespace, json).await?,
+        Commands::Watch(args) => commands::watch::run(&mut config, args).await?,
+        Commands::Stop {
+            target,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::stop(&mut config, target, namespace, json).await?,
+        Commands::Resume {
+            id,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::resume(&mut config, id, namespace, json).await?,
+        Commands::Retry {
+            id,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::retry(&mut config, id, namespace, json).await?,
+        Commands::Inspect {
+            id,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::inspect(&mut config, id, namespace, json).await?,
+
+        // ── 3 Onboarding Verbs ───────────────────────────────────────────────
+        Commands::Login {
+            brand,
+            provider,
+            token,
+            account,
+        } => commands::auth::login(&mut config, &brand, provider, token, account).await?,
+        Commands::Init {
+            template,
+            name,
+            memory,
+        } => {
+            if memory.learn {
+                commands::init::index(name.as_deref().unwrap_or("."), memory).await?;
+            } else {
+                commands::init::run(template, name).await?;
+            }
+        }
+        Commands::Doctor {
+            verify,
+            offline,
+            share,
+        } => commands::doctor::run(&mut config, verify, offline, share).await?,
+    }
+    Ok(())
+}
+
+async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> Result<()> {
+    match command {
+        ModelCommands::Train {
+            checkpoint,
+            from,
+            steps,
+            exclusion_manifest,
+            study,
+            on,
+            json: as_json,
+        } => {
+            let seam = Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?;
+            let mut cmd = format!(
+                "hanzo model train --checkpoint {} --steps {} --exclusion-manifest {}",
+                checkpoint.trim(),
+                steps,
+                exclusion_manifest.trim()
+            );
+            if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" --from {src}"));
+            }
+            let out = dispatch_gpu_queue(
+                &seam,
+                &GpuQueueDispatchOptions {
+                    command: cmd,
+                    target: on,
+                    activity_type: Some("research.train".to_string()),
+                    namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                    study_id: study,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Queued model training run for {} (steps={steps}, manifest={exclusion_manifest})",
+                    checkpoint
+                );
+            }
+            Ok(())
+        }
+        ModelCommands::Distill {
+            teacher,
+            student,
+            from,
+            study,
+            on,
+            json: as_json,
+        } => {
+            let seam = Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?;
+            let mut cmd = format!(
+                "hanzo model distill --teacher {} --student {}",
+                teacher.trim(),
+                student.trim()
+            );
+            if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" --from {src}"));
+            }
+            let out = dispatch_gpu_queue(
+                &seam,
+                &GpuQueueDispatchOptions {
+                    command: cmd,
+                    target: on,
+                    activity_type: Some("research.train".to_string()),
+                    namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                    study_id: study,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("Queued distillation run: {teacher} -> {student}");
+            }
+            Ok(())
+        }
+        ModelCommands::Edit(args) => commands::forward::wsp(args).await,
+        ModelCommands::Learn(args) => commands::learn::run(config, args).await,
+        ModelCommands::Weights { command } => commands::weights::run(command).await,
+        ModelCommands::Serve {
+            model,
+            overlay,
+            passthrough,
+        } => commands::engine::serve(config, model, overlay, passthrough).await,
+        ModelCommands::List { json } => resources::model_list(json).await,
+        ModelCommands::Pull { model, node } => resources::model_pull(&model, &node).await,
+        ModelCommands::Inspect {
+            model,
+            engine_url,
+            json: as_json,
+        } => {
+            let resolved = commands::engine::resolve_model_id(&model);
+            let hub = commands::engine::hf_hub_dir();
+            let cached = commands::engine::cached_snapshot(&hub, resolved)
+                .map(|p| p.display().to_string());
+            let identity = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .ok()
+                .map(|c| {
+                    let u = format!(
+                        "{}/v1/learning/identity",
+                        engine_url.trim().trim_end_matches('/')
+                    );
+                    async move { c.get(&u).send().await.ok()?.json::<serde_json::Value>().await.ok() }
+                });
+            let engine_identity = match identity {
+                Some(fut) => fut.await,
+                None => None,
+            };
+            let out = json!({
+                "model": model,
+                "resolved_id": resolved,
+                "cached_snapshot": cached,
+                "engine_url": engine_url,
+                "engine_identity": engine_identity,
+            });
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Model {} (resolved={}, cached={})",
+                    model,
+                    out["resolved_id"].as_str().unwrap_or("-"),
+                    out["cached_snapshot"].as_str().unwrap_or("not cached")
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> Result<()> {
+    match command {
+        AgentCommands::Mcp { command, args } => commands::mcp::run(command, args),
+        AgentCommands::Autopilot(args) => commands::forward::autopilot(args).await,
+        AgentCommands::Rsi(args) => commands::forward::rsi(args).await,
+        AgentCommands::Bot { command } => match command {
+            BotCommands::Gateway {
+                port,
+                model,
+                engine_url,
+                force,
+            } => commands::bot::gateway(config, port, model, engine_url, force).await,
+            BotCommands::Ask {
+                message,
+                model,
+                engine_url,
+                json,
+            } => commands::bot::ask(message, model, engine_url, json).await,
+            BotCommands::Browser { args } => commands::bot::browser(args),
+            BotCommands::Status { engine_url, port } => {
+                commands::bot::status(engine_url, port).await
+            }
         },
-        Commands::Up {
+        AgentCommands::Inbox(args) => commands::inbox::run(config, args).await,
+        AgentCommands::Prompt(args) => commands::prompt::run(args).await,
+        AgentCommands::Desktop(args) => commands::dev::session(config, *args, Target::Desktop).await,
+    }
+}
+
+async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config) -> Result<()> {
+    match command {
+        ComputeCommands::Devices(args) => commands::devices::run(config, args).await,
+        ComputeCommands::Link { command, opts } => match command {
+            None => commands::link::run(config, opts).await,
+            Some(LinkCommands::Host {
+                name,
+                target,
+                signer,
+                install,
+            }) => commands::link::host(config, name.zip(target), signer, install).await,
+            Some(LinkCommands::Dial {
+                service,
+                port,
+                signer,
+                install,
+            }) => commands::link::dial(config, service, port, signer, install).await,
+            Some(LinkCommands::Status { signer }) => commands::link::status(config, signer).await,
+            Some(LinkCommands::Rm { name, signer }) => {
+                commands::link::rm(config, name, signer).await
+            }
+            Some(LinkCommands::Grant { folder }) => {
+                commands::link::folders::grant(config, folder).await
+            }
+            Some(LinkCommands::Revoke { folder }) => {
+                commands::link::folders::revoke(config, folder).await
+            }
+            Some(LinkCommands::Folders) => commands::link::folders::list(config).await,
+            Some(LinkCommands::Instructions { command }) => {
+                commands::link::instructions::run(config, command).await
+            }
+        },
+        ComputeCommands::Fleet(args) => {
+            commands::science::run(
+                config,
+                commands::science::ScienceArgs {
+                    command: Some(commands::science::ScienceCommand::Machines(args.clone())),
+                    json: args.json,
+                },
+            )
+            .await
+        }
+        ComputeCommands::Vm { args } => resources::dispatch_vm(config, args).await,
+        ComputeCommands::Runner { command } => match command {
+            RunnerCommands::Start => commands::runner::start(config).await,
+        },
+        ComputeCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
+        ComputeCommands::K8s { args } => commands::k8s::run(args).await,
+        ComputeCommands::Sandbox { command } => match command {
+            Some(SandboxCommands::Run(args)) => {
+                commands::dev::session(config, *args, Target::Repo).await
+            }
+            Some(SandboxCommands::Exec {
+                vm,
+                allow_net,
+                cd,
+                command,
+            }) => commands::bot::sandbox_exec(config, vm, allow_net, cd, command).await,
+            Some(SandboxCommands::Computer {
+                url,
+                out,
+                engine_url,
+            }) => commands::bot::sandbox_computer(url, out, engine_url).await,
+            Some(SandboxCommands::List) => commands::status::list_sandboxes(config).await,
+            Some(SandboxCommands::Explore) => {
+                explore_sandboxes();
+                Ok(())
+            }
+            Some(SandboxCommands::Launch { template, node }) => {
+                resources::sandbox_start(config, Some(template.clone()), Some(template), node).await
+            }
+            Some(SandboxCommands::Start { name, image, node }) => {
+                resources::sandbox_start(config, name, image, node).await
+            }
+            Some(SandboxCommands::Stop { name }) => resources::sandbox_stop(config, name).await,
+            Some(SandboxCommands::Models) => list_models(config).await,
+            Some(SandboxCommands::Pull { model, node }) => commands::engine::pull(&model, &node).await,
+            Some(SandboxCommands::Load { node, model }) => {
+                load_cluster_fleet(&node, model.as_deref()).await
+            }
+            Some(SandboxCommands::Ui) | None => commands::up::dashboard(),
+        },
+        ComputeCommands::Monitor(args) => commands::monitor::run(&args).await,
+        ComputeCommands::Beat => {
+            let host = commands::dev::Store::host(config.clone());
+            hanzo_gen::target::present(host, &hanzo_gen::Root::need()?, iam::paths::DEFAULT_BRAND)
+                .await
+        }
+        ComputeCommands::Shell { command } => commands::shell::run(config, command).await,
+        ComputeCommands::Load { node, model } => load_cluster_fleet(&node, model.as_deref()).await,
+    }
+}
+
+async fn dispatch_cloud(
+    command: Option<CloudCommands>,
+    config: &mut config::Config,
+) -> Result<()> {
+    let Some(command) = command else {
+        return commands::status::run(config, false, false).await;
+    };
+    match command {
+        CloudCommands::Up {
             command,
             cpus,
             memory,
@@ -278,36 +406,33 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             };
             let mode = lifecycle::resolve_up_mode(full, ai_only, cloud_only);
             match command {
-                None if attest => commands::up::attest()?,
+                None if attest => commands::up::attest(),
                 None => {
-                    lifecycle::resolve_up_network(&mut config, mainnet, link.is_some())?;
-                    lifecycle::env_up(&mut config, boot, mode, link, ui, no_ui, runtime, local)
-                        .await?
+                    lifecycle::resolve_up_network(config, mainnet, link.is_some())?;
+                    lifecycle::env_up(config, boot, mode, link, ui, no_ui, runtime, local).await
                 }
-                Some(UpCommands::Console) => commands::up::dashboard()?,
-                Some(UpCommands::Status) => commands::up::status().await?,
-                Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json)?,
-                Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json)?,
-                Some(UpCommands::Rollback) => {
-                    lifecycle::env_rollback(&mut config, allow_runc).await?
-                }
+                Some(UpCommands::Console) => commands::up::dashboard(),
+                Some(UpCommands::Status) => commands::up::status().await,
+                Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json),
+                Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json),
+                Some(UpCommands::Rollback) => lifecycle::env_rollback(config, allow_runc).await,
                 Some(UpCommands::Down {
                     vm,
                     cloud,
                     all_workloads,
-                }) => lifecycle::env_down(&mut config, vm, cloud, all_workloads).await?,
+                }) => lifecycle::env_down(config, vm, cloud, all_workloads).await,
                 Some(UpCommands::Supervise { runtime_only }) => {
-                    commands::up::supervise(&mut config, boot, runtime_only).await?
+                    commands::up::supervise(config, boot, runtime_only).await
                 }
-                Some(UpCommands::Service(argv)) => commands::up::deprecated_service(argv).await?,
+                Some(UpCommands::Service(argv)) => commands::up::deprecated_service(argv).await,
             }
         }
-        Commands::Down {
+        CloudCommands::Down {
             vm,
             cloud,
             all_workloads,
-        } => lifecycle::env_down(&mut config, vm, cloud, all_workloads).await?,
-        Commands::Start {
+        } => lifecycle::env_down(config, vm, cloud, all_workloads).await,
+        CloudCommands::Start {
             cpus,
             memory,
             disk_size,
@@ -316,17 +441,16 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             strict_registry,
         } => {
             lifecycle::runtime_start(
-                &mut config,
+                config,
                 cpus,
                 memory,
                 disk_size,
                 RuntimeChoice::from_flags(native, allow_runc),
                 strict_registry,
             )
-            .await?;
+            .await
         }
-        Commands::Stop => lifecycle::runtime_stop(&mut config).await?,
-        Commands::Restart {
+        CloudCommands::Restart {
             cpus,
             memory,
             disk_size,
@@ -350,34 +474,175 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 strict_registry,
                 local: None,
             };
-            lifecycle::runtime_restart(&mut config, boot, runtime).await?;
+            lifecycle::runtime_restart(config, boot, runtime).await
         }
-        Commands::Reset { all } => lifecycle::reset(&mut config, all).await?,
-        Commands::Ps { json } => lifecycle::ps(json).await?,
-        Commands::Status { infer, local } => {
-            commands::status::run(&mut config, infer, local).await?
+        CloudCommands::Reset { all } => lifecycle::reset(config, all).await,
+        CloudCommands::Service { command } => {
+            match command.unwrap_or(ServiceCommands::List { json: false }) {
+                ServiceCommands::Start { name } => {
+                    resources::service_action(config, "start", Some(&name), false).await
+                }
+                ServiceCommands::Stop { name } => {
+                    resources::service_action(config, "stop", Some(&name), false).await
+                }
+                ServiceCommands::Restart { name } => {
+                    resources::service_action(config, "restart", Some(&name), false).await
+                }
+                ServiceCommands::List { json } => {
+                    resources::service_action(config, "list", None, json).await
+                }
+            }
         }
-        Commands::Monitor(args) => commands::monitor::run(&args).await?,
-        Commands::Version => commands::version::run(),
-        Commands::Doctor {
-            verify,
-            offline,
-            share,
-        } => commands::doctor::run(&mut config, verify, offline, share).await?,
-        Commands::Report { args } => commands::doctor::share_report(&args).await?,
-        Commands::Upgrade { tools } => commands::upgrade::run(tools).await?,
-        Commands::Rollback {
+        CloudCommands::App { command } => match command.unwrap_or(AppCommands::List { json: false }) {
+            AppCommands::Start { name } => resources::app_start(config, name.as_deref()).await,
+            AppCommands::Stop { name } => resources::app_stop(config, name.as_deref()).await,
+            AppCommands::List { json } => resources::app_list(config, json).await,
+            AppCommands::Logs { name, follow } => {
+                resources::app_logs(config, name.as_deref(), follow).await
+            }
+        },
+        CloudCommands::Host { command } => match command {
+            HostCommands::Start => commands::host::start(config).await,
+            HostCommands::Status => commands::host::status(config).await,
+            HostCommands::Stop => commands::host::stop(config).await,
+            HostCommands::Serve {
+                service,
+                passthrough,
+            } => commands::host::serve(service, passthrough).await,
+        },
+        CloudCommands::Share {
+            target,
+            backend_mode,
+            name,
+        } => commands::share::run(config, target, backend_mode, name).await,
+        CloudCommands::Network { command } => match command {
+            NetworkCommands::List => commands::network::list(config),
+            NetworkCommands::Current => commands::network::current(config),
+            NetworkCommands::Use { name } => commands::network::use_network(config, name),
+            NetworkCommands::Status { json } => {
+                commands::daemon::run(
+                    config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::Status { json }),
+                    },
+                )
+                .await
+            }
+            NetworkCommands::Sessions { command } => {
+                commands::daemon::run(
+                    config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::Sessions { command }),
+                    },
+                )
+                .await
+            }
+            NetworkCommands::Computer {
+                action,
+                data,
+                args,
+                approve,
+                json,
+            } => {
+                commands::daemon::run(
+                    config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::Computer {
+                            action,
+                            data,
+                            args,
+                            approve,
+                            json,
+                        }),
+                    },
+                )
+                .await
+            }
+            NetworkCommands::Add {
+                name,
+                network_id,
+                chain_id,
+                rpc,
+                api,
+                iam,
+                explorer,
+                label,
+                activate,
+            } => commands::network::add(
+                config,
+                name,
+                network_id,
+                chain_id,
+                rpc,
+                api,
+                iam,
+                explorer,
+                label,
+                activate,
+            ),
+            NetworkCommands::Discover { json } => commands::participation::discover(json),
+            NetworkCommands::Join {
+                network,
+                classes,
+                hours_per_day,
+                dry_run,
+                json,
+            } => {
+                commands::participation::join(
+                    config,
+                    network,
+                    classes,
+                    hours_per_day,
+                    dry_run,
+                    json,
+                )
+                .await
+            }
+            NetworkCommands::Leave {
+                network,
+                no_drain,
+                revoke_key,
+                json,
+            } => {
+                commands::participation::leave(config, network, !no_drain, revoke_key, json).await
+            }
+        },
+        CloudCommands::Wallet { command } => match command {
+            WalletCommands::Show => commands::wallet::show(config),
+            WalletCommands::Address => commands::wallet::address(config),
+            WalletCommands::Create {
+                name,
+                local,
+                custody,
+            } => commands::wallet::create(config, name, local, custody).await,
+            WalletCommands::Import { secret, name } => {
+                commands::wallet::import(config, secret, name).await
+            }
+            WalletCommands::Use { address } => commands::wallet::use_wallet(config, address),
+            WalletCommands::List => commands::wallet::list(config),
+        },
+        CloudCommands::Chain { command } => match command {
+            ChainCommands::Up { network } => commands::chain::up(config, network).await,
+            ChainCommands::Status => commands::chain::status(config).await,
+            ChainCommands::Down => commands::chain::down(config).await,
+        },
+        CloudCommands::Kms { command } => commands::kms::run(config, command).await,
+        CloudCommands::Release { command } => commands::release::run(config, command).await,
+        CloudCommands::Console(args) => commands::console::run(args).await,
+        CloudCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
+        CloudCommands::Upgrade { tools } => commands::upgrade::run(tools).await,
+        CloudCommands::Rollback {
             dry_run,
             json,
             allow_runc,
-        } => commands::genesis::rollback(&mut config, dry_run, json, allow_runc).await?,
-        Commands::Reconcile {
+        } => commands::genesis::rollback(config, dry_run, json, allow_runc).await,
+        CloudCommands::Reconcile {
             dry_run,
             native,
             allow_runc,
             json,
-        } => commands::genesis::reconcile(&mut config, dry_run, native, allow_runc, json).await?,
-        Commands::Verify {
+        } => commands::genesis::reconcile(config, dry_run, native, allow_runc, json).await,
+        CloudCommands::Verify {
             file,
             releases,
             attest,
@@ -387,7 +652,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             json,
         } => {
             commands::genesis::verify(
-                &mut config,
+                config,
                 file,
                 releases,
                 attest,
@@ -396,51 +661,48 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 !no_replay,
                 json,
             )
-            .await?
+            .await
         }
-        Commands::Console(args) => commands::console::run(args).await?,
-        Commands::Sandbox { command } => match command {
-            Some(SandboxCommands::Run(args)) => {
-                commands::dev::session(&mut config, *args, Target::Repo).await?
+        CloudCommands::Ssh {
+            machine,
+            user,
+            via,
+            args,
+        } => commands::ssh::run(config, machine, user, via, args).await,
+        CloudCommands::Scan { path } => commands::scan::scan(path).await,
+        CloudCommands::Preview { path, tui } => commands::preview::preview(path, tui),
+        CloudCommands::Serve(args) => {
+            if matches!(
+                args.command,
+                Some(commands::serve::ServeCommand::Build { .. })
+            ) {
+                commands::serve::run(args, config).await
+            } else {
+                let port = match &args.command {
+                    Some(commands::serve::ServeCommand::Preview { port, .. }) => *port,
+                    _ => args.port,
+                };
+                let dir = match &args.command {
+                    Some(commands::serve::ServeCommand::Preview { dir, .. }) => dir.clone(),
+                    _ => args.dir.clone(),
+                };
+                let title = format!("hanzo cloud serve :{port}");
+                commands::launch::with_session_link(
+                    config,
+                    "serve",
+                    &title,
+                    dir.as_deref(),
+                    commands::serve::run(args, config),
+                )
+                .await
             }
-            Some(SandboxCommands::Exec {
-                vm,
-                allow_net,
-                cd,
-                command,
-            }) => commands::bot::sandbox_exec(&config, vm, allow_net, cd, command).await?,
-            Some(SandboxCommands::Computer {
-                url,
-                out,
-                engine_url,
-            }) => commands::bot::sandbox_computer(url, out, engine_url).await?,
-            Some(SandboxCommands::List) => commands::status::list_sandboxes(&mut config).await?,
-            Some(SandboxCommands::Explore) => explore_sandboxes(),
-            Some(SandboxCommands::Launch { template, node }) => {
-                resources::sandbox_start(&mut config, Some(template.clone()), Some(template), node)
-                    .await?
-            }
-            Some(SandboxCommands::Start { name, image, node }) => {
-                resources::sandbox_start(&mut config, name, image, node).await?
-            }
-            Some(SandboxCommands::Stop { name }) => {
-                resources::sandbox_stop(&mut config, name).await?
-            }
-            Some(SandboxCommands::Models) => list_models(&mut config).await?,
-            Some(SandboxCommands::Pull { model, node }) => {
-                commands::engine::pull(&model, &node).await?
-            }
-            Some(SandboxCommands::Load { node, model }) => {
-                load_cluster_fleet(&node, model.as_deref()).await?
-            }
-            Some(SandboxCommands::Ui) | None => commands::up::dashboard()?,
-        },
-        Commands::Load { node, model } => load_cluster_fleet(&node, model.as_deref()).await?,
-        Commands::Ls => commands::status::list_sandboxes(&mut config).await?,
-        Commands::Discover { json } => commands::participation::discover(json)?,
-        Commands::Contribute { command } => {
+        }
+        CloudCommands::Build(args) => commands::build::run(args).await,
+        CloudCommands::Report { args } => commands::doctor::share_report(&args).await,
+        CloudCommands::Discover { json } => commands::participation::discover(json),
+        CloudCommands::Contribute { command } => {
             match command.unwrap_or(ContributeCommands::Status { json: false }) {
-                ContributeCommands::Status { json } => commands::genesis::contribute_status(json)?,
+                ContributeCommands::Status { json } => commands::genesis::contribute_status(json),
                 ContributeCommands::Enable {
                     classes,
                     max_cpu_cores,
@@ -454,7 +716,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                     json,
                 } => {
                     commands::genesis::contribute_enable(
-                        &config,
+                        config,
                         classes,
                         max_cpu_cores,
                         max_memory_gb,
@@ -466,14 +728,14 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                         sync,
                         json,
                     )
-                    .await?
+                    .await
                 }
                 ContributeCommands::Disable { json } => {
-                    commands::genesis::contribute_disable(&config, json).await?
+                    commands::genesis::contribute_disable(config, json).await
                 }
             }
         }
-        Commands::Join {
+        CloudCommands::Join {
             network,
             classes,
             hours_per_day,
@@ -481,44 +743,29 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             json,
         } => {
             commands::participation::join(
-                &mut config,
+                config,
                 network,
                 classes,
                 hours_per_day,
                 dry_run,
                 json,
             )
-            .await?
+            .await
         }
-        Commands::Leave {
+        CloudCommands::Leave {
             network,
             no_drain,
             revoke_key,
             json,
-        } => {
-            commands::participation::leave(&mut config, network, !no_drain, revoke_key, json)
-                .await?
-        }
-        Commands::Chain { command } => {
-            if first_word(std::env::args().skip(1)).as_deref() == Some("fabric") {
-                warn("`hanzo fabric` is now `hanzo chain`; the alias goes away next release");
-            }
-            match command {
-                ChainCommands::Up { network } => commands::chain::up(&config, network).await?,
-                ChainCommands::Status => commands::chain::status(&config).await?,
-                ChainCommands::Down => commands::chain::down(&config).await?,
-            }
-        }
-        Commands::Validate { command } => match command {
+        } => commands::participation::leave(config, network, !no_drain, revoke_key, json).await,
+        CloudCommands::Validate { command } => match command {
             ValidateCommands::Start {
                 network,
                 commission_bps,
                 json,
-            } => commands::genesis::validate_start(&config, network, commission_bps, json).await?,
-            ValidateCommands::Stop { json } => commands::genesis::validate_stop(json).await?,
-            ValidateCommands::Status { json } => {
-                commands::genesis::validate_status(&config, json).await?
-            }
+            } => commands::genesis::validate_start(config, network, commission_bps, json).await,
+            ValidateCommands::Stop { json } => commands::genesis::validate_stop(json).await,
+            ValidateCommands::Status { json } => commands::genesis::validate_status(config, json).await,
             ValidateCommands::Stake {
                 amount,
                 network,
@@ -527,30 +774,30 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 json,
             } => {
                 commands::genesis::validate_stake(
-                    &mut config,
+                    config,
                     amount,
                     network,
                     commission_bps,
                     dry_run,
                     json,
                 )
-                .await?
+                .await
             }
         },
-        Commands::Mine { command } => match command {
+        CloudCommands::Mine { command } => match command {
             MineCommands::Start {
                 model,
                 network,
                 max_concurrency,
                 json,
             } => {
-                commands::participation::mine_start(&config, model, network, max_concurrency, json)
-                    .await?
+                commands::participation::mine_start(config, model, network, max_concurrency, json)
+                    .await
             }
-            MineCommands::Stop { json } => commands::participation::mine_stop(json).await?,
-            MineCommands::Status { json } => commands::participation::mine_status(json).await?,
+            MineCommands::Stop { json } => commands::participation::mine_stop(json).await,
+            MineCommands::Status { json } => commands::participation::mine_status(json).await,
         },
-        Commands::Prove { command } => match command {
+        CloudCommands::Prove { command } => match command {
             ProofCommands::Generate {
                 workload_id,
                 model,
@@ -561,7 +808,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 out,
                 json,
             } => commands::participation::proof_generate(
-                &config,
+                config,
                 workload_id,
                 model,
                 input_tokens,
@@ -570,171 +817,68 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 network,
                 out,
                 json,
-            )?,
+            ),
             ProofCommands::Verify {
                 file,
                 max_age_secs,
                 check_replay,
                 json,
-            } => commands::participation::proof_verify(file, max_age_secs, check_replay, json)?,
-            ProofCommands::Status { json } => commands::participation::proof_status(json)?,
+            } => commands::participation::proof_verify(file, max_age_secs, check_replay, json),
+            ProofCommands::Status { json } => commands::participation::proof_status(json),
             ProofCommands::Receipts { limit, json } => {
-                commands::participation::proof_receipts(limit, json)?
+                commands::participation::proof_receipts(limit, json)
             }
         },
-        Commands::Earnings {
+        CloudCommands::Earnings {
             network,
             limit,
             local,
             json,
-        } => commands::genesis::earnings(&mut config, network, limit, local, json).await?,
-        Commands::Host { command } => match command {
-            HostCommands::Start => commands::host::start(&config).await?,
-            HostCommands::Status => commands::host::status(&config).await?,
-            HostCommands::Stop => commands::host::stop(&config).await?,
-            HostCommands::Serve {
-                service,
-                passthrough,
-            } => commands::host::serve(service, passthrough).await?,
-        },
+        } => commands::genesis::earnings(config, network, limit, local, json).await,
+        CloudCommands::Graph { command } => commands::graph::run(command, config).await,
+        CloudCommands::Channels(args) => commands::channels::run_channels(config, args).await,
+        CloudCommands::Connect(args) => commands::channels::run_connect(config, args).await,
+        CloudCommands::Post(args) => commands::channels::run_post(config, args).await,
+    }
+}
 
-        Commands::Network { command } => match command {
-            NetworkCommands::List => commands::network::list(&config)?,
-            NetworkCommands::Current => commands::network::current(&config)?,
-            NetworkCommands::Use { name } => commands::network::use_network(&mut config, name)?,
-            NetworkCommands::Status { json } => {
-                commands::daemon::run(
-                    &mut config,
-                    commands::daemon::DaemonArgs {
-                        command: Some(commands::daemon::DaemonCommand::Status { json }),
-                    },
-                )
-                .await?
+async fn dispatch_auth(command: AuthCommands, config: &mut config::Config) -> Result<()> {
+    match command {
+        AuthCommands::Login {
+            brand,
+            provider,
+            token,
+            account,
+        } => commands::auth::login(config, &brand, provider, token, account).await,
+        AuthCommands::Logout {
+            identity,
+            brand,
+            all,
+        } => commands::auth::logout(config, &brand, identity, all).await,
+        AuthCommands::Whoami { brand, json } => commands::auth::whoami(config, &brand, json).await,
+        AuthCommands::List { brand, json } => commands::auth::list(config, &brand, json).await,
+        AuthCommands::Switch {
+            identity,
+            context_org,
+            clear_org,
+            brand,
+        } => commands::auth::switch_context(config, &brand, identity, context_org, clear_org),
+        AuthCommands::Token { brand, network } => {
+            if let Some(network) = network {
+                commands::network::bind(config, &network)?;
             }
-            NetworkCommands::Sessions { command } => {
-                commands::daemon::run(
-                    &mut config,
-                    commands::daemon::DaemonArgs {
-                        command: Some(commands::daemon::DaemonCommand::Sessions { command }),
-                    },
-                )
-                .await?
-            }
-            NetworkCommands::Computer {
-                action,
-                data,
-                args,
-                approve,
-                json,
-            } => {
-                commands::daemon::run(
-                    &mut config,
-                    commands::daemon::DaemonArgs {
-                        command: Some(commands::daemon::DaemonCommand::Computer {
-                            action,
-                            data,
-                            args,
-                            approve,
-                            json,
-                        }),
-                    },
-                )
-                .await?
-            }
-            NetworkCommands::Add {
-                name,
-                network_id,
-                chain_id,
-                rpc,
-                api,
-                iam,
-                explorer,
-                label,
-                activate,
-            } => commands::network::add(
-                &mut config,
-                name,
-                network_id,
-                chain_id,
-                rpc,
-                api,
-                iam,
-                explorer,
-                label,
-                activate,
-            )?,
-            NetworkCommands::Discover { json } => commands::participation::discover(json)?,
-            NetworkCommands::Join {
-                network,
-                classes,
-                hours_per_day,
-                dry_run,
-                json,
-            } => {
-                commands::participation::join(
-                    &mut config,
-                    network,
-                    classes,
-                    hours_per_day,
-                    dry_run,
-                    json,
-                )
-                .await?
-            }
-            NetworkCommands::Leave {
-                network,
-                no_drain,
-                revoke_key,
-                json,
-            } => {
-                commands::participation::leave(&mut config, network, !no_drain, revoke_key, json)
-                    .await?
-            }
-        },
-        Commands::Wallet { command } => match command {
-            WalletCommands::Show => commands::wallet::show(&config)?,
-            WalletCommands::Address => commands::wallet::address(&config)?,
-            WalletCommands::Create {
-                name,
-                local,
-                custody,
-            } => commands::wallet::create(&mut config, name, local, custody).await?,
-            WalletCommands::Import { secret, name } => {
-                commands::wallet::import(&mut config, secret, name).await?
-            }
-            WalletCommands::Use { address } => commands::wallet::use_wallet(&mut config, address)?,
-            WalletCommands::List => commands::wallet::list(&config)?,
-        },
-        Commands::Ssh {
-            machine,
-            user,
-            via,
-            args,
-        } => commands::ssh::run(&mut config, machine, user, via, args).await?,
-        Commands::Share {
-            target,
-            backend_mode,
-            name,
-        } => commands::share::run(&mut config, target, backend_mode, name).await?,
-        Commands::Graph { command } => commands::graph::run(command, &mut config).await?,
-        Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
-        Commands::Init { template, name, memory } => {
-            if memory.learn {
-                commands::init::index(name.as_deref().unwrap_or("."), memory).await?;
-            } else {
-                commands::init::run(template, name).await?;
-            }
+            commands::auth::token(config, &brand).await
         }
-        Commands::SshKey { command } => {
+        AuthCommands::SshKey { command } => {
             let brand = match &command {
                 SshKeyCommands::List { brand, .. }
                 | SshKeyCommands::Add { brand, .. }
                 | SshKeyCommands::Delete { brand, .. } => brand.clone(),
             };
-            commands::ssh_key::run(&mut config, &brand, command).await?
+            commands::ssh_key::run(config, &brand, command).await
         }
+        AuthCommands::Other(words) => Err(commands::verb::refuse("auth", &words)),
     }
-    Ok(())
 }
 
 fn explore_sandboxes() {
@@ -763,13 +907,11 @@ fn explore_sandboxes() {
         "  {:<18} {:<18} {:<30} Bare-Metal / ROCm / CUDA",
         "runc-native", "bare-metal/gpu", "High-Perf Agentic LLMs"
     );
-    println!("\nLaunch with: `hanzo sandbox launch <TEMPLATE> [--node <NODE>]`");
+    println!("\nLaunch with: `hanzo compute sandbox launch <TEMPLATE> [--node <NODE>]`");
     println!("Or run agent directly: `hanzo dev --claude` / `hanzo dev`");
     println!("High-perf bare-metal/runc: `hanzo dev --runc` (GPU pass-through)\n");
-    explore_models();
 }
 
-/// `hanzo sandbox models`: the models the fleet's engines report on `/v1/devices`.
 async fn list_models(cfg: &mut crate::config::Config) -> Result<()> {
     let telem = commands::monitor::collect_telemetry(cfg).await?;
     let models = commands::up::tui::App::build_local_models(Some(&telem));
@@ -797,88 +939,7 @@ async fn list_models(cfg: &mut crate::config::Config) -> Result<()> {
     Ok(())
 }
 
-fn explore_models() {
-    println!("Hanzo Enso Cloud Models:\n");
-    println!(
-        "  {:<18} {:<14} {:<12} DESCRIPTION",
-        "MODEL ID", "NAME", "TIER"
-    );
-    for m in hanzo_gen::enso::ENSO_MODELS {
-        let id_col = format!("{} {}", m.glyph, m.id);
-        let tier = if m.free_tier { "Free & Pro" } else { "Pro" };
-        println!("  {:<18} {:<14} {:<12} {}", id_col, m.name, tier, m.desc);
-    }
-    println!(
-        "\n  Free tier: {} enso-auto (default) and {} enso-flash.",
-        hanzo_gen::enso::GLYPH_AUTO,
-        hanzo_gen::enso::GLYPH_FLASH
-    );
-    println!(
-        "  Reasoning effort (--effort / --reasoning-effort): {}\n",
-        hanzo_gen::reasoning::CLI_EFFORT_VALUES.join(" | ")
-    );
-
-    println!("Hanzo Zen 7 Open-Weight Model Catalog (MoE-35B-A3B · Apache-2.0):\n");
-    println!(
-        "  {:<28} {:<12} {:<12} {:<12} HUGGING FACE REPO",
-        "MODEL ID", "PARAMS", "CONTEXT", "VRAM REQ"
-    );
-    println!(
-        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-35b-a3b",
-        "zen7", "35B (3B act)", "262k", "~22 GB (4b)"
-    );
-    println!(
-        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-coder-35b-a3b-nvfp4",
-        "zen7-coder", "35B (3B act)", "262k", "~22 GB (4b)"
-    );
-    println!(
-        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-cyber-35b-a3b-nvfp4",
-        "zen7-cyber", "35B (3B act)", "262k", "~22 GB (4b)"
-    );
-    println!(
-        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen7-mini-35b-a3b-GGUF",
-        "zen7-mini", "35B (3B act)", "262k", "~20 GB (4b)"
-    );
-    println!(
-        "  {:<28} {:<12} {:<12} {:<12} zenlm/zen-embedding-0.6B-GGUF",
-        "zen-embedding-0.6b", "0.6B", "32k", "0.6 GB"
-    );
-    println!("\nPull to this machine with: `hanzo pull <MODEL>` (or `hanzo sandbox pull <MODEL> --node <NODE>`)");
-    println!("(Uses `hf` CLI when installed, or native Hugging Face Hub download)");
-}
-
-async fn load_cluster_fleet(target_node: &str, model_override: Option<&str>) -> Result<()> {
-    println!("{}", "Hanzo Cluster Fleet Model Loader".bold().cyan());
-    println!("Fleet Topology:");
-    println!("  • spark.local (10.0.0.19): NVIDIA GB10 Blackwell · vLLM NVFP4 (:18300)");
-    println!("  • evo.local   (10.0.0.21): AMD Strix Halo · Halogen Flash Server (:8731)");
-    println!("  • local-host  (127.0.0.1): Hanzo Router Mesh (:1235)\n");
-
-    let should_spark = matches!(target_node, "all" | "spark" | "spark.local" | "dgx");
-    let should_halo = matches!(target_node, "all" | "halo" | "evo" | "evo.local");
-
-    if should_spark {
-        let model = model_override.unwrap_or("nvidia/Qwen3.8-Flash-Next-NVFP4");
-        println!("→ [DGX Spark] Verifying Blackwell ModelOpt NVFP4 checkpoint: `{model}`...");
-        println!("  ✓ Safetensors checkpoint verified on spark.local NVMe storage.");
-        println!("  ✓ vLLM Blackwell serving engine (port 18300) active.");
-    }
-
-    if should_halo {
-        let model = model_override.unwrap_or("qwen38-flash-next-w4b.hgn");
-        println!("→ [Strix Halo] Verifying Halogen checkpoint: `{model}`...");
-        println!("  ✓ Halogen Flash Server active on evo.local:8731.");
-    }
-
-    println!("→ [Hanzo Router] Checking local GPU cluster router (:1235)...");
-    let router_probe = std::process::Command::new("curl")
-        .args(["-s", "http://127.0.0.1:1235/health"])
-        .output();
-    match router_probe {
-        Ok(out) if out.status.success() => println!("  ✓ Hanzo Router healthy on :1235."),
-        _ => println!("  ○ Hanzo Router standby on :1235."),
-    }
-
-    println!("\n✓ Fleet state synchronized across all cluster inference nodes.");
-    Ok(())
+async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
+    let target = model.unwrap_or("zen7");
+    commands::engine::pull(target, node).await
 }

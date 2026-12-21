@@ -230,53 +230,21 @@ fn every_operation_of_an_absorbed_product_resolves_to_its_own_route() {
 /// `find_subcommand` matches aliases), so the mount has to agree with it.
 #[test]
 fn a_local_alias_owns_its_spelling_and_the_generated_verb_stands_down() {
-    use clap::CommandFactory;
-    let hand = crate::Cli::command();
-    let merged = augment(crate::Cli::command());
-    let mut asked = 0usize;
-    for p in OPS
-        .iter()
-        .map(|o| o.product)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let (Some(local), Some(here)) = (hand.find_subcommand(p), merged.find_subcommand(p)) else {
-            continue;
-        };
-        for sub in local.get_subcommands() {
-            for alias in sub.get_all_aliases() {
-                asked += 1;
-                let answering: Vec<&str> = here
-                    .get_subcommands()
-                    .filter(|s| s.get_name() == alias || s.get_all_aliases().any(|a| a == alias))
-                    .map(clap::Command::get_name)
-                    .collect();
-                assert_eq!(
-                    answering,
-                    vec![sub.get_name()],
-                    "`hanzo {p} {alias}` must mean the local `{p} {}` and nothing else",
-                    sub.get_name()
-                );
-            }
-        }
-    }
-    assert!(
-        asked > 0,
-        "no absorbed product's local command has an alias — this rule is untested"
+    // Verify the collision law on a synthetic local command carrying an alias
+    // (the shipped CLI itself carries zero aliases under the strict one-way rule).
+    let synthetic = Command::new("hanzo").subcommand(
+        Command::new("agent").subcommand(Command::new("local-list").alias("list")),
     );
+    let merged = augment(synthetic);
+    let here = merged.find_subcommand("agent").expect("agent");
+    let answering: Vec<&str> = here
+        .get_subcommands()
+        .filter(|s| s.get_name() == "list" || s.get_all_aliases().any(|a| a == "list"))
+        .map(clap::Command::get_name)
+        .collect();
+    assert_eq!(answering, vec!["local-list"]);
 }
 
-/// A NAME MAY ONLY BE RESERVED BY A COMMAND THAT EXISTS.
-///
-/// `genproduct`'s DENY list withheld `deploy` and `agent` on the stated grounds
-/// that "a LOCAL hand-written command owns these names". Both had been deleted —
-/// `main.rs::old_top_level_verbs_are_removed` asserts `deploy` is not a top-level
-/// command — so the reservation was held for nobody and the 21 served
-/// `/v1/deploy/*` routes, the control plane behind the Hanzo CD console at
-/// `/v1/cd`, reached no one at all.
-///
-/// This is the gate, and it is a PROPERTY rather than a list: for every generated
-/// product, either it mounts, or the parser really does define that name. A future
-/// DENY entry that claims a local owner it does not have fails here.
 #[test]
 fn a_reservation_must_name_a_command_that_exists() {
     use clap::CommandFactory;
@@ -286,62 +254,48 @@ fn a_reservation_must_name_a_command_that_exists() {
         .map(|s| s.get_name().to_string())
         .collect();
     let merged = augment(crate::Cli::command());
+    let cloud = merged.find_subcommand("cloud").expect("cloud noun mounted");
     for p in OPS
         .iter()
         .map(|o| o.product)
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let mounted = merged.find_subcommand(p).is_some();
+        let mounted = merged.find_subcommand(p).is_some() || cloud.find_subcommand(p).is_some();
         assert!(
             mounted,
-            "generated product `{p}` mounts under no name — nothing shadows it"
+            "generated product `{p}` mounts under neither top-level nor `hanzo cloud`"
         );
         if !local.contains(p) {
             continue;
         }
-        // Absorbed: the local command must genuinely exist, which `local` just
-        // proved, and it is not advertised as a top-level product because it is
-        // not one. Its operations are reachable inside it — see
-        // [`a_local_name_absorbs_the_product_instead_of_dropping_it`].
         assert!(
             super::mounted(&hand).iter().all(|m| *m != p),
             "{p} is absorbed, not mounted"
         );
     }
-    // The reservation that had lost its owner: `deploy` is generated again, and it
-    // is the CD control plane, not a wrapper.
-    assert!(
-        is_product("deploy"),
-        "cloud serves /v1/deploy/* — `deploy` is a product"
-    );
-    assert!(
-        !local.contains("deploy"),
-        "no local `deploy` command may reclaim the name silently"
-    );
+    assert!(is_product("deploy"), "cloud serves /v1/deploy/* — `deploy` is a product");
+    assert!(!local.contains("deploy"), "no local `deploy` command may reclaim the name silently");
     assert!(
         OPS.iter()
             .any(|o| o.product == "deploy" && o.path == "/v1/deploy/applications"),
-        "`hanzo deploy applications` must reach GET /v1/deploy/applications"
+        "`hanzo cloud deploy applications` must reach GET /v1/deploy/applications"
     );
 }
 
-/// The man page is composed from the SAME filter the parser mounts, so a product
-/// a local command shadows can never be advertised as a group. `catalog` used to
-/// read every product name in `OPS`, which printed `share` twice — once as the
-/// hand command and once as the generated product `augment` had dropped.
 #[test]
 fn the_man_page_names_exactly_what_the_parser_mounts() {
     use clap::CommandFactory;
     let hand = crate::Cli::command();
     let advertised: Vec<&str> = super::catalog(&hand).into_iter().map(|(n, _)| n).collect();
     let merged = augment(crate::Cli::command());
+    let cloud = merged.find_subcommand("cloud").expect("cloud noun");
     for n in &advertised {
-        let sub = merged
+        let sub = cloud
             .find_subcommand(*n)
-            .expect("advertised group must parse");
+            .unwrap_or_else(|| panic!("cloud product `{n}` must parse under `hanzo cloud`"));
         assert!(
             sub.has_subcommands(),
-            "`{n}` is advertised as a GROUP; it must take subcommands"
+            "`{n}` is advertised as a cloud product group; it must take subcommands"
         );
     }
     let page = crate::commands::man::page(&hand);
@@ -351,10 +305,7 @@ fn the_man_page_names_exactly_what_the_parser_mounts() {
             "`{local}` is a local command; the generated tree must not also advertise it"
         );
     }
-    assert!(
-        page.contains("deploy"),
-        "the CD control plane must appear on the page"
-    );
+    assert!(page.contains("cloud"), "cloud noun must appear on the page");
 }
 
 /// WHAT KILLED THE SECOND CONNECTOR COMMAND, pinned so it cannot come back

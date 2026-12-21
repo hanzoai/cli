@@ -156,12 +156,12 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
 
     // Verify canonical CLI subcommand help surfaces hermetically.
     for sub in [
-        vec!["start", "--help"],
-        vec!["up", "--help"],
-        vec!["restart", "--help"],
-        vec!["down", "--help"],
+        vec!["cloud", "start", "--help"],
+        vec!["cloud", "up", "--help"],
+        vec!["cloud", "restart", "--help"],
+        vec!["cloud", "down", "--help"],
         vec!["stop", "--help"],
-        vec!["reset", "--help"],
+        vec!["cloud", "reset", "--help"],
     ] {
         let t0 = Instant::now();
         isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
@@ -231,7 +231,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
     // `hanzo status --local` and `hanzo doctor --offline` (empty PATH, no host binary lookup)
     let t_status = Instant::now();
     isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
-        .args(["status", "--local"])
+        .args(["compute", "status", "--local"])
         .assert()
         .success();
     eprintln!(
@@ -262,7 +262,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
 
     let t_down = Instant::now();
     let down_assert = isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
-        .args(["down", "--all-workloads"])
+        .args(["cloud", "down", "--all-workloads"])
         .current_dir(root.path())
         .assert()
         .success();
@@ -318,10 +318,10 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
         "stop must skip engine::down() when engine_enabled was false:\n{stop_stdout}"
     );
 
-    // `hanzo reset` wipes isolated HOME/lifecycle state cleanly.
+    // `hanzo cloud reset` wipes isolated HOME/lifecycle state cleanly.
     let t_reset = Instant::now();
     isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
-        .args(["reset"])
+        .args(["cloud", "reset"])
         .assert()
         .success();
     eprintln!(

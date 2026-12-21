@@ -965,10 +965,10 @@ ROWS
             )
         );
 
-        // Native coding agent is `gen` (`hanzoai/gen`) and built into `hanzo`;
+        // Native coding agent (`hanzo-gen`) is embedded inside `hanzo`;
         // a bare upgrade asks only for names the installer ships, never legacy `dev`.
         let p = plan(&[], |_| false).unwrap();
-        assert!(p.native.iter().any(|n| n == "gen"), "{:?}", p.native);
+        assert!(p.native.iter().any(|n| n == "hanzo"), "{:?}", p.native);
         assert!(!p.native.iter().any(|n| n == "dev"), "{:?}", p.native);
         let (installable, skipped) = partition_native(&p.native, &avail, &unavail);
         assert_eq!(installable, p.native);

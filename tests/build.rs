@@ -27,7 +27,7 @@ fn a_dockerfile_builds_in_the_vm_and_comes_back_as_an_oci_archive() {
 
     Command::cargo_bin("hanzo")
         .unwrap()
-        .args(["build", "--cpus", "2", "--memory", "2048"])
+        .args(["cloud", "build", "--cpus", "2", "--memory", "2048"])
         .arg(dir.path())
         .args(["-t", "localhost/hanzo-build-test:e2e", "-o"])
         .arg(&archive)

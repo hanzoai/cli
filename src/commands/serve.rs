@@ -3275,9 +3275,10 @@ mod tests {
         let cmd = crate::commands::product::augment(crate::Cli::command());
         for argv in [
             vec!["hanzo", "serve"],
-            vec!["hanzo", "serve", "--port", "3300"],
+            vec!["hanzo", "cloud", "serve", "--port", "3300"],
             vec![
                 "hanzo",
+                "cloud",
                 "serve",
                 "--port",
                 "3300",
@@ -3285,9 +3286,9 @@ mod tests {
                 "https://api.hanzo.ai",
                 "./app",
             ],
-            vec!["hanzo", "serve", "build"],
-            vec!["hanzo", "serve", "build", "./app", "--out", "dist"],
-            vec!["hanzo", "serve", "preview", "--port", "3300"],
+            vec!["hanzo", "cloud", "serve", "build"],
+            vec!["hanzo", "cloud", "serve", "build", "./app", "--out", "dist"],
+            vec!["hanzo", "cloud", "serve", "preview", "--port", "3300"],
         ] {
             cmd.clone()
                 .try_get_matches_from(&argv)

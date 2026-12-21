@@ -236,6 +236,7 @@ impl Rig {
         let name = "refresh-race";
         let added = self.run(
             &[
+                "cloud",
                 "network",
                 "add",
                 name,
@@ -257,7 +258,7 @@ impl Rig {
             "{}",
             String::from_utf8_lossy(&added.stderr)
         );
-        assert!(self.run(&["network", "use", name], None).status.success());
+        assert!(self.run(&["cloud", "network", "use", name], None).status.success());
         let access = jwt(&self.origin, exp, 0);
         let signed = self.run(
             &["auth", "login", "--provider", "hanzo", "--token", "-"],
@@ -483,6 +484,7 @@ fn a_piped_secret_value_reaches_the_request_body() {
     };
     let added = run(
         &[
+            "cloud",
             "network",
             "add",
             "secret-store",
@@ -504,7 +506,7 @@ fn a_piped_secret_value_reaches_the_request_body() {
         "{}",
         String::from_utf8_lossy(&added.stderr)
     );
-    assert!(run(&["network", "use", "secret-store"], "")
+    assert!(run(&["cloud", "network", "use", "secret-store"], "")
         .status
         .success());
     let token = jwt("http://127.0.0.1:1", now() + 3600, 0);
@@ -518,7 +520,7 @@ fn a_piped_secret_value_reaches_the_request_body() {
         String::from_utf8_lossy(&signed.stderr)
     );
 
-    let stored = run(&["environment", "secrets", "set", "r", "N"], "s\n");
+    let stored = run(&["cloud", "environment", "secrets", "set", "r", "N"], "s\n");
     assert!(
         stored.status.success(),
         "{}",
@@ -538,7 +540,7 @@ fn a_piped_secret_value_reaches_the_request_body() {
     // Even when the server refuses with 403, the piped secret never leaks into stdout or stderr.
     let secret_marker = "super-secret-never-echo-99";
     let denied = run(
-        &["environment", "secrets", "set", "r", "DENY"],
+        &["cloud", "environment", "secrets", "set", "r", "DENY"],
         &format!("{secret_marker}\n"),
     );
     assert!(!denied.status.success());

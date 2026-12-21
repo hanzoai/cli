@@ -461,7 +461,10 @@ async fn run_script_file(cfg: &Config, path: &Path, args: &[String]) -> Result<(
         .unwrap_or("")
         .to_ascii_lowercase();
     let (prog, mut argv): (&str, Vec<String>) = match ext.as_str() {
-        "py" => ("python3", vec![path.display().to_string()]),
+        "py" => bail!(
+            "direct Python execution is removed in pure-Rust Hanzo CLI; run {} inside a sandbox or container",
+            path.display()
+        ),
         "js" | "mjs" | "cjs" => ("node", vec![path.display().to_string()]),
         "sh" => ("sh", vec![path.display().to_string()]),
         _ => (

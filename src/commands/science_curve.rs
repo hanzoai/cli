@@ -1,5 +1,6 @@
 //! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, pure SSE orchestration.
-//! One verb per operation (zero aliases): `status`, `eval`, `watch`, `resume-rung1`.
+//! One verb per operation (zero aliases): `status`, `eval`, `resume-rung1`.
+//! Live event streaming lives exclusively on top-level `hanzo watch`.
 
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
@@ -19,8 +20,8 @@ use eval::{eval_curve, fetch_promotion_gate, jrows, jstr};
 pub const CURVE_SUITES: &[&str] = &["aime_2025", "ifbench", "gpqa_diamond", "oss_40_replication"];
 pub const MAX_CANARY_DRIFT_PP: f64 = 1.0;
 pub const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
-pub const DEFAULT_JOBS_NAMESPACE: &str = "gpu-jobs";
-const WORKFLOW_EVENTS_PATH: &str = "/v1/workflow/events";
+pub const DEFAULT_JOBS_NAMESPACE: &str = "runs";
+const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const QWEN4_REF: &str = "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8";
 const TERMINAL_STATES: &[&str] = &[
     "ACTIVITY_TASK_STATE_COMPLETED",
@@ -169,8 +170,6 @@ pub enum CurveCommand {
     Status(CurveStatusArgs),
     /// Run a fail-closed matched 4-suite benchmark directly against a serving engine
     Eval(Box<CurveEvalArgs>),
-    /// Stream live `/v1/workflow/events` SSE notifications (zero polling)
-    Watch(CurveWatchArgs),
     /// Skip active/completed Rung-1 10K jobs, dispatch missing ones, and stream SSE until done
     ResumeRung1(Box<ResumeRung1Args>),
     #[command(external_subcommand)]
@@ -183,18 +182,6 @@ pub struct CurveStatusArgs {
     pub study: String,
     #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
     pub namespace: String,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct CurveWatchArgs {
-    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
-    pub namespace: String,
-    #[arg(long)]
-    pub job: Option<String>,
-    #[arg(long = "timeout-secs", default_value_t = 3600)]
-    pub timeout_secs: u64,
     #[arg(long)]
     pub json: bool,
 }
@@ -291,7 +278,7 @@ impl SseEventParser {
 async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     let gate = fetch_promotion_gate(seam, &args.study, None).await?;
     let path = format!(
-        "/v1/workflow/namespaces/{}/activities",
+        "/v1/flow/namespaces/{}/activities",
         enc(&args.namespace)
     );
     let acts = seam
@@ -319,7 +306,7 @@ async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     }))
 }
 
-/// Pure event-driven SSE stream (`GET /v1/workflow/events`) — zero polling, zero sleep.
+/// Pure event-driven SSE stream (`GET /v1/flow/events`) — zero polling, zero sleep.
 pub(crate) async fn watch_sse_events(
     seam: &Seam,
     namespace: &str,
@@ -331,7 +318,7 @@ pub(crate) async fn watch_sse_events(
     let q = [format!("namespace={}", enc(namespace))];
     let mut resp = seam
         .open_sse(
-            WORKFLOW_EVENTS_PATH,
+            FLOW_EVENTS_PATH,
             &q,
             timeout.min(Duration::from_secs(30)),
         )
@@ -387,7 +374,7 @@ pub(crate) async fn watch_sse_events(
 
 pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<Value> {
     let ns = args.namespace.trim();
-    let path = format!("/v1/workflow/namespaces/{}/activities", enc(ns));
+    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
     let existing = seam
         .send_json(
             Method::GET,
@@ -423,7 +410,7 @@ pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<
     let mut specs = vec![(
         format!("{}-rung1-10k-train", args.study),
         format!(
-            "hanzo learn train --checkpoint zen7_10k --steps 10000 --exclusion-manifest {EXCLUSION_MANIFEST}"
+            "hanzo model train --checkpoint zen7_10k --steps 10000 --exclusion-manifest {EXCLUSION_MANIFEST}"
         ),
         true,
     )];
@@ -551,34 +538,9 @@ pub async fn run(seam: &Seam, args: CurveArgs, default_json: bool) -> Result<()>
             );
             emit(&out, opts.json || as_json, msg)
         }
-        CurveCommand::Watch(opts) => {
-            let tracked: HashSet<String> = opts
-                .job
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let emit_json = opts.json || as_json;
-            let timeout = Duration::from_secs(opts.timeout_secs.max(1));
-            watch_sse_events(seam, &opts.namespace, &tracked, timeout, |ev| {
-                if emit_json {
-                    println!(
-                        "{}",
-                        json!({
-                            "event": ev.event, "id": ev.id, "kind": ev.kind,
-                            "workflow_id": ev.workflow_id, "run_id": ev.run_id, "data": ev.data,
-                        })
-                    );
-                } else {
-                    println!("[{}] {} ({})", ev.kind, ev.workflow_id, ev.namespace);
-                }
-            })
-            .await?;
-            Ok(())
-        }
         CurveCommand::Other(words) => {
             let w = words.first().map(String::as_str).unwrap_or_default();
-            bail!("hanzo science curve: no verb `{w}`. Verbs: status, eval, watch, resume-rung1");
+            bail!("hanzo science curve: no verb `{w}`. Verbs: status, eval, resume-rung1 (use `hanzo watch` for live events)");
         }
     }
 }

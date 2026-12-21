@@ -16,7 +16,7 @@ use super::project::{
 };
 use super::units::{format_size_mb, parse_cpus, parse_disk_mb, parse_memory_mb};
 pub use super::workloads::{
-    model_list, model_pull, model_run, run_target, sandbox_start, sandbox_stop,
+    model_list, model_pull, run_target, sandbox_start, sandbox_stop,
 };
 use crate::commands::{engine, launch, up, vm};
 use crate::config::Config;

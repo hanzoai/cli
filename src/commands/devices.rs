@@ -667,17 +667,19 @@ mod tests {
         use clap::{CommandFactory, Parser};
 
         let devices_cmd = crate::Cli::command()
+            .find_subcommand("compute")
+            .expect("compute command exists")
             .find_subcommand("devices")
             .expect("devices command exists")
             .clone();
         assert!(
             devices_cmd.find_subcommand("link").is_none(),
-            "`hanzo devices link` must not exist; `hanzo link` is the one way"
+            "`hanzo compute devices link` must not exist; `hanzo compute link` is the one way"
         );
         for bad in [
-            &["hanzo", "devices", "link"][..],
-            &["hanzo", "devices", "link", "--private"],
-            &["hanzo", "devices", "link", "--once"],
+            &["hanzo", "compute", "devices", "link"][..],
+            &["hanzo", "compute", "devices", "link", "--private"],
+            &["hanzo", "compute", "devices", "link", "--once"],
         ] {
             assert!(
                 crate::Cli::try_parse_from(bad).is_err(),

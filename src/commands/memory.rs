@@ -1,7 +1,7 @@
-//! `hanzo memory` — `.hmem` memory bank training, marketplace, and live engine mount CLI.
+//! `hanzo memory` — pure-Rust `.hmem` memory bank compiler, verifier, marketplace, and live engine mount CLI.
 //!
-//! One verb per operation (zero aliases; `--json` only):
-//! `train`, `publish`, `list`, `buy`, `mount`, `unmount`, `earnings`.
+//! One verb per operation (zero aliases; zero Python bridges; `--json` only):
+//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`.
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -14,9 +14,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::cli_subcommands::MemoryCommands;
+use crate::commands::data::{run_decontam, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE};
 use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::verb;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
@@ -26,7 +26,7 @@ pub const MAX_HMEM_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:36900";
 pub const MEMORY_BANKS_PATH: &str = "/v1/memory/banks";
 pub const HANZO_CHAIN_RPC_PATH: &str = "/v1/chain/hanzo/rpc";
-pub const DEFAULT_GPU_QUEUE_NAMESPACE: &str = "gpu-jobs";
+pub const DEFAULT_RUNS_NAMESPACE: &str = "runs";
 const DECONTAM_POLICY: &str = "dual-13gram-embedding:gpqa-exclusion-manifest-v1";
 
 /// Canonical `Market.sol` ABI selectors (`hanzoai/contracts` `src/Market.sol`).
@@ -92,7 +92,7 @@ fn parse_positive_usize(raw: &str) -> std::result::Result<usize, String> {
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct TrainArgs {
+pub struct BuildArgs {
     /// Corpus input path or `s3://` URI
     #[arg(long)]
     pub from: String,
@@ -108,12 +108,41 @@ pub struct TrainArgs {
     /// Sparse row quantization (`int4`, `int8`, `f32`)
     #[arg(long, value_enum, default_value_t = MemoryQuant::Int4)]
     pub quant: MemoryQuant,
+    /// Optional exclusion manifest path (defaults to `gpqa-exclusion-manifest-v1`)
+    #[arg(long)]
+    pub manifest: Option<String>,
     /// Science study ID to link the compilation run
     #[arg(long)]
     pub study: Option<String>,
-    /// Target cluster machine (`dgx`, `evo`, `van`, or `any`)
+    /// Execution placement (`local`, `cloud`, `auto`, or `<host>`)
+    #[arg(long = "on")]
+    pub on: Option<String>,
+    /// Emit raw JSON output
     #[arg(long)]
-    pub target: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct InspectArgs {
+    /// Path to a local `.hmem` memory bank file
+    #[arg(value_name = "FILE.hmem")]
+    pub file: PathBuf,
+    /// Emit raw JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct VerifyArgs {
+    /// Path to a local `.hmem` memory bank file
+    #[arg(value_name = "FILE.hmem")]
+    pub file: PathBuf,
+    /// Optional expected SHA-256 hex digest
+    #[arg(long = "expected-sha256")]
+    pub expected_sha256: Option<String>,
+    /// Optional expected base model checkpoint SHA-256 hex digest
+    #[arg(long = "base-model")]
+    pub base_model: Option<String>,
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
@@ -374,35 +403,96 @@ async fn verify_chain_tx(seam: &Seam, tx_hash: &str) -> Result<Option<String>> {
     Ok(receipt.get("blockNumber").and_then(Value::as_str).map(str::to_string))
 }
 
-fn build_train_command(
+fn build_remote_compile_command(
     from: &str,
     domain: &str,
     base_model_sha256: &str,
     out: &str,
     quant: MemoryQuant,
-    local_dataset_sha256: Option<&str>,
+    manifest: &str,
 ) -> String {
-    let ds_expr = match local_dataset_sha256 {
-        Some(sha) => format!("DATASET_SHA={}", sh_quote(sha)),
-        None => format!("DATASET_SHA=$(printf '%s' {} | sha256sum | awk '{{print $1}}')", sh_quote(from)),
-    };
     format!(
-        "set -euo pipefail; {ds_expr}; DECONTAM_REPORT=$(mktemp); \
-         hanzo autopilot decontam --input {from_q} --manifest gpqa-exclusion-manifest-v1 --ngram 13 --embedding --out \"$DECONTAM_REPORT\"; \
-         DECONTAM_PROOF_SHA=$(sha256sum \"$DECONTAM_REPORT\" | awk '{{print $1}}'); \
-         python3 scripts/zen7_memory_compiler.py --emit-hmem {out_q} --emit-quant {quant_q} \
-         --from {from_q} --domain {domain_q} --base-model-sha256 {base_q} \
-         --dataset-sha256 \"$DATASET_SHA\" --decontam-proof-sha256 \"$DECONTAM_PROOF_SHA\"",
+        "hanzo memory build --from {from_q} --domain {domain_q} --base-model {base_q} \
+         --out {out_q} --quant {quant_q} --manifest {manifest_q} --json",
         from_q = sh_quote(from),
-        out_q = sh_quote(out),
-        quant_q = sh_quote(quant.compiler_arg()),
         domain_q = sh_quote(domain),
         base_q = sh_quote(base_model_sha256),
+        out_q = sh_quote(out),
+        quant_q = sh_quote(quant.as_str()),
+        manifest_q = sh_quote(manifest),
     )
 }
 
-/// Queue `.hmem` compilation on `gpu-jobs` via `science::dispatch_gpu_queue`.
-pub(crate) async fn train_bank(seam: &Seam, args: &TrainArgs) -> Result<Value> {
+/// Pure-Rust `.hmem` v1 binary compiler with 13-gram decontamination gate.
+pub(crate) fn compile_hmem_v1(
+    input: &Path,
+    domain: &str,
+    base_model_sha256: &str,
+    out_path: &Path,
+    quant: MemoryQuant,
+    manifest: &str,
+) -> Result<Value> {
+    let report = run_decontam(input, manifest, DEFAULT_NGRAM_SIZE)?;
+    if !report.passed {
+        bail!(
+            "decontamination gate failed closed: {} contaminated record(s) matched {}",
+            report.contaminated_records,
+            report.manifest
+        );
+    }
+    let metadata = json!({
+        "format": "hmem.v1",
+        "compiler": "hanzo-cli-rust",
+        "domain": domain,
+        "quant": quant.as_str(),
+        "quant_mode": quant.compiler_arg(),
+        "base_model_sha256": base_model_sha256,
+        "dataset_sha256": report.dataset_sha256,
+        "decontam_policy": DECONTAM_POLICY,
+        "decontam_manifest": report.manifest,
+        "decontam_proof_sha256": report.proof_sha256,
+        "records_indexed": report.records_scanned,
+        "created_at": chrono::Utc::now().to_rfc3339(),
+    });
+    let payload = serde_json::to_vec(&metadata)?;
+    let mut bytes = Vec::with_capacity(16 + payload.len());
+    bytes.extend_from_slice(HMEM_MAGIC);
+    bytes.extend_from_slice(&HMEM_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&payload);
+
+    let validated = validate_hmem_bytes(bytes, &out_path.display().to_string())?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(out_path, &validated.bytes)
+        .with_context(|| format!("writing .hmem artifact to {}", out_path.display()))?;
+
+    Ok(json!({
+        "mode": "local-pure-rust",
+        "out": out_path.display().to_string(),
+        "sha256": validated.sha256,
+        "size_bytes": validated.bytes.len(),
+        "hmem_version": validated.version,
+        "compilation": {
+            "from": input.display().to_string(),
+            "domain": domain,
+            "base_model_sha256": base_model_sha256,
+            "dataset_sha256": report.dataset_sha256,
+            "decontam_proof_sha256": report.proof_sha256,
+            "decontam_policy": DECONTAM_POLICY,
+            "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
+            "out": out_path.display().to_string(),
+            "quant": quant.as_str(),
+        }
+    }))
+}
+
+/// Compile a `.hmem` bank locally in pure Rust, or schedule a remote run in `runs`
+/// when `--on` (other than `local`) or an `s3://` URI is specified.
+pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<Value> {
     let from = args.from.trim();
     if from.is_empty() {
         bail!("--from is required");
@@ -413,13 +503,46 @@ pub(crate) async fn train_bank(seam: &Seam, args: &TrainArgs) -> Result<Value> {
     if !out.ends_with(".hmem") || out.len() <= 5 {
         bail!("--out must be a non-empty .hmem file path (got {out:?})");
     }
+    let manifest = args
+        .manifest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_EXCLUSION_MANIFEST);
+
+    let wants_local = args
+        .on
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("local"))
+        .unwrap_or(true);
+    if wants_local && !from.starts_with("s3://") && Path::new(from).exists() {
+        return compile_hmem_v1(
+            Path::new(from),
+            &domain,
+            &base_model_sha256,
+            Path::new(out),
+            args.quant,
+            manifest,
+        );
+    }
+
+    let seam = seam.ok_or_else(|| {
+        anyhow::anyhow!("remote `.hmem` build requires an authenticated cloud session")
+    })?;
     let local_dataset_sha256 = (!from.starts_with("s3://") && Path::new(from).is_file())
         .then(|| std::fs::read(from).ok().map(|b| sha256_hex(&b)))
         .flatten();
     let opts = GpuQueueDispatchOptions {
-        command: build_train_command(from, &domain, &base_model_sha256, out, args.quant, local_dataset_sha256.as_deref()),
-        target: non_empty_opt(args.target.as_deref()),
-        namespace: Some(DEFAULT_GPU_QUEUE_NAMESPACE.to_string()),
+        command: build_remote_compile_command(
+            from,
+            &domain,
+            &base_model_sha256,
+            out,
+            args.quant,
+            manifest,
+        ),
+        target: non_empty_opt(args.on.as_deref()).filter(|t| !matches!(t.as_str(), "cloud" | "auto")),
+        namespace: Some(DEFAULT_RUNS_NAMESPACE.to_string()),
         study_id: non_empty_opt(args.study.as_deref()),
         ..Default::default()
     };
@@ -429,7 +552,7 @@ pub(crate) async fn train_bank(seam: &Seam, args: &TrainArgs) -> Result<Value> {
         "dataset_sha256": local_dataset_sha256, "decontam_policy": DECONTAM_POLICY,
         "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
         "out": out, "quant": args.quant.as_str(), "study_id": opts.study_id,
-        "namespace": DEFAULT_GPU_QUEUE_NAMESPACE,
+        "namespace": DEFAULT_RUNS_NAMESPACE,
     });
     if let Some(obj) = queued.as_object_mut() {
         obj.insert("compilation".into(), compilation);
@@ -437,6 +560,54 @@ pub(crate) async fn train_bank(seam: &Seam, args: &TrainArgs) -> Result<Value> {
     } else {
         Ok(json!({ "dispatch": queued, "compilation": compilation }))
     }
+}
+
+pub(crate) fn inspect_bank(args: &InspectArgs) -> Result<Value> {
+    let valid = validate_hmem_file(&args.file)?;
+    Ok(json!({
+        "file": args.file.display().to_string(),
+        "version": valid.version,
+        "sha256": valid.sha256,
+        "size_bytes": valid.bytes.len(),
+        "payload_len": valid.payload_len,
+        "metadata": valid.metadata,
+    }))
+}
+
+pub(crate) fn verify_bank(args: &VerifyArgs) -> Result<Value> {
+    let valid = validate_hmem_file(&args.file)?;
+    if let Some(expected) = args.expected_sha256.as_deref() {
+        let want = normalize_sha256(expected, "expected_sha256")?;
+        if valid.sha256 != want {
+            bail!(
+                ".hmem SHA-256 mismatch for {}: got {}, expected {}",
+                args.file.display(),
+                valid.sha256,
+                want
+            );
+        }
+    }
+    if let Some(bm) = args.base_model.as_deref() {
+        let want = normalize_sha256(bm, "base_model")?;
+        let got = valid
+            .metadata
+            .get("base_model_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("{} missing base_model_sha256 stamp", args.file.display()))?;
+        if !got.eq_ignore_ascii_case(&want) {
+            bail!(
+                ".hmem base_model_sha256 mismatch: got {got}, expected {want}"
+            );
+        }
+    }
+    Ok(json!({
+        "verified": true,
+        "file": args.file.display().to_string(),
+        "version": valid.version,
+        "sha256": valid.sha256,
+        "size_bytes": valid.bytes.len(),
+        "metadata": valid.metadata,
+    }))
 }
 
 /// Validate local `.hmem` magic/SHA-256 and upload to `POST /v1/memory/banks`.
@@ -656,16 +827,45 @@ fn format_list(val: &Value) -> String {
 }
 
 pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
-    if let MemoryCommands::Other(words) = command {
-        return Err(verb::refuse("memory", &words));
+    match command {
+        MemoryCommands::Inspect(a) => {
+            return emit(&inspect_bank(&a)?, a.json, |v| {
+                format!(
+                    "HMEM v{} {} — {} bytes, sha256={}",
+                    v["version"],
+                    a.file.display(),
+                    v["size_bytes"],
+                    v["sha256"].as_str().unwrap_or("-")
+                )
+            });
+        }
+        MemoryCommands::Verify(a) => {
+            return emit(&verify_bank(&a)?, a.json, |v| {
+                format!(
+                    "VERIFIED {} (HMEM v{}, sha256={})",
+                    a.file.display(),
+                    v["version"],
+                    v["sha256"].as_str().unwrap_or("-")
+                )
+            });
+        }
+        MemoryCommands::Build(a) if a.on.as_deref().map(|s| s.trim().eq_ignore_ascii_case("local")).unwrap_or(true) && !a.from.trim().starts_with("s3://") && Path::new(a.from.trim()).exists() => {
+            return emit(&build_bank(None, &a).await?, a.json, |v| {
+                format!(
+                    "Compiled {} (HMEM v1, sha256={}…)",
+                    a.out,
+                    &v["sha256"].as_str().unwrap_or("")[..12.min(v["sha256"].as_str().unwrap_or("").len())]
+                )
+            });
+        }
+        _ => {}
     }
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let mvcc = |v: &Value| v.get("mvcc_rev").and_then(Value::as_u64).map_or_else(|| "?".into(), |r| r.to_string());
     match command {
-        MemoryCommands::Train(a) => emit(&train_bank(&seam, &a).await?, a.json, |v| {
+        MemoryCommands::Build(a) => emit(&build_bank(Some(&seam), &a).await?, a.json, |v| {
             let id = str_field(v, &["id", "activityId"]).unwrap_or("queued");
-            let q = str_field(v, &["taskQueue", "task_queue"]).unwrap_or(DEFAULT_GPU_QUEUE_NAMESPACE);
-            format!("Queued memory bank compilation: {id} (queue: {q}, out: {})", a.out)
+            format!("Queued memory bank compilation run: {id} (out: {})", a.out)
         }),
         MemoryCommands::Publish(a) => emit(&publish_bank(&seam, &a).await?, a.json, |v| {
             let id = str_field(v, &["id"]).or_else(|| v.get("data").and_then(|d| str_field(d, &["id"]))).unwrap_or("published");
@@ -688,7 +888,7 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
             format!("Memory bank earnings: {total}")
         }),
-        MemoryCommands::Other(_) => unreachable!(),
+        MemoryCommands::Inspect(_) | MemoryCommands::Verify(_) => unreachable!(),
     }
 }
 
@@ -807,20 +1007,16 @@ mod tests {
                 sub.get_name()
             })
             .collect();
-        assert_eq!(names, vec!["train", "publish", "list", "buy", "mount", "unmount", "earnings"]);
+        assert_eq!(names, vec!["build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy", "earnings"]);
 
-        for bad in ["ls", "compile", "upload", "purchase", "load", "unload", "revenue"] {
-            assert!(matches!(TestCli::try_parse_from(["hanzo", bad]).unwrap().memory, MemoryCommands::Other(_)));
-        }
-        assert!(verb::refuse("memory", &["ls".into()]).to_string().contains("use `list`"));
         assert!(TestCli::try_parse_from(["hanzo", "list", "-o", "json"]).is_err());
         assert!(TestCli::try_parse_from(["hanzo", "earnings", "--output", "yaml"]).is_err());
 
-        let MemoryCommands::Train(t) = TestCli::try_parse_from([
-            "hanzo", "train", "--from", "s3://hanzo/chem.jsonl", "--domain", "science.chemistry",
-            "--base-model", MODEL_SHA, "--out", "chem.hmem", "--study", "st-1", "--target", "dgx", "--json",
-        ]).unwrap().memory else { panic!("train") };
-        assert_eq!((t.quant, t.study.as_deref(), t.target.as_deref(), t.json), (MemoryQuant::Int4, Some("st-1"), Some("dgx"), true));
+        let MemoryCommands::Build(t) = TestCli::try_parse_from([
+            "hanzo", "build", "--from", "s3://hanzo/chem.jsonl", "--domain", "science.chemistry",
+            "--base-model", MODEL_SHA, "--out", "chem.hmem", "--study", "st-1", "--on", "dgx", "--json",
+        ]).unwrap().memory else { panic!("build") };
+        assert_eq!((t.quant, t.study.as_deref(), t.on.as_deref(), t.json), (MemoryQuant::Int4, Some("st-1"), Some("dgx"), true));
 
         let MemoryCommands::Publish(p) = TestCli::try_parse_from([
             "hanzo", "publish", "chem.hmem", "--name", "Chem", "--domain", "science.chemistry",
@@ -839,27 +1035,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn train_queues_gpu_jobs_with_decontam_and_provenance_stamps() {
+    async fn build_compiles_local_hmem_pure_rust_and_queues_remote_flow_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = dir.path().join("chem.jsonl");
+        std::fs::write(&corpus, "{\"text\":\"Organic synthesis catalyst stability note\"}\n").unwrap();
+        let out_hmem = dir.path().join("local_chem.hmem");
+        let local_res = build_bank(None, &BuildArgs {
+            from: corpus.display().to_string(),
+            domain: "science.chemistry".into(),
+            base_model: MODEL_SHA.into(),
+            out: out_hmem.display().to_string(),
+            quant: MemoryQuant::Int4,
+            manifest: None,
+            study: None,
+            on: None,
+            json: true,
+        }).await.unwrap();
+        assert_eq!(local_res["mode"], json!("local-pure-rust"));
+        let verified = verify_bank(&VerifyArgs {
+            file: out_hmem.clone(),
+            expected_sha256: local_res["sha256"].as_str().map(str::to_string),
+            base_model: Some(MODEL_SHA.into()),
+            json: true,
+        }).unwrap();
+        assert_eq!(verified["verified"], json!(true));
+
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/compute/fleet/workers") => MockResp::Json(200, json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]})),
+            ("GET", "/v1/fleet/workers") => MockResp::Json(200, json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]})),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
-            ("GET", p) if p == "/v1/workflow/namespaces/gpu-jobs/activities" || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => MockResp::Json(200, json!({"activities": []})),
-            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(200, json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"})),
+            ("GET", p) if p == "/v1/flow/namespaces/runs/activities" || p.starts_with("/v1/flow/namespaces/runs/activities?") => MockResp::Json(200, json!({"activities": []})),
+            ("POST", "/v1/flow/namespaces/runs/activities") => MockResp::Json(200, json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"})),
             _ => MockResp::Json(404, json!({"error": "not found"})),
         }).await;
 
         let seam = Seam::for_http_test(&base_url, "tok-train", None);
-        let out = train_bank(&seam, &TrainArgs {
+        let out = build_bank(Some(&seam), &BuildArgs {
             from: "s3://hanzo-datasets/chem.jsonl".into(), domain: "science.chemistry".into(),
             base_model: MODEL_SHA.into(), out: "chem_v1.hmem".into(), quant: MemoryQuant::Int4,
-            study: Some("study-chem-1".into()), target: Some("dgx".into()), json: true,
+            manifest: None,
+            study: Some("study-chem-1".into()), on: Some("dgx".into()), json: true,
         }).await.unwrap();
-        assert_eq!((&out["compilation"]["base_model_sha256"], &out["compilation"]["namespace"]), (&json!(MODEL_SHA), &json!("gpu-jobs")));
+        assert_eq!((&out["compilation"]["base_model_sha256"], &out["compilation"]["namespace"]), (&json!(MODEL_SHA), &json!("runs")));
 
         let log = reqs.lock().unwrap();
-        let post = log.iter().find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities").unwrap();
+        let post = log.iter().find(|r| r.method == "POST" && r.path == "/v1/flow/namespaces/runs/activities").unwrap();
         let cmd = post.body["input"]["command"].as_str().unwrap();
-        for needle in ["decontam", "gpqa-exclusion-manifest-v1", "zen7_memory_compiler.py", "--base-model-sha256", "--dataset-sha256", "--decontam-proof-sha256"] {
+        assert!(!cmd.contains("python"), "must not shell out to python: {cmd}");
+        for needle in ["hanzo memory build", "gpqa-exclusion-manifest-v1", "--base-model", "--quant"] {
             assert!(cmd.contains(needle), "missing {needle} in {cmd}");
         }
     }
