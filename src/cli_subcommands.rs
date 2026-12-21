@@ -810,7 +810,7 @@ pub(crate) enum WalletCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum MemoryCommands {
-    /// Compile a `.hmem` memory bank on the shared `gpu-jobs` queue with dual decontam gate
+    /// Compile a `.hmem` memory bank on the shared GPU queue with dual decontam gate
     Train(Box<commands::memory::TrainArgs>),
     /// Validate a local `.hmem` bank and publish it to `POST /v1/memory/banks`
     Publish(Box<commands::memory::PublishArgs>),
