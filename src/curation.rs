@@ -79,18 +79,6 @@ pub const CURATED: &[Curated] = &[
               which are credentials, so they sit beside the others under `hanzo auth`; `hanzo link` is the \
               command that links the machine itself to Hanzo ZT.",
     },
-    Curated {
-        product: "git",
-        instead: Instead::Under("factory"),
-        why: "/v1/git is the Hanzo Factory's repositories, runners, pools and runs, and `hanzo factory` is \
-              the one command for the Factory, so its operations sit beneath it beside status, runs and build.",
-    },
-    Curated {
-        product: "ci",
-        instead: Instead::Under("factory"),
-        why: "/v1/ci is the Hanzo Factory's builds, runners and releases as the estate sees them, and `hanzo \
-              factory` is the one command for the Factory, so its operations sit beneath it too.",
-    },
 ];
 
 /// The entry deciding this product, if it is curated at all.

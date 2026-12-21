@@ -643,6 +643,7 @@ pub struct GpuQueueDispatchOptions {
     pub dry_run: bool,
     pub wait: bool,
     pub wait_timeout_seconds: Option<u64>,
+    pub reproducibility: Option<runtime::ReproducibilityPin>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -733,10 +734,14 @@ impl DispatchJobArgs {
             Some(b) => Some(parse_backend_name(&b).map_err(|e| anyhow::anyhow!(e))?),
             None => None,
         };
-        let target = non_empty_opt(self.target).or_else(|| match &self.exec.on {
-            ExecTarget::Node(n) => Some(n.clone()),
+        let target = non_empty_opt(self.target).or_else(|| match self.exec.effective_on() {
+            ExecTarget::Node(n) => Some(n),
             ExecTarget::Auto | ExecTarget::Local | ExecTarget::Cloud => None,
         });
+        let reproducibility = runtime::discover_cwd_project()
+            .ok()
+            .flatten()
+            .and_then(|p| p.reproducibility_pin(self.exec.model.as_deref(), None));
         Ok(GpuQueueDispatchOptions {
             command,
             target,
@@ -754,6 +759,7 @@ impl DispatchJobArgs {
             dry_run: self.exec.dry_run,
             wait: (self.wait || self.exec.watch) && !self.exec.detach,
             wait_timeout_seconds: self.timeout_seconds.or(exec_timeout),
+            reproducibility,
         })
     }
 
@@ -2740,6 +2746,9 @@ async fn dispatch_single_gpu_activity(
             enriched_input.insert("experiment_id".into(), json!(exp.trim()));
         }
     }
+    if let Some(ref pin) = opts.reproducibility {
+        enriched_input.insert("reproducibility".into(), json!(pin));
+    }
     if let Some(secs) = opts.max_compute_seconds {
         if secs == 0 {
             bail!("max_compute_seconds must be > 0");
@@ -3423,7 +3432,7 @@ async fn dispatch_science_command(
         return runtime::emit_plan(&plan, as_json);
     }
     if args.exec.dry_run
-        && (!matches!(args.exec.on, ExecTarget::Auto)
+        && (args.exec.on.is_some()
             || args.exec.gpu.is_some()
             || args.exec.vram.is_some()
             || args.exec.budget.is_some()
@@ -3661,13 +3670,42 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 exec,
             } = *evolve_args;
             let as_json = exec.json || default_json;
+            let project = runtime::discover_cwd_project()?;
+            let effective_protect = if protect_dims.is_empty() {
+                let target_lower: std::collections::BTreeSet<String> = target_dims
+                    .iter()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .collect();
+                project
+                    .as_ref()
+                    .map(|p| {
+                        p.config
+                            .science
+                            .protect
+                            .iter()
+                            .filter(|d| !target_lower.contains(&d.trim().to_ascii_lowercase()))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                protect_dims
+            };
             let (clean_targets, clean_protects) =
                 crate::commands::science_highlevel::validate_evolve_dimensions(
                     &target_dims,
-                    &protect_dims,
+                    &effective_protect,
                 )?;
-            let model_name = target.or_else(|| exec.model.clone());
-            let req = exec.to_request("science.evolve", model_name.clone(), false)?;
+            let model_name = target
+                .or_else(|| exec.model.clone())
+                .or_else(|| project.as_ref().and_then(|p| p.config.model.name.clone()));
+            let req = exec.to_request_with_project(
+                "science.evolve",
+                model_name.clone(),
+                false,
+                project.as_ref(),
+                None,
+            )?;
             let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
             if exec.dry_run {
                 if as_json {
@@ -3720,6 +3758,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     study_id: study,
                     wait: plan.watch && !plan.detach,
                     wait_timeout_seconds: plan.timeout_secs,
+                    reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
             )

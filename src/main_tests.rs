@@ -1,4 +1,4 @@
-//! Core CLI parsing, strict 22-command grammar conformance, zero-bridge purity,
+//! Core CLI parsing, strict 25-command grammar conformance, zero-bridge purity,
 //! coding-session backend selection, auth, compute, and model weights tests.
 
 use crate::*;
@@ -13,20 +13,20 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_11_nouns_8_lifecycle_verbs_3_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_14_nouns_8_lifecycle_verbs_3_onboarding_verbs() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 11 canonical nouns
-        "dev", "factory", "science", "model", "data", "memory", "agent", "compute", "cloud",
-        "auth", "config",
+        // 14 canonical nouns
+        "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
+        "compute", "cloud", "auth", "config",
         // 8 universal lifecycle verbs
         "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
         // 3 onboarding verbs
         "login", "init", "doctor",
     ];
-    assert_eq!(expected.len(), 22);
+    assert_eq!(expected.len(), 25);
 
     let hand_names: Vec<&str> = hand.get_subcommands().map(clap::Command::get_name).collect();
     let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
@@ -36,13 +36,27 @@ fn strict_top_level_grammar_is_exactly_11_nouns_8_lifecycle_verbs_3_onboarding_v
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 22"
+        "hand-written top-level commands must match exact 25"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 22 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 25 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 22);
+    assert_eq!(merged.get_subcommands().count(), 25);
+
+    // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
+    let factory = merged.find_subcommand("factory").expect("factory");
+    assert!(
+        factory.find_subcommand("git").is_none(),
+        "nested `hanzo factory git` must not exist"
+    );
+    assert!(
+        factory.find_subcommand("ci").is_none(),
+        "nested `hanzo factory ci` must not exist"
+    );
+    assert!(merged.find_subcommand("git").expect("git").find_subcommand("repos").is_some());
+    assert!(merged.find_subcommand("ci").expect("ci").find_subcommand("runs").is_some());
+    assert!(merged.find_subcommand("cd").expect("cd").find_subcommand("applications").is_some());
 
     // Zero top-level aliases and zero hidden legacy shims.
     for sub in merged.get_subcommands() {

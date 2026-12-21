@@ -173,8 +173,8 @@ const NONSENSE: &str = "zzq9-no-such-route";
 const CONFIRM: usize = 3;
 
 /// How many served products the curation table had to excuse the last time
-/// anyone looked (`link` -> `auth link`, `git` -> `factory git`, `ci` -> `factory ci`).
-const EXCUSED: usize = 3;
+/// anyone looked (`link` -> `auth link`; `git` and `ci` are flat top-level commands).
+const EXCUSED: usize = 1;
 
 /// Routes cloud's own live table names and cloud's own host answers 404 to — a
 /// route registered with a dead mount behind it. A CEILING, not an equality, and
@@ -1741,7 +1741,9 @@ mod tests {
                 .get(p)
                 .unwrap_or_else(|| panic!("the sweep missed {p}"));
             assert!(
-                from.ends_with("status.rs") || from.ends_with("science.rs"),
+                from.ends_with("status.rs")
+                    || from.ends_with("science.rs")
+                    || from.ends_with("doctor.rs"),
                 "{p} is sent by {from}"
             );
         }

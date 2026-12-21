@@ -144,7 +144,7 @@ async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<V
 
 // ---- status -----------------------------------------------------------------
 
-async fn status(cfg: &mut Config, json: bool) -> Result<()> {
+pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let (runners, runs) = tokio::join!(get(&seam, RUNNERS_ROUTE, &[]), get(&seam, RUNS_ROUTE, &[]));
     let doc = compose(runners.and_then(|b| pools(&b)), runs.and_then(|b| rows(&b)));
@@ -419,7 +419,13 @@ fn owner_name(repo: &str) -> Result<(String, String)> {
     }
 }
 
-async fn act(cfg: &mut Config, verb: &str, repo: &str, run: u64, json: bool) -> Result<()> {
+pub(crate) async fn act(
+    cfg: &mut Config,
+    verb: &str,
+    repo: &str,
+    run: u64,
+    json: bool,
+) -> Result<()> {
     let (owner, name) = owner_name(repo)?;
     let seam = open(cfg).await?;
     let path = format!("/v1/git/runs/{run}/{verb}");
@@ -538,7 +544,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
-async fn build(
+pub(crate) async fn build(
     cfg: &mut Config,
     context: &Path,
     file: Option<&Path>,
@@ -609,6 +615,20 @@ async fn build(
         println!("{}", serde_json::to_string_pretty(&done)?);
     } else {
         println!("{pushed}");
+    }
+    Ok(())
+}
+
+/// Read a Factory Git/CI JSON surface (`GET /v1/git/runners`, `/v1/git/pools`, `/v1/git/workflows`).
+pub(crate) async fn fetch_surface(cfg: &mut Config, path: &str, as_json: bool) -> Result<()> {
+    let seam = open(cfg).await?;
+    let body = get(&seam, path, &[])
+        .await
+        .map_err(|e| anyhow!("{path}: {e}"))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(payload(&body))?);
     }
     Ok(())
 }

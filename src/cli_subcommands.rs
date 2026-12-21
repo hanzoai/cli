@@ -6,6 +6,84 @@ use crate::commands::lifecycle::units::{
 };
 use crate::{commands, iam};
 
+// ── `hanzo ci` ───────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum CiCommands {
+    /// Runners, pools, queue depth, and latest pipeline run of each repository
+    Status {
+        /// Print the composed document as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build the checked-out commit on cluster CI runners and print the image digest
+    Build {
+        /// A checkout of the repository to build; its commit must be pushed
+        #[arg(default_value = ".")]
+        context: PathBuf,
+        /// The Dockerfile [default: Dockerfile]
+        #[arg(short, long, value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// The image to push, registry/repository:tag
+        #[arg(short = 't', long = "tag", value_name = "REF")]
+        tag: String,
+        /// Target platforms, e.g. linux/amd64,linux/arm64 [default: every architecture the fleet has]
+        #[arg(long, value_delimiter = ',')]
+        platform: Vec<String>,
+        /// Print the finished build as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a CI run that has not finished
+    Cancel {
+        /// The repository, owner/name
+        repo: String,
+        /// The run's id
+        run: u64,
+        /// Print the run as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a finished CI run again
+    Rerun {
+        /// The repository, owner/name
+        repo: String,
+        /// The run's id
+        run: u64,
+        /// Print the run as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List CI runners and pool health (`GET /v1/git/runners`)
+    Runners {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List CI runner pools (`GET /v1/git/pools`)
+    Pools {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List repository CI workflows (`GET /v1/git/workflows`)
+    Workflows {
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+// ── `hanzo cd` ───────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum CdCommands {
+    /// Verify an immutable 40-char Git commit SHA pin (and optional repo HEAD / version / tag match)
+    Pin(commands::release::PinCheckArgs),
+    /// Generate or strictly verify cross-platform SHA-256 release checksum manifests (`SHA256SUMS`)
+    Checksums(commands::release::ChecksumsArgs),
+}
+
 // ── `hanzo model` ────────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]

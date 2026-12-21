@@ -31,6 +31,7 @@ impl DiagLine {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn format_line(&self) -> String {
         format!("{:<4} {}: {}", self.status, self.label, self.detail)
     }

@@ -1203,7 +1203,7 @@ pub async fn verify(
         if offline {
             bail!("--releases cannot be combined with --offline");
         }
-        return doctor::run(cfg, true, false, false).await;
+        return doctor::run(cfg, true, false, false, false, json_out).await;
     }
     if attest {
         return up::attest();
