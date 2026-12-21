@@ -19,6 +19,7 @@ use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 pub const HMEM_MAGIC: &[u8; 4] = b"HMEM";
 pub const HMEM_VERSION: u32 = 1;
@@ -114,12 +115,9 @@ pub struct BuildArgs {
     /// Science study ID to link the compilation run
     #[arg(long)]
     pub study: Option<String>,
-    /// Execution placement (`local`, `cloud`, `auto`, or `<host>`)
-    #[arg(long = "on")]
-    pub on: Option<String>,
-    /// Emit raw JSON output
-    #[arg(long)]
-    pub json: bool,
+    /// Unified execution, resource, and placement flags
+    #[command(flatten)]
+    pub exec: ExecFlags,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -491,7 +489,7 @@ pub(crate) fn compile_hmem_v1(
 }
 
 /// Compile a `.hmem` bank locally in pure Rust, or schedule a remote run in `runs`
-/// when `--on` (other than `local`) or an `s3://` URI is specified.
+/// when `--on` resolves to a node/cloud target or an `s3://` URI is specified.
 pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<Value> {
     let from = args.from.trim();
     if from.is_empty() {
@@ -510,12 +508,48 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_EXCLUSION_MANIFEST);
 
-    let wants_local = args
-        .on
-        .as_deref()
-        .map(|s| s.trim().eq_ignore_ascii_case("local"))
-        .unwrap_or(true);
-    if wants_local && !from.starts_with("s3://") && Path::new(from).exists() {
+    let local_source = !from.starts_with("s3://") && Path::new(from).exists();
+    let req = args.exec.to_request(
+        "memory.build",
+        Some(base_model_sha256.clone()),
+        local_source,
+    )?;
+
+    let wants_local = match &args.exec.on {
+        ExecTarget::Local => true,
+        ExecTarget::Auto => {
+            local_source && args.exec.gpu.is_none() && args.exec.vram.is_none()
+        }
+        ExecTarget::Cloud | ExecTarget::Node(_) => false,
+    };
+
+    if args.exec.dry_run {
+        let local = runtime::probe_local_capabilities();
+        let (workers, authorized) = match seam {
+            Some(s) if !wants_local => {
+                let tok_ok = s.current_token().ok().is_some_and(|t| !t.trim().is_empty());
+                let w = if tok_ok && matches!(args.exec.on, ExecTarget::Auto | ExecTarget::Node(_))
+                {
+                    runtime::fetch_fleet_workers(s).await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (w, tok_ok)
+            }
+            _ => (Vec::new(), false),
+        };
+        let plan = runtime::resolve_placement(&req, &workers, &local, authorized)?;
+        return Ok(serde_json::to_value(&plan)?);
+    }
+
+    if wants_local && local_source {
+        if matches!(args.exec.on, ExecTarget::Local)
+            || args.exec.gpu.is_some()
+            || args.exec.vram.is_some()
+        {
+            let local = runtime::probe_local_capabilities();
+            runtime::resolve_placement(&req, &[], &local, false)?;
+        }
         return compile_hmem_v1(
             Path::new(from),
             &domain,
@@ -532,6 +566,11 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     let local_dataset_sha256 = (!from.starts_with("s3://") && Path::new(from).is_file())
         .then(|| std::fs::read(from).ok().map(|b| sha256_hex(&b)))
         .flatten();
+    let target = match &args.exec.on {
+        ExecTarget::Node(n) => Some(n.clone()),
+        ExecTarget::Cloud | ExecTarget::Auto | ExecTarget::Local => None,
+    };
+    let timeout_secs = args.exec.timeout_secs()?;
     let opts = GpuQueueDispatchOptions {
         command: build_remote_compile_command(
             from,
@@ -541,9 +580,13 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
             args.quant,
             manifest,
         ),
-        target: non_empty_opt(args.on.as_deref()).filter(|t| !matches!(t.as_str(), "cloud" | "auto")),
+        target,
+        min_memory_gb: args.exec.vram_gib()?.map(|v| v as f64),
+        max_compute_seconds: timeout_secs,
         namespace: Some(DEFAULT_RUNS_NAMESPACE.to_string()),
         study_id: non_empty_opt(args.study.as_deref()),
+        wait: args.exec.watch && !args.exec.detach,
+        wait_timeout_seconds: timeout_secs,
         ..Default::default()
     };
     let mut queued = dispatch_gpu_queue(seam, &opts).await?;
@@ -849,12 +892,37 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 )
             });
         }
-        MemoryCommands::Build(a) if a.on.as_deref().map(|s| s.trim().eq_ignore_ascii_case("local")).unwrap_or(true) && !a.from.trim().starts_with("s3://") && Path::new(a.from.trim()).exists() => {
-            return emit(&build_bank(None, &a).await?, a.json, |v| {
+        MemoryCommands::Build(a) if a.exec.dry_run => {
+            let from = a.from.trim();
+            if from.is_empty() {
+                bail!("--from is required");
+            }
+            let _ = validate_slug(&a.domain, "domain")?;
+            let base_model_sha256 = normalize_sha256(&a.base_model, "base_model")?;
+            let out = a.out.trim();
+            if !out.ends_with(".hmem") || out.len() <= 5 {
+                bail!("--out must be a non-empty .hmem file path (got {out:?})");
+            }
+            let local_source = !from.starts_with("s3://") && Path::new(from).exists();
+            let req = a
+                .exec
+                .to_request("memory.build", Some(base_model_sha256), local_source)?;
+            let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+            return runtime::emit_plan(&plan, a.exec.json);
+        }
+        MemoryCommands::Build(a)
+            if matches!(a.exec.on, ExecTarget::Local | ExecTarget::Auto)
+                && a.exec.gpu.is_none()
+                && a.exec.vram.is_none()
+                && !a.from.trim().starts_with("s3://")
+                && Path::new(a.from.trim()).exists() =>
+        {
+            return emit(&build_bank(None, &a).await?, a.exec.json, |v| {
                 format!(
                     "Compiled {} (HMEM v1, sha256={}…)",
                     a.out,
-                    &v["sha256"].as_str().unwrap_or("")[..12.min(v["sha256"].as_str().unwrap_or("").len())]
+                    &v["sha256"].as_str().unwrap_or("")
+                        [..12.min(v["sha256"].as_str().unwrap_or("").len())]
                 )
             });
         }
@@ -863,10 +931,27 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let mvcc = |v: &Value| v.get("mvcc_rev").and_then(Value::as_u64).map_or_else(|| "?".into(), |r| r.to_string());
     match command {
-        MemoryCommands::Build(a) => emit(&build_bank(Some(&seam), &a).await?, a.json, |v| {
-            let id = str_field(v, &["id", "activityId"]).unwrap_or("queued");
-            format!("Queued memory bank compilation run: {id} (out: {})", a.out)
-        }),
+        MemoryCommands::Build(a) => {
+            let base_model_sha256 = normalize_sha256(&a.base_model, "base_model")?;
+            let req = a
+                .exec
+                .to_request("memory.build", Some(base_model_sha256), false)?;
+            let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+            let out = build_bank(Some(&seam), &a).await?;
+            if matches!(plan.mode, PlacementMode::Local) {
+                emit(&out, a.exec.json, |v| {
+                    format!(
+                        "Compiled {} (HMEM v1, sha256={}…)",
+                        a.out,
+                        &v["sha256"].as_str().unwrap_or("")
+                            [..12.min(v["sha256"].as_str().unwrap_or("").len())]
+                    )
+                })
+            } else {
+                let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                runtime::emit_receipt(&receipt, a.exec.json)
+            }
+        }
         MemoryCommands::Publish(a) => emit(&publish_bank(&seam, &a).await?, a.json, |v| {
             let id = str_field(v, &["id"]).or_else(|| v.get("data").and_then(|d| str_field(d, &["id"]))).unwrap_or("published");
             format!("Published memory bank '{}' ({id})", a.name)
@@ -1016,7 +1101,7 @@ mod tests {
             "hanzo", "build", "--from", "s3://hanzo/chem.jsonl", "--domain", "science.chemistry",
             "--base-model", MODEL_SHA, "--out", "chem.hmem", "--study", "st-1", "--on", "dgx", "--json",
         ]).unwrap().memory else { panic!("build") };
-        assert_eq!((t.quant, t.study.as_deref(), t.on.as_deref(), t.json), (MemoryQuant::Int4, Some("st-1"), Some("dgx"), true));
+        assert_eq!((t.quant, t.study.as_deref(), &t.exec.on, t.exec.json), (MemoryQuant::Int4, Some("st-1"), &ExecTarget::Node("dgx".into()), true));
 
         let MemoryCommands::Publish(p) = TestCli::try_parse_from([
             "hanzo", "publish", "chem.hmem", "--name", "Chem", "--domain", "science.chemistry",
@@ -1048,8 +1133,7 @@ mod tests {
             quant: MemoryQuant::Int4,
             manifest: None,
             study: None,
-            on: None,
-            json: true,
+            exec: ExecFlags { json: true, ..Default::default() },
         }).await.unwrap();
         assert_eq!(local_res["mode"], json!("local-pure-rust"));
         let verified = verify_bank(&VerifyArgs {
@@ -1073,7 +1157,8 @@ mod tests {
             from: "s3://hanzo-datasets/chem.jsonl".into(), domain: "science.chemistry".into(),
             base_model: MODEL_SHA.into(), out: "chem_v1.hmem".into(), quant: MemoryQuant::Int4,
             manifest: None,
-            study: Some("study-chem-1".into()), on: Some("dgx".into()), json: true,
+            study: Some("study-chem-1".into()),
+            exec: ExecFlags { on: ExecTarget::Node("dgx".into()), json: true, ..Default::default() },
         }).await.unwrap();
         assert_eq!((&out["compilation"]["base_model_sha256"], &out["compilation"]["namespace"]), (&json!(MODEL_SHA), &json!("runs")));
 

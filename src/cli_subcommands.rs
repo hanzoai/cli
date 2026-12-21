@@ -12,9 +12,12 @@ use crate::{commands, iam};
 pub(crate) enum ModelCommands {
     /// Queue or launch a model training run (`runs`)
     Train {
+        /// Target model or checkpoint identifier (e.g. `zen7`, `zen7_10k`)
+        #[arg(id = "train_target", value_name = "MODEL")]
+        target: Option<String>,
         /// Target model or checkpoint identifier (e.g. `zen7_10k`)
         #[arg(long)]
-        checkpoint: String,
+        checkpoint: Option<String>,
         /// Training dataset path or `s3://` URI
         #[arg(long)]
         from: Option<String>,
@@ -27,12 +30,9 @@ pub(crate) enum ModelCommands {
         /// Science study ID to link the training run
         #[arg(long)]
         study: Option<String>,
-        /// Execution target (`local`, `cloud`, `auto`, or `<host>`)
-        #[arg(long = "on")]
-        on: Option<String>,
-        /// Emit structured JSON
-        #[arg(long)]
-        json: bool,
+        /// Unified execution, resource, and placement flags
+        #[command(flatten)]
+        exec: crate::runtime::ExecFlags,
     },
     /// Queue a model distillation run (`runs`)
     Distill {
@@ -48,12 +48,9 @@ pub(crate) enum ModelCommands {
         /// Science study ID to link the distillation run
         #[arg(long)]
         study: Option<String>,
-        /// Execution target (`local`, `cloud`, `auto`, or `<host>`)
-        #[arg(long = "on")]
-        on: Option<String>,
-        /// Emit structured JSON
-        #[arg(long)]
-        json: bool,
+        /// Unified execution, resource, and placement flags
+        #[command(flatten)]
+        exec: crate::runtime::ExecFlags,
     },
     /// Weight-space programming and surgical model editing (`wsp`)
     #[command(disable_help_flag = true)]
@@ -65,11 +62,16 @@ pub(crate) enum ModelCommands {
         #[command(subcommand)]
         command: hanzo_gen::learning::cli::WeightsSubcommand,
     },
-    /// Serve a model on a local `/v1` inference endpoint
+    /// Serve a model on a local `/v1` inference endpoint or remote fleet node
     Serve {
+        /// Model ID or alias to serve
+        #[arg(id = "serve_target", value_name = "MODEL")]
         model: String,
         #[arg(long, value_name = "FILE")]
         overlay: Option<String>,
+        /// Unified execution, resource, and placement flags
+        #[command(flatten)]
+        exec: crate::runtime::ExecFlags,
         #[arg(last = true, allow_hyphen_values = true)]
         passthrough: Vec<String>,
     },

@@ -33,9 +33,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::commands::{launch, network, receipt};
 use crate::config::Config;
 use crate::iam::{paths, store};
+use crate::runtime::{self, ExecFlags, PlacementMode};
 
 // Identifies this command's own run report. The Engine receipt is `hanzo.verification-receipt/1` (see `receipt`).
 pub const RECEIPT_SCHEMA_VERSION: &str = "hanzo.open_science.receipt.v1";
@@ -97,7 +100,7 @@ pub struct EvalArgs {
     pub subcommand: Option<EvalSubcommand>,
 
     /// Model ID or alias to verify locally (e.g. `zen7`, `zen7-mini`, `zen7-coder`, `zen7-cyber`)
-    #[arg(value_name = "MODEL")]
+    #[arg(id = "target_model", value_name = "MODEL")]
     pub model: Option<String>,
 
     /// Study ID to pull and reproduce (e.g. `zen7-sovereign-qualification`)
@@ -132,9 +135,9 @@ pub struct EvalArgs {
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
 
-    /// Emit structured JSON output
-    #[arg(long)]
-    pub json: bool,
+    /// Unified execution, resource, and placement flags
+    #[command(flatten)]
+    pub exec: ExecFlags,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2120,7 +2123,7 @@ pub fn format_report(report: &EvalReport) -> String {
 
 /// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>` and
 /// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
-pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
+pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
     if let Some(sub) = args.subcommand {
         let (verb, rest) = match sub {
             EvalSubcommand::Run { args } => ("run", args),
@@ -2134,6 +2137,59 @@ pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
         forwarded.push(verb.to_string());
         forwarded.extend(rest);
         return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
+    }
+
+    if args.model.is_none() {
+        args.model = args.exec.model.clone();
+    }
+
+    if args.exec.has_placement_override() {
+        let req = args
+            .exec
+            .to_request("science.eval", args.model.clone(), false)?;
+        let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
+        if args.exec.dry_run {
+            return runtime::emit_plan(&plan, args.exec.json);
+        }
+        if !matches!(plan.mode, PlacementMode::Local) {
+            let seam = seam.ok_or_else(|| {
+                anyhow!("remote evaluation requires authentication — run `hanzo login`")
+            })?;
+            let model_name = args
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("model ID is required for `hanzo science eval`"))?;
+            let mut cmd = format!("hanzo science eval {model_name}");
+            if let Some(study) = args.study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" --study {study}"));
+            }
+            if let Some(samples) = args.samples {
+                cmd.push_str(&format!(" --samples {samples}"));
+            }
+            if args.submit {
+                cmd.push_str(" --submit");
+            }
+            let out = dispatch_gpu_queue(
+                &seam,
+                &GpuQueueDispatchOptions {
+                    command: cmd,
+                    target: plan.dispatch_target(),
+                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    max_compute_seconds: plan.timeout_secs,
+                    activity_type: Some("research.bench".to_string()),
+                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
+                    study_id: args.study.clone(),
+                    wait: plan.watch && !plan.detach,
+                    wait_timeout_seconds: plan.timeout_secs,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            return runtime::emit_receipt(&receipt, args.exec.json);
+        }
     }
 
     let token = if args.submit {
@@ -2162,7 +2218,7 @@ pub async fn run(cfg: &mut Config, args: EvalArgs) -> Result<()> {
     )
     .await?;
 
-    if args.json {
+    if args.exec.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", format_report(&report));
@@ -2281,7 +2337,7 @@ mod tests {
             engine_url: None,
             samples: None,
             out: None,
-            json: false,
+            exec: ExecFlags::default(),
         }
     }
 

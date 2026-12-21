@@ -13,8 +13,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::commands::product::Seam;
+use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:36900";
 pub const LEARNING_BASE_PATH: &str = "/v1/learning";
@@ -30,9 +33,6 @@ pub struct LearnArgs {
     /// Local engine URL for `/v1/learning/identity` verification
     #[arg(long = "engine-url", global = true, default_value = DEFAULT_ENGINE_URL)]
     pub engine_url: String,
-    /// Emit raw JSON output
-    #[arg(long, global = true)]
-    pub json: bool,
     #[command(subcommand)]
     pub command: LearnCommand,
 }
@@ -45,8 +45,8 @@ pub enum LearnCommand {
         org: Option<String>,
         #[arg(long)]
         user: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Record explicit continual-learning consent scopes
     Consent {
@@ -58,36 +58,48 @@ pub enum LearnCommand {
         scopes: Vec<String>,
         #[arg(long = "rsi-alpha")]
         rsi_alpha: bool,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// List learned skills and active adapters
     Skills {
-        #[arg(long)]
-        project: Option<String>,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Inspect local or remote continual-learning checkpoint provenance
     Inspect {
         #[arg(long)]
         rev: Option<String>,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Export local continual-learning state to a SHA-256-sealed `.hmempkg` archive
     Export {
         #[arg(long)]
         output: PathBuf,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Verify and import a `.hmempkg` archive into `.hanzo/weights/`
     Import {
         #[arg(long)]
         input: PathBuf,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Roll back continual-learning state to a previous verified revision
     Rollback {
         #[arg(long)]
         rev: Option<String>,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Reset continual-learning state (requires `--confirm`)
     Reset {
         #[arg(long)]
         confirm: bool,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
     /// Inspect or update continual-learning idle-compute budget caps
     Budget {
@@ -95,7 +107,39 @@ pub enum LearnCommand {
         max_gpu_percent: Option<u8>,
         #[arg(long = "max-daily-minutes")]
         max_daily_minutes: Option<u32>,
+        #[command(flatten)]
+        exec: ExecFlags,
     },
+}
+
+impl LearnCommand {
+    pub fn exec(&self) -> &ExecFlags {
+        match self {
+            Self::Status { exec, .. }
+            | Self::Consent { exec, .. }
+            | Self::Skills { exec }
+            | Self::Inspect { exec, .. }
+            | Self::Export { exec, .. }
+            | Self::Import { exec, .. }
+            | Self::Rollback { exec, .. }
+            | Self::Reset { exec, .. }
+            | Self::Budget { exec, .. } => exec,
+        }
+    }
+
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Self::Status { .. } => "status",
+            Self::Consent { .. } => "consent",
+            Self::Skills { .. } => "skills",
+            Self::Inspect { .. } => "inspect",
+            Self::Export { .. } => "export",
+            Self::Import { .. } => "import",
+            Self::Rollback { .. } => "rollback",
+            Self::Reset { .. } => "reset",
+            Self::Budget { .. } => "budget",
+        }
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -202,8 +246,49 @@ fn import_hmempkg(input: &Path) -> Result<Value> {
 }
 
 pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
+    let exec = args.command.exec().clone();
+    let verb = args.command.verb();
+    let as_json = exec.json;
     let use_remote = args.remote || args.api_base.is_some();
     let cwd = std::env::current_dir().context("resolving current working directory")?;
+
+    if exec.dry_run
+        || matches!(exec.on, ExecTarget::Node(_) | ExecTarget::Cloud)
+        || exec.gpu.is_some()
+        || exec.vram.is_some()
+    {
+        let req = exec.to_request(
+            format!("model.learn.{verb}"),
+            exec.model.clone(),
+            !use_remote,
+        )?;
+        let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
+        if exec.dry_run {
+            return runtime::emit_plan(&plan, as_json);
+        }
+        if !use_remote && !matches!(plan.mode, PlacementMode::Local) {
+            let seam = seam.ok_or_else(|| {
+                anyhow::anyhow!("remote learning requires authentication — run `hanzo login`")
+            })?;
+            let out = dispatch_gpu_queue(
+                &seam,
+                &GpuQueueDispatchOptions {
+                    command: format!("hanzo model learn {verb} --json"),
+                    target: plan.dispatch_target(),
+                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    max_compute_seconds: plan.timeout_secs,
+                    activity_type: Some("research.train".to_string()),
+                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
+                    wait: plan.watch && !plan.detach,
+                    wait_timeout_seconds: plan.timeout_secs,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            return runtime::emit_receipt(&receipt, as_json);
+        }
+    }
 
     if use_remote {
         let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
@@ -232,7 +317,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
         };
 
         let val = match args.command {
-            LearnCommand::Status { org, user, project } => {
+            LearnCommand::Status { org, user, exec } => {
                 let mut qs = Vec::new();
                 if let Some(o) = org {
                     qs.push(format!("org={o}"));
@@ -240,7 +325,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 if let Some(u) = user {
                     qs.push(format!("user={u}"));
                 }
-                if let Some(p) = project {
+                if let Some(p) = exec.project {
                     qs.push(format!("project={p}"));
                 }
                 let path = if qs.is_empty() {
@@ -255,6 +340,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 opt_out,
                 scopes,
                 rsi_alpha,
+                ..
             } => {
                 let body = json!({
                     "opt_in": opt_in && !opt_out,
@@ -269,23 +355,23 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 )
                 .await?
             }
-            LearnCommand::Skills { project } => {
-                let path = match project {
+            LearnCommand::Skills { exec } => {
+                let path = match exec.project {
                     Some(p) => format!("{LEARNING_BASE_PATH}/skills?project={p}"),
                     None => format!("{LEARNING_BASE_PATH}/skills"),
                 };
                 send(Method::GET, &path, None, "list learning skills").await?
             }
-            LearnCommand::Inspect { rev } => {
+            LearnCommand::Inspect { rev, .. } => {
                 let path = match rev {
                     Some(r) => format!("{LEARNING_BASE_PATH}/inspect?rev={r}"),
                     None => format!("{LEARNING_BASE_PATH}/inspect"),
                 };
                 send(Method::GET, &path, None, "inspect learning state").await?
             }
-            LearnCommand::Export { output } => export_hmempkg(&cwd, &output)?,
-            LearnCommand::Import { input } => import_hmempkg(&input)?,
-            LearnCommand::Rollback { rev } => {
+            LearnCommand::Export { output, .. } => export_hmempkg(&cwd, &output)?,
+            LearnCommand::Import { input, .. } => import_hmempkg(&input)?,
+            LearnCommand::Rollback { rev, .. } => {
                 send(
                     Method::POST,
                     &format!("{LEARNING_BASE_PATH}/rollback"),
@@ -294,7 +380,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 )
                 .await?
             }
-            LearnCommand::Reset { confirm } => {
+            LearnCommand::Reset { confirm, .. } => {
                 if !confirm {
                     bail!("`hanzo model learn reset` requires --confirm");
                 }
@@ -309,6 +395,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
             LearnCommand::Budget {
                 max_gpu_percent,
                 max_daily_minutes,
+                ..
             } => {
                 if max_gpu_percent.is_some() || max_daily_minutes.is_some() {
                     send(
@@ -332,7 +419,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 }
             }
         };
-        return emit(&val, args.json, serde_json::to_string_pretty(&val)?);
+        return emit(&val, as_json, serde_json::to_string_pretty(&val)?);
     }
 
     // Local pure-Rust execution backed by engine `/v1/learning/identity` and `hanzo_gen::learning`.
@@ -358,7 +445,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
             });
             emit(
                 &out,
-                args.json,
+                as_json,
                 format!(
                     "Continual learning (local pure-Rust) — engine={}, identity={}",
                     args.engine_url,
@@ -375,6 +462,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
             opt_out,
             scopes,
             rsi_alpha,
+            ..
         } => {
             let out = json!({
                 "opt_in": opt_in && !opt_out,
@@ -384,7 +472,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
             });
             emit(
                 &out,
-                args.json,
+                as_json,
                 format!("Consent recorded locally (opt_in={})", opt_in && !opt_out),
             )
         }
@@ -400,22 +488,22 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
             .await
             .unwrap_or_else(|_| "[]".to_string());
             let val: Value = serde_json::from_str(&hist).unwrap_or_else(|_| json!([]));
-            emit(&val, args.json, format!("Local learned skills: {val}"))
+            emit(&val, as_json, format!("Local learned skills: {val}"))
         }
-        LearnCommand::Inspect { rev } => {
+        LearnCommand::Inspect { rev, .. } => {
             let identity = query_engine_identity(&args.engine_url).await;
             let out = json!({
                 "rev": rev,
                 "engine_identity": identity,
                 "project": cwd.display().to_string(),
             });
-            emit(&out, args.json, serde_json::to_string_pretty(&out)?)
+            emit(&out, as_json, serde_json::to_string_pretty(&out)?)
         }
-        LearnCommand::Export { output } => {
+        LearnCommand::Export { output, .. } => {
             let env = export_hmempkg(&cwd, &output)?;
             emit(
                 &env,
-                args.json,
+                as_json,
                 format!(
                     "Exported {} (sha256={}…)",
                     output.display(),
@@ -423,11 +511,11 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 ),
             )
         }
-        LearnCommand::Import { input } => {
+        LearnCommand::Import { input, .. } => {
             let res = import_hmempkg(&input)?;
             emit(
                 &res,
-                args.json,
+                as_json,
                 format!(
                     "Imported {} (sha256={}…)",
                     input.display(),
@@ -435,7 +523,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 ),
             )
         }
-        LearnCommand::Rollback { rev } => {
+        LearnCommand::Rollback { rev, .. } => {
             let msg = hanzo_gen::learning::cli::execute(
                 &cwd,
                 hanzo_gen::learning::cli::WeightsSubcommand::Rollback {
@@ -443,14 +531,14 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                     engine_url: Some(args.engine_url),
                     agent: None,
                     scope: None,
-                    json: args.json,
+                    json: as_json,
                 },
             )
             .await?;
             println!("{msg}");
             Ok(())
         }
-        LearnCommand::Reset { confirm } => {
+        LearnCommand::Reset { confirm, .. } => {
             if !confirm {
                 bail!("`hanzo model learn reset` requires --confirm");
             }
@@ -461,20 +549,21 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
             let out = json!({ "reset": true, "path": weights_dir.display().to_string() });
             emit(
                 &out,
-                args.json,
+                as_json,
                 format!("Reset local learning weights at {}", weights_dir.display()),
             )
         }
         LearnCommand::Budget {
             max_gpu_percent,
             max_daily_minutes,
+            ..
         } => {
             let out = json!({
                 "max_gpu_percent": max_gpu_percent.unwrap_or(50),
                 "max_daily_minutes": max_daily_minutes.unwrap_or(60),
                 "mode": "local",
             });
-            emit(&out, args.json, serde_json::to_string_pretty(&out)?)
+            emit(&out, as_json, serde_json::to_string_pretty(&out)?)
         }
     }
 }
@@ -520,7 +609,7 @@ mod tests {
             panic!("expected model learn");
         };
         assert_eq!(args.api_base.as_deref(), Some("https://api.hanzo.ai"));
-        assert!(args.json);
+        assert!(args.command.exec().json);
     }
 
     #[test]

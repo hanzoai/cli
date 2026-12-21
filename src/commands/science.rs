@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 pub const STUDY_MODES: &[&str] = &[
     "exploratory",
@@ -205,7 +206,7 @@ pub struct MachinesArgs {
     /// Include offline machines
     #[arg(long = "include-offline")]
     pub include_offline: bool,
-    /// Filter by worker capability (e.g. `research.bench`, `hanzod.run`)
+    /// Filter by worker capability (e.g. `research.bench`, `research.train`)
     #[arg(long)]
     pub capability: Option<String>,
     /// Filter by execution backend (`CUDA`, `ROCM`, `METAL`, `VULKAN`, `CPU`)
@@ -395,6 +396,8 @@ pub enum ScienceCommand {
     /// Run Hanzo Gen evals (`eval run|results|suites`), or verify a model locally (`eval zen7`)
     #[command(args_conflicts_with_subcommands = true)]
     Eval(Box<crate::commands::eval::EvalArgs>),
+    /// Run or queue an evolutionary optimization loop (`runs`)
+    Evolve(Box<EvolveArgs>),
     #[command(external_subcommand)]
     Other(Vec<String>),
 }
@@ -513,6 +516,28 @@ pub enum JobsAction {
     },
 }
 
+#[derive(Args, Debug, Clone, Default)]
+pub struct EvolveArgs {
+    /// Target model, checkpoint, or genome identifier (e.g. `zen7`)
+    #[arg(id = "evolve_target", value_name = "TARGET")]
+    pub target: Option<String>,
+    /// Science study ID to associate with the evolutionary loop
+    #[arg(long)]
+    pub study: Option<String>,
+    /// Benchmark or fitness suite identifier
+    #[arg(long)]
+    pub benchmark: Option<String>,
+    /// Maximum evolutionary generations
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+    pub generations: u32,
+    /// Population size per generation
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
+    pub population: u32,
+    /// Unified execution, resource, and placement flags
+    #[command(flatten)]
+    pub exec: ExecFlags,
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct RunCreateArgs {
     #[arg(long)]
@@ -569,8 +594,9 @@ pub struct RunCreateArgs {
     pub command: Option<String>,
     #[arg(long)]
     pub notes: Option<String>,
-    #[arg(long)]
-    pub json: bool,
+    /// Unified execution, resource, and placement flags
+    #[command(flatten)]
+    pub exec: ExecFlags,
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -629,14 +655,12 @@ pub struct DispatchJobArgs {
     /// Bypass duplicate detection and launch a fresh job
     #[arg(long = "force-new")]
     pub force_new: bool,
-    /// Resolve target selection and duplicate checks without submitting a job
-    #[arg(long = "dry-run")]
-    pub dry_run: bool,
     /// Subscribe to live SSE stream (`/v1/flow/events`) until terminal completion
     #[arg(long)]
     pub wait: bool,
-    #[arg(long)]
-    pub json: bool,
+    /// Unified execution, resource, and placement flags
+    #[command(flatten)]
+    pub exec: ExecFlags,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -713,8 +737,8 @@ impl DispatchJobArgs {
             || self.activity_type.is_some()
             || self.namespace.is_some()
             || self.force_new
-            || self.dry_run
-            || self.wait;
+            || self.wait
+            || self.exec.has_placement_override();
         if has_queue_flags {
             return true;
         }
@@ -729,35 +753,45 @@ impl DispatchJobArgs {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
             .to_string();
-        if let Some(gb) = self.min_memory_gb {
+        let min_memory_gb = match self.min_memory_gb {
+            Some(gb) => Some(gb),
+            None => self.exec.vram_gib()?.map(|v| v as f64),
+        };
+        if let Some(gb) = min_memory_gb {
             if !gb.is_finite() || gb <= 0.0 {
                 bail!("min_memory_gb must be > 0");
             }
         }
-        if self.max_compute_seconds == Some(0) {
+        let exec_timeout = self.exec.timeout_secs()?;
+        let max_compute_seconds = self.max_compute_seconds.or(exec_timeout);
+        if max_compute_seconds == Some(0) {
             bail!("max_compute_seconds must be > 0");
         }
         let backend = match non_empty_opt(self.backend) {
             Some(b) => Some(parse_backend_name(&b).map_err(|e| anyhow::anyhow!(e))?),
             None => None,
         };
+        let target = non_empty_opt(self.target).or_else(|| match &self.exec.on {
+            ExecTarget::Node(n) => Some(n.clone()),
+            ExecTarget::Auto | ExecTarget::Local | ExecTarget::Cloud => None,
+        });
         Ok(GpuQueueDispatchOptions {
             command,
-            target: non_empty_opt(self.target),
+            target,
             backend,
-            min_memory_gb: self.min_memory_gb,
+            min_memory_gb,
             fanout: self.fanout,
             allow_when_busy: self.allow_when_busy,
-            max_compute_seconds: self.max_compute_seconds,
+            max_compute_seconds,
             activity_type: non_empty_opt(self.activity_type),
             namespace: non_empty_opt(self.namespace),
             study_id: non_empty_opt(self.study_id),
             experiment_id: non_empty_opt(self.experiment_id),
             idempotency_key: non_empty_opt(self.idempotency_key),
             force_new: self.force_new,
-            dry_run: self.dry_run,
-            wait: self.wait,
-            wait_timeout_seconds: self.timeout_seconds,
+            dry_run: self.exec.dry_run,
+            wait: (self.wait || self.exec.watch) && !self.exec.detach,
+            wait_timeout_seconds: self.timeout_seconds.or(exec_timeout),
         })
     }
 
@@ -785,8 +819,8 @@ impl DispatchJobArgs {
             command,
             study_id: non_empty_opt(self.study_id),
             experiment_id: non_empty_opt(self.experiment_id),
-            budget_micro_usd: self.budget_micro_usd,
-            timeout_seconds: self.timeout_seconds,
+            budget_micro_usd: self.budget_micro_usd.or(self.exec.budget_micro_usd()?),
+            timeout_seconds: self.timeout_seconds.or(self.exec.timeout_secs()?),
             idempotency_key: non_empty_opt(self.idempotency_key),
         };
         validate_dispatch_request(&req)?;
@@ -3409,11 +3443,28 @@ pub(crate) async fn dispatch_gpu_queue(
 }
 
 async fn dispatch_science_command(
+    cfg: &mut Config,
     seam: &Seam,
     args: DispatchJobArgs,
     default_json: bool,
 ) -> Result<()> {
-    let as_json = args.json || default_json;
+    let as_json = args.exec.json || default_json;
+    if args.exec.dry_run && args.target.is_none() && args.command.is_none() {
+        let req = args.exec.to_request("science.dispatch", None, false)?;
+        let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+        return runtime::emit_plan(&plan, as_json);
+    }
+    if args.exec.dry_run
+        && (!matches!(args.exec.on, ExecTarget::Auto)
+            || args.exec.gpu.is_some()
+            || args.exec.vram.is_some()
+            || args.exec.budget.is_some()
+            || args.exec.timeout.is_some())
+    {
+        let req = args.exec.to_request("science.dispatch", None, false)?;
+        let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+        return runtime::emit_plan(&plan, as_json);
+    }
     if args.uses_gpu_queue() {
         let opts = args.into_gpu_queue_options()?;
         let val = dispatch_gpu_queue(seam, &opts).await?;
@@ -3625,11 +3676,70 @@ pub async fn fetch_artifact(seam: &Seam, sha256: &str) -> Result<Vec<u8>> {
 }
 
 pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
-    if let Some(ScienceCommand::Eval(eval_args)) = args.command {
-        return crate::commands::eval::run(cfg, *eval_args).await;
+    let default_json = args.json;
+    match args.command {
+        Some(ScienceCommand::Eval(eval_args)) => {
+            return crate::commands::eval::run(cfg, *eval_args).await;
+        }
+        Some(ScienceCommand::Evolve(evolve_args)) => {
+            let EvolveArgs {
+                target,
+                study,
+                benchmark,
+                generations,
+                population,
+                exec,
+            } = *evolve_args;
+            let as_json = exec.json || default_json;
+            let model_name = target.or_else(|| exec.model.clone());
+            let req = exec.to_request("science.evolve", model_name.clone(), false)?;
+            let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
+            if exec.dry_run {
+                return runtime::emit_plan(&plan, as_json);
+            }
+            if matches!(plan.mode, PlacementMode::Local) {
+                bail!(
+                    "local evolutionary runner requires a task suite; use `hanzo agent rsi run` or specify `--on <machine>` / `--on cloud`"
+                );
+            }
+            let seam = match seam {
+                Some(s) => s,
+                None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
+            };
+            let mut cmd = format!(
+                "hanzo science evolve --generations {generations} --population {population}"
+            );
+            if let Some(m) = model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" {m}"));
+            }
+            if let Some(s) = study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" --study {s}"));
+            }
+            if let Some(b) = benchmark.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" --benchmark {b}"));
+            }
+            let out = dispatch_gpu_queue(
+                &seam,
+                &GpuQueueDispatchOptions {
+                    command: cmd,
+                    target: plan.dispatch_target(),
+                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    max_compute_seconds: plan.timeout_secs,
+                    activity_type: Some("research.evolve".to_string()),
+                    namespace: Some(DEFAULT_JOBS_NAMESPACE.to_string()),
+                    study_id: study,
+                    wait: plan.watch && !plan.detach,
+                    wait_timeout_seconds: plan.timeout_secs,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            return runtime::emit_receipt(&receipt, as_json);
+        }
+        _ => {}
     }
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let default_json = args.json;
 
     match args.command {
         None => {
@@ -3909,9 +4019,21 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         pool,
                         command,
                         notes,
-                        json: j,
+                        exec,
                     } = *create_args;
+                    let j = exec.json;
                     validate_run_identity(&study, &benchmark, &mode)?;
+                    if exec.dry_run {
+                        let req = exec.to_request(
+                            "science.run",
+                            candidate.clone().or_else(|| agent_model.clone()),
+                            false,
+                        )?;
+                        let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+                        return runtime::emit_plan(&plan, as_json || j);
+                    }
+                    let budget_micro_usd = budget_micro_usd.or(exec.budget_micro_usd()?);
+                    let timeout_seconds = timeout_seconds.or(exec.timeout_secs()?);
                     let env_or = |opt: Option<String>, keys: &[&str]| -> Option<String> {
                         opt.filter(|s| !s.trim().is_empty()).or_else(|| {
                             keys.iter().find_map(|k| {
@@ -4138,7 +4260,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             emit(&apply_limit(val, limit), json || default_json)
         }
         Some(ScienceCommand::Dispatch(spec)) => {
-            dispatch_science_command(&seam, *spec, default_json).await
+            dispatch_science_command(cfg, &seam, *spec, default_json).await
         }
         Some(ScienceCommand::Cancel(CancelArgs { id, json })) => {
             let val = cancel_research_dispatch(&seam, &id).await?;
@@ -4162,7 +4284,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 }
             }
         }
-        Some(ScienceCommand::Eval(_)) => unreachable!(),
+        Some(ScienceCommand::Eval(_)) | Some(ScienceCommand::Evolve(_)) => unreachable!(),
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {
             study,
