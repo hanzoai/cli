@@ -282,7 +282,7 @@ pub enum ScienceCommand {
     Runs(RunListArgs),
     /// Discover linked compute machines (`/v1/fleet/workers`)
     Machines(MachinesArgs),
-    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/flow/namespaces/runs/activities`)
+    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
@@ -290,7 +290,7 @@ pub enum ScienceCommand {
     Ledger(LedgerArgs),
     /// Start, pre-register, or dispatch a science run (`hanzo science run <target>`)
     Run(Box<RunCreateArgs>),
-    /// Dispatch a managed Science job (`/v1/flow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    /// Dispatch a managed Science job (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
     Dispatch(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
@@ -692,7 +692,7 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 
 impl DispatchJobArgs {
     /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/flow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
     pub fn uses_gpu_queue(&self) -> bool {
         let has_queue_flags = self.target.is_some()
             || self.backend.is_some()
@@ -2133,7 +2133,7 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
         ns
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let mut results: Vec<Value> = Vec::new();
     let mut cursor = String::new();
     let mut seen_cursors = std::collections::HashSet::new();
@@ -2200,36 +2200,7 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
 }
 
 async fn resolve_job_run_id(seam: &Seam, ns: &str, job_id: &str, explicit: Option<&str>) -> String {
-    if let Some(rid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return rid.to_string();
-    }
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
-    if let Ok(resp) = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".to_string()],
-            None,
-            "resolve job run id",
-        )
-        .await
-    {
-        for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-            if let Some(row) = normalize_job_row(raw) {
-                if row.get("id").and_then(Value::as_str) == Some(job_id) {
-                    if let Some(rid) = row
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return rid.to_string();
-                    }
-                }
-            }
-        }
-    }
-    job_id.to_string()
+    crate::runtime::jobs::resolve_workflow_run_id(seam, ns, job_id, explicit).await
 }
 
 async fn get_job(
@@ -2246,12 +2217,7 @@ async fn get_job(
         ns
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}",
-        enc(ns),
-        enc(job_id),
-        enc(&rid)
-    );
+    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, &rid);
     let mut val = seam
         .send_json(Method::GET, &path, &[], None, "inspect science job")
         .await?;
@@ -2278,12 +2244,7 @@ async fn cancel_job(
         ns
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}/cancel",
-        enc(ns),
-        enc(job_id),
-        enc(&rid)
-    );
+    let path = crate::runtime::jobs::workflow_activity_cancel_path(ns, job_id, &rid);
     let reason = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2486,12 +2447,7 @@ fn is_terminal_activity(val: &Value) -> bool {
 }
 
 async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}",
-        enc(ns),
-        enc(job_id),
-        enc(run_id)
-    );
+    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, run_id);
     let mut val = seam
         .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
         .await?;
@@ -2563,7 +2519,7 @@ async fn find_active_duplicate_in_namespace(
     dedup_key: &str,
     explicit_idem: Option<&str>,
 ) -> Result<Option<Value>> {
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let resp = match seam
         .send_json(
             Method::GET,
@@ -2891,7 +2847,7 @@ async fn dispatch_single_gpu_activity(
         "requestId": req_id,
     });
 
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let resp = seam
         .send_json(
             Method::POST,
@@ -3224,7 +3180,7 @@ async fn wait_gpu_job(
     }
 }
 
-/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/flow/namespaces/<ns>/activities`.
+/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
 pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -5320,7 +5276,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => (
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
                     200,
                     json!({
                         "activities": [
@@ -5330,7 +5286,7 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/flow/namespaces/runs/activities/job-1/run-sched-1") => (
+                ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
                     200,
                     json!({
                         "activityId": "job-1",
@@ -5339,7 +5295,7 @@ mod tests {
                         "taskQueue": "gpu:evo"
                     }),
                 ),
-                ("POST", "/v1/flow/namespaces/runs/activities/job-1/run-sched-1/cancel") => (
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
                     200,
                     json!({"activityId": "job-1", "runId": "run-sched-1", "canceled": true}),
                 ),
@@ -5649,10 +5605,10 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
                     (200, json!({"activities": []}))
                 }
-                ("POST", "/v1/flow/namespaces/runs/activities") => (
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
                         "activityId": req.body["activityId"],
@@ -5692,7 +5648,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].path, "/v1/flow/namespaces/runs/activities");
+        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
         assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
         assert_eq!(
@@ -5752,13 +5708,13 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
                     (200, json!({"activities": vals}))
                 }
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities/") => {
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
                     let tail = p
-                        .strip_prefix("/v1/flow/namespaces/runs/activities/")
+                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
                         .unwrap_or("");
                     let aid = tail.split('/').next().unwrap_or("");
                     if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
@@ -5767,7 +5723,7 @@ mod tests {
                         (404, json!({"error": "not found"}))
                     }
                 }
-                ("POST", "/v1/flow/namespaces/runs/activities") => {
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
                     let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
                     let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
                     let saved = json!({
@@ -5976,10 +5932,10 @@ mod tests {
                             json!({"workers": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                        ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
+                        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
                             (200, json!({"activities": []}))
                         }
-                        ("POST", "/v1/flow/namespaces/runs/activities") => {
+                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
                             let jid = body["activityId"].as_str().unwrap_or("").to_string();
                             *saved_id.lock().unwrap() = jid.clone();
                             (
@@ -5993,7 +5949,7 @@ mod tests {
                                 }),
                             )
                         }
-                        ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities/") => {
+                        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {
                                 (404, json!({"error": "not found"}))

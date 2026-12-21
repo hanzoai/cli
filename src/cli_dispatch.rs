@@ -1196,12 +1196,49 @@ async fn dispatch_auth(command: AuthCommands, config: &mut config::Config) -> Re
             clear_org,
             brand,
         } => commands::auth::switch_context(config, &brand, identity, context_org, clear_org),
-        AuthCommands::Token { brand, network } => {
+        AuthCommands::Token {
+            brand,
+            network,
+            resource,
+            api_url,
+        } => {
             if let Some(network) = network {
                 commands::network::bind(config, &network)?;
             }
-            commands::auth::token(config, &brand).await
+            commands::auth::token(config, &brand, resource.as_deref(), &api_url).await
         }
+        AuthCommands::SshCert {
+            key,
+            out,
+            ttl,
+            source_address,
+            resource,
+            api_url,
+            brand,
+            quiet,
+            json,
+        } => {
+            commands::auth::ssh_cert(
+                config,
+                &brand,
+                commands::auth::SshCertOptions {
+                    key,
+                    out,
+                    ttl,
+                    source_address,
+                    resource,
+                    api_url,
+                    quiet,
+                    json,
+                },
+            )
+            .await
+        }
+        AuthCommands::GitCredential {
+            operation,
+            brand,
+            api_url,
+        } => commands::auth::git_credential(config, &brand, &api_url, operation).await,
         AuthCommands::SshKey { command } => {
             let brand = match &command {
                 SshKeyCommands::List { brand, .. }

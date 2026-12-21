@@ -248,7 +248,7 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             "data: {\"id\":\"req-1\",\"choices\":[{\"delta\":{\"content\":\"42\"}}]}\n\ndata: {\"usage\":{\"completion_tokens\":2},\"choices\":[]}\n\ndata: [DONE]\n\n"
                 .to_string(),
         ),
-        ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities") => (
+        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities") => (
             200,
             "application/json",
             json!({"activities": [
@@ -257,7 +257,7 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             ]})
             .to_string(),
         ),
-        ("POST", "/v1/flow/namespaces/runs/activities") => {
+        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
             (200, "application/json", json!({"ok": true}).to_string())
         }
         ("GET", p) if p.starts_with("/v1/flow/events") => (

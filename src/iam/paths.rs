@@ -29,6 +29,8 @@ pub const DEVICE: &str = "/v1/iam/oauth/device";
 /// An application's public descriptor (`?clientId=&responseType=code`): whether
 /// IAM serves that client, and the org it signs a person in to.
 pub const APPLICATION: &str = "/v1/iam/auth/application";
+/// OpenSSH user certificate issuance endpoint (signed by IAM's SSH CA).
+pub const SSH_CERTIFICATE: &str = "/v1/iam/ssh/certificate";
 
 /// Resolve a realm to the IAM origin it signs in at.
 ///

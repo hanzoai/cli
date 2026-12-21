@@ -198,8 +198,8 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
         let text = std::fs::read_to_string(&file).unwrap();
         let prod_text = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
         assert!(
-            !prod_text.contains("/v1/workflow"),
-            "legacy /v1/workflow route found in {}",
+            !prod_text.contains("/v1/flow/namespaces"),
+            "dead 404 /v1/flow/namespaces route found in {} (use /v1/workflow/namespaces/{{ns}}/activities)",
             file.display()
         );
         assert!(
@@ -555,6 +555,21 @@ fn auth_owns_the_identity_verbs() {
         &["hanzo", "auth", "switch", "hanzo/james", "--org", "acme"],
         &["hanzo", "auth", "switch", "--clear-org"],
         &["hanzo", "auth", "token"],
+        &["hanzo", "auth", "token", "--resource", "hanzo-git"],
+        &["hanzo", "auth", "ssh-cert"],
+        &[
+            "hanzo",
+            "auth",
+            "ssh-cert",
+            "--ttl",
+            "4h",
+            "--source-address",
+            "203.0.113.0/24",
+            "--json",
+        ],
+        &["hanzo", "auth", "git-credential", "get"],
+        &["hanzo", "auth", "git-credential", "store"],
+        &["hanzo", "auth", "git-credential", "erase"],
         &["hanzo", "auth", "ssh-key", "list"],
     ] {
         assert!(Cli::try_parse_from(line).is_ok(), "{line:?}");
