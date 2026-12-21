@@ -135,18 +135,24 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Show status of local runtime, services, applications, and active workloads
+    /// Show status of local runtime, services, applications, and active runs
     Ps {
+        /// Include completed/failed runs from `/v1/flow`
+        #[arg(short = 'a', long)]
+        all: bool,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// View or follow logs for a local application or flow run
+    /// View or follow logs for a local application or flow run (`--follow` streams live SSE)
     Logs {
         /// Application name or run ID
         target: Option<String>,
-        /// Follow log output
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
+        /// Follow live log output over `/v1/flow/events` SSE (zero polling)
         #[arg(short = 'f', long = "follow")]
         follow: bool,
         /// Flow namespace when inspecting a remote run (defaults to `runs`)
@@ -162,8 +168,11 @@ enum Commands {
 
     /// Stop a running flow run or gracefully drain and stop the local runtime
     Stop {
-        /// Optional run / dispatch ID (omitted stops local runtime)
+        /// Optional run / dispatch ID (omitted without `--last` stops local runtime)
         target: Option<String>,
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
         /// Flow namespace when stopping a remote run (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
@@ -174,8 +183,11 @@ enum Commands {
 
     /// Resume a paused flow run or workload
     Resume {
-        /// Run or session ID to resume
-        id: String,
+        /// Run or session ID to resume (omit when passing `--last`)
+        id: Option<String>,
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
         /// Flow namespace (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
@@ -186,8 +198,11 @@ enum Commands {
 
     /// Retry a failed flow run with a fresh idempotency key
     Retry {
-        /// Run ID to retry
-        id: String,
+        /// Run ID to retry (omit when passing `--last`)
+        id: Option<String>,
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
         /// Flow namespace (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
@@ -198,8 +213,11 @@ enum Commands {
 
     /// Inspect a science run, study, flow run, or local `.hmem` artifact
     Inspect {
-        /// Run ID, study ID, or `.hmem` file path
-        id: String,
+        /// Run ID, study ID, or `.hmem` file path (omit when passing `--last`)
+        id: Option<String>,
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
         /// Flow namespace (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,

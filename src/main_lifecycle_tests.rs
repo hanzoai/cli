@@ -130,7 +130,13 @@ fn canonical_resource_vocabulary_parses_cleanly() {
         Cli::try_parse_from(["hanzo", "ps", "--json"])
             .unwrap()
             .command,
-        Some(Commands::Ps { json: true })
+        Some(Commands::Ps { json: true, all: false })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hanzo", "ps", "--all", "--json"])
+            .unwrap()
+            .command,
+        Some(Commands::Ps { json: true, all: true })
     ));
 }
 

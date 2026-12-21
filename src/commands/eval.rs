@@ -103,6 +103,10 @@ pub struct EvalArgs {
     #[arg(id = "target_model", value_name = "MODEL")]
     pub model: Option<String>,
 
+    /// Benchmark suite name (e.g. `core`, `gpqa`, `aime_2025`, `satori`)
+    #[arg(long, value_name = "SUITE")]
+    pub suite: Option<String>,
+
     /// Study ID to pull and reproduce (e.g. `zen7-sovereign-qualification`)
     #[arg(long, value_name = "STUDY_ID")]
     pub study: Option<String>,
@@ -2162,6 +2166,9 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("model ID is required for `hanzo science eval`"))?;
             let mut cmd = format!("hanzo science eval {model_name}");
+            if let Some(suite) = args.suite.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push_str(&format!(" --suite {suite}"));
+            }
             if let Some(study) = args.study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cmd.push_str(&format!(" --study {study}"));
             }
@@ -2188,6 +2195,12 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            let _ = runtime::jobs::record_last_run(
+                &receipt.run_id,
+                DEFAULT_FLOW_NAMESPACE,
+                Some(&plan.display_target),
+                "science.eval",
+            );
             return runtime::emit_receipt(&receipt, args.exec.json);
         }
     }
@@ -2329,6 +2342,7 @@ mod tests {
         EvalArgs {
             subcommand: None,
             model: Some("zen7".to_string()),
+            suite: None,
             study: None,
             manifest: None,
             submit: false,

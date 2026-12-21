@@ -1,22 +1,31 @@
-//! `hanzo memory` — pure-Rust `.hmem` memory bank compiler, verifier, marketplace, and live engine mount CLI.
+//! `hanzo memory` — pure-Rust package-manager `.hmem` compiler, verifier,
+//! local mount registry, and marketplace CLI.
 //!
 //! One verb per operation (zero aliases; zero Python bridges; `--json` only):
 //! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`.
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use chrono::Utc;
 use clap::{Args, ValueEnum};
 use hanzo_client::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::cli_subcommands::MemoryCommands;
-use crate::commands::data::{run_decontam, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE};
+use crate::commands::data::{
+    detect_spdx_license, load_workspace_manifest, run_decontam, validate_license,
+    workspace_manifest_path, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE,
+};
 use crate::commands::product::{enc, HttpStatusError, Seam};
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::commands::science::{
+    dispatch_gpu_queue, is_science_unavailable_error, GpuQueueDispatchOptions,
+};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -26,6 +35,7 @@ pub const HMEM_VERSION: u32 = 1;
 pub const MAX_HMEM_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:36900";
 pub const MEMORY_BANKS_PATH: &str = "/v1/memory/banks";
+pub const RESEARCH_ARTIFACTS_PATH: &str = "/v1/research/artifacts";
 pub const HANZO_CHAIN_RPC_PATH: &str = "/v1/chain/hanzo/rpc";
 pub const DEFAULT_RUNS_NAMESPACE: &str = "runs";
 const DECONTAM_POLICY: &str = "dual-13gram-embedding:gpqa-exclusion-manifest-v1";
@@ -63,52 +73,87 @@ pub mod market_abi {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum MemoryQuant { Int4, Int8, F32 }
+pub enum MemoryQuant {
+    Int4,
+    Int8,
+    Fp16,
+    F32,
+}
 
 impl MemoryQuant {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Int4 => "int4", Self::Int8 => "int8", Self::F32 => "f32" }
+        match self {
+            Self::Int4 => "int4",
+            Self::Int8 => "int8",
+            Self::Fp16 => "fp16",
+            Self::F32 => "f32",
+        }
     }
     pub const fn compiler_arg(self) -> &'static str {
-        match self { Self::Int4 => "Int4", Self::Int8 => "Int8", Self::F32 => "F32" }
+        match self {
+            Self::Int4 => "Int4",
+            Self::Int8 => "Int8",
+            Self::Fp16 => "Fp16",
+            Self::F32 => "F32",
+        }
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum PurchaseMode { Metered, License }
+pub enum PurchaseMode {
+    Metered,
+    License,
+}
 
 impl PurchaseMode {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Metered => "metered", Self::License => "license" }
+        match self {
+            Self::Metered => "metered",
+            Self::License => "license",
+        }
     }
     pub const fn market_selector(self) -> &'static str {
-        match self { Self::Metered => market_abi::SEL_DEPOSIT_CREDIT, Self::License => market_abi::SEL_PURCHASE_LICENSE }
+        match self {
+            Self::Metered => market_abi::SEL_DEPOSIT_CREDIT,
+            Self::License => market_abi::SEL_PURCHASE_LICENSE,
+        }
     }
 }
 
 fn parse_positive_usize(raw: &str) -> std::result::Result<usize, String> {
-    let n: usize = raw.trim().parse().map_err(|_| format!("invalid positive integer {raw:?}"))?;
-    if n == 0 { return Err("limit must be >= 1".to_string()); }
+    let n: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid positive integer {raw:?}"))?;
+    if n == 0 {
+        return Err("limit must be >= 1".to_string());
+    }
     Ok(n)
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct BuildArgs {
-    /// Corpus input path or `s3://` URI
+    /// Package name for the compiled `.hmem` bank (e.g. `chem-kb`)
+    #[arg(id = "memory_name", value_name = "NAME")]
+    pub name: Option<String>,
+    /// Corpus input path or `s3://` URI (omitted ingests `.hanzo/data/manifest.json`)
     #[arg(long)]
-    pub from: String,
-    /// Domain slug (e.g. `science.chemistry`)
+    pub from: Option<String>,
+    /// Domain slug (e.g. `science.chemistry`; defaults to `general` in package mode)
     #[arg(long)]
-    pub domain: String,
-    /// Base model checkpoint SHA-256 hex digest
+    pub domain: Option<String>,
+    /// Optional base model checkpoint SHA-256 hex digest
     #[arg(long = "base-model")]
-    pub base_model: String,
-    /// Output `.hmem` artifact path
+    pub base_model: Option<String>,
+    /// Output `.hmem` artifact path (defaults to `.hanzo/memory/packages/<name>.hmem`)
     #[arg(long)]
-    pub out: String,
-    /// Sparse row quantization (`int4`, `int8`, `f32`)
+    pub out: Option<String>,
+    /// Sparse row quantization (`int4`, `int8`, `fp16`, `f32`)
     #[arg(long, value_enum, default_value_t = MemoryQuant::Int4)]
     pub quant: MemoryQuant,
+    /// Optional explicit SPDX license identifier (auto-detected when omitted)
+    #[arg(long)]
+    pub license: Option<String>,
     /// Optional exclusion manifest path (defaults to `gpqa-exclusion-manifest-v1`)
     #[arg(long)]
     pub manifest: Option<String>,
@@ -148,24 +193,24 @@ pub struct VerifyArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct PublishArgs {
-    /// Path to the local `.hmem` memory bank file
-    #[arg(value_name = "FILE.hmem")]
+    /// Built memory package name or path to a local `.hmem` file
+    #[arg(value_name = "NAME_OR_FILE")]
     pub file: PathBuf,
-    /// Marketplace display name for the memory bank
+    /// Marketplace display name for the memory bank (defaults to package name)
     #[arg(long)]
-    pub name: String,
-    /// Domain slug (e.g. `science.chemistry`)
+    pub name: Option<String>,
+    /// Domain slug (e.g. `science.chemistry`; defaults to package metadata)
     #[arg(long)]
-    pub domain: String,
+    pub domain: Option<String>,
     /// Human-readable description of the memory bank
     #[arg(long)]
     pub description: Option<String>,
-    /// Base model checkpoint SHA-256 hex digest
+    /// Optional base model checkpoint SHA-256 hex digest
     #[arg(long = "base-model")]
-    pub base_model: String,
-    /// SPDX license identifier
-    #[arg(long, default_value = "apache-2.0")]
-    pub license: String,
+    pub base_model: Option<String>,
+    /// SPDX license identifier (defaults to package metadata)
+    #[arg(long)]
+    pub license: Option<String>,
     /// Metered price per inference call in micro-USD
     #[arg(long = "price-per-call")]
     pub price_per_call: Option<u64>,
@@ -197,6 +242,9 @@ pub struct ListArgs {
     /// Filter by creator handle
     #[arg(long)]
     pub creator: Option<String>,
+    /// Query remote `/v1/memory/banks` marketplace instead of local `.hmem` packages
+    #[arg(long)]
+    pub remote: bool,
     /// Maximum number of memory banks to return (must be >= 1)
     #[arg(long, value_parser = parse_positive_usize)]
     pub limit: Option<usize>,
@@ -222,8 +270,11 @@ pub struct BuyArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct MountArgs {
-    /// Marketplace memory bank ID or local `.hmem` file path
+    /// Built memory package name, marketplace memory bank ID, or local `.hmem` file path
     pub bank_id: String,
+    /// Target model to bind this memory package to (e.g. `zen7`)
+    #[arg(long)]
+    pub model: Option<String>,
     /// Target engine base URL
     #[arg(long = "engine-url", default_value = DEFAULT_ENGINE_URL)]
     pub engine_url: String,
@@ -237,12 +288,12 @@ pub struct MountArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct UnmountArgs {
-    /// Mounted memory bank ID
+    /// Mounted memory bank ID or local package name
     pub bank_id: String,
     /// Target engine base URL
     #[arg(long = "engine-url", default_value = DEFAULT_ENGINE_URL)]
     pub engine_url: String,
-    /// Optional tenant/engine namespace
+    /// Optional tenant/engine namespace override
     #[arg(long)]
     pub namespace: Option<String>,
     /// Emit raw JSON output
@@ -255,6 +306,119 @@ pub struct EarningsArgs {
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
+}
+
+// ── Local HMEM Package Registry (`.hanzo/memory/`) ───────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalMemoryPackage {
+    pub name: String,
+    pub path: String,
+    pub manifest_path: String,
+    pub domain: String,
+    pub quant: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model_sha256: Option<String>,
+    pub dataset_sha256: String,
+    pub license: String,
+    pub decontam_policy: String,
+    pub decontam_passed: bool,
+    pub decontam_proof_sha256: String,
+    #[serde(default)]
+    pub mounted_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_engine_url: Option<String>,
+    pub built_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalMemoryRegistry {
+    pub version: u32,
+    pub updated_at: String,
+    pub packages: BTreeMap<String, LocalMemoryPackage>,
+}
+
+pub fn local_memory_store_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("HANZO_MEMORY_STORE_DIR") {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".hanzo")
+        .join("memory")
+}
+
+pub fn local_memory_registry_path() -> PathBuf {
+    local_memory_store_dir().join("registry.json")
+}
+
+pub fn local_memory_mounts_path() -> PathBuf {
+    local_memory_store_dir().join("mounts.json")
+}
+
+pub fn load_local_registry() -> Result<LocalMemoryRegistry> {
+    let path = local_memory_registry_path();
+    if !path.is_file() {
+        return Ok(LocalMemoryRegistry {
+            version: 1,
+            updated_at: String::new(),
+            packages: BTreeMap::new(),
+        });
+    }
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading local memory registry {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(LocalMemoryRegistry {
+            version: 1,
+            updated_at: String::new(),
+            packages: BTreeMap::new(),
+        });
+    }
+    serde_json::from_str(&raw)
+        .with_context(|| format!("parsing local memory registry {}", path.display()))
+}
+
+fn save_local_registry(reg: &mut LocalMemoryRegistry) -> Result<()> {
+    reg.version = 1;
+    reg.updated_at = Utc::now().to_rfc3339();
+    let path = local_memory_registry_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(reg)?)
+        .with_context(|| format!("writing local memory registry {}", path.display()))
+}
+
+fn sync_local_mounts_config(reg: &LocalMemoryRegistry) -> Result<()> {
+    let path = local_memory_mounts_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut mounts = Vec::new();
+    for pkg in reg.packages.values() {
+        for model in &pkg.mounted_models {
+            mounts.push(json!({
+                "name": pkg.name,
+                "model": model,
+                "path": pkg.path,
+                "sha256": pkg.sha256,
+                "quant": pkg.quant,
+                "engine_url": pkg.mount_engine_url,
+            }));
+        }
+    }
+    let doc = json!({
+        "version": 1,
+        "updated_at": Utc::now().to_rfc3339(),
+        "mounts": mounts,
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)?)
+        .with_context(|| format!("writing local HMEM mount config {}", path.display()))
 }
 
 #[derive(Debug, Clone)]
@@ -275,7 +439,9 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn non_empty_opt(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -292,8 +458,13 @@ fn normalize_sha256(raw: &str, field: &str) -> Result<String> {
 
 fn validate_slug(raw: &str, field: &str) -> Result<String> {
     let s = raw.trim();
-    if s.is_empty() || s.starts_with('.') || s.ends_with('.') || s.contains("..")
-        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    if s.is_empty()
+        || s.starts_with('.')
+        || s.ends_with('.')
+        || s.contains("..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         bail!("invalid {field} {raw:?}");
     }
@@ -302,8 +473,13 @@ fn validate_slug(raw: &str, field: &str) -> Result<String> {
 
 fn validate_bank_id(raw: &str) -> Result<String> {
     let s = raw.trim();
-    if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains("..")
-        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    if s.is_empty()
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains("..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
     {
         bail!("invalid bank_id {raw:?}");
     }
@@ -337,10 +513,16 @@ fn sh_quote(s: &str) -> String {
 /// and compute its lowercase SHA-256 digest.
 pub(crate) fn validate_hmem_bytes(bytes: Vec<u8>, label: &str) -> Result<ValidatedHmem> {
     if bytes.len() < 16 {
-        bail!("{label} is not a valid .hmem file: truncated header ({} bytes)", bytes.len());
+        bail!(
+            "{label} is not a valid .hmem file: truncated header ({} bytes)",
+            bytes.len()
+        );
     }
     if &bytes[..4] != HMEM_MAGIC {
-        bail!("{label} is not a valid .hmem file: bad magic {:?} (expected b\"HMEM\")", &bytes[..4]);
+        bail!(
+            "{label} is not a valid .hmem file: bad magic {:?} (expected b\"HMEM\")",
+            &bytes[..4]
+        );
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4-byte version"));
     if version != HMEM_VERSION {
@@ -354,7 +536,10 @@ pub(crate) fn validate_hmem_bytes(bytes: Vec<u8>, label: &str) -> Result<Validat
         .checked_add(payload_len as usize)
         .ok_or_else(|| anyhow::anyhow!("{label}: .hmem payload length overflow"))?;
     if end > bytes.len() {
-        bail!("{label}: declared payload {payload_len} bytes exceeds file size {} bytes", bytes.len());
+        bail!(
+            "{label}: declared payload {payload_len} bytes exceeds file size {} bytes",
+            bytes.len()
+        );
     }
     let metadata: Value = serde_json::from_slice(&bytes[16..end])
         .with_context(|| format!("{label}: .hmem payload is not valid JSON"))?;
@@ -362,7 +547,13 @@ pub(crate) fn validate_hmem_bytes(bytes: Vec<u8>, label: &str) -> Result<Validat
         bail!("{label}: .hmem payload root must be a JSON object");
     }
     let sha256 = sha256_hex(&bytes);
-    Ok(ValidatedHmem { bytes, sha256, version, payload_len, metadata })
+    Ok(ValidatedHmem {
+        bytes,
+        sha256,
+        version,
+        payload_len,
+        metadata,
+    })
 }
 
 pub(crate) fn validate_hmem_file(path: &Path) -> Result<ValidatedHmem> {
@@ -384,7 +575,13 @@ async fn verify_chain_tx(seam: &Seam, tx_hash: &str) -> Result<Option<String>> {
         "method": "eth_getTransactionReceipt", "params": [tx_hash],
     });
     let Ok(reply) = seam
-        .send_json(Method::POST, HANZO_CHAIN_RPC_PATH, &[], Some(rpc), "verify chain tx receipt")
+        .send_json(
+            Method::POST,
+            HANZO_CHAIN_RPC_PATH,
+            &[],
+            Some(rpc),
+            "verify chain tx receipt",
+        )
         .await
     else {
         return Ok(None);
@@ -395,64 +592,129 @@ async fn verify_chain_tx(seam: &Seam, tx_hash: &str) -> Result<Option<String>> {
     let Some(receipt) = reply.get("result").and_then(Value::as_object) else {
         return Ok(None);
     };
-    if receipt.get("status").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("0x0")) {
+    if receipt
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("0x0"))
+    {
         bail!("chain transaction {tx_hash} reverted on {HANZO_CHAIN_RPC_PATH}");
     }
-    Ok(receipt.get("blockNumber").and_then(Value::as_str).map(str::to_string))
+    Ok(receipt
+        .get("blockNumber")
+        .and_then(Value::as_str)
+        .map(str::to_string))
 }
 
 fn build_remote_compile_command(
     from: &str,
     domain: &str,
-    base_model_sha256: &str,
+    base_model_sha256: Option<&str>,
     out: &str,
     quant: MemoryQuant,
     manifest: &str,
 ) -> String {
-    format!(
-        "hanzo memory build --from {from_q} --domain {domain_q} --base-model {base_q} \
-         --out {out_q} --quant {quant_q} --manifest {manifest_q} --json",
+    let mut cmd = format!(
+        "hanzo memory build --from {from_q} --domain {domain_q} --out {out_q} --quant {quant_q} --manifest {manifest_q} --json",
         from_q = sh_quote(from),
         domain_q = sh_quote(domain),
-        base_q = sh_quote(base_model_sha256),
         out_q = sh_quote(out),
         quant_q = sh_quote(quant.as_str()),
         manifest_q = sh_quote(manifest),
-    )
+    );
+    if let Some(bm) = base_model_sha256 {
+        cmd.push_str(&format!(" --base-model {}", sh_quote(bm)));
+    }
+    cmd
 }
 
-/// Pure-Rust `.hmem` v1 binary compiler with 13-gram decontamination gate.
-pub(crate) fn compile_hmem_v1(
-    input: &Path,
+/// Pure-Rust `.hmem` v1 binary compiler with SPDX license check + 13-gram decontamination gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_hmem_v1_sources(
+    pkg_name: Option<&str>,
+    inputs: &[PathBuf],
     domain: &str,
-    base_model_sha256: &str,
+    base_model_sha256: Option<&str>,
+    license: &str,
     out_path: &Path,
     quant: MemoryQuant,
     manifest: &str,
+    register_pkg: bool,
 ) -> Result<Value> {
-    let report = run_decontam(input, manifest, DEFAULT_NGRAM_SIZE)?;
-    if !report.passed {
-        bail!(
-            "decontamination gate failed closed: {} contaminated record(s) matched {}",
-            report.contaminated_records,
-            report.manifest
-        );
+    if inputs.is_empty() {
+        bail!("no corpus inputs found for `hanzo memory build`");
     }
-    let metadata = json!({
-        "format": "hmem.v1",
-        "compiler": "hanzo-cli-rust",
-        "domain": domain,
-        "quant": quant.as_str(),
-        "quant_mode": quant.compiler_arg(),
-        "base_model_sha256": base_model_sha256,
-        "dataset_sha256": report.dataset_sha256,
-        "decontam_policy": DECONTAM_POLICY,
-        "decontam_manifest": report.manifest,
-        "decontam_proof_sha256": report.proof_sha256,
-        "records_indexed": report.records_scanned,
-        "created_at": chrono::Utc::now().to_rfc3339(),
-    });
-    let payload = serde_json::to_vec(&metadata)?;
+    let clean_license = validate_license(license)?;
+
+    let mut total_records = 0usize;
+    let mut ds_hasher = Sha256::new();
+    let mut proof_hasher = Sha256::new();
+    let mut from_list = Vec::with_capacity(inputs.len());
+
+    for input in inputs {
+        // Also detect embedded restrictive license on each input path
+        if let Some(detected) = detect_spdx_license(input) {
+            validate_license(&detected)?;
+        }
+        let report = run_decontam(input, manifest, DEFAULT_NGRAM_SIZE)?;
+        if !report.passed {
+            bail!(
+                "decontamination gate failed closed: {} contaminated record(s) in {} matched {}",
+                report.contaminated_records,
+                input.display(),
+                report.manifest
+            );
+        }
+        total_records += report.records_scanned;
+        ds_hasher.update(report.dataset_sha256.as_bytes());
+        ds_hasher.update(b"\n");
+        proof_hasher.update(report.proof_sha256.as_bytes());
+        proof_hasher.update(b"\n");
+        from_list.push(input.display().to_string());
+    }
+
+    let dataset_sha256 = if inputs.len() == 1 {
+        run_decontam(&inputs[0], manifest, DEFAULT_NGRAM_SIZE)?.dataset_sha256
+    } else {
+        let mut s = String::with_capacity(64);
+        for b in ds_hasher.finalize() {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    };
+    let decontam_proof_sha256 = if inputs.len() == 1 {
+        run_decontam(&inputs[0], manifest, DEFAULT_NGRAM_SIZE)?.proof_sha256
+    } else {
+        let mut s = String::with_capacity(64);
+        for b in proof_hasher.finalize() {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    };
+
+    let mut meta = Map::from_iter([
+        ("format".into(), json!("hmem.v1")),
+        ("compiler".into(), json!("hanzo-cli-rust")),
+        ("domain".into(), json!(domain)),
+        ("quant".into(), json!(quant.as_str())),
+        ("quant_mode".into(), json!(quant.compiler_arg())),
+        ("license".into(), json!(clean_license)),
+        ("dataset_sha256".into(), json!(dataset_sha256)),
+        ("decontam_policy".into(), json!(DECONTAM_POLICY)),
+        ("decontam_manifest".into(), json!(manifest)),
+        ("decontam_passed".into(), json!(true)),
+        ("decontam_proof_sha256".into(), json!(decontam_proof_sha256)),
+        ("records_indexed".into(), json!(total_records)),
+        ("created_at".into(), json!(Utc::now().to_rfc3339())),
+    ]);
+    if let Some(name) = pkg_name {
+        meta.insert("name".into(), json!(name));
+        meta.insert("bank_id".into(), json!(name));
+    }
+    if let Some(bm) = base_model_sha256 {
+        meta.insert("base_model_sha256".into(), json!(bm));
+    }
+
+    let payload = serde_json::to_vec(&Value::Object(meta.clone()))?;
     let mut bytes = Vec::with_capacity(16 + payload.len());
     bytes.extend_from_slice(HMEM_MAGIC);
     bytes.extend_from_slice(&HMEM_VERSION.to_le_bytes());
@@ -468,18 +730,81 @@ pub(crate) fn compile_hmem_v1(
     std::fs::write(out_path, &validated.bytes)
         .with_context(|| format!("writing .hmem artifact to {}", out_path.display()))?;
 
+    let canon_out = std::fs::canonicalize(out_path)
+        .unwrap_or_else(|_| out_path.to_path_buf())
+        .display()
+        .to_string();
+
+    let manifest_out = out_path.with_extension("manifest.json");
+    let manifest_doc = json!({
+        "format": "hmem.manifest.v1",
+        "name": pkg_name,
+        "path": canon_out,
+        "sha256": validated.sha256,
+        "size_bytes": validated.bytes.len(),
+        "hmem_version": validated.version,
+        "domain": domain,
+        "quant": quant.as_str(),
+        "license": clean_license,
+        "base_model_sha256": base_model_sha256,
+        "dataset_sha256": dataset_sha256,
+        "decontam_policy": DECONTAM_POLICY,
+        "decontam_passed": true,
+        "decontam_proof_sha256": decontam_proof_sha256,
+        "records_indexed": total_records,
+        "sources": from_list,
+        "built_at": Utc::now().to_rfc3339(),
+    });
+    if register_pkg {
+        std::fs::write(&manifest_out, serde_json::to_string_pretty(&manifest_doc)?)
+            .with_context(|| format!("writing .hmem manifest {}", manifest_out.display()))?;
+        if let Some(name) = pkg_name {
+            let mut reg = load_local_registry()?;
+            let prev_mounts = reg
+                .packages
+                .get(name)
+                .map(|p| p.mounted_models.clone())
+                .unwrap_or_default();
+            reg.packages.insert(
+                name.to_string(),
+                LocalMemoryPackage {
+                    name: name.to_string(),
+                    path: canon_out.clone(),
+                    manifest_path: manifest_out.display().to_string(),
+                    domain: domain.to_string(),
+                    quant: quant.as_str().to_string(),
+                    size_bytes: validated.bytes.len() as u64,
+                    sha256: validated.sha256.clone(),
+                    base_model_sha256: base_model_sha256.map(str::to_string),
+                    dataset_sha256: dataset_sha256.clone(),
+                    license: clean_license.clone(),
+                    decontam_policy: DECONTAM_POLICY.to_string(),
+                    decontam_passed: true,
+                    decontam_proof_sha256: decontam_proof_sha256.clone(),
+                    mounted_models: prev_mounts,
+                    mount_engine_url: None,
+                    built_at: Utc::now().to_rfc3339(),
+                },
+            );
+            save_local_registry(&mut reg)?;
+        }
+    }
+
     Ok(json!({
         "mode": "local-pure-rust",
+        "name": pkg_name,
         "out": out_path.display().to_string(),
+        "manifest": register_pkg.then(|| manifest_out.display().to_string()),
         "sha256": validated.sha256,
         "size_bytes": validated.bytes.len(),
         "hmem_version": validated.version,
         "compilation": {
-            "from": input.display().to_string(),
+            "from": if from_list.len() == 1 { json!(from_list[0]) } else { json!(from_list) },
             "domain": domain,
             "base_model_sha256": base_model_sha256,
-            "dataset_sha256": report.dataset_sha256,
-            "decontam_proof_sha256": report.proof_sha256,
+            "license": clean_license,
+            "dataset_sha256": dataset_sha256,
+            "decontam_proof_sha256": decontam_proof_sha256,
             "decontam_policy": DECONTAM_POLICY,
             "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
             "out": out_path.display().to_string(),
@@ -488,19 +813,117 @@ pub(crate) fn compile_hmem_v1(
     }))
 }
 
+struct ResolvedBuildInputs {
+    pkg_name: Option<String>,
+    local_inputs: Vec<PathBuf>,
+    remote_from: Option<String>,
+    domain: String,
+    base_model_sha256: Option<String>,
+    license: String,
+    out_path: PathBuf,
+    register_pkg: bool,
+}
+
+fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
+    let pkg_name = match non_empty_opt(args.name.as_deref()) {
+        Some(n) => Some(validate_slug(&n, "name")?),
+        None => None,
+    };
+    let domain = match non_empty_opt(args.domain.as_deref()) {
+        Some(d) => validate_slug(&d, "domain")?,
+        None => "general".to_string(),
+    };
+    let base_model_sha256 = match non_empty_opt(args.base_model.as_deref()) {
+        Some(bm) => Some(normalize_sha256(&bm, "base_model")?),
+        None => None,
+    };
+
+    let out_path = match non_empty_opt(args.out.as_deref()) {
+        Some(out) => {
+            if !out.ends_with(".hmem") || out.len() <= 5 {
+                bail!("--out must be a non-empty .hmem file path (got {out:?})");
+            }
+            PathBuf::from(out)
+        }
+        None => {
+            let Some(ref name) = pkg_name else {
+                bail!("package NAME or `--out <FILE.hmem>` is required for `hanzo memory build`");
+            };
+            local_memory_store_dir()
+                .join("packages")
+                .join(format!("{name}.hmem"))
+        }
+    };
+
+    let from_raw = non_empty_opt(args.from.as_deref());
+    let (local_inputs, remote_from, detected_license) = match from_raw {
+        Some(src) if src.starts_with("s3://") => (Vec::new(), Some(src), None),
+        Some(src) => {
+            let p = PathBuf::from(&src);
+            if p.exists() {
+                let det = detect_spdx_license(&p);
+                (vec![p], None, det)
+            } else {
+                (Vec::new(), Some(src), None)
+            }
+        }
+        None => {
+            // Package-manager mode: ingest `.hanzo/data/manifest.json`
+            let mpath = workspace_manifest_path();
+            let data_manifest = load_workspace_manifest(&mpath)?;
+            if data_manifest.entries.is_empty() {
+                bail!(
+                    "no `--from <path>` provided and workspace manifest {} is empty — run `hanzo data add <path>` first",
+                    mpath.display()
+                );
+            }
+            let mut paths = Vec::new();
+            let mut first_lic = None;
+            for rec in data_manifest.entries.values() {
+                validate_license(&rec.license)?;
+                if first_lic.is_none() {
+                    first_lic = Some(rec.license.clone());
+                }
+                paths.push(PathBuf::from(&rec.path));
+            }
+            (paths, None, first_lic)
+        }
+    };
+
+    let license = match non_empty_opt(args.license.as_deref()) {
+        Some(l) => validate_license(&l)?,
+        None => match detected_license {
+            Some(l) => validate_license(&l)?,
+            None => "apache-2.0".to_string(),
+        },
+    };
+    let register_pkg = pkg_name.is_some();
+    Ok(ResolvedBuildInputs {
+        pkg_name,
+        local_inputs,
+        remote_from,
+        domain,
+        base_model_sha256,
+        license,
+        out_path,
+        register_pkg,
+    })
+}
+
 /// Compile a `.hmem` bank locally in pure Rust, or schedule a remote run in `runs`
 /// when `--on` resolves to a node/cloud target or an `s3://` URI is specified.
 pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<Value> {
-    let from = args.from.trim();
-    if from.is_empty() {
-        bail!("--from is required");
-    }
-    let domain = validate_slug(&args.domain, "domain")?;
-    let base_model_sha256 = normalize_sha256(&args.base_model, "base_model")?;
-    let out = args.out.trim();
-    if !out.ends_with(".hmem") || out.len() <= 5 {
-        bail!("--out must be a non-empty .hmem file path (got {out:?})");
-    }
+    let ResolvedBuildInputs {
+        pkg_name,
+        local_inputs,
+        remote_from,
+        domain,
+        base_model_sha256,
+        license,
+        out_path,
+        register_pkg,
+    } = resolve_build_plan_inputs(args)?;
+
     let manifest = args
         .manifest
         .as_deref()
@@ -508,18 +931,16 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_EXCLUSION_MANIFEST);
 
-    let local_source = !from.starts_with("s3://") && Path::new(from).exists();
+    let local_source = !local_inputs.is_empty() && remote_from.is_none();
     let req = args.exec.to_request(
         "memory.build",
-        Some(base_model_sha256.clone()),
+        base_model_sha256.clone().or_else(|| pkg_name.clone()),
         local_source,
     )?;
 
     let wants_local = match &args.exec.on {
         ExecTarget::Local => true,
-        ExecTarget::Auto => {
-            local_source && args.exec.gpu.is_none() && args.exec.vram.is_none()
-        }
+        ExecTarget::Auto => local_source && args.exec.gpu.is_none() && args.exec.vram.is_none(),
         ExecTarget::Cloud | ExecTarget::Node(_) => false,
     };
 
@@ -550,33 +971,40 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
             let local = runtime::probe_local_capabilities();
             runtime::resolve_placement(&req, &[], &local, false)?;
         }
-        return compile_hmem_v1(
-            Path::new(from),
+        return compile_hmem_v1_sources(
+            pkg_name.as_deref(),
+            &local_inputs,
             &domain,
-            &base_model_sha256,
-            Path::new(out),
+            base_model_sha256.as_deref(),
+            &license,
+            &out_path,
             args.quant,
             manifest,
+            register_pkg,
         );
     }
 
     let seam = seam.ok_or_else(|| {
         anyhow::anyhow!("remote `.hmem` build requires an authenticated cloud session")
     })?;
-    let local_dataset_sha256 = (!from.starts_with("s3://") && Path::new(from).is_file())
-        .then(|| std::fs::read(from).ok().map(|b| sha256_hex(&b)))
+    let from = remote_from
+        .or_else(|| local_inputs.first().map(|p| p.display().to_string()))
+        .ok_or_else(|| anyhow::anyhow!("--from is required for remote memory build"))?;
+    let local_dataset_sha256 = (!from.starts_with("s3://") && Path::new(&from).is_file())
+        .then(|| std::fs::read(&from).ok().map(|b| sha256_hex(&b)))
         .flatten();
     let target = match &args.exec.on {
         ExecTarget::Node(n) => Some(n.clone()),
         ExecTarget::Cloud | ExecTarget::Auto | ExecTarget::Local => None,
     };
     let timeout_secs = args.exec.timeout_secs()?;
+    let out_str = out_path.display().to_string();
     let opts = GpuQueueDispatchOptions {
         command: build_remote_compile_command(
-            from,
+            &from,
             &domain,
-            &base_model_sha256,
-            out,
+            base_model_sha256.as_deref(),
+            &out_str,
             args.quant,
             manifest,
         ),
@@ -594,7 +1022,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         "from": from, "domain": domain, "base_model_sha256": base_model_sha256,
         "dataset_sha256": local_dataset_sha256, "decontam_policy": DECONTAM_POLICY,
         "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
-        "out": out, "quant": args.quant.as_str(), "study_id": opts.study_id,
+        "out": out_str, "quant": args.quant.as_str(), "study_id": opts.study_id,
         "namespace": DEFAULT_RUNS_NAMESPACE,
     });
     if let Some(obj) = queued.as_object_mut() {
@@ -636,11 +1064,11 @@ pub(crate) fn verify_bank(args: &VerifyArgs) -> Result<Value> {
             .metadata
             .get("base_model_sha256")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("{} missing base_model_sha256 stamp", args.file.display()))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("{} missing base_model_sha256 stamp", args.file.display())
+            })?;
         if !got.eq_ignore_ascii_case(&want) {
-            bail!(
-                ".hmem base_model_sha256 mismatch: got {got}, expected {want}"
-            );
+            bail!(".hmem base_model_sha256 mismatch: got {got}, expected {want}");
         }
     }
     Ok(json!({
@@ -653,59 +1081,175 @@ pub(crate) fn verify_bank(args: &VerifyArgs) -> Result<Value> {
     }))
 }
 
-/// Validate local `.hmem` magic/SHA-256 and upload to `POST /v1/memory/banks`.
+/// Validate local `.hmem` magic, SHA-256, permissive SPDX license, and clean
+/// decontamination certificate (fails closed on missing cert!) before publishing.
 pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Value> {
-    let name = args.name.trim();
-    if name.is_empty() {
-        bail!("--name must not be empty");
-    }
-    let domain = validate_slug(&args.domain, "domain")?;
-    let base_model_sha256 = normalize_sha256(&args.base_model, "base_model")?;
-    let license = args.license.trim();
-    if license.is_empty() {
-        bail!("--license must not be empty");
-    }
-    let price_per_call_wei = args.price_per_call_wei.as_deref().map(|v| validate_wei(v, "price_per_call_wei")).transpose()?;
-    let license_price_wei = args.license_price_wei.as_deref().map(|v| validate_wei(v, "license_price_wei")).transpose()?;
-    let chain_tx = args.chain_tx.as_deref().map(|v| validate_tx_hash(v, "chain_tx")).transpose()?;
+    let raw_ref = args.file.to_string_lossy().to_string();
+    let local_reg = load_local_registry().unwrap_or_default();
+    let pkg_entry = local_reg.packages.get(raw_ref.trim()).cloned();
+
+    let hmem_path = match &pkg_entry {
+        Some(pkg) => PathBuf::from(&pkg.path),
+        None => args.file.clone(),
+    };
 
     // Strictly fail closed BEFORE any HTTP call if missing or invalid `.hmem`.
-    let validated = validate_hmem_file(&args.file)?;
+    let validated = validate_hmem_file(&hmem_path)?;
+
+    // If registered locally, verify SHA-256 against local registry (fail closed on tamper!).
+    if let Some(ref pkg) = pkg_entry {
+        if validated.sha256 != pkg.sha256 {
+            bail!(
+                ".hmem SHA-256 tamper detected for package '{}': disk={}, registry={}",
+                pkg.name,
+                validated.sha256,
+                pkg.sha256
+            );
+        }
+    }
+
+    // Enforce clean decontamination certificate (fail closed on missing cert!).
+    let decontam_proof = non_empty_opt(
+        validated
+            .metadata
+            .get("decontam_proof_sha256")
+            .and_then(Value::as_str),
+    )
+    .or_else(|| pkg_entry.as_ref().map(|p| p.decontam_proof_sha256.clone()))
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "publish refused (fail-closed): {} is missing a verified `decontam_proof_sha256` decontamination certificate",
+            hmem_path.display()
+        )
+    })?;
+    let decontam_proof = normalize_sha256(&decontam_proof, "decontam_proof_sha256")?;
+    if validated
+        .metadata
+        .get("decontam_passed")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        bail!(
+            "publish refused (fail-closed): {} failed decontamination",
+            hmem_path.display()
+        );
+    }
+
+    // Enforce permissive SPDX license (fail closed on missing/restrictive license!).
+    let raw_license = non_empty_opt(args.license.as_deref())
+        .or_else(|| {
+            non_empty_opt(validated.metadata.get("license").and_then(Value::as_str))
+        })
+        .or_else(|| pkg_entry.as_ref().map(|p| p.license.clone()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "publish refused (fail-closed): missing SPDX license for {}",
+                hmem_path.display()
+            )
+        })?;
+    let license = validate_license(&raw_license)?;
+
+    let name = non_empty_opt(args.name.as_deref())
+        .or_else(|| pkg_entry.as_ref().map(|p| p.name.clone()))
+        .or_else(|| non_empty_opt(validated.metadata.get("name").and_then(Value::as_str)))
+        .or_else(|| {
+            hmem_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| anyhow::anyhow!("--name is required"))?;
+
+    let domain = validate_slug(
+        &non_empty_opt(args.domain.as_deref())
+            .or_else(|| pkg_entry.as_ref().map(|p| p.domain.clone()))
+            .or_else(|| non_empty_opt(validated.metadata.get("domain").and_then(Value::as_str)))
+            .unwrap_or_else(|| "general".to_string()),
+        "domain",
+    )?;
+
+    let base_model_sha256 = non_empty_opt(args.base_model.as_deref())
+        .or_else(|| pkg_entry.as_ref().and_then(|p| p.base_model_sha256.clone()))
+        .or_else(|| {
+            non_empty_opt(
+                validated
+                    .metadata
+                    .get("base_model_sha256")
+                    .and_then(Value::as_str),
+            )
+        })
+        .map(|s| normalize_sha256(&s, "base_model"))
+        .transpose()?;
+
+    let price_per_call_wei = args
+        .price_per_call_wei
+        .as_deref()
+        .map(|v| validate_wei(v, "price_per_call_wei"))
+        .transpose()?;
+    let license_price_wei = args
+        .license_price_wei
+        .as_deref()
+        .map(|v| validate_wei(v, "license_price_wei"))
+        .transpose()?;
+    let chain_tx = args
+        .chain_tx
+        .as_deref()
+        .map(|v| validate_tx_hash(v, "chain_tx"))
+        .transpose()?;
+
     let chain_block = match chain_tx.as_deref() {
         Some(tx) => verify_chain_tx(seam, tx).await?,
         None => None,
     };
 
-    let filename = args.file.file_name().and_then(|n| n.to_str()).unwrap_or("bank.hmem");
+    let filename = hmem_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bank.hmem");
     let mut body = Map::from_iter([
         ("name".into(), json!(name)),
         ("domain".into(), json!(domain)),
+        ("kind".into(), json!("hmem")),
         ("asset_kind".into(), json!(market_abi::hmem_asset_kind())),
-        ("parent_sha256".into(), json!(format!("0x{base_model_sha256}"))),
-        ("base_model_sha256".into(), json!(base_model_sha256)),
         ("license".into(), json!(license)),
         ("sha256".into(), json!(validated.sha256)),
         ("size_bytes".into(), json!(validated.bytes.len())),
         ("hmem_version".into(), json!(validated.version)),
         ("payload_bytes".into(), json!(validated.payload_len)),
+        ("decontam_proof_sha256".into(), json!(decontam_proof)),
+        ("decontam_passed".into(), json!(true)),
         ("filename".into(), json!(filename)),
-        ("artifact_base64".into(), json!(BASE64_STANDARD.encode(&validated.bytes))),
+        (
+            "artifact_base64".into(),
+            json!(BASE64_STANDARD.encode(&validated.bytes)),
+        ),
     ]);
-    let has_chain = chain_tx.is_some() || price_per_call_wei.is_some() || license_price_wei.is_some();
+    if let Some(ref bm) = base_model_sha256 {
+        body.insert("parent_sha256".into(), json!(format!("0x{bm}")));
+        body.insert("base_model_sha256".into(), json!(bm));
+    }
+    let has_chain =
+        chain_tx.is_some() || price_per_call_wei.is_some() || license_price_wei.is_some();
     for (k, v) in [
         ("description", non_empty_opt(args.description.as_deref())),
         ("price_per_call_wei", price_per_call_wei),
         ("license_price_wei", license_price_wei),
         ("chain_tx", chain_tx),
         ("chain_block_number", chain_block),
-        ("chain_rpc", has_chain.then(|| HANZO_CHAIN_RPC_PATH.to_string())),
-        ("market_selector", has_chain.then(|| market_abi::SEL_REGISTER_ASSET.to_string())),
+        (
+            "chain_rpc",
+            has_chain.then(|| HANZO_CHAIN_RPC_PATH.to_string()),
+        ),
+        (
+            "market_selector",
+            has_chain.then(|| market_abi::SEL_REGISTER_ASSET.to_string()),
+        ),
     ] {
         if let Some(val) = v {
             body.insert(k.into(), json!(val));
         }
     }
-    for stamp in ["dataset_sha256", "decontam_proof_sha256", "bank_id"] {
+    for stamp in ["dataset_sha256", "bank_id", "quant"] {
         if let Some(val) = non_empty_opt(validated.metadata.get(stamp).and_then(Value::as_str)) {
             body.insert(stamp.into(), json!(val));
         }
@@ -716,8 +1260,39 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
     if let Some(v) = args.license_price {
         body.insert("license_price_micro_usd".into(), json!(v));
     }
-    seam.send_json(Method::POST, MEMORY_BANKS_PATH, &[], Some(Value::Object(body)), "publish memory bank")
+
+    // Package-manager mode without explicit marketplace `--base-model` publishes to
+    // `/v1/research/artifacts` (falling back to `/v1/memory/banks`); marketplace
+    // publish with `--base-model` posts to `/v1/memory/banks` (falling back to `/v1/research/artifacts`).
+    let (primary, fallback) = if base_model_sha256.is_some() {
+        (MEMORY_BANKS_PATH, RESEARCH_ARTIFACTS_PATH)
+    } else {
+        (RESEARCH_ARTIFACTS_PATH, MEMORY_BANKS_PATH)
+    };
+    let payload = Value::Object(body);
+    match seam
+        .send_json(
+            Method::POST,
+            primary,
+            &[],
+            Some(payload.clone()),
+            "publish memory bank",
+        )
         .await
+    {
+        Ok(v) => Ok(v),
+        Err(e) if is_science_unavailable_error(&e) => {
+            seam.send_json(
+                Method::POST,
+                fallback,
+                &[],
+                Some(payload),
+                "publish memory bank (fallback)",
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// List marketplace `.hmem` banks (`GET /v1/memory/banks`).
@@ -727,7 +1302,10 @@ pub(crate) async fn list_banks(seam: &Seam, args: &ListArgs) -> Result<Value> {
         query.push(format!("domain={}", enc(&validate_slug(domain, "domain")?)));
     }
     if let Some(bm) = args.base_model.as_deref() {
-        query.push(format!("base_model={}", enc(&normalize_sha256(bm, "base_model")?)));
+        query.push(format!(
+            "base_model={}",
+            enc(&normalize_sha256(bm, "base_model")?)
+        ));
     }
     if let Some(creator) = non_empty_opt(args.creator.as_deref()) {
         query.push(format!("creator={}", enc(&creator)));
@@ -735,13 +1313,24 @@ pub(crate) async fn list_banks(seam: &Seam, args: &ListArgs) -> Result<Value> {
     if let Some(limit) = args.limit {
         query.push(format!("limit={limit}"));
     }
-    seam.send_json(Method::GET, MEMORY_BANKS_PATH, &query, None, "list memory banks").await
+    seam.send_json(
+        Method::GET,
+        MEMORY_BANKS_PATH,
+        &query,
+        None,
+        "list memory banks",
+    )
+    .await
 }
 
 /// Purchase metered or license access (`POST /v1/memory/banks/{id}/purchase`).
 pub(crate) async fn buy_bank(seam: &Seam, args: &BuyArgs) -> Result<Value> {
     let bank_id = validate_bank_id(&args.bank_id)?;
-    let tx_hash = args.tx_hash.as_deref().map(|v| validate_tx_hash(v, "tx_hash")).transpose()?;
+    let tx_hash = args
+        .tx_hash
+        .as_deref()
+        .map(|v| validate_tx_hash(v, "tx_hash"))
+        .transpose()?;
     let chain_block = match tx_hash.as_deref() {
         Some(tx) => verify_chain_tx(seam, tx).await?,
         None => None,
@@ -758,7 +1347,14 @@ pub(crate) async fn buy_bank(seam: &Seam, args: &BuyArgs) -> Result<Value> {
         body.insert("chain_block_number".into(), json!(block));
     }
     let path = format!("{MEMORY_BANKS_PATH}/{}/purchase", enc(&bank_id));
-    seam.send_json(Method::POST, &path, &[], Some(Value::Object(body)), "purchase memory bank").await
+    seam.send_json(
+        Method::POST,
+        &path,
+        &[],
+        Some(Value::Object(body)),
+        "purchase memory bank",
+    )
+    .await
 }
 
 fn is_local_hmem_ref(raw: &str) -> bool {
@@ -766,70 +1362,223 @@ fn is_local_hmem_ref(raw: &str) -> bool {
 }
 
 fn default_bank_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var("HANZO_MEMORY_BANK_DIR").ok().filter(|d| !d.trim().is_empty()) {
+    if let Some(dir) = std::env::var("HANZO_MEMORY_BANK_DIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+    {
         return PathBuf::from(dir.trim());
     }
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("hanzo").join("memory-banks")
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("hanzo")
+        .join("memory-banks")
 }
 
-async fn download_verified_hmem(url: &str, expected_sha256: &str, dest: &Path) -> Result<ValidatedHmem> {
-    let loopback = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]");
-    let builder = if loopback { reqwest::Client::builder().no_proxy() } else { reqwest::Client::builder() };
-    let resp = builder.build().context("building download HTTP client")?.get(url).send().await
+async fn download_verified_hmem(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<ValidatedHmem> {
+    let loopback = url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]");
+    let builder = if loopback {
+        reqwest::Client::builder().no_proxy()
+    } else {
+        reqwest::Client::builder()
+    };
+    let resp = builder
+        .build()
+        .context("building download HTTP client")?
+        .get(url)
+        .send()
+        .await
         .with_context(|| format!("downloading .hmem artifact from {url}"))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(HttpStatusError { path: url.to_string(), status, detail: resp.text().await.unwrap_or_default(), hint: None }.into());
+        return Err(HttpStatusError {
+            path: url.to_string(),
+            status,
+            detail: resp.text().await.unwrap_or_default(),
+            hint: None,
+        }
+        .into());
     }
-    let validated = validate_hmem_bytes(resp.bytes().await.context("reading downloaded .hmem bytes")?.to_vec(), url)?;
+    let validated = validate_hmem_bytes(
+        resp.bytes()
+            .await
+            .context("reading downloaded .hmem bytes")?
+            .to_vec(),
+        url,
+    )?;
     if validated.sha256 != expected_sha256 {
-        bail!("downloaded .hmem SHA-256 mismatch: expected {expected_sha256}, got {}", validated.sha256);
+        bail!(
+            "downloaded .hmem SHA-256 mismatch: expected {expected_sha256}, got {}",
+            validated.sha256
+        );
     }
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating '{}'", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating '{}'", parent.display()))?;
     }
-    std::fs::write(dest, &validated.bytes).with_context(|| format!("writing '{}'", dest.display()))?;
+    std::fs::write(dest, &validated.bytes)
+        .with_context(|| format!("writing '{}'", dest.display()))?;
     Ok(validated)
 }
 
-async fn send_engine_json(seam: &Seam, engine_url: &str, path: &str, body: Value, action: &str) -> Result<Value> {
+async fn send_engine_json(
+    seam: &Seam,
+    engine_url: &str,
+    path: &str,
+    body: Value,
+    action: &str,
+) -> Result<Value> {
     let base = engine_url.trim().trim_end_matches('/');
-    if base.is_empty() { bail!("--engine-url must not be empty"); }
-    let reply = seam.send_at(base, Method::POST, path, &[], Some(body)).await.with_context(|| format!("{action} via {base}{path}"))?;
-    if (200..300).contains(&reply.status) { return Ok(reply.body); }
-    let detail = reply.body.get("error").and_then(|e| e.get("message").or(Some(e))).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| reply.body.to_string());
-    Err(HttpStatusError { path: format!("{base}{path}"), status: reply.status, detail, hint: None }.into())
+    if base.is_empty() {
+        bail!("--engine-url must not be empty");
+    }
+    let reply = seam
+        .send_at(base, Method::POST, path, &[], Some(body))
+        .await
+        .with_context(|| format!("{action} via {base}{path}"))?;
+    if (200..300).contains(&reply.status) {
+        return Ok(reply.body);
+    }
+    let detail = reply
+        .body
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| reply.body.to_string());
+    Err(HttpStatusError {
+        path: format!("{base}{path}"),
+        status: reply.status,
+        detail,
+        hint: None,
+    }
+    .into())
+}
+
+/// Mount a locally built package by name (verifies `.hmem` SHA-256 and registers in
+/// `.hanzo/memory/registry.json` + `.hanzo/memory/mounts.json`, optionally notifying engine).
+pub(crate) fn mount_local_package(args: &MountArgs) -> Result<Option<Value>> {
+    let name = args.bank_id.trim();
+    let mut reg = load_local_registry()?;
+    let Some(pkg) = reg.packages.get_mut(name) else {
+        return Ok(None);
+    };
+    let hmem_path = Path::new(&pkg.path);
+    let validated = validate_hmem_file(hmem_path)?;
+    if validated.sha256 != pkg.sha256 {
+        bail!(
+            ".hmem SHA-256 tamper detected for package '{}': disk={}, registry={}",
+            pkg.name,
+            validated.sha256,
+            pkg.sha256
+        );
+    }
+    let model = non_empty_opt(args.model.as_deref()).unwrap_or_else(|| "default".to_string());
+    if !pkg.mounted_models.contains(&model) {
+        pkg.mounted_models.push(model.clone());
+    }
+    pkg.mount_engine_url = Some(args.engine_url.clone());
+    let out = json!({
+        "action": "mount",
+        "mode": "local-registry",
+        "name": pkg.name,
+        "model": model,
+        "path": pkg.path,
+        "sha256": pkg.sha256,
+        "quant": pkg.quant,
+        "mounted_models": pkg.mounted_models,
+        "mounts_config": local_memory_mounts_path().display().to_string(),
+    });
+    save_local_registry(&mut reg)?;
+    sync_local_mounts_config(&reg)?;
+    Ok(Some(out))
 }
 
 /// Mount a marketplace `bank_id` (signed `/download` + SHA-256 check) or local `.hmem` on an engine.
 pub(crate) async fn mount_bank(seam: &Seam, args: &MountArgs, cache_dir: &Path) -> Result<Value> {
     let raw_ref = args.bank_id.trim();
-    if raw_ref.is_empty() { bail!("bank_id or .hmem path is required"); }
+    if raw_ref.is_empty() {
+        bail!("bank_id or .hmem path is required");
+    }
     let (mount_path, sha256, resolved_bank_id, download_url) = if is_local_hmem_ref(raw_ref) {
         let local = Path::new(raw_ref);
         let validated = validate_hmem_file(local)?;
-        let canon = std::fs::canonicalize(local).with_context(|| format!("canonicalizing '{}'", local.display()))?;
-        (canon.display().to_string(), validated.sha256, validated.metadata.get("bank_id").and_then(Value::as_str).map(str::to_string), None)
+        let canon = std::fs::canonicalize(local)
+            .with_context(|| format!("canonicalizing '{}'", local.display()))?;
+        (
+            canon.display().to_string(),
+            validated.sha256,
+            validated
+                .metadata
+                .get("bank_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            None,
+        )
     } else {
         let bank_id = validate_bank_id(raw_ref)?;
-        let dl_resp = seam.send_json(Method::GET, &format!("{MEMORY_BANKS_PATH}/{}/download", enc(&bank_id)), &[], None, "fetch memory bank download URL").await?;
-        let payload = dl_resp.get("data").filter(|v| v.is_object()).unwrap_or(&dl_resp);
+        let dl_resp = seam
+            .send_json(
+                Method::GET,
+                &format!("{MEMORY_BANKS_PATH}/{}/download", enc(&bank_id)),
+                &[],
+                None,
+                "fetch memory bank download URL",
+            )
+            .await?;
+        let payload = dl_resp
+            .get("data")
+            .filter(|v| v.is_object())
+            .unwrap_or(&dl_resp);
         let url = non_empty_opt(str_field(payload, &["download_url", "url"]))
             .ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing download_url"))?;
         let expected_sha = normalize_sha256(
-            payload.get("sha256").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing sha256"))?,
+            payload
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing sha256"))?,
             "download sha256",
         )?;
         let dest = cache_dir.join(format!("{bank_id}-{}.hmem", &expected_sha[..12]));
         download_verified_hmem(&url, &expected_sha, &dest).await?;
-        (std::fs::canonicalize(&dest).unwrap_or(dest).display().to_string(), expected_sha, Some(bank_id), Some(url))
+        (
+            std::fs::canonicalize(&dest)
+                .unwrap_or(dest)
+                .display()
+                .to_string(),
+            expected_sha,
+            Some(bank_id),
+            Some(url),
+        )
     };
 
-    let mut body = Map::from_iter([("path".into(), json!(mount_path)), ("sha256".into(), json!(sha256))]);
-    for (k, v) in [("bank_id", resolved_bank_id), ("download_url", download_url), ("namespace", non_empty_opt(args.namespace.as_deref()))] {
-        if let Some(val) = v { body.insert(k.into(), json!(val)); }
+    let mut body = Map::from_iter([
+        ("path".into(), json!(mount_path)),
+        ("sha256".into(), json!(sha256)),
+    ]);
+    for (k, v) in [
+        ("bank_id", resolved_bank_id),
+        ("download_url", download_url),
+        ("model", non_empty_opt(args.model.as_deref())),
+        ("namespace", non_empty_opt(args.namespace.as_deref())),
+    ] {
+        if let Some(val) = v {
+            body.insert(k.into(), json!(val));
+        }
     }
-    send_engine_json(seam, &args.engine_url, "/v1/memory/banks/mount", Value::Object(body), "mount memory bank").await
+    send_engine_json(
+        seam,
+        &args.engine_url,
+        "/v1/memory/banks/mount",
+        Value::Object(body),
+        "mount memory bank",
+    )
+    .await
 }
 
 /// Unmount a `.hmem` bank from an engine (`POST {engine_url}/v1/memory/banks/unmount`).
@@ -838,18 +1587,34 @@ pub(crate) async fn unmount_bank(seam: &Seam, args: &UnmountArgs) -> Result<Valu
     if let Some(ns) = non_empty_opt(args.namespace.as_deref()) {
         body.insert("namespace".into(), json!(ns));
     }
-    send_engine_json(seam, &args.engine_url, "/v1/memory/banks/unmount", Value::Object(body), "unmount memory bank").await
+    send_engine_json(
+        seam,
+        &args.engine_url,
+        "/v1/memory/banks/unmount",
+        Value::Object(body),
+        "unmount memory bank",
+    )
+    .await
 }
 
 /// Inspect creator memory bank earnings (`GET /v1/memory/banks/earnings`).
 pub(crate) async fn bank_earnings(seam: &Seam) -> Result<Value> {
-    seam.send_json(Method::GET, &format!("{MEMORY_BANKS_PATH}/earnings"), &[], None, "fetch memory bank earnings")
-        .await
+    seam.send_json(
+        Method::GET,
+        &format!("{MEMORY_BANKS_PATH}/earnings"),
+        &[],
+        None,
+        "fetch memory bank earnings",
+    )
+    .await
 }
 
 fn emit(val: &Value, as_json: bool, summary: impl FnOnce(&Value) -> String) -> Result<()> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(val).context("serializing memory response")?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(val).context("serializing memory response")?
+        );
     } else {
         println!("{}", summary(val));
     }
@@ -857,14 +1622,56 @@ fn emit(val: &Value, as_json: bool, summary: impl FnOnce(&Value) -> String) -> R
 }
 
 fn format_list(val: &Value) -> String {
-    let Some(rows) = val.get("data").or_else(|| val.get("banks")).and_then(Value::as_array).or_else(|| val.as_array()) else {
+    if let Some(pkgs) = val.get("packages").and_then(Value::as_array) {
+        if pkgs.is_empty() {
+            return "No local .hmem packages found. Use `hanzo memory build <NAME>`.".to_string();
+        }
+        let mut out = String::from("NAME\tQUANT\tSIZE\tSHA256\tMOUNTED\n");
+        for p in pkgs {
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("-");
+            let quant = p.get("quant").and_then(Value::as_str).unwrap_or("-");
+            let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let sha = p
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map_or("-", |s| &s[..s.len().min(12)]);
+            let mounted: Vec<&str> = p
+                .get("mounted_models")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let mt = if mounted.is_empty() {
+                "-".to_string()
+            } else {
+                mounted.join(",")
+            };
+            let _ = writeln!(out, "{name}\t{quant}\t{size}B\t{sha}\t{mt}");
+        }
+        return out.trim_end().to_string();
+    }
+    let Some(rows) = val
+        .get("data")
+        .or_else(|| val.get("banks"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+    else {
         return serde_json::to_string_pretty(val).unwrap_or_default();
     };
-    if rows.is_empty() { return "No memory banks found.".to_string(); }
+    if rows.is_empty() {
+        return "No memory banks found.".to_string();
+    }
     let mut out = String::from("ID\tNAME\tDOMAIN\tLICENSE\tBASE_MODEL\n");
     for r in rows {
-        let bm = str_field(r, &["base_model_sha256", "base_model"]).map_or("-", |s| &s[..s.len().min(12)]);
-        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{bm}", str_field(r, &["id", "bank_id"]).unwrap_or("-"), str_field(r, &["name"]).unwrap_or("-"), str_field(r, &["domain"]).unwrap_or("-"), str_field(r, &["license"]).unwrap_or("-"));
+        let bm = str_field(r, &["base_model_sha256", "base_model"])
+            .map_or("-", |s| &s[..s.len().min(12)]);
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{bm}",
+            str_field(r, &["id", "bank_id"]).unwrap_or("-"),
+            str_field(r, &["name"]).unwrap_or("-"),
+            str_field(r, &["domain"]).unwrap_or("-"),
+            str_field(r, &["license"]).unwrap_or("-")
+        );
     }
     out.trim_end().to_string()
 }
@@ -892,21 +1699,71 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 )
             });
         }
+        MemoryCommands::List(a) if !a.remote && a.creator.is_none() => {
+            let reg = load_local_registry()?;
+            let mut pkgs: Vec<&LocalMemoryPackage> = reg
+                .packages
+                .values()
+                .filter(|p| {
+                    a.domain
+                        .as_deref()
+                        .is_none_or(|d| p.domain.eq_ignore_ascii_case(d.trim()))
+                })
+                .collect();
+            if let Some(limit) = a.limit {
+                pkgs.truncate(limit);
+            }
+            let val = json!({
+                "store": local_memory_registry_path().display().to_string(),
+                "count": pkgs.len(),
+                "packages": pkgs,
+            });
+            return emit(&val, a.json, format_list);
+        }
+        MemoryCommands::Mount(ref a) => {
+            if let Some(mut local_out) = mount_local_package(a)? {
+                // If an explicit non-default engine URL was supplied, notify the engine too.
+                if a.engine_url.trim() != DEFAULT_ENGINE_URL {
+                    if let Ok(seam) = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await {
+                        let body = json!({
+                            "bank_id": a.bank_id,
+                            "path": local_out["path"],
+                            "sha256": local_out["sha256"],
+                            "model": a.model,
+                            "namespace": a.namespace,
+                        });
+                        if let Ok(eng) = send_engine_json(
+                            &seam,
+                            &a.engine_url,
+                            "/v1/memory/banks/mount",
+                            body,
+                            "mount memory bank",
+                        )
+                        .await
+                        {
+                            local_out["engine"] = eng;
+                        }
+                    }
+                }
+                return emit(&local_out, a.json, |v| {
+                    format!(
+                        "Mounted memory package '{}' for model {} (sha256={}…)",
+                        a.bank_id,
+                        v["model"].as_str().unwrap_or("default"),
+                        &v["sha256"].as_str().unwrap_or("")
+                            [..12.min(v["sha256"].as_str().unwrap_or("").len())]
+                    )
+                });
+            }
+        }
         MemoryCommands::Build(a) if a.exec.dry_run => {
-            let from = a.from.trim();
-            if from.is_empty() {
-                bail!("--from is required");
-            }
-            let _ = validate_slug(&a.domain, "domain")?;
-            let base_model_sha256 = normalize_sha256(&a.base_model, "base_model")?;
-            let out = a.out.trim();
-            if !out.ends_with(".hmem") || out.len() <= 5 {
-                bail!("--out must be a non-empty .hmem file path (got {out:?})");
-            }
-            let local_source = !from.starts_with("s3://") && Path::new(from).exists();
-            let req = a
-                .exec
-                .to_request("memory.build", Some(base_model_sha256), local_source)?;
+            let resolved = resolve_build_plan_inputs(&a)?;
+            let local_source = !resolved.local_inputs.is_empty() && resolved.remote_from.is_none();
+            let req = a.exec.to_request(
+                "memory.build",
+                resolved.base_model_sha256.or(resolved.pkg_name),
+                local_source,
+            )?;
             let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
             return runtime::emit_plan(&plan, a.exec.json);
         }
@@ -914,13 +1771,17 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
             if matches!(a.exec.on, ExecTarget::Local | ExecTarget::Auto)
                 && a.exec.gpu.is_none()
                 && a.exec.vram.is_none()
-                && !a.from.trim().starts_with("s3://")
-                && Path::new(a.from.trim()).exists() =>
+                && a.from
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|s| !s.starts_with("s3://") && Path::new(s).exists()) =>
         {
-            return emit(&build_bank(None, &a).await?, a.exec.json, |v| {
+            let out_val = build_bank(None, &a).await?;
+            let label = out_val["out"].as_str().unwrap_or("memory.hmem").to_string();
+            return emit(&out_val, a.exec.json, |v| {
                 format!(
                     "Compiled {} (HMEM v1, sha256={}…)",
-                    a.out,
+                    label,
                     &v["sha256"].as_str().unwrap_or("")
                         [..12.min(v["sha256"].as_str().unwrap_or("").len())]
                 )
@@ -928,21 +1789,29 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
         }
         _ => {}
     }
+
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let mvcc = |v: &Value| v.get("mvcc_rev").and_then(Value::as_u64).map_or_else(|| "?".into(), |r| r.to_string());
+    let mvcc = |v: &Value| {
+        v.get("mvcc_rev")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "?".into(), |r| r.to_string())
+    };
     match command {
         MemoryCommands::Build(a) => {
-            let base_model_sha256 = normalize_sha256(&a.base_model, "base_model")?;
-            let req = a
-                .exec
-                .to_request("memory.build", Some(base_model_sha256), false)?;
+            let resolved = resolve_build_plan_inputs(&a)?;
+            let req = a.exec.to_request(
+                "memory.build",
+                resolved.base_model_sha256.or(resolved.pkg_name),
+                false,
+            )?;
             let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
             let out = build_bank(Some(&seam), &a).await?;
             if matches!(plan.mode, PlacementMode::Local) {
+                let label = out["out"].as_str().unwrap_or("memory.hmem").to_string();
                 emit(&out, a.exec.json, |v| {
                     format!(
                         "Compiled {} (HMEM v1, sha256={}…)",
-                        a.out,
+                        label,
                         &v["sha256"].as_str().unwrap_or("")
                             [..12.min(v["sha256"].as_str().unwrap_or("").len())]
                     )
@@ -952,23 +1821,52 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 runtime::emit_receipt(&receipt, a.exec.json)
             }
         }
-        MemoryCommands::Publish(a) => emit(&publish_bank(&seam, &a).await?, a.json, |v| {
-            let id = str_field(v, &["id"]).or_else(|| v.get("data").and_then(|d| str_field(d, &["id"]))).unwrap_or("published");
-            format!("Published memory bank '{}' ({id})", a.name)
-        }),
+        MemoryCommands::Publish(a) => {
+            let label = a
+                .name
+                .clone()
+                .unwrap_or_else(|| a.file.display().to_string());
+            emit(&publish_bank(&seam, &a).await?, a.json, |v| {
+                let id = str_field(v, &["id"])
+                    .or_else(|| v.get("data").and_then(|d| str_field(d, &["id"])))
+                    .unwrap_or("published");
+                format!("Published memory bank '{}' ({id})", label)
+            })
+        }
         MemoryCommands::List(a) => emit(&list_banks(&seam, &a).await?, a.json, format_list),
         MemoryCommands::Buy(a) => emit(&buy_bank(&seam, &a).await?, a.json, |v| {
             let st = str_field(v, &["status"]).unwrap_or("purchased");
-            format!("Purchased memory bank '{}' ({}, status: {st})", a.bank_id, a.mode.as_str())
+            format!(
+                "Purchased memory bank '{}' ({}, status: {st})",
+                a.bank_id,
+                a.mode.as_str()
+            )
         }),
-        MemoryCommands::Mount(a) => emit(&mount_bank(&seam, &a, &default_bank_cache_dir()).await?, a.json, |v| {
-            format!("Mounted memory bank '{}' on {} (mvcc_rev: {})", a.bank_id, a.engine_url, mvcc(v))
-        }),
+        MemoryCommands::Mount(a) => emit(
+            &mount_bank(&seam, &a, &default_bank_cache_dir()).await?,
+            a.json,
+            |v| {
+                format!(
+                    "Mounted memory bank '{}' on {} (mvcc_rev: {})",
+                    a.bank_id,
+                    a.engine_url,
+                    mvcc(v)
+                )
+            },
+        ),
         MemoryCommands::Unmount(a) => emit(&unmount_bank(&seam, &a).await?, a.json, |v| {
-            format!("Unmounted memory bank '{}' on {} (mvcc_rev: {})", a.bank_id, a.engine_url, mvcc(v))
+            format!(
+                "Unmounted memory bank '{}' on {} (mvcc_rev: {})",
+                a.bank_id,
+                a.engine_url,
+                mvcc(v)
+            )
         }),
         MemoryCommands::Earnings(a) => emit(&bank_earnings(&seam).await?, a.json, |v| {
-            let total = v.get("total_micro_usd").or_else(|| v.get("data").and_then(|d| d.get("total_micro_usd"))).and_then(Value::as_u64)
+            let total = v
+                .get("total_micro_usd")
+                .or_else(|| v.get("data").and_then(|d| d.get("total_micro_usd")))
+                .and_then(Value::as_u64)
                 .map(|u| format!("${:.6}", u as f64 / 1_000_000.0))
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
             format!("Memory bank earnings: {total}")
@@ -1038,7 +1936,11 @@ mod tests {
                     let head = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
                     let content_len: usize = head
                         .lines()
-                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()))
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                        })
                         .unwrap_or(0);
                     while raw.len() < hdr_end + content_len {
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -1051,8 +1953,15 @@ mod tests {
                     let rec = RecordedReq {
                         method: parts.next().unwrap_or("").to_string(),
                         path: parts.next().unwrap_or("").to_string(),
-                        authorization: head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_string())),
-                        body: serde_json::from_slice(&raw[hdr_end..raw.len().min(hdr_end + content_len)]).unwrap_or(Value::Null),
+                        authorization: head.lines().find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                                .map(|(_, v)| v.trim().to_string())
+                        }),
+                        body: serde_json::from_slice(
+                            &raw[hdr_end..raw.len().min(hdr_end + content_len)],
+                        )
+                        .unwrap_or(Value::Null),
                     };
                     let resp = handler(&rec);
                     rec_bg.lock().unwrap().push(rec);
@@ -1060,7 +1969,10 @@ mod tests {
                         MockResp::Json(s, v) => (s, "application/json", v.to_string().into_bytes()),
                         MockResp::Bytes(s, b) => (s, "application/octet-stream", b),
                     };
-                    let out = format!("HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len());
+                    let out = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
                     let _ = stream.write_all(out.as_bytes()).await;
                     let _ = stream.write_all(&payload).await;
                 });
@@ -1083,141 +1995,391 @@ mod tests {
     fn one_verb_per_operation_and_cli_parsing() {
         let root = crate::Cli::command();
         let mem = root.find_subcommand("memory").expect("memory group mounted");
-        assert_eq!((mem.get_visible_aliases().count(), mem.get_all_aliases().count()), (0, 0));
+        assert_eq!(
+            (
+                mem.get_visible_aliases().count(),
+                mem.get_all_aliases().count()
+            ),
+            (0, 0)
+        );
 
         let names: Vec<&str> = mem
             .get_subcommands()
             .map(|sub| {
-                assert_eq!((sub.get_visible_aliases().count(), sub.get_all_aliases().count()), (0, 0), "`{}` has alias", sub.get_name());
+                assert_eq!(
+                    (
+                        sub.get_visible_aliases().count(),
+                        sub.get_all_aliases().count()
+                    ),
+                    (0, 0),
+                    "`{}` has alias",
+                    sub.get_name()
+                );
                 sub.get_name()
             })
             .collect();
-        assert_eq!(names, vec!["build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy", "earnings"]);
+        assert_eq!(
+            names,
+            vec![
+                "build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy",
+                "earnings"
+            ]
+        );
 
         assert!(TestCli::try_parse_from(["hanzo", "list", "-o", "json"]).is_err());
         assert!(TestCli::try_parse_from(["hanzo", "earnings", "--output", "yaml"]).is_err());
 
+        // Package-manager syntax with fp16/int8/int4
+        let MemoryCommands::Build(pkg) = TestCli::try_parse_from([
+            "hanzo", "build", "chem-kb", "--from", "./docs", "--quant", "fp16",
+        ])
+        .unwrap()
+        .memory
+        else {
+            panic!("build")
+        };
+        assert_eq!(pkg.name.as_deref(), Some("chem-kb"));
+        assert_eq!(pkg.quant, MemoryQuant::Fp16);
+
         let MemoryCommands::Build(t) = TestCli::try_parse_from([
-            "hanzo", "build", "--from", "s3://hanzo/chem.jsonl", "--domain", "science.chemistry",
-            "--base-model", MODEL_SHA, "--out", "chem.hmem", "--study", "st-1", "--on", "dgx", "--json",
-        ]).unwrap().memory else { panic!("build") };
-        assert_eq!((t.quant, t.study.as_deref(), &t.exec.on, t.exec.json), (MemoryQuant::Int4, Some("st-1"), &ExecTarget::Node("dgx".into()), true));
+            "hanzo",
+            "build",
+            "--from",
+            "s3://hanzo/chem.jsonl",
+            "--domain",
+            "science.chemistry",
+            "--base-model",
+            MODEL_SHA,
+            "--out",
+            "chem.hmem",
+            "--study",
+            "st-1",
+            "--on",
+            "dgx",
+            "--json",
+        ])
+        .unwrap()
+        .memory
+        else {
+            panic!("build")
+        };
+        assert_eq!(
+            (t.quant, t.study.as_deref(), &t.exec.on, t.exec.json),
+            (
+                MemoryQuant::Int4,
+                Some("st-1"),
+                &ExecTarget::Node("dgx".into()),
+                true
+            )
+        );
 
         let MemoryCommands::Publish(p) = TestCli::try_parse_from([
-            "hanzo", "publish", "chem.hmem", "--name", "Chem", "--domain", "science.chemistry",
-            "--base-model", MODEL_SHA, "--price-per-call", "50", "--license-price", "1000000",
-            "--price-per-call-wei", "1000", "--license-price-wei", "2000", "--chain-tx", TX_HASH,
-        ]).unwrap().memory else { panic!("publish") };
-        assert_eq!((p.license.as_str(), p.price_per_call), ("apache-2.0", Some(50)));
+            "hanzo",
+            "publish",
+            "chem.hmem",
+            "--name",
+            "Chem",
+            "--domain",
+            "science.chemistry",
+            "--base-model",
+            MODEL_SHA,
+            "--license",
+            "apache-2.0",
+            "--price-per-call",
+            "50",
+            "--license-price",
+            "1000000",
+            "--price-per-call-wei",
+            "1000",
+            "--license-price-wei",
+            "2000",
+            "--chain-tx",
+            TX_HASH,
+        ])
+        .unwrap()
+        .memory
+        else {
+            panic!("publish")
+        };
+        assert_eq!((p.license.as_deref(), p.price_per_call), (Some("apache-2.0"), Some(50)));
 
-        let MemoryCommands::Buy(b) = TestCli::try_parse_from(["hanzo", "buy", "bank-1"]).unwrap().memory else { panic!("buy") };
+        let MemoryCommands::Buy(b) = TestCli::try_parse_from(["hanzo", "buy", "bank-1"])
+            .unwrap()
+            .memory
+        else {
+            panic!("buy")
+        };
         assert_eq!(b.mode, PurchaseMode::Metered);
-        let MemoryCommands::Mount(m) = TestCli::try_parse_from(["hanzo", "mount", "bank-1", "--namespace", "chem"]).unwrap().memory else { panic!("mount") };
-        assert_eq!((m.engine_url.as_str(), m.namespace.as_deref()), (DEFAULT_ENGINE_URL, Some("chem")));
-        let MemoryCommands::Unmount(u) = TestCli::try_parse_from(["hanzo", "unmount", "bank-1"]).unwrap().memory else { panic!("unmount") };
+        let MemoryCommands::Mount(m) = TestCli::try_parse_from([
+            "hanzo", "mount", "bank-1", "--model", "zen7", "--namespace", "chem",
+        ])
+        .unwrap()
+        .memory
+        else {
+            panic!("mount")
+        };
+        assert_eq!(
+            (
+                m.engine_url.as_str(),
+                m.model.as_deref(),
+                m.namespace.as_deref()
+            ),
+            (DEFAULT_ENGINE_URL, Some("zen7"), Some("chem"))
+        );
+        let MemoryCommands::Unmount(u) = TestCli::try_parse_from(["hanzo", "unmount", "bank-1"])
+            .unwrap()
+            .memory
+        else {
+            panic!("unmount")
+        };
         assert_eq!(u.engine_url, DEFAULT_ENGINE_URL);
-        assert!(matches!(TestCli::try_parse_from(["hanzo", "earnings", "--json"]).unwrap().memory, MemoryCommands::Earnings(EarningsArgs { json: true })));
+        assert!(matches!(
+            TestCli::try_parse_from(["hanzo", "earnings", "--json"])
+                .unwrap()
+                .memory,
+            MemoryCommands::Earnings(EarningsArgs { json: true })
+        ));
     }
 
     #[tokio::test]
     async fn build_compiles_local_hmem_pure_rust_and_queues_remote_flow_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let corpus = dir.path().join("chem.jsonl");
-        std::fs::write(&corpus, "{\"text\":\"Organic synthesis catalyst stability note\"}\n").unwrap();
+        std::fs::write(
+            &corpus,
+            "{\"text\":\"Organic synthesis catalyst stability note\"}\n",
+        )
+        .unwrap();
         let out_hmem = dir.path().join("local_chem.hmem");
-        let local_res = build_bank(None, &BuildArgs {
-            from: corpus.display().to_string(),
-            domain: "science.chemistry".into(),
-            base_model: MODEL_SHA.into(),
-            out: out_hmem.display().to_string(),
-            quant: MemoryQuant::Int4,
-            manifest: None,
-            study: None,
-            exec: ExecFlags { json: true, ..Default::default() },
-        }).await.unwrap();
+        let local_res = build_bank(
+            None,
+            &BuildArgs {
+                name: None,
+                from: Some(corpus.display().to_string()),
+                domain: Some("science.chemistry".into()),
+                base_model: Some(MODEL_SHA.into()),
+                out: Some(out_hmem.display().to_string()),
+                quant: MemoryQuant::Int4,
+                license: Some("apache-2.0".into()),
+                manifest: None,
+                study: None,
+                exec: ExecFlags {
+                    json: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(local_res["mode"], json!("local-pure-rust"));
         let verified = verify_bank(&VerifyArgs {
             file: out_hmem.clone(),
             expected_sha256: local_res["sha256"].as_str().map(str::to_string),
             base_model: Some(MODEL_SHA.into()),
             json: true,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(verified["verified"], json!(true));
 
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/fleet/workers") => MockResp::Json(200, json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]})),
+            ("GET", "/v1/fleet/workers") => MockResp::Json(
+                200,
+                json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
+            ),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
-            ("GET", p) if p == "/v1/flow/namespaces/runs/activities" || p.starts_with("/v1/flow/namespaces/runs/activities?") => MockResp::Json(200, json!({"activities": []})),
-            ("POST", "/v1/flow/namespaces/runs/activities") => MockResp::Json(200, json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"})),
+            ("GET", p)
+                if p == "/v1/flow/namespaces/runs/activities"
+                    || p.starts_with("/v1/flow/namespaces/runs/activities?") =>
+            {
+                MockResp::Json(200, json!({"activities": []}))
+            }
+            ("POST", "/v1/flow/namespaces/runs/activities") => MockResp::Json(
+                200,
+                json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"}),
+            ),
             _ => MockResp::Json(404, json!({"error": "not found"})),
-        }).await;
+        })
+        .await;
 
         let seam = Seam::for_http_test(&base_url, "tok-train", None);
-        let out = build_bank(Some(&seam), &BuildArgs {
-            from: "s3://hanzo-datasets/chem.jsonl".into(), domain: "science.chemistry".into(),
-            base_model: MODEL_SHA.into(), out: "chem_v1.hmem".into(), quant: MemoryQuant::Int4,
-            manifest: None,
-            study: Some("study-chem-1".into()),
-            exec: ExecFlags { on: ExecTarget::Node("dgx".into()), json: true, ..Default::default() },
-        }).await.unwrap();
-        assert_eq!((&out["compilation"]["base_model_sha256"], &out["compilation"]["namespace"]), (&json!(MODEL_SHA), &json!("runs")));
+        let out = build_bank(
+            Some(&seam),
+            &BuildArgs {
+                name: None,
+                from: Some("s3://hanzo-datasets/chem.jsonl".into()),
+                domain: Some("science.chemistry".into()),
+                base_model: Some(MODEL_SHA.into()),
+                out: Some("chem_v1.hmem".into()),
+                quant: MemoryQuant::Int4,
+                license: None,
+                manifest: None,
+                study: Some("study-chem-1".into()),
+                exec: ExecFlags {
+                    on: ExecTarget::Node("dgx".into()),
+                    json: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                &out["compilation"]["base_model_sha256"],
+                &out["compilation"]["namespace"]
+            ),
+            (&json!(MODEL_SHA), &json!("runs"))
+        );
 
         let log = reqs.lock().unwrap();
-        let post = log.iter().find(|r| r.method == "POST" && r.path == "/v1/flow/namespaces/runs/activities").unwrap();
+        let post = log
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/flow/namespaces/runs/activities")
+            .unwrap();
         let cmd = post.body["input"]["command"].as_str().unwrap();
         assert!(!cmd.contains("python"), "must not shell out to python: {cmd}");
-        for needle in ["hanzo memory build", "gpqa-exclusion-manifest-v1", "--base-model", "--quant"] {
+        for needle in [
+            "hanzo memory build",
+            "gpqa-exclusion-manifest-v1",
+            "--base-model",
+            "--quant",
+        ] {
             assert!(cmd.contains(needle), "missing {needle} in {cmd}");
         }
     }
 
     #[tokio::test]
-    async fn publish_validates_hmem_magic_and_fails_closed_on_invalid_files() {
+    async fn publish_validates_hmem_magic_decontam_cert_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let valid_path = dir.path().join("valid.hmem");
-        let hmem_bytes = make_valid_hmem(&json!({"bank_id": "chem-v1", "dataset_sha256": MODEL_SHA, "decontam_proof_sha256": MODEL_SHA}));
+        let hmem_bytes = make_valid_hmem(&json!({
+            "bank_id": "chem-v1",
+            "dataset_sha256": MODEL_SHA,
+            "decontam_proof_sha256": MODEL_SHA,
+            "decontam_passed": true,
+            "license": "apache-2.0"
+        }));
         let expected_sha = sha256_hex(&hmem_bytes);
         std::fs::write(&valid_path, &hmem_bytes).unwrap();
+
+        let no_cert_path = dir.path().join("nocert.hmem");
+        let no_cert_bytes = make_valid_hmem(&json!({"bank_id": "chem-v1", "license": "apache-2.0"}));
+        std::fs::write(&no_cert_path, &no_cert_bytes).unwrap();
+
         let bad_path = dir.path().join("bad.hmem");
-        std::fs::write(&bad_path, b"NOPE\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+        std::fs::write(&bad_path, b"NOPE\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00{}")
+            .unwrap();
 
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/v1/chain/hanzo/rpc") => {
-                let status = if req.body["params"][0].as_str().unwrap_or("").ends_with("0000") { "0x0" } else { "0x1" };
-                MockResp::Json(200, json!({"jsonrpc":"2.0","id":1,"result":{"status":status,"blockNumber":"0x2a"}}))
+                let status = if req.body["params"][0].as_str().unwrap_or("").ends_with("0000") {
+                    "0x0"
+                } else {
+                    "0x1"
+                };
+                MockResp::Json(
+                    200,
+                    json!({"jsonrpc":"2.0","id":1,"result":{"status":status,"blockNumber":"0x2a"}}),
+                )
             }
-            ("POST", "/v1/memory/banks") => MockResp::Json(200, json!({"id": "bank_chem_1", "status": "published"})),
+            ("POST", "/v1/memory/banks") => {
+                MockResp::Json(200, json!({"id": "bank_chem_1", "status": "published"}))
+            }
             _ => MockResp::Json(404, json!({"error": "not found"})),
-        }).await;
+        })
+        .await;
         let seam = Seam::for_http_test(&base_url, "tok-pub", None);
 
         let base_args = PublishArgs {
-            file: dir.path().join("missing.hmem"), name: "Chem".into(), domain: "science.chemistry".into(),
-            description: Some("Verified chemistry memory".into()), base_model: MODEL_SHA.into(),
-            license: "apache-2.0".into(), price_per_call: Some(25), license_price: Some(500_000),
-            price_per_call_wei: Some("1000000000000".into()), license_price_wei: None, chain_tx: None, json: true,
+            file: dir.path().join("missing.hmem"),
+            name: Some("Chem".into()),
+            domain: Some("science.chemistry".into()),
+            description: Some("Verified chemistry memory".into()),
+            base_model: Some(MODEL_SHA.into()),
+            license: Some("apache-2.0".into()),
+            price_per_call: Some(25),
+            license_price: Some(500_000),
+            price_per_call_wei: Some("1000000000000".into()),
+            license_price_wei: None,
+            chain_tx: None,
+            json: true,
         };
         assert!(publish_bank(&seam, &base_args).await.is_err());
+
         let mut bad = base_args.clone();
         bad.file = bad_path;
-        assert!(publish_bank(&seam, &bad).await.unwrap_err().to_string().contains("bad magic"));
+        assert!(publish_bank(&seam, &bad)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("bad magic"));
+
+        // Missing decontam certificate MUST fail closed before any HTTP call!
+        let mut nocert = base_args.clone();
+        nocert.file = no_cert_path;
+        assert!(publish_bank(&seam, &nocert)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("decontam_proof_sha256"));
         assert!(reqs.lock().unwrap().is_empty());
 
         let mut reverted = base_args.clone();
         reverted.file = valid_path.clone();
-        reverted.chain_tx = Some("0x1111111111111111111111111111111111111111111111111111111111110000".into());
-        assert!(publish_bank(&seam, &reverted).await.unwrap_err().to_string().contains("reverted"));
-        assert!(reqs.lock().unwrap().iter().all(|r| r.path != "/v1/memory/banks"));
+        reverted.chain_tx =
+            Some("0x1111111111111111111111111111111111111111111111111111111111110000".into());
+        assert!(publish_bank(&seam, &reverted)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("reverted"));
+        assert!(reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.path != "/v1/memory/banks"));
 
         let mut good = base_args;
         good.file = valid_path;
         good.chain_tx = Some(TX_HASH.into());
-        assert_eq!(publish_bank(&seam, &good).await.unwrap()["id"], json!("bank_chem_1"));
+        assert_eq!(
+            publish_bank(&seam, &good).await.unwrap()["id"],
+            json!("bank_chem_1")
+        );
         let log = reqs.lock().unwrap();
         let post = log.last().unwrap();
-        assert_eq!((post.method.as_str(), post.path.as_str(), post.authorization.as_deref()), ("POST", "/v1/memory/banks", Some("Bearer tok-pub")));
-        assert_eq!((&post.body["sha256"], &post.body["chain_rpc"], &post.body["chain_block_number"]), (&json!(expected_sha), &json!(HANZO_CHAIN_RPC_PATH), &json!("0x2a")));
-        assert_eq!((&post.body["asset_kind"], &post.body["parent_sha256"], &post.body["market_selector"]), (&json!(market_abi::hmem_asset_kind()), &json!(format!("0x{MODEL_SHA}")), &json!(market_abi::SEL_REGISTER_ASSET)));
+        assert_eq!(
+            (
+                post.method.as_str(),
+                post.path.as_str(),
+                post.authorization.as_deref()
+            ),
+            ("POST", "/v1/memory/banks", Some("Bearer tok-pub"))
+        );
+        assert_eq!(
+            (
+                &post.body["sha256"],
+                &post.body["chain_rpc"],
+                &post.body["chain_block_number"]
+            ),
+            (
+                &json!(expected_sha),
+                &json!(HANZO_CHAIN_RPC_PATH),
+                &json!("0x2a")
+            )
+        );
+        assert_eq!(
+            (
+                &post.body["asset_kind"],
+                &post.body["parent_sha256"],
+                &post.body["market_selector"]
+            ),
+            (
+                &json!(market_abi::hmem_asset_kind()),
+                &json!(format!("0x{MODEL_SHA}")),
+                &json!(market_abi::SEL_REGISTER_ASSET)
+            )
+        );
     }
 
     #[test]
@@ -1238,8 +2400,14 @@ mod tests {
         }
         let kind = market_abi::hmem_asset_kind();
         assert!(kind.starts_with("0x") && kind.len() == 66, "{kind}");
-        assert_eq!(PurchaseMode::License.market_selector(), market_abi::SEL_PURCHASE_LICENSE);
-        assert_eq!(PurchaseMode::Metered.market_selector(), market_abi::SEL_DEPOSIT_CREDIT);
+        assert_eq!(
+            PurchaseMode::License.market_selector(),
+            market_abi::SEL_PURCHASE_LICENSE
+        );
+        assert_eq!(
+            PurchaseMode::Metered.market_selector(),
+            market_abi::SEL_DEPOSIT_CREDIT
+        );
     }
 
     #[tokio::test]
@@ -1261,39 +2429,146 @@ mod tests {
             ("GET", "/files/corrupt.hmem") => MockResp::Bytes(200, b"CORRUPTED_BYTES_0000".to_vec()),
             ("GET", "/v1/memory/banks/earnings") => MockResp::Json(200, json!({"total_micro_usd": 1_250_000, "calls": 42})),
             _ => MockResp::Json(404, json!({"error": "not found"})),
-        }).await;
+        })
+        .await;
         *cloud_url_slot.lock().unwrap() = cloud_url.clone();
 
         let (engine_url, engine_reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/v1/memory/banks/mount") => MockResp::Json(200, json!({"action": "mount", "mvcc_rev": 2})),
             ("POST", "/v1/memory/banks/unmount") => MockResp::Json(200, json!({"action": "unmount", "mvcc_rev": 3, "removed": true})),
             _ => MockResp::Json(404, json!({"error": "not found"})),
-        }).await;
+        })
+        .await;
         let seam = Seam::for_http_test(&cloud_url, "tok-market", None);
 
-        assert_eq!(list_banks(&seam, &ListArgs { domain: Some("science.chemistry".into()), base_model: Some(MODEL_SHA.into()), creator: Some("alice".into()), limit: Some(5), json: true }).await.unwrap()["data"][0]["id"], json!("bank-1"));
-        assert_eq!(buy_bank(&seam, &BuyArgs { bank_id: "bank-1".into(), mode: PurchaseMode::License, tx_hash: Some(TX_HASH.into()), json: true }).await.unwrap()["mode"], json!("license"));
-        assert_eq!(bank_earnings(&seam).await.unwrap()["total_micro_usd"], json!(1_250_000));
-        assert_eq!(mount_bank(&seam, &MountArgs { bank_id: "bank-1".into(), engine_url: engine_url.clone(), namespace: Some("chem".into()), json: true }, dir.path()).await.unwrap()["mvcc_rev"], json!(2));
+        assert_eq!(
+            list_banks(
+                &seam,
+                &ListArgs {
+                    domain: Some("science.chemistry".into()),
+                    base_model: Some(MODEL_SHA.into()),
+                    creator: Some("alice".into()),
+                    remote: true,
+                    limit: Some(5),
+                    json: true
+                }
+            )
+            .await
+            .unwrap()["data"][0]["id"],
+            json!("bank-1")
+        );
+        assert_eq!(
+            buy_bank(
+                &seam,
+                &BuyArgs {
+                    bank_id: "bank-1".into(),
+                    mode: PurchaseMode::License,
+                    tx_hash: Some(TX_HASH.into()),
+                    json: true
+                }
+            )
+            .await
+            .unwrap()["mode"],
+            json!("license")
+        );
+        assert_eq!(
+            bank_earnings(&seam).await.unwrap()["total_micro_usd"],
+            json!(1_250_000)
+        );
+        assert_eq!(
+            mount_bank(
+                &seam,
+                &MountArgs {
+                    bank_id: "bank-1".into(),
+                    model: Some("zen7".into()),
+                    engine_url: engine_url.clone(),
+                    namespace: Some("chem".into()),
+                    json: true
+                },
+                dir.path()
+            )
+            .await
+            .unwrap()["mvcc_rev"],
+            json!(2)
+        );
 
         let before_eng = engine_reqs.lock().unwrap().len();
-        assert!(mount_bank(&seam, &MountArgs { bank_id: "bank-corrupt".into(), engine_url: engine_url.clone(), namespace: None, json: true }, dir.path()).await.is_err());
+        assert!(mount_bank(
+            &seam,
+            &MountArgs {
+                bank_id: "bank-corrupt".into(),
+                model: None,
+                engine_url: engine_url.clone(),
+                namespace: None,
+                json: true
+            },
+            dir.path()
+        )
+        .await
+        .is_err());
         assert_eq!(engine_reqs.lock().unwrap().len(), before_eng);
 
         let local_hmem = dir.path().join("local.hmem");
         std::fs::write(&local_hmem, &hmem_bytes).unwrap();
         let before_cloud = cloud_reqs.lock().unwrap().len();
-        assert_eq!(mount_bank(&seam, &MountArgs { bank_id: local_hmem.display().to_string(), engine_url: engine_url.clone(), namespace: Some("chem".into()), json: true }, dir.path()).await.unwrap()["action"], json!("mount"));
+        assert_eq!(
+            mount_bank(
+                &seam,
+                &MountArgs {
+                    bank_id: local_hmem.display().to_string(),
+                    model: None,
+                    engine_url: engine_url.clone(),
+                    namespace: Some("chem".into()),
+                    json: true
+                },
+                dir.path()
+            )
+            .await
+            .unwrap()["action"],
+            json!("mount")
+        );
         assert_eq!(cloud_reqs.lock().unwrap().len(), before_cloud);
 
         let bad_local = dir.path().join("bad_local.hmem");
         std::fs::write(&bad_local, b"NOT_HMEM_AT_ALL_0000").unwrap();
         let before_eng = engine_reqs.lock().unwrap().len();
-        assert!(mount_bank(&seam, &MountArgs { bank_id: bad_local.display().to_string(), engine_url: engine_url.clone(), namespace: None, json: true }, dir.path()).await.is_err());
+        assert!(mount_bank(
+            &seam,
+            &MountArgs {
+                bank_id: bad_local.display().to_string(),
+                model: None,
+                engine_url: engine_url.clone(),
+                namespace: None,
+                json: true
+            },
+            dir.path()
+        )
+        .await
+        .is_err());
         assert_eq!(engine_reqs.lock().unwrap().len(), before_eng);
 
-        assert_eq!(unmount_bank(&seam, &UnmountArgs { bank_id: "bank-1".into(), engine_url, namespace: Some("chem".into()), json: true }).await.unwrap()["removed"], json!(true));
+        assert_eq!(
+            unmount_bank(
+                &seam,
+                &UnmountArgs {
+                    bank_id: "bank-1".into(),
+                    engine_url,
+                    namespace: Some("chem".into()),
+                    json: true
+                }
+            )
+            .await
+            .unwrap()["removed"],
+            json!(true)
+        );
         let eng_log = engine_reqs.lock().unwrap();
-        assert_eq!((eng_log.last().unwrap().path.as_str(), &eng_log.last().unwrap().body["bank_id"], &eng_log.last().unwrap().body["namespace"]), ("/v1/memory/banks/unmount", &json!("bank-1"), &json!("chem")));
+        assert_eq!(
+            (
+                eng_log.last().unwrap().path.as_str(),
+                &eng_log.last().unwrap().body["bank_id"],
+                &eng_log.last().unwrap().body["namespace"]
+            ),
+            ("/v1/memory/banks/unmount", &json!("bank-1"), &json!("chem"))
+        );
     }
 }

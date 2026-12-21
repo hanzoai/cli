@@ -804,6 +804,19 @@ impl Seam {
         query: &[String],
         connect_timeout: std::time::Duration,
     ) -> Result<reqwest::Response> {
+        self.open_sse_resumable(path, query, connect_timeout, None)
+            .await
+    }
+
+    /// Open a live resumable SSE response (`Accept: text/event-stream`) carrying
+    /// an optional `Last-Event-ID` cursor header for lossless stream resume.
+    pub(crate) async fn open_sse_resumable(
+        &self,
+        path: &str,
+        query: &[String],
+        connect_timeout: std::time::Duration,
+        last_event_id: Option<&str>,
+    ) -> Result<reqwest::Response> {
         let tgt = target(path, query)?;
         let base = self.http_base_url();
         let url = format!("{base}{tgt}");
@@ -820,6 +833,9 @@ impl Seam {
             .get(&url)
             .header("Accept", "text/event-stream")
             .header("Cache-Control", "no-cache");
+        if let Some(eid) = last_event_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("Last-Event-ID", eid);
+        }
         if !token.is_empty() {
             req = req.bearer_auth(token);
         }
