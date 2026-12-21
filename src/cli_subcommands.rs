@@ -196,6 +196,35 @@ pub(crate) enum AuthCommands {
         #[arg(long)]
         network: Option<String>,
     },
+    /// Request a short-lived OpenSSH user certificate from Hanzo IAM (`/v1/iam/ssh/certificate`)
+    #[command(name = "ssh-cert")]
+    SshCert {
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        network: Option<String>,
+        /// Private key path (defaults to `~/.ssh/hanzo_ed25519`; generated if absent)
+        #[arg(long, value_name = "PATH")]
+        key: Option<std::path::PathBuf>,
+        /// Requested certificate lifetime (e.g. `1h`, `4h`, `8h`)
+        #[arg(long, default_value = "4h")]
+        ttl: String,
+        /// Target audience embedded in `aud@hanzo.ai` (defaults to `hanzo-git`)
+        #[arg(long, default_value = "hanzo-git")]
+        audience: String,
+        /// Optional comma-separated IP/CIDR list for the `source-address` critical option
+        #[arg(long, value_name = "CIDR")]
+        source_address: Option<String>,
+        /// Override the IAM issuer origin (defaults to the active brand's IAM origin)
+        #[arg(long, value_name = "URL")]
+        issuer: Option<String>,
+        /// Upsert a managed PQ SSH stanza for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo` in `~/.ssh/config`
+        #[arg(long)]
+        configure_ssh: bool,
+        /// Print the certificate issuance metadata as JSON
+        #[arg(long)]
+        json: bool,
+    },
     #[command(external_subcommand)]
     Other(Vec<String>),
 }
