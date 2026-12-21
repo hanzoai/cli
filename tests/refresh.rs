@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod support;
+
 const HANZO: &str = env!("CARGO_BIN_EXE_hanzo");
 const PROCESSES: usize = 8;
 
@@ -172,13 +174,16 @@ impl Home {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env("NO_COLOR", "1")
-            .env("HANZO_NO_ANIMATION", "1");
+            .env("HANZO_NO_ANIMATION", "1")
+            .env(support::LOOPBACK.0, support::LOOPBACK.1);
         cmd
     }
 }
 
 impl Drop for Home {
     fn drop(&mut self) {
+        // A command here may have started `hanzod`; it ends with the HOME it runs in.
+        support::reap(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -258,7 +263,10 @@ impl Rig {
             "{}",
             String::from_utf8_lossy(&added.stderr)
         );
-        assert!(self.run(&["cloud", "network", "use", name], None).status.success());
+        assert!(self
+            .run(&["cloud", "network", "use", name], None)
+            .status
+            .success());
         let access = jwt(&self.origin, exp, 0);
         let signed = self.run(
             &["auth", "login", "--provider", "hanzo", "--token", "-"],
@@ -284,7 +292,11 @@ impl Rig {
     /// `auth list --json`, as the tools that read the one store read it.
     fn listed(&self) -> serde_json::Value {
         let out = self.run(&["auth", "list", "--json"], None);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     }
 }
@@ -295,7 +307,11 @@ impl Rig {
 fn processes_that_need_a_refresh_at_once_spend_the_refresh_token_once() {
     let rig = Rig::new();
     rig.sign_in(now() - 3600);
-    assert_eq!(rig.listed()[0]["live"], true, "an expired token with a refresh token is signed in");
+    assert_eq!(
+        rig.listed()[0]["live"],
+        true,
+        "an expired token with a refresh token is signed in"
+    );
 
     let outputs: Vec<_> = std::thread::scope(|s| {
         let spawned: Vec<_> = (0..PROCESSES)
@@ -355,10 +371,18 @@ fn a_sign_out_in_one_process_ends_the_session_for_all() {
     assert_eq!(rows[0]["key"], "hanzo/z");
     assert_eq!(rows[0]["live"], true);
     let token = rig.run(&["auth", "token"], None);
-    assert!(token.status.success(), "{}", String::from_utf8_lossy(&token.stderr));
+    assert!(
+        token.status.success(),
+        "{}",
+        String::from_utf8_lossy(&token.stderr)
+    );
 
     let out = rig.run(&["auth", "logout"], None);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     assert_eq!(
         rig.iam.lock().unwrap().revoked,
@@ -367,7 +391,11 @@ fn a_sign_out_in_one_process_ends_the_session_for_all() {
     );
     let held = std::fs::read_to_string(rig.home.credentials()).unwrap_or_default();
     assert!(!held.contains("rt-0"), "the refresh token is still on disk");
-    assert_eq!(rig.listed(), serde_json::json!([]), "an identity survived the sign-out");
+    assert_eq!(
+        rig.listed(),
+        serde_json::json!([]),
+        "an identity survived the sign-out"
+    );
     let outputs: Vec<_> = std::thread::scope(|s| {
         let spawned: Vec<_> = (0..PROCESSES)
             .map(|_| s.spawn(|| rig.run(&["auth", "token"], None)))
@@ -375,13 +403,23 @@ fn a_sign_out_in_one_process_ends_the_session_for_all() {
         spawned.into_iter().map(|h| h.join().unwrap()).collect()
     });
     for out in &outputs {
-        assert!(!out.status.success(), "a process was handed a credential after the sign-out");
+        assert!(
+            !out.status.success(),
+            "a process was handed a credential after the sign-out"
+        );
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(said.contains("not signed in"), "{said}");
-        assert!(out.stdout.is_empty(), "a token was printed after the sign-out");
+        assert!(
+            out.stdout.is_empty(),
+            "a token was printed after the sign-out"
+        );
     }
     let iam = rig.iam.lock().unwrap();
-    assert_eq!((iam.served, iam.replays), (0, 0), "nothing refreshed after the sign-out");
+    assert_eq!(
+        (iam.served, iam.replays),
+        (0, 0),
+        "nothing refreshed after the sign-out"
+    );
 }
 
 /// A session IAM ended (the refresh token is revoked elsewhere) is `signed out —
@@ -393,7 +431,10 @@ fn a_session_iam_ended_reads_as_signed_out_not_as_iams_body() {
     rig.iam.lock().unwrap().current = "revoked-elsewhere".into();
 
     let out = rig.run(&["auth", "token"], None);
-    assert!(!out.status.success(), "a token was handed out after the session ended");
+    assert!(
+        !out.status.success(),
+        "a token was handed out after the session ended"
+    );
     assert!(out.stdout.is_empty());
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -404,7 +445,11 @@ fn a_session_iam_ended_reads_as_signed_out_not_as_iams_body() {
         assert!(!said.contains(raw), "{raw} leaked: {said}");
     }
     // What the refresh learned is the store's, so every reader sees the identity out.
-    assert_eq!(rig.listed()[0]["live"], false, "an ended session still lists as signed in");
+    assert_eq!(
+        rig.listed()[0]["live"],
+        false,
+        "an ended session still lists as signed in"
+    );
 }
 
 /// A stand-in API that answers every request `200 {}` (or `403` when path ends

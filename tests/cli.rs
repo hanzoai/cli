@@ -14,16 +14,34 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+mod support;
+
+/// The home every `hanzo` here shares, for the length of the run.
+static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+/// A static is never dropped, so the end of the run is where the home goes: the
+/// `hanzod` a command started in it is stopped and the directory removed.
+extern "C" fn end_of_run() {
+    if let Some(home) = HOME.get() {
+        support::reap(home.path());
+        let _ = std::fs::remove_dir_all(home.path());
+    }
+}
+
 /// A `hanzo` invocation with clean, non-interactive output, in a home of its
 /// own: the binary keeps state under HOME (a telemetry id, at least), and a test
 /// run is nobody's home. A test that needs a particular home sets HOME after.
 fn hanzo() -> Command {
-    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| tempfile::tempdir().expect("a home for the tests"));
+    let home = HOME.get_or_init(|| {
+        // SAFETY: registers a handler that only reads `HOME` and signals processes.
+        unsafe { libc::atexit(end_of_run) };
+        tempfile::tempdir().expect("a home for the tests")
+    });
     let mut cmd = Command::cargo_bin("hanzo").expect("hanzo binary builds");
     cmd.env("NO_COLOR", "1");
     cmd.env("HANZO_NO_ANIMATION", "1");
     cmd.env("HOME", home.path());
+    cmd.env(support::LOOPBACK.0, support::LOOPBACK.1);
     for v in [
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
