@@ -100,6 +100,13 @@ Kubernetes-first, Dockerless UDE: `hanzo up` for developers; approved operator/C
 
 LAN mesh: `spark` (GB10), `halo` (Strix Halo; formerly `evo`); discover live status. Production traffic may run there. Keep root disk below 85%; avoid heavy local builds. Unix-only `nice`/`ionice` when appropriate, never universal. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
 
+## Science
+One ledger: `/v1/research`, composed by `/v1/science`. Every build, test, eval and benchmark runs as a managed job and files there, from any agent on any machine, through the same tools: MCP `research`, `hanzo-research dispatch|jobs|ledger|post|sync`, `hanzo science`, `hanzo research`.
+- Attribution is automatic: agent, model, client and machine stamp every write (`HANZO_AGENT_HARNESS`, `HANZO_AGENT_MODEL`, `HANZO_MCP_CLIENT`, `HANZO_MACHINE` override). Never send a proposer; IAM sets the person.
+- Address a machine by device id (`hanzo-research machines`); the tools resolve names. Never queue by hostname.
+- Offline, records buffer in `~/.hanzo/research` (`leases/ wal/ receipts/ records/`); `hanzo-research sync` files them. Never delete ledger files; never touch another agent's run.
+- Pre-register the hypothesis and run before measuring; report n, interval and p. Verify the serving checkpoint; never benchmark through a model alias.
+
 ## Data
 Hanzo Base is canonical for new Hanzo-native application data, isolated by org/user and IAM. No competing Postgres/Mongo/Valkey/KV/document stores where Base is mandated. Preserve third-party databases absent authorized migration. Securities/transfers: chain is authoritative; indexer→GraphQL reads.
 
