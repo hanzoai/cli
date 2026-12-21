@@ -119,6 +119,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Dev(..) => "dev",
         Commands::Desktop(..) => "desktop",
         Commands::Devices(..) => "devices",
+        Commands::Gpu(..) => "gpu",
         Commands::Inbox(..) => "inbox",
         Commands::Research(..) => "research",
         Commands::Science(..) => "science",
