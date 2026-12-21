@@ -304,6 +304,7 @@ mod tests {
             "## Secrets",
             "## Source",
             "## Fleet",
+            "## Science",
             "## Data",
             "## Lux",
             "## Docs",
