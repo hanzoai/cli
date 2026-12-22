@@ -391,6 +391,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
                 profile: None,
                 toolkit: None,
                 lazy: false,
+                zen8_overlay: None,
                 positional: (!args.is_empty()).then(|| args.join(" ")),
                 tail: None,
                 passthrough: Vec::new(),
