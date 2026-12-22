@@ -134,6 +134,48 @@ fn science_absorbs_eval_and_research_artifacts() {
         .try_get_matches_from([
             "hanzo",
             "science",
+            "eval",
+            "wedge",
+            "omniscience",
+            "--suite",
+            "s.jsonl",
+            "--json",
+        ])
+        .expect("`hanzo science eval wedge` parses");
+    assert!(commands::product::resolve(&hand, &m).is_none());
+    let Some(Commands::Science(s)) = Cli::from_arg_matches(&m).unwrap().command else {
+        panic!("expected Science")
+    };
+    assert!(matches!(s.command, Some(commands::science::ScienceCommand::Eval(_))));
+
+    let m = merged
+        .clone()
+        .try_get_matches_from([
+            "hanzo",
+            "science",
+            "wedge",
+            "terminal-bench",
+            "--suite",
+            "tb.jsonl",
+            "--concurrency",
+            "2",
+            "--json",
+        ])
+        .expect("`hanzo science wedge` parses");
+    assert!(commands::product::resolve(&hand, &m).is_none());
+    let Some(Commands::Science(s)) = Cli::from_arg_matches(&m).unwrap().command else {
+        panic!("expected Science")
+    };
+    assert!(matches!(
+        s.command,
+        Some(commands::science::ScienceCommand::Wedge { .. })
+    ));
+
+    let m = merged
+        .clone()
+        .try_get_matches_from([
+            "hanzo",
+            "science",
             "artifacts",
             "get",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

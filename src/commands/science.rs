@@ -404,9 +404,15 @@ pub enum ScienceCommand {
         #[command(subcommand)]
         command: ArtifactsCommand,
     },
-    /// Run Hanzo Gen evals (`eval run|results|suites`), or verify a model locally (`eval zen7`)
+    /// Run Hanzo Gen evals (`eval run|results|suites|wedge`), or verify a model locally (`eval zen7`)
     #[command(args_conflicts_with_subcommands = true)]
     Eval(Box<crate::commands::eval::EvalArgs>),
+    /// Run a Pure-Rust Frontier Wedge evaluator (`omniscience`, `gdp-pdf-mirror`, `terminal-bench`)
+    #[command(disable_help_flag = true)]
+    Wedge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run or queue an evolutionary optimization loop (`runs`)
     Evolve(Box<EvolveArgs>),
     #[command(external_subcommand)]
@@ -3658,6 +3664,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Eval(eval_args)) => {
             return crate::commands::eval::run(cfg, *eval_args).await;
         }
+        Some(ScienceCommand::Wedge { args }) => {
+            return crate::commands::eval::run_gen_subcommand("wedge", args).await;
+        }
         Some(ScienceCommand::Evolve(evolve_args)) => {
             let EvolveArgs {
                 target,
@@ -4297,7 +4306,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 }
             }
         }
-        Some(ScienceCommand::Eval(_)) | Some(ScienceCommand::Evolve(_)) => unreachable!(),
+        Some(ScienceCommand::Eval(_))
+        | Some(ScienceCommand::Wedge { .. })
+        | Some(ScienceCommand::Evolve(_)) => unreachable!(),
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {
             a,
@@ -4582,6 +4593,17 @@ mod tests {
                 "--budget",
                 "10",
             ],
+            &[
+                "hanzo",
+                "wedge",
+                "gdp-pdf-mirror",
+                "--suite",
+                "mirror.jsonl",
+                "--verify-py",
+                "--resume",
+                "--json",
+            ],
+            &["hanzo", "wedge", "--help"],
             &[
                 "hanzo",
                 "compare",

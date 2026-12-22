@@ -92,6 +92,12 @@ pub enum EvalSubcommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run a Pure-Rust Frontier Wedge evaluator (`omniscience`, `gdp-pdf-mirror`, `terminal-bench`)
+    #[command(disable_help_flag = true)]
+    Wedge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -2125,7 +2131,15 @@ pub fn format_report(report: &EvalReport) -> String {
     out
 }
 
-/// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>` and
+/// Forward an embedded Hanzo Gen eval subcommand (`run`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`, `wedge`) directly in-process.
+pub(crate) async fn run_gen_subcommand(verb: &str, rest: Vec<String>) -> Result<()> {
+    let mut forwarded = Vec::with_capacity(rest.len() + 1);
+    forwarded.push(verb.to_string());
+    forwarded.extend(rest);
+    hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await
+}
+
+/// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen|wedge>` and
 /// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw]]`.
 pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
     if let Some(sub) = args.subcommand {
@@ -2136,11 +2150,9 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             EvalSubcommand::Inspect { args } => ("inspect", args),
             EvalSubcommand::Bench { args } => ("bench", args),
             EvalSubcommand::FheKeygen { args } => ("fhe-keygen", args),
+            EvalSubcommand::Wedge { args } => ("wedge", args),
         };
-        let mut forwarded = Vec::with_capacity(rest.len() + 1);
-        forwarded.push(verb.to_string());
-        forwarded.extend(rest);
-        return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
+        return run_gen_subcommand(verb, rest).await;
     }
 
     let project = runtime::discover_cwd_project()?;
@@ -3065,5 +3077,50 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn wedge_subcommand_preserves_trailing_flags_including_help() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct EvalCli {
+            #[command(flatten)]
+            eval: EvalArgs,
+        }
+
+        let parsed = EvalCli::try_parse_from([
+            "eval",
+            "wedge",
+            "omniscience",
+            "--suite",
+            "items.jsonl",
+            "--engine-url",
+            "http://127.0.0.1:36900",
+            "--checkpoint-sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--abstention",
+            "calibrated",
+            "--concurrency",
+            "2",
+            "--resume",
+            "--json",
+        ])
+        .expect("`eval wedge ...` parses");
+        match parsed.eval.subcommand {
+            Some(EvalSubcommand::Wedge { args }) => {
+                assert_eq!(args.first().map(String::as_str), Some("omniscience"));
+                assert!(args.iter().any(|a| a == "--abstention"));
+                assert!(args.iter().any(|a| a == "--resume"));
+                assert!(args.iter().any(|a| a == "--json"));
+            }
+            other => panic!("expected EvalSubcommand::Wedge, got {other:?}"),
+        }
+
+        let help = EvalCli::try_parse_from(["eval", "wedge", "--help"])
+            .expect("`eval wedge --help` forwards help flag");
+        assert!(matches!(
+            help.eval.subcommand,
+            Some(EvalSubcommand::Wedge { args }) if args == vec!["--help"]
+        ));
     }
 }
