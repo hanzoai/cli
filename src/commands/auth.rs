@@ -12,17 +12,25 @@
 //! | `logout` | sign out one identity (or `--all`)               |
 //! | `whoami` | the active identity + its org (`--json`)         |
 //! | `list`   | every identity, the active one marked (`--json`) |
-//! | `switch` | make an identity the active one, everywhere      |
-//! | `token`  | print the active (or `--as`) short-lived token   |
+//! | `switch`   | make an identity the active one, everywhere      |
+//! | `token`    | print the active (or `--as`) short-lived token   |
+//! | `ssh-cert` | obtain a short-lived IAM SSH user certificate    |
 //!
 //! `hanzo-mcp`'s `auth` tool answers `whoami`, `list` and `switch` with the same
-//! names; `login`, `logout` and `token` stay here, because a
+//! names; `login`, `logout`, `token`, and `ssh-cert` stay here, because a
 //! credential never reaches an agent.
 
-use anyhow::{anyhow, bail, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::iam::{context_switch, login as iam, onboarding, store};
+use crate::iam::{context_switch, login as iam, onboarding, paths, store};
 
 /// `hanzo auth login` — sign in through Hanzo IAM (OIDC) by default, or pass
 /// `--provider <name>` to sign in with another provider (`claude`, `chatgpt`,
@@ -105,4 +113,573 @@ pub async fn token(cfg: &mut Config, brand: &str) -> Result<()> {
     }
     println!("{}", tok.access_token);
     Ok(())
+}
+
+/// Options for `hanzo auth ssh-cert`.
+#[derive(Debug, Clone)]
+pub struct SshCertOptions {
+    pub key_path: Option<PathBuf>,
+    pub ttl: String,
+    pub audience: String,
+    pub source_address: Option<String>,
+    pub issuer: Option<String>,
+    pub configure_ssh: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SshCertRequest<'a> {
+    public_key: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    ttl: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    audience: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_address: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SshCertResponse {
+    pub certificate: String,
+    pub expires: String,
+    #[serde(default)]
+    pub valid_after: String,
+    #[serde(default)]
+    pub serial: u64,
+    #[serde(default)]
+    pub principal: String,
+    #[serde(default)]
+    pub key_fingerprint: String,
+    #[serde(default)]
+    pub ca_fingerprint: String,
+    #[serde(default)]
+    pub audience: String,
+}
+
+const SSH_CONFIG_BEGIN: &str = "# BEGIN HANZO SSH CERT";
+const SSH_CONFIG_END: &str = "# END HANZO SSH CERT";
+const PQ_KEX_ALGORITHM: &str = "mlkem768x25519-sha256";
+const ALLOWED_SSH_CERT_KEY_PREFIXES: &[&str] = &[
+    "ssh-ed25519 ",
+    "sk-ssh-ed25519@openssh.com ",
+    "ssh-mldsa-87 ",
+    "ssh-mldsa-65 ",
+    "ssh-mldsa-44 ",
+    "ssh-rsa ",
+];
+
+/// `hanzo auth ssh-cert` — request a short-lived OpenSSH user certificate from
+/// Hanzo IAM (`/v1/iam/ssh/certificate`), write `<key>-cert.pub`, and optionally
+/// configure `~/.ssh/config` for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo`.
+pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Result<()> {
+    store::pin(cfg, brand)?;
+    if !context_switch::is_saved_org_override(cfg, brand) {
+        store::within(cfg, brand)?;
+    }
+    let (id, tok) = store::active_token(cfg, brand)
+        .await?
+        .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
+    if store::spent(&tok.access_token) {
+        bail!("{}", store::signed_out(brand, &id));
+    }
+
+    let origin = resolve_ssh_ca_origin(brand, opts.issuer.as_deref())?;
+    let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
+
+    let key_path = match opts.key_path {
+        Some(p) => p,
+        None => default_ssh_key_path()?,
+    };
+    let pub_key = ensure_ssh_keypair(&key_path)?;
+    let normalized_pub = validate_ssh_public_key(&pub_key)?;
+
+    let resp = request_ssh_certificate(
+        &endpoint,
+        &tok.access_token,
+        &normalized_pub,
+        &opts.ttl,
+        &opts.audience,
+        opts.source_address.as_deref(),
+    )
+    .await?;
+
+    let cert_path = cert_path_for_key(&key_path);
+    write_certificate_atomic(&cert_path, &resp.certificate)?;
+
+    let ssh_config_path = if opts.configure_ssh {
+        let cfg_path = default_ssh_config_path()?;
+        upsert_ssh_config_block(&cfg_path, &key_path, &cert_path)?;
+        Some(cfg_path)
+    } else {
+        None
+    };
+
+    if opts.json {
+        let out = serde_json::json!({
+            "key_path": key_path,
+            "cert_path": cert_path,
+            "ssh_config": ssh_config_path,
+            "principal": resp.principal,
+            "expires": resp.expires,
+            "valid_after": resp.valid_after,
+            "serial": resp.serial,
+            "key_fingerprint": resp.key_fingerprint,
+            "ca_fingerprint": resp.ca_fingerprint,
+            "audience": resp.audience,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        let fallback_id = format!("{}/{}", id.owner, id.name);
+        println!(
+            "Issued Hanzo IAM SSH certificate for {} (expires {})",
+            if resp.principal.is_empty() {
+                fallback_id.as_str()
+            } else {
+                resp.principal.as_str()
+            },
+            resp.expires
+        );
+        println!("  key:  {}", key_path.display());
+        println!("  cert: {}", cert_path.display());
+        if !resp.ca_fingerprint.is_empty() {
+            println!("  ca:   {}", resp.ca_fingerprint);
+        }
+        if let Some(cfg_path) = ssh_config_path {
+            println!("  ssh:  updated {}", cfg_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_ssh_ca_origin(brand: &str, override_issuer: Option<&str>) -> Result<String> {
+    if let Some(raw) = override_issuer {
+        let trimmed = paths::trim_server_url(raw.trim());
+        if trimmed.is_empty()
+            || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://127.0.0.1") && !trimmed.starts_with("http://localhost"))
+        {
+            bail!("--issuer must be an https:// origin (or http://127.0.0.1 / http://localhost)");
+        }
+        return Ok(trimmed.to_string());
+    }
+    paths::server_url_for_brand(brand)
+        .ok_or_else(|| anyhow!("unknown IAM brand {brand:?}; pass --issuer https://hanzo.ai"))
+}
+
+fn user_home_dir() -> Result<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return Ok(PathBuf::from(home));
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        if !profile.is_empty() {
+            return Ok(PathBuf::from(profile));
+        }
+    }
+    bail!("could not determine home directory (HOME/USERPROFILE unset)")
+}
+
+fn default_ssh_key_path() -> Result<PathBuf> {
+    Ok(user_home_dir()?.join(".ssh").join("hanzo_ed25519"))
+}
+
+fn default_ssh_config_path() -> Result<PathBuf> {
+    Ok(user_home_dir()?.join(".ssh").join("config"))
+}
+
+fn pub_path_for_key(key_path: &Path) -> PathBuf {
+    let mut os = key_path.as_os_str().to_os_string();
+    os.push(".pub");
+    PathBuf::from(os)
+}
+
+fn cert_path_for_key(key_path: &Path) -> PathBuf {
+    let mut os = key_path.as_os_str().to_os_string();
+    os.push("-cert.pub");
+    PathBuf::from(os)
+}
+
+fn ensure_ssh_keypair(key_path: &Path) -> Result<String> {
+    let pub_path = pub_path_for_key(key_path);
+    if pub_path.exists() {
+        return fs::read_to_string(&pub_path)
+            .with_context(|| format!("reading SSH public key {}", pub_path.display()));
+    }
+    if key_path.exists() {
+        // Private key exists without matching .pub — derive public key via ssh-keygen -y.
+        let out = Command::new("ssh-keygen")
+            .args(["-y", "-f"])
+            .arg(key_path)
+            .output()
+            .context("running ssh-keygen -y to extract public key")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("ssh-keygen -y failed: {}", err.trim());
+        }
+        let pub_text = String::from_utf8(out.stdout)
+            .context("ssh-keygen -y produced non-UTF-8 output")?;
+        let trimmed = pub_text.trim();
+        fs::write(&pub_path, format!("{trimmed}\n"))
+            .with_context(|| format!("writing {}", pub_path.display()))?;
+        return Ok(trimmed.to_string());
+    }
+
+    if let Some(parent) = key_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let out = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", "hanzo-iam", "-f"])
+        .arg(key_path)
+        .output()
+        .context("running ssh-keygen to generate ~/.ssh/hanzo_ed25519")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("ssh-keygen failed: {}", err.trim());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
+    }
+
+    fs::read_to_string(&pub_path)
+        .with_context(|| format!("reading generated SSH public key {}", pub_path.display()))
+}
+
+fn validate_ssh_public_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("SSH public key is empty");
+    }
+    if trimmed.contains("PRIVATE KEY") {
+        bail!("refusing to send private key material to SSH CA");
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        bail!("SSH public key must be a single line");
+    }
+    if !ALLOWED_SSH_CERT_KEY_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        bail!(
+            "unsupported or retired SSH public key type (NIST ECDSA/DSA disabled; use ssh-ed25519 or ssh-mldsa)"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn request_ssh_certificate(
+    endpoint: &str,
+    bearer_token: &str,
+    public_key: &str,
+    ttl: &str,
+    audience: &str,
+    source_address: Option<&str>,
+) -> Result<SshCertResponse> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("building HTTP client for SSH CA")?;
+
+    let payload = SshCertRequest {
+        public_key,
+        ttl,
+        audience,
+        source_address,
+    };
+
+    let resp = client
+        .post(endpoint)
+        .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
+        .header(ACCEPT, "application/json")
+        .header(CONTENT_TYPE, "application/json")
+        .header(USER_AGENT, format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
+        .json(&payload)
+        .send()
+        .await
+        .with_context(|| format!("POST {endpoint}"))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .or_else(|| v.get("msg"))
+                    .or_else(|| v.get("detail"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| body.trim().to_string());
+        bail!(
+            "SSH certificate request failed ({}): {}",
+            status.as_u16(),
+            if detail.is_empty() {
+                status.canonical_reason().unwrap_or("unknown error")
+            } else {
+                detail.as_str()
+            }
+        );
+    }
+
+    let parsed: SshCertResponse = serde_json::from_str(&body)
+        .with_context(|| format!("decoding SSH CA response from {endpoint}"))?;
+    if !parsed.certificate.trim().contains("-cert-v01@openssh.com ") {
+        bail!("SSH CA response did not contain a valid OpenSSH certificate");
+    }
+    Ok(parsed)
+}
+
+fn write_certificate_atomic(cert_path: &Path, certificate: &str) -> Result<()> {
+    if let Some(parent) = cert_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp_path = cert_path.with_extension(format!("pub.tmp.{}", std::process::id()));
+    let content = format!("{}\n", certificate.trim());
+    fs::write(&tmp_path, content)
+        .with_context(|| format!("writing temporary certificate {}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+    }
+    fs::rename(&tmp_path, cert_path).with_context(|| {
+        format!(
+            "moving certificate {} into place at {}",
+            tmp_path.display(),
+            cert_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn render_ssh_config_block(key_path: &Path, cert_path: &Path) -> String {
+    format!(
+        "{SSH_CONFIG_BEGIN}\n\
+Host ssh.hanzo.ai git.zt ssh.*.hanzo\n\
+    IdentityFile {key}\n\
+    CertificateFile {cert}\n\
+    IdentitiesOnly yes\n\
+    KexAlgorithms {PQ_KEX_ALGORITHM}\n\
+{SSH_CONFIG_END}\n",
+        key = key_path.display(),
+        cert = cert_path.display(),
+    )
+}
+
+/// Idempotently upsert the managed Hanzo SSH cert stanza in `~/.ssh/config`
+/// without modifying or clobbering any existing user-defined hosts.
+fn upsert_ssh_config_block(config_path: &Path, key_path: &Path, cert_path: &Path) -> Result<()> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let existed = config_path.exists();
+    let existing = if existed {
+        fs::read_to_string(config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let block = render_ssh_config_block(key_path, cert_path);
+    let updated = match (existing.find(SSH_CONFIG_BEGIN), existing.find(SSH_CONFIG_END)) {
+        (Some(start), Some(end_marker)) if end_marker >= start => {
+            let after_end = end_marker + SSH_CONFIG_END.len();
+            let after_end = if existing[after_end..].starts_with("\r\n") {
+                after_end + 2
+            } else if existing[after_end..].starts_with('\n') {
+                after_end + 1
+            } else {
+                after_end
+            };
+            let mut out = String::with_capacity(existing.len() + block.len());
+            out.push_str(&existing[..start]);
+            out.push_str(&block);
+            out.push_str(&existing[after_end..]);
+            out
+        }
+        _ => {
+            let mut out = existing;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&block);
+            out
+        }
+    };
+
+    fs::write(config_path, updated)
+        .with_context(|| format!("writing {}", config_path.display()))?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo-ssh-cert-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_ssh_public_key_accepts_ed25519_and_mldsa_rejects_ecdsa_and_private() {
+        assert!(validate_ssh_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n").is_ok());
+        assert!(validate_ssh_public_key("ssh-mldsa-65 AAAAB3NzaC1tbGRzYTY1AAAAITestKey user@host").is_ok());
+        assert!(validate_ssh_public_key("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=").is_err());
+        assert!(validate_ssh_public_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc").is_err());
+        assert!(validate_ssh_public_key("ssh-ed25519 AAAA\nssh-ed25519 BBBB").is_err());
+        assert!(validate_ssh_public_key("").is_err());
+    }
+
+    #[test]
+    fn upsert_ssh_config_preserves_existing_hosts_and_is_idempotent() {
+        let dir = temp_dir("cfg");
+        let cfg_path = dir.join("config");
+        let key_path = dir.join("hanzo_ed25519");
+        let cert_path = cert_path_for_key(&key_path);
+
+        let initial = "Host github.com\n    User git\n    IdentityFile ~/.ssh/id_github\n";
+        fs::write(&cfg_path, initial).unwrap();
+
+        upsert_ssh_config_block(&cfg_path, &key_path, &cert_path).unwrap();
+        let after_first = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_first.contains("Host github.com"));
+        assert!(after_first.contains("IdentityFile ~/.ssh/id_github"));
+        assert!(after_first.contains("Host ssh.hanzo.ai git.zt ssh.*.hanzo"));
+        assert!(after_first.contains("KexAlgorithms mlkem768x25519-sha256"));
+        assert_eq!(after_first.matches(SSH_CONFIG_BEGIN).count(), 1);
+
+        // Updating with a new key path replaces only the managed stanza.
+        let key_path_2 = dir.join("hanzo_ed25519_v2");
+        let cert_path_2 = cert_path_for_key(&key_path_2);
+        upsert_ssh_config_block(&cfg_path, &key_path_2, &cert_path_2).unwrap();
+        let after_second = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_second.contains("Host github.com"));
+        assert!(after_second.contains(&key_path_2.display().to_string()));
+        assert!(!after_second.contains(&format!("IdentityFile {}\n", key_path.display())));
+        assert_eq!(after_second.matches(SSH_CONFIG_BEGIN).count(), 1);
+        assert_eq!(after_second.matches(SSH_CONFIG_END).count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn request_ssh_certificate_round_trip_and_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("POST /v1/iam/ssh/certificate HTTP/1.1"));
+            assert!(req.contains("authorization: Bearer test-iam-jwt") || req.contains("Authorization: Bearer test-iam-jwt"));
+            assert!(req.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
+            assert!(req.contains("\"audience\":\"hanzo-git\""));
+            assert!(req.contains("\"ttl\":\"4h\""));
+
+            let body = r#"{"certificate":"ssh-ed25519-cert-v01@openssh.com AAAAHHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t","expires":"2026-12-21T23:00:00Z","principal":"uuid-alice-123","serial":42,"ca_fingerprint":"SHA256:testca","audience":"hanzo-git"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let endpoint = format!("http://{addr}{}", paths::SSH_CERTIFICATE);
+        let res = request_ssh_certificate(
+            &endpoint,
+            "test-iam-jwt",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            None,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(res.principal, "uuid-alice-123");
+        assert_eq!(res.serial, 42);
+        assert!(res.certificate.starts_with("ssh-ed25519-cert-v01@openssh.com "));
+
+        let dir = temp_dir("write");
+        let cert_path = dir.join("hanzo_ed25519-cert.pub");
+        write_certificate_atomic(&cert_path, &res.certificate).unwrap();
+        let written = fs::read_to_string(&cert_path).unwrap();
+        assert_eq!(written.trim(), res.certificate);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn request_ssh_certificate_surfaces_ca_unconfigured_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"status":"error","error":"ssh ca is not configured"}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let endpoint = format!("http://{addr}{}", paths::SSH_CERTIFICATE);
+        let err = request_ssh_certificate(
+            &endpoint,
+            "test-iam-jwt",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            None,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert!(err.to_string().contains("503"));
+        assert!(err.to_string().contains("ssh ca is not configured"));
+    }
 }
