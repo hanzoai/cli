@@ -999,6 +999,23 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["science", "wedge"],
+            "Run a Pure-Rust Frontier Wedge evaluator (omniscience, gdp-pdf-mirror, terminal-bench)",
+            obj_schema(
+                json!({
+                    "wedge": { "type": "string", "enum": ["omniscience", "gdp-pdf-mirror", "terminal-bench"] },
+                    "suite": { "type": "string" },
+                    "engine_url": { "type": "string" },
+                    "checkpoint_sha256": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["wedge", "suite", "engine_url", "checkpoint_sha256"],
+            ),
+            &["science:write"],
+            true,
+            true,
+        ),
+        builtin(
             &["science", "compare"],
             "Compare paired experimental arms with Wilson CI and exact McNemar test",
             obj_schema(
