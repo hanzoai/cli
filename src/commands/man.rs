@@ -60,7 +60,9 @@ pub fn page(cmd: &clap::Command) -> String {
     let mut o = String::with_capacity(8 * 1024);
 
     o.push_str(&format!("{}\n", b("NAME")));
-    o.push_str("    hanzo - unified pure-Rust CLI for Hanzo AI, Science, Models, Compute, and Cloud\n\n");
+    o.push_str(
+        "    hanzo - unified pure-Rust CLI for Hanzo AI, Science, Models, Compute, and Cloud\n\n",
+    );
 
     o.push_str(&format!("{}\n", b("SYNOPSIS")));
     o.push_str(&format!(
@@ -85,7 +87,8 @@ pub fn page(cmd: &clap::Command) -> String {
          \x20   4 onboarding/connection verbs.\n\n\
          \x20   `hanzo` on its own starts an AI coding session (`hanzo dev` is the same).\n\
          \x20   Sign in with `hanzo login` (or `hanzo auth login`); stream live events with\n\
-         \x20   `hanzo watch`; inspect cloud products under `hanzo cloud`.\n\n",
+         \x20   `hanzo watch`. Inspect cloud products under `hanzo cloud`.\n\
+         \x20   The cloud noun is optional for `hanzo cloud up` and `hanzo cloud upgrade`.\n\n",
     );
 
     o.push_str(&format!("{}\n", b("GLOBAL FLAGS")));

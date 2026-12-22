@@ -30,6 +30,9 @@ use commands::dev::Target;
 #[command(author = "Hanzo AI")]
 #[command(disable_version_flag = true, disable_help_subcommand = true)]
 #[command(about = "Unified CLI for Hanzo AI development tools", long_about = None)]
+#[command(
+    after_help = "Local commands accept both 'hanzo up' and 'hanzo cloud up', and both 'hanzo upgrade' and 'hanzo cloud upgrade'."
+)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Cli {
     /// Sets a custom config file
@@ -549,10 +552,12 @@ pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String>
         .map(|(_, name)| name.to_string());
     let mut found = Vec::new();
     nested(cmd, word, &mut Vec::new(), &mut found);
-    let exact = commands::verb::moved(word).map(str::to_string).or(match found.as_slice() {
-        [only] => Some(only.clone()),
-        _ => None,
-    });
+    let exact = commands::verb::moved(word)
+        .map(str::to_string)
+        .or(match found.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        });
     let mean = match (exact, near) {
         (Some(path), Some(name)) => format!("`hanzo {path}` or `hanzo {name}`"),
         (Some(only), None) | (None, Some(only)) => format!("`hanzo {only}`"),
@@ -581,6 +586,11 @@ fn nested<'a>(
 
 pub(crate) fn hoist(cmd: &clap::Command, mut argv: Vec<String>) -> Vec<String> {
     let i = leading_globals(&argv);
+    // The documented local commands allow the cloud noun to be omitted.
+    // Resolve them before bare text can enter the coding session.
+    if matches!(argv.get(i).map(String::as_str), Some("up" | "upgrade")) {
+        argv.insert(i, "cloud".into());
+    }
     let (mut at, mut end) = (cmd, i);
     while let Some(sub) = argv.get(end).and_then(|w| at.find_subcommand(w)) {
         (at, end) = (sub, end + 1);
