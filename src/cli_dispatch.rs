@@ -42,6 +42,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
         Commands::Agent { command } => dispatch_agent(command, &mut config).await?,
         Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
+        Commands::Gpu(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
         Commands::Auth { command } => dispatch_auth(command, &mut config).await?,
         Commands::Config { command } => match command {
@@ -1182,6 +1183,35 @@ async fn dispatch_auth(command: AuthCommands, config: &mut config::Config) -> Re
                 | SshKeyCommands::Delete { brand, .. } => brand.clone(),
             };
             commands::ssh_key::run(config, &brand, command).await
+        }
+        AuthCommands::SshCert {
+            brand,
+            network,
+            key,
+            ttl,
+            audience,
+            source_address,
+            issuer,
+            configure_ssh,
+            json,
+        } => {
+            if let Some(network) = network {
+                commands::network::bind(config, &network)?;
+            }
+            commands::auth::ssh_cert(
+                config,
+                &brand,
+                commands::auth::SshCertOptions {
+                    key_path: key,
+                    ttl,
+                    audience,
+                    source_address,
+                    issuer,
+                    configure_ssh,
+                    json,
+                },
+            )
+            .await
         }
         AuthCommands::Other(words) => Err(commands::verb::refuse("auth", &words)),
     }

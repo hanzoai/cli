@@ -121,6 +121,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Memory { .. } => "memory",
         Commands::Agent { .. } => "agent",
         Commands::Compute { .. } => "compute",
+        Commands::Gpu(..) => "gpu",
         Commands::Cloud { .. } => "cloud",
         Commands::Auth { .. } => "auth",
         Commands::Config { .. } => "config",

@@ -120,6 +120,10 @@ enum Commands {
         command: ComputeCommands,
     },
 
+    /// Manage org GPUs, inspect availability, view the GPU queue, and run GPU workloads (`/v1/gpus`)
+    #[command(visible_alias = "gpus")]
+    Gpu(commands::gpu::GpuArgs),
+
     /// Cloud infrastructure, local runtime, deployments, services, and generated cloud products
     Cloud {
         #[command(subcommand)]
