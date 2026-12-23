@@ -25,7 +25,7 @@ mod host;
 const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("hanzo", "hanzo", "hanzoai/cli", ""),
     ("hanzo-mcp", "hanzo-mcp", "hanzoai/mcp", ""),
-    ("hanzo-zet", "zt", "hanzozt/zt", ""),
+    ("hanzo-zt", "zt", "hanzozt/zt", ""),
 ];
 
 /// Required runtime binaries inspected by the `runtimes` diagnostic domain.

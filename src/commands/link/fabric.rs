@@ -658,7 +658,8 @@ pub(super) fn tunnels(ps: &str) -> Vec<Tunnel> {
             let mut words = line.split_whitespace();
             let pid = words.next()?.parse().ok()?;
             let bin = words.next()?;
-            if std::path::Path::new(bin).file_name()? != "zt" || words.next()? != "tunnel" {
+            let name = std::path::Path::new(bin).file_name()?.to_str()?;
+            if !matches!(name, "zt" | "hanzo-zt" | "hanzozt") || words.next()? != "tunnel" {
                 return None;
             }
             let mode = words.next()?;

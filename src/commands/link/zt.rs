@@ -331,15 +331,20 @@ impl Watch {
     }
 }
 
-/// `zt` on this machine: `HANZO_ZT_BIN`, then PATH, then `~/.local/bin/zt` —
-/// and when none exists, the pinned release installed there.
+/// `hanzo-zt` / `zt` on this machine: `HANZO_ZT_BIN`, then PATH, then
+/// `~/.local/bin/{hanzo-zt,zt}` — and when none exists, the pinned release
+/// installed there (with `hanzo-zt` symlinked alongside `zt`).
 pub async fn resolve_or_install() -> Result<PathBuf> {
-    if let Some(bin) = launch::resolve("HANZO_ZT_BIN", &["zt"]) {
+    if let Some(bin) = launch::resolve("HANZO_ZT_BIN", &["hanzo-zt", "hanzozt", "zt"]) {
         return Ok(bin);
     }
     let local = local_bin()?;
     if local.is_file() {
         return Ok(local);
+    }
+    let alias = local.with_file_name("hanzo-zt");
+    if alias.is_file() {
+        return Ok(alias);
     }
     install(&local).await
 }
@@ -374,6 +379,12 @@ async fn install(dest: &std::path::Path) -> Result<PathBuf> {
     let dir = dest.parent().context("zt's install path has no parent")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     vm::extract(&tarball, "zt", dest)?;
+    #[cfg(unix)]
+    {
+        let alias = dest.with_file_name("hanzo-zt");
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::os::unix::fs::symlink("zt", &alias);
+    }
     Ok(dest.to_path_buf())
 }
 

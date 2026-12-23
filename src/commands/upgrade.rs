@@ -199,7 +199,7 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
         let n = n.trim().to_ascii_lowercase();
         let native = match n.as_str() {
             "hanzo-mcp" => Some("mcp"),
-            "hanzo-zet" => Some("zt"),
+            "hanzo-zt" | "hanzozt" | "hanzo-zet" => Some("zt"),
             "hanzod" | "hanzo-node" => Some("node"),
             "hanzo-cloud" => Some("cloud"),
             "hanzo-cli" | "cli" => Some("hanzo"),
