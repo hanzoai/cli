@@ -379,16 +379,25 @@ fn a_lone_word_that_is_one_nested_command_names_its_path() {
         e.contains("did you mean `hanzo cloud ai deployments owner undeploy`"),
         "{e}"
     );
-    assert!(misspelled(&merged, &line(&["create"])).is_none());
+    // `create` matches multiple nested commands: never fall through silently to `hanzo dev`.
+    let e = misspelled(&merged, &line(&["create"]))
+        .expect("multiple nested matches must suggest commands rather than launch coding agent");
+    assert!(e.contains("no command `create`: did you mean `hanzo "), "{e}");
+    assert!(e.contains("`hanzo dev \"create\"`"), "{e}");
     assert!(misspelled(&merged, &line(&["dev", "balance"])).is_none());
     assert!(misspelled(&merged, &line(&["nowhere-in-the-tree"])).is_none());
 }
 
 #[test]
-fn only_a_unique_nested_match_is_named() {
+fn misspelled_handles_zero_one_and_multiple_nested_matches() {
     use clap::Command;
     let tree = Command::new("hanzo")
         .subcommand(Command::new("status"))
+        .subcommand(
+            Command::new("cloud")
+                .subcommand(Command::new("up"))
+                .subcommand(Command::new("network").subcommand(Command::new("up"))),
+        )
         .subcommand(
             Command::new("ops")
                 .subcommand(Command::new("go"))
@@ -400,19 +409,76 @@ fn only_a_unique_nested_match_is_named() {
                         .subcommand(Command::new("hush")),
                 ),
         )
-        .subcommand(Command::new("ci").subcommand(Command::new("go")));
+        .subcommand(Command::new("ci").subcommand(Command::new("go")))
+        .subcommand(Command::new("run").subcommand(Command::new("go")));
     let line = |w: &str| vec!["hanzo".to_string(), w.to_string()];
-    assert!(misspelled(&tree, &line("go")).is_none(), "two: a task");
+
+    // 0 matches (non-command or hidden subtree): allowed as a coding task.
+    assert!(misspelled(&tree, &line("nowhere")).is_none(), "0 matches");
+    assert!(misspelled(&tree, &line("hush")).is_none(), "hidden subtree");
+
+    // 1 nested match (including alias).
     let e = misspelled(&tree, &line("solo")).expect("an alias");
     assert!(e.contains("did you mean `hanzo ops only`?"), "{e}");
-    assert!(misspelled(&tree, &line("hush")).is_none(), "hidden");
+
+    // 2 nested matches (reproduces `cloud up` + `cloud network up` regression).
+    let e = misspelled(&tree, &line("up")).expect("two nested matches must not fall through");
+    assert!(
+        e.contains("did you mean `hanzo cloud up` or `hanzo cloud network up`?"),
+        "{e}"
+    );
+    assert!(e.contains("`hanzo dev \"up\"`"), "{e}");
+
+    // 3 nested matches.
+    let e = misspelled(&tree, &line("go")).expect("three nested matches must not fall through");
+    assert!(
+        e.contains("did you mean `hanzo ops go`, `hanzo ci go`, or `hanzo run go`?"),
+        "{e}"
+    );
+    assert!(e.contains("`hanzo dev \"go\"`"), "{e}");
+
+    // Exact nested match + near top-level match.
     let e = misspelled(&tree, &line("stauts")).expect("exact, and near status");
     assert!(
         e.contains("did you mean `hanzo ops stauts` or `hanzo status`?"),
         "{e}"
     );
+
+    // Near top-level command only.
     let e = misspelled(&tree, &line("statuss")).expect("a near top-level command");
     assert!(e.contains("did you mean `hanzo status`?"), "{e}");
+}
+
+#[test]
+fn core_top_level_commands_parse_and_never_fall_through() {
+    let hand = Cli::command();
+    let merged = commands::product::augment(hand.clone());
+
+    for argv in [
+        ["hanzo", "doctor"].as_slice(),
+        ["hanzo", "gpu"].as_slice(),
+        ["hanzo", "auth", "ssh-cert"].as_slice(),
+        ["hanzo", "link", "git"].as_slice(),
+    ] {
+        let vec_argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        assert!(
+            misspelled(&merged, &vec_argv).is_none(),
+            "{argv:?} must not be intercepted by misspelled"
+        );
+        let m = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse cleanly: {e}"));
+        assert!(
+            commands::product::resolve(&hand, &m).is_none(),
+            "{argv:?} must resolve to native CLI command"
+        );
+        let cli = Cli::from_arg_matches(&m).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert!(
+            cli.command.is_some(),
+            "{argv:?} must match a real subcommand, never fall through to dev"
+        );
+    }
 }
 
 #[test]
