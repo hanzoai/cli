@@ -6,10 +6,9 @@
 //!   tunnel (`127.0.0.1:26443`), the Hanzo SQL port-forward (`127.0.0.1:5433`),
 //!   the active kubeconfig (`~/.kube/hanzo-aws.yaml`), cluster nodes, and
 //!   workloads in the `hanzo` namespace.
-//! - `hanzo k8s tunnel` (or `connect`) ensures both
-//!   `hanzo-link-dial-k8s.hanzo.service` (`:26443`) and
-//!   `hanzo-sql-forward.service` (`:5433`) are active and listening (installing
-//!   the ZT dial unit via `hanzo link dial k8s.hanzo 26443 --install` if absent).
+//! - `hanzo k8s tunnel` (or `connect`) reports whether the ZT API tunnel
+//!   (`127.0.0.1:26443`) and Hanzo SQL port-forward (`127.0.0.1:5433`) are
+//!   listening (`hanzod` is the only host daemon).
 //! - `hanzo k8s zt [status | dial <svc> <port> | host …]` inspects or dials
 //!   services on the Hanzo Zero-Trust fabric (`hanzo link …`).
 //! - `hanzo k8s helm [args…]` ensures the `:26443` ZT tunnel is up and execs
@@ -29,14 +28,12 @@ use colored::*;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LOCAL_K3S_PORT: u16 = 6443;
 const K8S_TUNNEL_PORT: u16 = 26443;
 const SQL_TUNNEL_PORT: u16 = 5433;
 const K8S_SERVICE: &str = "k8s.hanzo";
-const K8S_UNIT: &str = "hanzo-link-dial-k8s.hanzo.service";
-const SQL_UNIT: &str = "hanzo-sql-forward.service";
 const DEFAULT_NS: &str = "hanzo";
 
 /// Pure kubeconfig selector:
@@ -95,15 +92,7 @@ fn uses_zt_tunnel(kubeconfig: &Path) -> bool {
             .is_some_and(|s| s.contains(":26443"))
 }
 
-fn unit_installed(unit_name: &str) -> bool {
-    dirs::home_dir()
-        .map(|h| h.join(".config/systemd/user").join(unit_name).is_file())
-        .unwrap_or(false)
-}
-
-/// Ensure the ZT tunnel on `:26443` is listening, starting (or installing via
-/// `hanzo link dial k8s.hanzo 26443 --install`) the systemd user service if
-/// needed and waiting briefly for the socket to come up.
+/// Check whether the ZT tunnel on `:26443` is listening (`hanzod` is the sole host daemon).
 pub fn ensure_tunnel(kubeconfig: &Path, quiet: bool) -> Result<bool> {
     if !uses_zt_tunnel(kubeconfig) {
         return Ok(true);
@@ -111,65 +100,18 @@ pub fn ensure_tunnel(kubeconfig: &Path, quiet: bool) -> Result<bool> {
     if port_open(K8S_TUNNEL_PORT) {
         return Ok(true);
     }
-    if !unit_installed(K8S_UNIT) {
-        if !quiet {
-            eprintln!(
-                "{} installing Zero-Trust tunnel {} ({K8S_SERVICE} → 127.0.0.1:{K8S_TUNNEL_PORT}) …",
-                "→".yellow(),
-                K8S_UNIT.cyan()
-            );
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = Command::new(exe)
-                .args([
-                    "link",
-                    "dial",
-                    K8S_SERVICE,
-                    &K8S_TUNNEL_PORT.to_string(),
-                    "--install",
-                ])
-                .status();
-        }
-    } else {
-        if !quiet {
-            eprintln!(
-                "{} starting {} for 127.0.0.1:{K8S_TUNNEL_PORT} …",
-                "→".yellow(),
-                K8S_UNIT.cyan()
-            );
-        }
-        let _ = Command::new("systemctl")
-            .args(["--user", "restart", K8S_UNIT])
-            .status();
+    if !quiet {
+        eprintln!(
+            "{} Zero-Trust tunnel {K8S_SERVICE} → 127.0.0.1:{K8S_TUNNEL_PORT} is not listening (start `hanzod` or run `hanzo link`)",
+            "!".yellow(),
+        );
     }
-
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if port_open(K8S_TUNNEL_PORT) {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    Ok(port_open(K8S_TUNNEL_PORT))
+    Ok(false)
 }
 
-/// Ensure both the K8s API tunnel (`:26443`) and SQL forward (`:5433`) are up.
+/// Report status of the K8s API tunnel (`:26443`) and SQL forward (`:5433`).
 fn cmd_tunnel(kubeconfig: &Path) -> Result<()> {
-    let k8s_up = ensure_tunnel(kubeconfig, false)?;
-    if !port_open(SQL_TUNNEL_PORT) && k8s_up && unit_installed(SQL_UNIT) {
-        eprintln!(
-            "{} starting {} for 127.0.0.1:{SQL_TUNNEL_PORT} …",
-            "→".yellow(),
-            SQL_UNIT.cyan()
-        );
-        let _ = Command::new("systemctl")
-            .args(["--user", "restart", SQL_UNIT])
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !port_open(SQL_TUNNEL_PORT) {
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    }
+    let _ = ensure_tunnel(kubeconfig, false)?;
     let k8s_state = if port_open(K8S_TUNNEL_PORT) {
         "listening".green().bold()
     } else {
@@ -181,11 +123,11 @@ fn cmd_tunnel(kubeconfig: &Path) -> Result<()> {
         "not listening".yellow()
     };
     println!(
-        "{} k8s.hanzo  127.0.0.1:{K8S_TUNNEL_PORT}  {k8s_state} ({K8S_UNIT})",
+        "{} k8s.hanzo  127.0.0.1:{K8S_TUNNEL_PORT}  {k8s_state} (hanzod)",
         "•".cyan()
     );
     println!(
-        "{} hanzo-sql  127.0.0.1:{SQL_TUNNEL_PORT}   {sql_state} ({SQL_UNIT})",
+        "{} hanzo-sql  127.0.0.1:{SQL_TUNNEL_PORT}   {sql_state}",
         "•".cyan()
     );
     println!(

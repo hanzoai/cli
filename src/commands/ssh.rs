@@ -46,6 +46,7 @@ pub async fn run(
     machine: String,
     user: Option<String>,
     via: Via,
+    signer: Signer,
     args: Vec<String>,
 ) -> Result<()> {
     let machine = machine_name(&machine)?;
@@ -53,7 +54,7 @@ pub async fn run(
         anyhow!("no ssh client on PATH (OpenSSH ships with macOS, Linux and Windows 10+)")
     })?;
     match via {
-        Via::Zt => over_zt(cfg, &ssh, &machine, user.as_deref(), &args).await,
+        Via::Zt => over_zt(cfg, &ssh, &machine, user.as_deref(), &signer, &args).await,
         Via::Access => over_access(&ssh, &machine, user.as_deref(), &args),
     }
 }
@@ -63,10 +64,11 @@ async fn over_zt(
     ssh: &Path,
     machine: &str,
     user: Option<&str>,
+    signer: &Signer,
     args: &[String],
 ) -> Result<()> {
     let service = service_name(machine);
-    let caller = Caller::sign_in(cfg, None).await?;
+    let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
     let caps = zt::proxy_caps(&bin)?;
@@ -91,7 +93,7 @@ async fn over_zt(
     checked?;
 
     let port = free_port()?;
-    let token_command = Signer::default().tunnel_command(cfg)?;
+    let token_command = signer.tunnel_command(cfg)?;
     let mut tunnel = Tunnel(
         Command::new(&bin)
             .args(zt::proxy_args(&service, port, &token_command, caps))
@@ -216,11 +218,6 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-#[cfg(test)]
-fn help_has_bind(help: &str) -> bool {
-    zt::ProxyCaps::from_help(help).bind
-}
-
 /// A loopback port free right now. The listener closes before zt opens it; a
 /// race loses only this session, and zt then exits, which `ready` reports.
 fn free_port() -> Result<u16> {
@@ -268,6 +265,24 @@ impl Drop for Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_token_command_is_who_dials() {
+        let signer = Signer {
+            token_command: Some("false".into()),
+        };
+        let err = run(
+            &mut Config::default(),
+            "dgx".into(),
+            None,
+            Via::Zt,
+            signer,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("false"), "{err:#}");
+    }
 
     #[test]
     fn a_machine_is_one_lowercase_label() {
@@ -349,17 +364,6 @@ mod tests {
             "ProxyCommand=/usr/local/bin/cloudflared access ssh --hostname %h"
         );
         assert_eq!(plain[2], "z@h");
-    }
-
-    #[test]
-    fn a_zt_without_bind_is_refused() {
-        assert!(help_has_bind(
-            "Flags:\n      --bind string   IPv4 address\n  -h, --help"
-        ));
-        assert!(!help_has_bind(
-            "Flags:\n  -h, --help   help for proxy\n      --binding x"
-        ));
-        assert!(!help_has_bind(""));
     }
 
     #[test]

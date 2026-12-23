@@ -8,7 +8,7 @@ use colored::*;
 use hanzo_gen::Root;
 use std::time::Duration;
 
-use super::{instructions, network, stopped, unit, zt, Caller};
+use super::{instructions, network, stopped, zt, Caller};
 
 /// Who a tunnel, and the calls before it, sign in as.
 #[derive(clap::Args, Debug, Clone, Default)]
@@ -41,18 +41,7 @@ impl Signer {
     }
 }
 
-/// Whether a tunnel runs here and now or under the service manager.
-#[derive(clap::Args, Debug, Clone, Default)]
-pub struct Install {
-    /// Keep it running: write and start a systemd unit (a launchd job on macOS)
-    #[arg(long)]
-    pub install: bool,
-    /// With --install: a system unit that starts at boot (run it with sudo)
-    #[arg(long, requires = "install")]
-    pub system: bool,
-}
-
-/// `hanzo link ssh [MACHINE] [--port PORT] [-l USER] [--install]` — enable IAM-secured
+/// `hanzo link ssh [MACHINE] [--port PORT] [-l USER]` — enable IAM-secured
 /// `ssh.zt` automatically (or connect directly to a remote machine over Hanzo ZT).
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_ssh(
@@ -61,7 +50,6 @@ pub async fn connect_ssh(
     port: u16,
     user: Option<String>,
     signer: Signer,
-    install: Install,
     args: Vec<String>,
 ) -> Result<()> {
     if let Some(target_machine) = machine {
@@ -70,6 +58,7 @@ pub async fn connect_ssh(
             target_machine,
             user,
             crate::commands::ssh::Via::Zt,
+            signer,
             args,
         )
         .await;
@@ -78,55 +67,49 @@ pub async fn connect_ssh(
     let target = format!("127.0.0.1:{port}");
     let dns = self::publish(&caller, "ssh", &target).await?;
     println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
-    let what = format!("host IAM-secured ssh.zt on 127.0.0.1:{port}");
-    tunnel(
-        cfg,
-        &signer,
-        &install,
-        "ssh",
-        what,
-        zt::Mode::Host,
-        vec!["ssh".into(), "--port".into(), port.to_string()],
-    )
-    .await
+    tunnel(cfg, &signer, zt::Mode::Host).await
 }
 
-/// `hanzo link git [--port PORT] [--host] [--install]` — configure and connect PQ `git.zt`
+/// Default local SSH port when hosting `git.zt` (`hanzo link git --host`).
+pub(super) const DEFAULT_GIT_HOST_PORT: u16 = 2222;
+
+/// Default local port for `hanzo link git`: `2224` for client proxy (avoids
+/// colliding with the git server's `127.0.0.1:2222`), `2222` for `--host`.
+pub(super) fn default_git_port(host_mode: bool) -> u16 {
+    if host_mode {
+        DEFAULT_GIT_HOST_PORT
+    } else {
+        crate::commands::git_ssh::DEFAULT_ZT_PORT
+    }
+}
+
+/// `hanzo link git [--port PORT] [--host]` — configure and connect PQ `git.zt`
 /// automatically over Hanzo ZT (or host local git over ZT with `--host`).
 pub async fn connect_git(
     cfg: &mut Config,
-    port: u16,
+    port: Option<u16>,
     host_mode: bool,
     signer: Signer,
-    install: Install,
 ) -> Result<()> {
+    let port = port.unwrap_or_else(|| default_git_port(host_mode));
     if host_mode {
         let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
         let target = format!("127.0.0.1:{port}");
         let dns = self::publish(&caller, "git", &target).await?;
         println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
-        let what = format!("host PQ git.zt on 127.0.0.1:{port}");
-        return tunnel(
-            cfg,
-            &signer,
-            &install,
-            "git",
-            what,
-            zt::Mode::Host,
-            vec!["git".into(), "--host".into(), "--port".into(), port.to_string()],
-        )
-        .await;
+        return tunnel(cfg, &signer, zt::Mode::Host).await;
     }
     ensure_git_zt_ssh_config(port)?;
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    let exe = std::env::current_exe().context("resolving our own binary")?;
+    crate::commands::git_ssh::ensure_git_ssh_config(&home, &exe)?;
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let fqn = caller.scope("git.hanzo")?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
     let caps = zt::proxy_caps(&bin)?;
     let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
-        anyhow!(
-            "{who} has no identity on Hanzo ZT — run `hanzo link` first to join the fabric"
-        )
+        anyhow!("{who} has no identity on Hanzo ZT — run `hanzo link` first to join the fabric")
     })?;
     let checked = if caps.dial_only {
         Ok(())
@@ -135,17 +118,38 @@ pub async fn connect_git(
     };
     session.close().await;
     checked?;
-    let what = format!("connect PQ git.zt ({fqn}) on 127.0.0.1:{port}");
-    tunnel(
-        cfg,
-        &signer,
-        &install,
-        "git",
-        what,
-        zt::Mode::Proxy { service: fqn, port },
-        vec!["git".into(), "--port".into(), port.to_string()],
-    )
-    .await
+    tunnel(cfg, &signer, zt::Mode::Proxy { service: fqn, port }).await
+}
+
+const MANAGED_GIT_ZT_HEADER: &str = "# Managed by `hanzo link git`";
+
+/// Add or update the managed `Host git.zt` stanza to point at `127.0.0.1:<port>`.
+/// Returns `None` when no edit is needed (already at `port`, or an unmanaged
+/// `Host git.zt` block is already present).
+pub(super) fn update_git_zt_ssh_config(existing: &str, port: u16) -> Option<String> {
+    let lines: Vec<&str> = existing.lines().collect();
+    if let Some(hdr) = lines.iter().position(|l| l.trim() == MANAGED_GIT_ZT_HEADER) {
+        let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+        for line in out.iter_mut().skip(hdr + 1) {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Host ") && trimmed != "Host git.zt" {
+                break;
+            }
+            if trimmed.starts_with("Port ") {
+                *line = format!("  Port {port}");
+                break;
+            }
+        }
+        let trailing = if existing.ends_with('\n') { "\n" } else { "" };
+        let updated = format!("{}{trailing}", out.join("\n"));
+        return (updated != existing).then_some(updated);
+    }
+    if lines.iter().any(|l| l.trim() == "Host git.zt") {
+        return None;
+    }
+    Some(format!(
+        "{existing}\n{MANAGED_GIT_ZT_HEADER}\nHost git.zt\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
+    ))
 }
 
 /// Idempotently ensure a `Host git.zt` stanza exists in `~/.ssh/config` pointing at
@@ -163,14 +167,9 @@ pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
     }
     let cfg_path = ssh_dir.join("config");
     let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == "Host git.zt") {
+    let Some(updated) = update_git_zt_ssh_config(&existing, port) else {
         return Ok(());
-    }
-    let block = format!(
-        "\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
-    );
-    let mut updated = existing;
-    updated.push_str(&block);
+    };
     std::fs::write(&cfg_path, updated).context("writing ~/.ssh/config")?;
     #[cfg(unix)]
     {
@@ -187,24 +186,13 @@ pub async fn host(
     cfg: &mut Config,
     publish: Option<(String, String)>,
     signer: Signer,
-    install: Install,
 ) -> Result<()> {
     if let Some((name, target)) = publish {
         let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
         let dns = self::publish(&caller, &name, &target).await?;
         println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
     }
-    let what = "host this identity's services on Hanzo ZT".to_string();
-    tunnel(
-        cfg,
-        &signer,
-        &install,
-        "host",
-        what,
-        zt::Mode::Host,
-        vec!["host".into()],
-    )
-    .await
+    tunnel(cfg, &signer, zt::Mode::Host).await
 }
 
 /// Make sure the caller is on its org's network, unless the platform holds its
@@ -262,13 +250,7 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
 
 /// `hanzo link dial SERVICE PORT` — carry local `PORT` to a service.
 #[allow(dead_code)]
-pub async fn dial(
-    cfg: &mut Config,
-    service: String,
-    port: u16,
-    signer: Signer,
-    install: Install,
-) -> Result<()> {
+pub async fn dial(cfg: &mut Config, service: String, port: u16, signer: Signer) -> Result<()> {
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let fqn = caller.scope(&service)?;
     // The org's own service admits the org's identities, so make sure this one is
@@ -307,108 +289,38 @@ pub async fn dial(
     };
     session.close().await;
     checked?;
-    let (id, what) = (format!("dial-{fqn}"), format!("dial {fqn} on :{port}"));
-    let verb = vec!["dial".into(), fqn.clone(), port.to_string()];
-    tunnel(
-        cfg,
-        &signer,
-        &install,
-        &id,
-        what,
-        zt::Mode::Proxy { service: fqn, port },
-        verb,
-    )
-    .await
+    tunnel(cfg, &signer, zt::Mode::Proxy { service: fqn, port }).await
 }
 
-/// Run a tunnel here, supervised, or install a unit that runs this same command.
-///
-/// `verb` is the command that runs the tunnel with nothing left to publish
-/// (`host`, or `dial SERVICE PORT`): a unit runs `hanzo link <verb>
-/// --token-command CMD`, so it keeps the supervisor — zt alone does not rebind
-/// after the controller restarts under it.
-#[allow(clippy::too_many_arguments)]
-async fn tunnel(
-    cfg: &Config,
-    signer: &Signer,
-    install: &Install,
-    id: &str,
-    description: String,
-    mode: zt::Mode,
-    verb: Vec<String>,
-) -> Result<()> {
+/// Run a supervised `zt` tunnel in foreground (`hanzod` is the only background host daemon).
+async fn tunnel(cfg: &Config, signer: &Signer, mode: zt::Mode) -> Result<()> {
     let bin = zt::resolve_or_install().await?;
     let command = signer.tunnel_command(cfg)?;
-    let caps = if matches!(mode, zt::Mode::Proxy { .. }) {
-        zt::proxy_caps(&bin)?
+    let caps = if let zt::Mode::Proxy { port, .. } = &mode {
+        let caps = zt::proxy_caps(&bin)?;
+        if !caps.bind {
+            bail!(
+                "{} cannot keep its listener on this machine (no `tunnel proxy --bind`): upgrade zt",
+                bin.display()
+            );
+        }
+        println!(
+            "{} listening on 127.0.0.1:{port} (zt's proxy mode)",
+            "→".green()
+        );
+        caps
     } else {
         zt::ProxyCaps::default()
     };
-    if !install.install {
-        if let zt::Mode::Proxy { port, .. } = &mode {
-            let where_bound = if caps.bind {
-                "127.0.0.1"
-            } else {
-                "every interface"
-            };
-            println!(
-                "{} listening on {where_bound}:{port} (zt's proxy mode)",
-                "→".green()
-            );
-        }
-        let guard = match &mode {
-            zt::Mode::Host => Guard::Host(zt::Watch::new(&command)),
-            zt::Mode::Proxy { port, .. } => Guard::Proxy(*port),
-        };
-        let argv = match &mode {
-            zt::Mode::Host => zt::args(&mode, &command),
-            zt::Mode::Proxy { service, port } => zt::proxy_args(service, *port, &command, caps),
-        };
-        return supervise(&bin, &argv, guard).await;
-    }
-    // A unit that can never sign in is not worth installing.
-    network::run_token_command(&command)
-        .await
-        .context("checking the tunnel's token command")?;
-    let exe = std::env::current_exe().context("resolving our own binary")?;
-    let scope = if install.system {
-        unit::Scope::System
-    } else {
-        unit::Scope::User
+    let guard = match &mode {
+        zt::Mode::Host => Guard::Host(zt::Watch::new(&command)),
+        zt::Mode::Proxy { port, .. } => Guard::Proxy(*port),
     };
-    if scope == unit::Scope::System && !unit::root_only(&exe) {
-        crate::warn(&format!(
-            "a system unit runs {} as root, and a user other than root can write it",
-            exe.display()
-        ));
-    }
-    let argv = [exe.display().to_string(), "link".into()]
-        .into_iter()
-        .chain(verb)
-        .chain(["--token-command".to_string(), command])
-        .collect();
-    let u = unit::Unit {
-        id: id.to_string(),
-        description,
-        argv,
-        source: invocation(),
+    let argv = match &mode {
+        zt::Mode::Host => zt::args(&mode, &command),
+        zt::Mode::Proxy { service, port } => zt::proxy_args(service, *port, &command, caps),
     };
-    let file = unit::install(&u, scope)?;
-    let name = if cfg!(target_os = "macos") {
-        u.launchd_label()
-    } else {
-        u.systemd_name()
-    };
-    println!(
-        "{} {} → {}",
-        "✓".green(),
-        name.cyan().bold(),
-        file.display()
-    );
-    if unit::lingers(scope) == Some(false) {
-        println!("  it starts at login; `loginctl enable-linger` starts it at boot");
-    }
-    Ok(())
+    supervise(&bin, &argv, guard).await
 }
 
 /// How long zt is given to come up before its guard starts asking.
@@ -535,20 +447,6 @@ pub(super) fn listens_in(table: &str, port: u16) -> bool {
     })
 }
 
-/// The command line that ran, as a person would type it again.
-fn invocation() -> String {
-    std::iter::once("hanzo".to_string())
-        .chain(std::env::args().skip(1).map(|a| {
-            if a.is_empty() || a.contains(char::is_whitespace) {
-                format!("'{a}'")
-            } else {
-                a
-            }
-        }))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// `hanzo link status` — this identity on the network, what the org publishes,
 /// and which tunnels run here.
 pub async fn status(cfg: &mut Config, signer: Signer) -> Result<()> {
@@ -609,22 +507,6 @@ pub async fn status(cfg: &mut Config, signer: Signer) -> Result<()> {
             t.pid,
             t.what,
             listening.map(|l| l.to_string()).unwrap_or_default()
-        );
-    }
-    for (name, scope) in unit::installed() {
-        let state = unit::state(&name, scope);
-        let painted = if state == "active" || state == "loaded" {
-            state.green()
-        } else {
-            state.yellow()
-        };
-        println!(
-            "  {name} ({}) {painted}",
-            if scope == unit::Scope::System {
-                "system"
-            } else {
-                "user"
-            }
         );
     }
     if let Ok(root) = Root::need() {

@@ -141,11 +141,17 @@ pub(crate) fn default_socket_candidates_in(
 
 fn default_socket_candidates() -> Vec<SocketCandidate> {
     let data = if crate::commands::lifecycle::client::hermetic_test_mode() {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        std::env::var_os("HANZO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("node"))
+            .or_else(|| {
+                std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|d| PathBuf::from(d).join("hanzo"))
+            })
     } else {
-        dirs::data_local_dir()
-    }
-    .map(|d| d.join("hanzo"));
+        Some(crate::paths::node_dir_path())
+    };
     let home = crate::commands::up::home_root();
     default_socket_candidates_in(data.as_deref(), home.as_deref())
 }

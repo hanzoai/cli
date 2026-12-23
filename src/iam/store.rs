@@ -460,7 +460,7 @@ pub(crate) fn choose(brand: &str, id: &Identity) -> String {
 /// the server's call, and refusing to send something we merely cannot parse
 /// would break a caller for our own lack of understanding.
 fn expiring(access_token: &str, now: i64) -> bool {
-    const SKEW: i64 = 60;
+    const SKEW: i64 = 300;
     jwt_exp(access_token).is_some_and(|exp| exp - SKEW <= now)
 }
 
@@ -2711,7 +2711,7 @@ mod tests {
             "an hour left"
         );
         assert!(
-            !expiring(&jwt_until("hanzo", "z", NOW + 61), NOW),
+            !expiring(&jwt_until("hanzo", "z", NOW + 301), NOW),
             "just outside the skew"
         );
         assert!(

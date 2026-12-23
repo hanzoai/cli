@@ -257,7 +257,7 @@ fn entropy_assignment(line: &str) -> Option<String> {
         .rsplit(['=', ':'])
         .next()?
         .trim()
-        .trim_matches(['"', '\'', ',', ';'].as_ref());
+        .trim_matches(['"', '\'', ',', ';']);
     let val = rhs.trim();
     if val.len() >= 16 && val.len() <= 200 && looks_random(val) && entropy(val) >= 3.5 {
         Some(val.to_string())

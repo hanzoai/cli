@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod iam;
 mod image;
+mod paths;
 mod runtime;
 mod telemetry;
 #[cfg(unix)]
@@ -58,13 +59,16 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 14 canonical nouns + 8 universal lifecycle verbs + 4 onboarding/connection verbs (26 total).
+/// 16 canonical nouns + 8 universal lifecycle verbs + 4 onboarding/connection verbs (28 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 14 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 15 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
+
+    /// Unified infrastructure operations CLI and 9-view TUI (`pods`, `nodes`, `models`, `workloads`)
+    Console(commands::console::ConsoleArgs),
 
     /// Hanzo Factory runner status, recent runs, cancel, rerun, and image builds
     Factory {
@@ -355,6 +359,28 @@ async fn entry() -> std::process::ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+
+    // Early busybox / subcommand intercept for embedded pure-Rust `hanzo git-ssh`
+    // (and `hanzo-git-ssh -> hanzo` symlink) so SSH flags (`-o`, `-p`, `-i`, `-G`,
+    // `-v`, `-4`, `-6`, `--`) never collide with clap global flags and remote
+    // exit codes propagate byte-for-byte.
+    {
+        let raw_args: Vec<String> = std::env::args().collect();
+        let argv0_name = raw_args
+            .first()
+            .and_then(|s| std::path::Path::new(s).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(argv0_name, "hanzo-git-ssh" | "hanzo-git-ssh.exe") {
+            let code = commands::git_ssh::run_cli(&raw_args[1..]).await;
+            return std::process::ExitCode::from((code & 0xff) as u8);
+        }
+        if raw_args.get(1).map(String::as_str) == Some("git-ssh") {
+            let code = commands::git_ssh::run_cli(&raw_args[2..]).await;
+            return std::process::ExitCode::from((code & 0xff) as u8);
+        }
+    }
+
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {

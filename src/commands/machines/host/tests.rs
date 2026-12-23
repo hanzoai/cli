@@ -110,10 +110,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                         }
                     }
                     ("PATCH", path) => {
-                        let id = path
-                            .strip_prefix("/v1/devices/")
-                            .and_then(|p| p.strip_suffix("/share"))
-                            .unwrap();
+                        let id = path.strip_prefix("/v1/devices/").unwrap();
                         let scope = body["share_scope"].as_str().unwrap_or("").to_string();
                         match held.iter_mut().find(|h| h.id == id) {
                             Some(h) => {
@@ -558,7 +555,7 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
             [
                 "POST /v1/devices",
                 "POST /v1/devices",
-                "PATCH /v1/devices/dev_new/share",
+                "PATCH /v1/devices/dev_new",
                 "POST /v1/devices/dev_new/heartbeat",
             ],
             "status {status}"
@@ -602,7 +599,7 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
         log.lock().unwrap().as_slice(),
         [
             "POST /v1/devices",
-            "PATCH /v1/devices/dev_new/share",
+            "PATCH /v1/devices/dev_new",
             "POST /v1/devices/dev_new/heartbeat",
         ]
     );
@@ -875,15 +872,15 @@ fn default_hostname_resolves_real_os_hostname() {
 
 #[test]
 fn revoke_not_found_gives_actionable_hint() {
-    let by_name = format_revoke_not_found("my-laptop", "device not found").to_string();
-    assert!(by_name.contains("revoke device failed (404): device not found"));
-    assert!(by_name.contains("dev_"), "{by_name}");
-    assert!(by_name.contains("`hanzo devices`"), "{by_name}");
+    let by_name = format_revoke_not_found("my-laptop", "machine not found").to_string();
+    assert!(by_name.contains("revoke machine failed (404): machine not found"));
+    assert!(by_name.contains("mch_"), "{by_name}");
+    assert!(by_name.contains("`hanzo compute machines`"), "{by_name}");
 
-    let by_id = format_revoke_not_found("dev_0123456789abcdef", "device not found").to_string();
-    assert!(by_id.contains("revoke device failed (404): device not found"));
+    let by_id = format_revoke_not_found("mch_0123456789abcdef", "machine not found").to_string();
+    assert!(by_id.contains("revoke machine failed (404): machine not found"));
     assert!(by_id.contains("already be revoked"), "{by_id}");
-    assert!(by_id.contains("`hanzo devices`"), "{by_id}");
+    assert!(by_id.contains("`hanzo compute machines`"), "{by_id}");
 }
 
 #[tokio::test]

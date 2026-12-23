@@ -647,3 +647,66 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
         "auth lifecycle dialed the network through proxy {proxy}"
     );
 }
+
+#[test]
+fn git_credential_helper_filters_hosts_and_reports_unsigned_cleanly() {
+    let home = Home::new();
+
+    // Not signed in on factory.hanzo.ai -> empty stdout, exact stderr, exit 1
+    let unsigned = hanzo(&home)
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=https\nhost=factory.hanzo.ai\n\n")
+        .output()
+        .unwrap();
+    assert!(!unsigned.status.success());
+    assert!(unsigned.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unsigned.stderr)
+        .contains(r#"not signed in: run "hanzo auth login""#));
+
+    // Not signed in on unrelated host -> empty stdout, empty stderr, exit 0
+    let other = hanzo(&home)
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=https\nhost=github.com\n\n")
+        .output()
+        .unwrap();
+    assert!(other.status.success());
+    assert!(other.stdout.is_empty());
+    assert!(other.stderr.is_empty());
+
+    // Signed in -> answers factory.hanzo.ai and git.hanzo.ai, ignores others, no-ops store/erase
+    let tok = jwt("hanzo", "z", Some("z@hanzo.ai"));
+    sign_in(&home, &tok);
+
+    for host in ["factory.hanzo.ai", "git.hanzo.ai"] {
+        let out = hanzo(&home)
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=https\nhost={host}\n\n"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{host}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout, format!("username=z\npassword={tok}\n"));
+    }
+
+    let gh = hanzo(&home)
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=https\nhost=github.com\n\n")
+        .output()
+        .unwrap();
+    assert!(gh.status.success());
+    assert!(gh.stdout.is_empty());
+
+    for op in ["store", "erase"] {
+        let out = hanzo(&home)
+            .args(["auth", "git-credential", op])
+            .write_stdin("protocol=https\nhost=factory.hanzo.ai\nusername=z\npassword=secret\n\n")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+}

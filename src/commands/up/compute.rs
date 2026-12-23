@@ -37,7 +37,7 @@ pub(crate) mod tests;
 
 use crate::commands::console::lens::{narrow, Entry, Ledger, Lens, Slice};
 use crate::commands::product::Seam;
-use crate::commands::{devices, network, status};
+use crate::commands::{machines, network, status};
 use crate::config::{Config, ConsoleLayout};
 use crate::iam::{paths, store};
 use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
@@ -581,7 +581,7 @@ impl Board {
                 let found = tx.clone();
                 handle.spawn(async move {
                     let mut cfg = Config::load(None).unwrap_or_default();
-                    if let Some(id) = devices::host::device_id(&mut cfg).await {
+                    if let Some(id) = machines::host::device_id(&mut cfg).await {
                         let _ = found.send(Update::Device(id.map_err(|e| format!("{e:#}"))));
                     }
                 });
@@ -859,20 +859,70 @@ impl Board {
                 joined[i] = records.iter().find(|r| r.id == id);
             }
         }
+        // Pass 2: join authenticated Cloud heartbeats (`g.target`) and this
+        // machine (`g.local`) to matching records by normalized short hostname
+        // when `/v1/agent/targets` omits `device_id` (preferring online records
+        // first). Unsigned mesh cards (`ClusterNodes` alone) are never joined
+        // by hostname, so a spoofed card cannot claim a linked record.
+        let host_key = |s: &str| {
+            s.trim()
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        for (i, g) in groups.iter().enumerate() {
+            if joined[i].is_some() || (!g.local && g.target.is_none()) {
+                continue;
+            }
+            let key = host_key(&g.host);
+            if key.is_empty() {
+                continue;
+            }
+            let best = records
+                .iter()
+                .filter(|r| !joined.iter().flatten().any(|j| j.id == r.id))
+                .filter(|r| host_key(&r.name) == key)
+                .max_by_key(|r| {
+                    (
+                        r.state.eq_ignore_ascii_case("online"),
+                        r.last_seen.as_deref(),
+                    )
+                });
+            joined[i] = best;
+        }
+        let mut live_hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut out: Vec<Unit> = groups
             .iter()
             .zip(&joined)
-            .map(|(g, record)| match record {
-                Some(r) => self.unit(record_name(r), Some(r), Some(g)),
-                None => self.unit(format!("unregistered {}", g.host), None, Some(g)),
+            .map(|(g, record)| {
+                let label = match record {
+                    Some(r) => record_name(r),
+                    None => g.host.clone(),
+                };
+                if record.is_some() || g.local || g.target.is_some() {
+                    let k = host_key(&g.host);
+                    if !k.is_empty() {
+                        live_hosts.insert(k);
+                    }
+                }
+                self.unit(label, *record, Some(g))
             })
             .collect();
-        out.extend(
-            records
-                .iter()
-                .filter(|r| !joined.iter().flatten().any(|j| j.id == r.id))
-                .map(|r| self.unit(record_name(r), Some(r), None)),
-        );
+        // Skip stale offline records whose hostname is already represented by a
+        // live authenticated group above; keep distinct offline records visible.
+        for r in records
+            .iter()
+            .filter(|r| !joined.iter().flatten().any(|j| j.id == r.id))
+        {
+            let name = record_name(r);
+            let k = host_key(&name);
+            let online = r.state.eq_ignore_ascii_case("online");
+            if !online && !k.is_empty() && live_hosts.contains(&k) {
+                continue;
+            }
+            out.push(self.unit(name, Some(r), None));
+        }
         let (mut out, mut rest): (Vec<Unit>, Vec<Unit>) = out.into_iter().partition(|u| u.local);
         self.fill_from_peers(&mut rest);
         rest.sort_by(|a, b| {
@@ -2274,11 +2324,21 @@ pub fn age(secs: i64) -> String {
     }
 }
 
-/// The accelerator a row is named by: "GB10", "2× RTX 4090".
+/// The accelerator a row is named by: "NVIDIA GB10", "AMD Radeon 8060S Strix Halo",
+/// "2× NVIDIA RTX 6000".
 pub fn gpu_name(spec: &Spec) -> String {
+    format_gpu_groups(spec, true, true)
+}
+
+/// What one GPU is called: canonical `Manufacturer Model [Family]`.
+fn gpu_label(g: &Gpu) -> String {
+    parse_gpu_parts(g).format_with(true, true)
+}
+
+fn format_gpu_groups(spec: &Spec, include_vendor: bool, include_family: bool) -> String {
     let mut groups: Vec<(String, usize)> = Vec::new();
     for g in &spec.gpus {
-        let name = gpu_label(g);
+        let name = parse_gpu_parts(g).format_with(include_vendor, include_family);
         match groups.iter_mut().find(|(n, _)| *n == name) {
             Some(group) => group.1 += 1,
             None => groups.push((name, 1)),
@@ -2295,14 +2355,23 @@ pub fn gpu_name(spec: &Spec) -> String {
     }
 }
 
-/// What one GPU is called: its product, else its vendor.
-fn gpu_label(g: &Gpu) -> String {
-    let model = product(&g.model);
-    if model.is_empty() {
-        g.vendor.clone()
-    } else {
-        model
+/// Formats the machine's GPU summary to fit `max_width` cells:
+/// order is `Manufacturer Model Family` (`AMD Radeon 8060S Strix Halo`); when
+/// narrow, drops manufacturer first (`Radeon 8060S Strix Halo`), then family
+/// (`AMD Radeon 8060S`), then manufacturer again (`Radeon 8060S`) so the model
+/// name always outranks the family name.
+pub fn gpu_display(spec: &Spec, max_width: usize) -> String {
+    const TIERS: [(bool, bool); 4] = [(true, true), (false, true), (true, false), (false, false)];
+    for (include_vendor, include_family) in TIERS {
+        let candidate = format_gpu_groups(spec, include_vendor, include_family);
+        if candidate.chars().count() <= max_width {
+            return candidate;
+        }
     }
+    format_gpu_groups(spec, false, false)
+        .chars()
+        .take(max_width)
+        .collect()
 }
 
 /// What a sibling's own hanzod says of it (`GET /v1/events/snapshot`): the memory
@@ -2902,26 +2971,213 @@ impl Unit {
     }
 }
 
-/// The product in an lspci name: "Advanced Micro Devices, Inc. [AMD/ATI] Strix
-/// [Radeon 8060S]" is a "Radeon 8060S", and "… [AMD/ATI] Device 1586" an
-/// "AMD/ATI Device 1586". A plain name ("GB10") is itself.
-fn product(model: &str) -> String {
-    let m = model.trim();
-    if let Some(inner) = m
+/// Structured accelerator identity ordered `Manufacturer Model Family`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuParts {
+    vendor: String,
+    model: String,
+    family: String,
+}
+
+impl GpuParts {
+    fn format_with(&self, include_vendor: bool, include_family: bool) -> String {
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if include_vendor && !self.vendor.is_empty() {
+            parts.push(&self.vendor);
+        }
+        if !self.model.is_empty() {
+            parts.push(&self.model);
+        }
+        if include_family && !self.family.is_empty() {
+            parts.push(&self.family);
+        }
+        if parts.is_empty() {
+            for fallback in [&self.model, &self.family, &self.vendor] {
+                if !fallback.is_empty() {
+                    return fallback.clone();
+                }
+            }
+            return String::new();
+        }
+        parts.join(" ")
+    }
+}
+
+fn clean_vendor(vendor: &str) -> &str {
+    match vendor.trim().to_ascii_lowercase().as_str() {
+        "nvidia" | "nvidia corporation" => "NVIDIA",
+        "amd" | "ati" | "amd/ati" | "advanced micro devices" | "advanced micro devices, inc." => {
+            "AMD"
+        }
+        "apple" | "apple inc." => "Apple",
+        "intel" | "intel corporation" => "Intel",
+        _ => vendor.trim(),
+    }
+}
+
+fn strip_vendor_prefix(name: &str) -> (Option<&'static str>, &str) {
+    for (prefix, canonical) in [
+        ("Advanced Micro Devices, Inc. [AMD/ATI] ", "AMD"),
+        ("Advanced Micro Devices, Inc. ", "AMD"),
+        ("NVIDIA Corporation ", "NVIDIA"),
+        ("Intel Corporation ", "Intel"),
+        ("Apple Inc. ", "Apple"),
+        ("NVIDIA ", "NVIDIA"),
+        ("AMD/ATI ", "AMD"),
+        ("AMD ", "AMD"),
+        ("ATI ", "AMD"),
+        ("Apple ", "Apple"),
+        ("Intel ", "Intel"),
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return (Some(canonical), rest.trim());
+        }
+    }
+    (None, name.trim())
+}
+
+fn infer_vendor(model: &str) -> Option<&'static str> {
+    if model.starts_with("Radeon ") || model == "Radeon" {
+        Some("AMD")
+    } else if model.eq_ignore_ascii_case("GB10")
+        || model.starts_with("H100")
+        || model.starts_with("H200")
+        || model.starts_with("B100")
+        || model.starts_with("B200")
+        || model.starts_with("A100")
+        || model.starts_with("L40")
+        || model == "L4"
+        || model.starts_with("L4 ")
+        || model.starts_with("RTX ")
+        || model.starts_with("GeForce ")
+    {
+        Some("NVIDIA")
+    } else if model.starts_with("Arc ") {
+        Some("Intel")
+    } else if model.len() >= 2
+        && model.starts_with('M')
+        && model.as_bytes()[1].is_ascii_digit()
+        && model.as_bytes().get(2).is_none_or(|b| *b == b' ')
+    {
+        Some("Apple")
+    } else {
+        None
+    }
+}
+
+fn clean_segment(s: &str) -> (Option<&'static str>, String) {
+    let mut saw_vendor: Option<&'static str> = None;
+    let mut cur = s
+        .replace("Advanced Micro Devices, Inc. [AMD/ATI]", "AMD")
+        .replace("Advanced Micro Devices, Inc.", "AMD")
+        .replace("[AMD/ATI]", "AMD")
+        .replace("AMD/ATI", "AMD");
+    cur = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut slice = cur.as_str();
+    while let (Some(v), rest) = strip_vendor_prefix(slice) {
+        if saw_vendor.is_none() {
+            saw_vendor = Some(v);
+        }
+        slice = rest;
+    }
+    let trimmed = slice.trim();
+    let trimmed = if trimmed.eq_ignore_ascii_case("amd")
+        || trimmed.eq_ignore_ascii_case("ati")
+        || trimmed.eq_ignore_ascii_case("nvidia")
+        || trimmed.eq_ignore_ascii_case("apple")
+        || trimmed.eq_ignore_ascii_case("intel")
+    {
+        if saw_vendor.is_none() {
+            saw_vendor = Some(match trimmed.to_ascii_lowercase().as_str() {
+                "nvidia" => "NVIDIA",
+                "apple" => "Apple",
+                "intel" => "Intel",
+                _ => "AMD",
+            });
+        }
+        ""
+    } else {
+        trimmed
+    };
+    (saw_vendor, trimmed.to_string())
+}
+
+fn strip_graphics_suffix(model: &str) -> &str {
+    model
+        .strip_suffix(" Graphics")
+        .or_else(|| model.strip_suffix(" graphics"))
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(model)
+}
+
+fn parse_gpu_parts(g: &Gpu) -> GpuParts {
+    let mut vendor = clean_vendor(&g.vendor).to_string();
+    let raw = g.model.trim();
+    if raw.is_empty() {
+        return GpuParts {
+            vendor,
+            model: String::new(),
+            family: String::new(),
+        };
+    }
+    // Drop trailing unclosed `[...` truncated by upstream field limits (e.g. `[Radeon Graphi`).
+    let m = match raw.rsplit_once('[') {
+        Some((head, tail)) if !tail.contains(']') && !tail.eq_ignore_ascii_case("amd/ati") => {
+            head.trim()
+        }
+        _ => raw,
+    };
+    let (v1, raw_model, raw_family) = if let Some((head, inner)) = m
         .strip_suffix(']')
         .and_then(|h| h.rsplit_once('['))
-        .map(|(_, p)| p)
+        .map(|(h, p)| (h.trim(), p.trim()))
+        .filter(|(_, p)| !p.eq_ignore_ascii_case("amd/ati"))
     {
-        return inner.trim().to_string();
+        (None, inner, head)
+    } else if let Some((head, inner)) = m
+        .strip_suffix(')')
+        .and_then(|h| h.rsplit_once('('))
+        .map(|(h, p)| (h.trim(), p.trim()))
+        .filter(|(h, p)| !h.is_empty() && !p.is_empty())
+    {
+        (None, head, inner)
+    } else {
+        (None, m, "")
+    };
+    let (v_model, cleaned_model) = clean_segment(raw_model);
+    let (v_family, cleaned_family) = clean_segment(raw_family);
+    let model = strip_graphics_suffix(&cleaned_model).to_string();
+    let family = if cleaned_family.eq_ignore_ascii_case(&model)
+        || cleaned_family.eq_ignore_ascii_case(&vendor)
+    {
+        String::new()
+    } else {
+        cleaned_family
+    };
+    if vendor.is_empty() {
+        vendor = v1
+            .or(v_model)
+            .or(v_family)
+            .or_else(|| infer_vendor(&model))
+            .unwrap_or("")
+            .to_string();
     }
-    match m.split_once('[') {
-        Some((_, rest)) => rest
-            .replace(']', "")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => m.to_string(),
+    GpuParts {
+        vendor,
+        model,
+        family,
     }
+}
+
+#[cfg(test)]
+fn product(model: &str) -> String {
+    parse_gpu_parts(&Gpu {
+        vendor: String::new(),
+        model: model.to_string(),
+        memory: 0,
+    })
+    .format_with(true, true)
 }
 
 /// A sparkline of the last `width` values, scaled to `max` (or the series' own

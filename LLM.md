@@ -545,6 +545,23 @@ jittered doubling wait) and on a 500, 502, 503, 504 or a connection that failed,
 carries a `requestId`, which a cloud session start and every operation that declares one gets, fresh per invocation.
 
 **`hanzo link` is the one way to link a computer** (`commands/link.rs`, `link/`).
+**Git to the Factory** (`link git`, `git-ssh`, `auth ssh-cert`):
+`hanzo auth login` then `hanzo link git` (leave it running) is all a push needs:
+`git push git@git.hanzo.zt:<org>/<repo>.git`. `link git` sets git's global
+`core.sshCommand` to `hanzo git-ssh` (it refuses to replace a command that is not
+`git-ssh`; `doctor --fix` sets the same one) and carries `127.0.0.1:2224` to the
+Factory.
+
+`git-ssh` is a pure-Rust SSH client for Factory hosts, because gitd offers only
+`mlkem768x25519-sha256` and the system OpenSSH may not have it. Its one identity
+is what `auth ssh-cert` writes (`~/.ssh/hanzo_ed25519`, `-cert.pub` beside it),
+minted again when within 5 minutes of expiry; a failed mint fails the push with
+IAM's error. The host key must be in `~/.ssh/known_hosts`. Other hosts go to the
+system `ssh` unchanged; a push to GitHub is refused.
+
+`auth git-credential` answers HTTPS git for `factory.hanzo.ai` and
+`git.hanzo.ai` with the IAM access token.
+
 Hanzo ZT is the network: hanzozt/zt, an OpenZiti fork — not ZeroTier, not WireGuard.
 Controller `https://zt-api.hanzo.ai`, router `edge.zt.hanzo.ai:3022`. `hanzo net` is
 deleted; its verbs are these.

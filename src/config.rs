@@ -1,6 +1,7 @@
 //! CLI configuration — the persisted state of the `hanzo` CLI.
 //!
-//! One file, one source of truth: `~/.config/hanzo/config.toml`. It holds only
+//! One file, one source of truth: `~/.hanzo/config.toml` (`$HANZO_HOME/config.toml`,
+//! with safe legacy read fallback from `~/.config/hanzo/config.toml`). It holds only
 //! NON-SECRET data — cloud endpoint, SDK paths, the selected network + any
 //! custom networks, and wallet METADATA (address, custody, label). Secrets
 //! (IAM tokens, local wallet keys) live in the OS keychain via `keyring`, never
@@ -161,6 +162,15 @@ pub struct AuthState {
     pub provider: Option<String>,
 }
 
+impl AuthState {
+    fn is_empty(&self) -> bool {
+        self.active.is_empty()
+            && self.active_in.is_empty()
+            && self.identities.is_empty()
+            && self.provider.is_none()
+    }
+}
+
 /// Non-secret identity metadata: which principal, on which brand. The token is
 /// in the OS keychain under `{brand}/{owner}/{name}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,24 +312,48 @@ pub struct StoredWallet {
 }
 
 impl Config {
-    /// The default config path: `${XDG_CONFIG_HOME}/hanzo/config.toml`.
+    /// The default config path: `~/.hanzo/config.toml` (`$HANZO_HOME/config.toml`).
     pub fn default_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("hanzo")
-            .join("config.toml")
+        crate::paths::config_path()
     }
 
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        let explicit = path.is_some();
         let config_path = path.unwrap_or_else(Self::default_path);
-        let mut cfg = if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path)
-                .with_context(|| format!("reading config {}", config_path.display()))?;
-            toml::from_str(&content)
-                .with_context(|| format!("parsing config {}", config_path.display()))?
+        let fallback = (!explicit)
+            .then(crate::paths::legacy_config_fallback)
+            .flatten();
+        Self::load_from(config_path, fallback.as_deref(), explicit)
+    }
+
+    fn load_from(config_path: PathBuf, fallback: Option<&Path>, explicit: bool) -> Result<Self> {
+        let read_path = if config_path.exists() {
+            Some(config_path.as_path())
+        } else if !explicit {
+            fallback
+        } else {
+            None
+        };
+        let mut cfg = if let Some(src) = read_path {
+            let content = std::fs::read_to_string(src)
+                .with_context(|| format!("reading config {}", src.display()))?;
+            toml::from_str(&content).with_context(|| format!("parsing config {}", src.display()))?
         } else {
             Self::default()
         };
+        // If `~/.hanzo/config.toml` exists without an `[auth]` table (e.g. symlinked to
+        // Hanzo Dev's config), inherit `[auth]` read-only from legacy `~/.config/hanzo/config.toml`.
+        if !explicit && cfg.auth.is_empty() && config_path.exists() {
+            if let Some(legacy_path) = fallback.filter(|p| *p != config_path.as_path()) {
+                if let Ok(content) = std::fs::read_to_string(legacy_path) {
+                    if let Ok(legacy_cfg) = toml::from_str::<Config>(&content) {
+                        if !legacy_cfg.auth.is_empty() {
+                            cfg.auth = legacy_cfg.auth;
+                        }
+                    }
+                }
+            }
+        }
         cfg.path = config_path;
         Ok(cfg)
     }
@@ -416,7 +450,7 @@ impl Config {
     }
 
     /// Point this config at a throwaway file so a test that exercises `save`
-    /// can never write to the developer's real `~/.config/hanzo/config.toml`
+    /// can never write to the developer's real `~/.hanzo/config.toml`
     /// (an empty `path` falls back to [`Config::default_path`]).
     #[cfg(test)]
     pub fn set_path_for_test(&mut self, path: PathBuf) {
@@ -817,5 +851,38 @@ mod tests {
         let eff: CodeState = toml::from_str("effort = \"xhigh\"").expect("parses");
         assert_eq!(eff.effort.as_deref(), Some("xhigh"));
         assert!(eff.link);
+    }
+
+    #[test]
+    fn primary_without_auth_falls_back_to_legacy_auth_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("hanzo").join("config.toml");
+        let legacy = dir.path().join("xdg").join("config.toml");
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &legacy,
+            "[auth.active]\nhanzo = \"hanzo/legacy\"\n\n[[auth.identities]]\nbrand = \"hanzo\"\nowner = \"hanzo\"\nname = \"legacy\"\n",
+        )
+        .unwrap();
+        std::fs::write(&primary, "[features]\nexample = true\n").unwrap();
+
+        let cfg = Config::load_from(primary.clone(), Some(&legacy), false).unwrap();
+        assert_eq!(cfg.effective_path(), primary);
+        assert_eq!(
+            cfg.auth.active.get("hanzo").map(String::as_str),
+            Some("hanzo/legacy")
+        );
+        assert_eq!(cfg.auth.identities.len(), 1);
+
+        let explicit = Config::load_from(primary.clone(), Some(&legacy), true).unwrap();
+        assert!(explicit.auth.is_empty());
+
+        std::fs::write(&primary, "[auth.active]\nhanzo = \"hanzo/primary\"\n").unwrap();
+        let override_cfg = Config::load_from(primary.clone(), Some(&legacy), false).unwrap();
+        assert_eq!(
+            override_cfg.auth.active.get("hanzo").map(String::as_str),
+            Some("hanzo/primary")
+        );
     }
 }
