@@ -49,7 +49,10 @@ const KEX_STRICT_C: &str = "kex-strict-c-v00@openssh.com";
 const KEX_STRICT_S: &str = "kex-strict-s-v00@openssh.com";
 const CIPHER_AES256_GCM: &str = "aes256-gcm@openssh.com";
 const CLIENT_BANNER: &str = "SSH-2.0-hanzo-git-ssh";
-const DEFAULT_ZT_ADDR: &str = "127.0.0.1:2222";
+/// Default client loopback port for the `git.zt` ZT proxy (non-colliding with
+/// the server's `127.0.0.1:2222` listener on `hostNetwork` nodes such as `dgx`).
+pub(crate) const DEFAULT_ZT_PORT: u16 = 2224;
+const DEFAULT_ZT_ADDR: &str = "127.0.0.1:2224";
 const ZT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_CERT_TIMEOUT: Duration = Duration::from_secs(10);

@@ -460,9 +460,9 @@ pub(crate) enum LinkCommands {
     },
     /// Configure and connect PQ `git.zt` automatically over Hanzo ZT
     Git {
-        /// Local tunnel port for `git.zt`
-        #[arg(long, default_value_t = 2222, value_parser = clap::value_parser!(u16).range(1..))]
-        port: u16,
+        /// Local tunnel port for `git.zt` (default 2224 for client, 2222 for --host)
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
         /// Host local git over Hanzo ZT instead of connecting as client
         #[arg(long)]
         host: bool,

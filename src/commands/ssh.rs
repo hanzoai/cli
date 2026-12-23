@@ -20,7 +20,7 @@ use crate::config::Config;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -78,7 +78,7 @@ async fn over_zt(
     checked?;
 
     let bin = zt::resolve_or_install().await?;
-    if !binds_loopback(&bin)? {
+    if !zt::binds_loopback(&bin)? {
         bail!(
             "{} cannot keep its listener on this machine (no `tunnel proxy --bind`): \
              upgrade zt, or use --via access",
@@ -149,15 +149,13 @@ fn host_key_alias(machine: &str) -> String {
 
 /// `zt tunnel proxy SERVICE:PORT --bind 127.0.0.1 …`.
 fn proxy_args(service: &str, port: u16, token_command: &str) -> Vec<String> {
-    let mut a = zt::args(
+    zt::args(
         &zt::Mode::Proxy {
             service: service.to_string(),
             port,
         },
         token_command,
-    );
-    a.extend(["--bind".to_string(), Ipv4Addr::LOCALHOST.to_string()]);
-    a
+    )
 }
 
 fn destination(host: &str, user: Option<&str>) -> String {
@@ -208,19 +206,6 @@ fn shell_quote(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
     }
-}
-
-/// Whether this zt can keep a proxy listener on loopback.
-fn binds_loopback(bin: &PathBuf) -> Result<bool> {
-    let out = Command::new(bin)
-        .args(["tunnel", "proxy", "--help"])
-        .output()
-        .with_context(|| format!("running {} tunnel proxy --help", bin.display()))?;
-    Ok(help_has_bind(&String::from_utf8_lossy(&out.stdout)))
-}
-
-fn help_has_bind(help: &str) -> bool {
-    help.lines().any(|l| l.trim_start().starts_with("--bind "))
 }
 
 /// A loopback port free right now. The listener closes before zt opens it; a
@@ -355,13 +340,13 @@ mod tests {
 
     #[test]
     fn a_zt_without_bind_is_refused() {
-        assert!(help_has_bind(
+        assert!(zt::help_has_bind(
             "Flags:\n      --bind string   IPv4 address\n  -h, --help"
         ));
-        assert!(!help_has_bind(
+        assert!(!zt::help_has_bind(
             "Flags:\n  -h, --help   help for proxy\n      --binding x"
         ));
-        assert!(!help_has_bind(""));
+        assert!(!zt::help_has_bind(""));
     }
 
     #[test]
