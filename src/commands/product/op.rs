@@ -742,7 +742,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             "Configure and connect PQ git.zt automatically over Hanzo ZT",
             obj_schema(
                 json!({
-                    "port": { "type": "integer", "description": "Local git.zt tunnel port (default 2222)" },
+                    "port": { "type": "integer", "description": "Local git.zt tunnel port (default 2224 for client, 2222 for --host)" },
                     "host": { "type": "boolean", "description": "Host git over ZT instead of connecting as client" },
                     "install": { "type": "boolean", "description": "Install persistent service unit" }
                 }),

@@ -411,3 +411,24 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     assert!(crate::Cli::try_parse_from(["hanzo", "link", "host", "ssh", "127.0.0.1:22"]).is_err());
     assert!(crate::Cli::try_parse_from(["hanzo", "link", "dial", "git.hanzo", "2222"]).is_err());
 }
+
+#[test]
+fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh_config() {
+    assert_eq!(fabric::default_git_port(false), 2224);
+    assert_eq!(fabric::default_git_port(true), 2222);
+
+    let added = fabric::update_git_zt_ssh_config("Host dgx\n  HostName 10.0.0.19\n", 2224)
+        .expect("adds managed stanza");
+    assert!(added.contains("# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2224\n"));
+    assert!(fabric::update_git_zt_ssh_config(&added, 2224).is_none());
+
+    let legacy = "Host dgx\n  HostName 10.0.0.19\n\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n  User git\n";
+    let migrated = fabric::update_git_zt_ssh_config(legacy, 2224).expect("updates managed port");
+    assert!(migrated.contains("  Port 2224\n"));
+    assert!(!migrated.contains("  Port 2222\n"));
+    assert!(migrated.ends_with('\n'));
+    assert!(fabric::update_git_zt_ssh_config(&migrated, 2224).is_none());
+
+    let unmanaged = "Host git.zt\n  HostName 127.0.0.1\n  Port 2299\n";
+    assert!(fabric::update_git_zt_ssh_config(unmanaged, 2224).is_none());
+}

@@ -69,14 +69,28 @@ pub async fn connect_ssh(
     tunnel(cfg, &signer, zt::Mode::Host).await
 }
 
+/// Default local SSH port when hosting `git.zt` (`hanzo link git --host`).
+pub(super) const DEFAULT_GIT_HOST_PORT: u16 = 2222;
+
+/// Default local port for `hanzo link git`: `2224` for client proxy (avoids
+/// colliding with the git server's `127.0.0.1:2222`), `2222` for `--host`.
+pub(super) fn default_git_port(host_mode: bool) -> u16 {
+    if host_mode {
+        DEFAULT_GIT_HOST_PORT
+    } else {
+        crate::commands::git_ssh::DEFAULT_ZT_PORT
+    }
+}
+
 /// `hanzo link git [--port PORT] [--host]` — configure and connect PQ `git.zt`
 /// automatically over Hanzo ZT (or host local git over ZT with `--host`).
 pub async fn connect_git(
     cfg: &mut Config,
-    port: u16,
+    port: Option<u16>,
     host_mode: bool,
     signer: Signer,
 ) -> Result<()> {
+    let port = port.unwrap_or_else(|| default_git_port(host_mode));
     if host_mode {
         let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
         let target = format!("127.0.0.1:{port}");
@@ -106,6 +120,37 @@ pub async fn connect_git(
     tunnel(cfg, &signer, zt::Mode::Proxy { service: fqn, port }).await
 }
 
+const MANAGED_GIT_ZT_HEADER: &str = "# Managed by `hanzo link git`";
+
+/// Add or update the managed `Host git.zt` stanza to point at `127.0.0.1:<port>`.
+/// Returns `None` when no edit is needed (already at `port`, or an unmanaged
+/// `Host git.zt` block is already present).
+pub(super) fn update_git_zt_ssh_config(existing: &str, port: u16) -> Option<String> {
+    let lines: Vec<&str> = existing.lines().collect();
+    if let Some(hdr) = lines.iter().position(|l| l.trim() == MANAGED_GIT_ZT_HEADER) {
+        let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+        for line in out.iter_mut().skip(hdr + 1) {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Host ") && trimmed != "Host git.zt" {
+                break;
+            }
+            if trimmed.starts_with("Port ") {
+                *line = format!("  Port {port}");
+                break;
+            }
+        }
+        let trailing = if existing.ends_with('\n') { "\n" } else { "" };
+        let updated = format!("{}{trailing}", out.join("\n"));
+        return (updated != existing).then_some(updated);
+    }
+    if lines.iter().any(|l| l.trim() == "Host git.zt") {
+        return None;
+    }
+    Some(format!(
+        "{existing}\n{MANAGED_GIT_ZT_HEADER}\nHost git.zt\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
+    ))
+}
+
 /// Idempotently ensure a `Host git.zt` stanza exists in `~/.ssh/config` pointing at
 /// `127.0.0.1:<port>` so `git clone git@git.zt:org/repo.git` works with zero ceremony.
 pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
@@ -121,14 +166,9 @@ pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
     }
     let cfg_path = ssh_dir.join("config");
     let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == "Host git.zt") {
+    let Some(updated) = update_git_zt_ssh_config(&existing, port) else {
         return Ok(());
-    }
-    let block = format!(
-        "\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
-    );
-    let mut updated = existing;
-    updated.push_str(&block);
+    };
     std::fs::write(&cfg_path, updated).context("writing ~/.ssh/config")?;
     #[cfg(unix)]
     {
@@ -250,8 +290,14 @@ async fn tunnel(cfg: &Config, signer: &Signer, mode: zt::Mode) -> Result<()> {
     let bin = zt::resolve_or_install().await?;
     let command = signer.tunnel_command(cfg)?;
     if let zt::Mode::Proxy { port, .. } = &mode {
+        if !zt::binds_loopback(&bin)? {
+            bail!(
+                "{} cannot keep its listener on this machine (no `tunnel proxy --bind`): upgrade zt",
+                bin.display()
+            );
+        }
         println!(
-            "{} listening on every interface at :{port} (zt's proxy mode)",
+            "{} listening on 127.0.0.1:{port} (zt's proxy mode)",
             "→".green()
         );
     }

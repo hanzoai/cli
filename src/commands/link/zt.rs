@@ -9,7 +9,8 @@ use crate::commands::{launch, vm};
 use anyhow::{anyhow, bail, Context, Result};
 use hanzo_client::tls_client;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The Hanzo ZT controller every tunnel signs in to.
 pub const CONTROLLER: &str = "https://zt-api.hanzo.ai";
@@ -44,8 +45,8 @@ const DIGESTS: &[(&str, &str)] = &[
 pub enum Mode {
     /// Host every service this identity is bound to.
     Host,
-    /// Listen on `port` (every interface — zt's proxy mode has no bind flag) and
-    /// carry each connection to `service`.
+    /// Listen on `127.0.0.1:port` (`--bind 127.0.0.1`) and carry each connection
+    /// to `service`.
     Proxy { service: String, port: u16 },
 }
 
@@ -57,6 +58,7 @@ pub fn args(mode: &Mode, token_command: &str) -> Vec<String> {
         Mode::Proxy { service, port } => {
             a.push("proxy".into());
             a.push(format!("{service}:{port}"));
+            a.extend(["--bind", "127.0.0.1"].map(String::from));
         }
     }
     a.extend(["--controller", CONTROLLER, "--token-command", token_command].map(String::from));
@@ -288,6 +290,19 @@ impl Watch {
     }
 }
 
+/// Whether this `zt` binary can bind proxy listeners to loopback (`--bind`).
+pub(crate) fn binds_loopback(bin: &Path) -> Result<bool> {
+    let out = Command::new(bin)
+        .args(["tunnel", "proxy", "--help"])
+        .output()
+        .with_context(|| format!("running {} tunnel proxy --help", bin.display()))?;
+    Ok(help_has_bind(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub(crate) fn help_has_bind(help: &str) -> bool {
+    help.lines().any(|l| l.trim_start().starts_with("--bind "))
+}
+
 /// `zt` on this machine: `HANZO_ZT_BIN`, then PATH, then `~/.local/bin/zt` —
 /// and when none exists, the pinned release installed there.
 pub async fn resolve_or_install() -> Result<PathBuf> {
@@ -382,7 +397,10 @@ mod tests {
             },
             "hanzo auth token",
         );
-        assert_eq!(a[..3], ["tunnel", "proxy", "k8s.hanzo:26443"]);
+        assert_eq!(
+            a[..5],
+            ["tunnel", "proxy", "k8s.hanzo:26443", "--bind", "127.0.0.1"]
+        );
         assert_eq!(
             a.last().unwrap(),
             "hanzo auth token",
