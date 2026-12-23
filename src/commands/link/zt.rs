@@ -44,9 +44,52 @@ const DIGESTS: &[(&str, &str)] = &[
 pub enum Mode {
     /// Host every service this identity is bound to.
     Host,
-    /// Listen on `port` (every interface — zt's proxy mode has no bind flag) and
-    /// carry each connection to `service`.
+    /// Listen on `port` and carry each connection to `service`.
     Proxy { service: String, port: u16 },
+}
+
+/// Optional flags supported by this machine's `zt tunnel proxy`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyCaps {
+    pub bind: bool,
+    pub dial_only: bool,
+}
+
+impl ProxyCaps {
+    pub fn from_help(help: &str) -> Self {
+        let has = |flag: &str| help.lines().any(|l| l.trim_start().starts_with(flag));
+        Self {
+            bind: has("--bind "),
+            dial_only: has("--dial-only"),
+        }
+    }
+}
+
+/// Probe `zt tunnel proxy --help` for `--bind` and `--dial-only`.
+pub fn proxy_caps(bin: &std::path::Path) -> Result<ProxyCaps> {
+    let out = std::process::Command::new(bin)
+        .args(["tunnel", "proxy", "--help"])
+        .output()
+        .with_context(|| format!("running {} tunnel proxy --help", bin.display()))?;
+    Ok(ProxyCaps::from_help(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Append supported loopback-bind and dial-only flags to a `zt tunnel proxy` argv.
+pub fn proxy_args(service: &str, port: u16, token_command: &str, caps: ProxyCaps) -> Vec<String> {
+    let mut a = args(
+        &Mode::Proxy {
+            service: service.to_string(),
+            port,
+        },
+        token_command,
+    );
+    if caps.bind {
+        a.extend(["--bind".to_string(), "127.0.0.1".to_string()]);
+    }
+    if caps.dial_only {
+        a.push("--dial-only".to_string());
+    }
+    a
 }
 
 /// The tunnel's argv after the binary.
@@ -447,5 +490,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("sha256 mismatch"), "{err}");
+    }
+
+    #[test]
+    fn proxy_caps_detects_bind_and_dial_only_flags() {
+        let legacy = "Flags:\n  -h, --help   help for proxy\n";
+        assert_eq!(
+            ProxyCaps::from_help(legacy),
+            ProxyCaps {
+                bind: false,
+                dial_only: false,
+            }
+        );
+        let modern = "Flags:\n      --bind string   IPv4 address\n      --dial-only     Do not host\n";
+        let caps = ProxyCaps::from_help(modern);
+        assert_eq!(
+            caps,
+            ProxyCaps {
+                bind: true,
+                dial_only: true,
+            }
+        );
+        let a = proxy_args("ssh.evo.hanzo", 40022, "hanzo auth token", caps);
+        assert_eq!(a[..3], ["tunnel", "proxy", "ssh.evo.hanzo:40022"]);
+        assert!(a.windows(2).any(|w| w == ["--bind", "127.0.0.1"]));
+        assert!(a.contains(&"--dial-only".to_string()));
     }
 }
