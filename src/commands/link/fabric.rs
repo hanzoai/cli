@@ -121,12 +121,18 @@ pub async fn connect_git(
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let fqn = caller.scope("git.hanzo")?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
+    let bin = zt::resolve_or_install().await?;
+    let caps = zt::proxy_caps(&bin)?;
     let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
         anyhow!(
             "{who} has no identity on Hanzo ZT — run `hanzo link` first to join the fabric"
         )
     })?;
-    let checked = session.dial_only(&who).await;
+    let checked = if caps.dial_only {
+        Ok(())
+    } else {
+        session.dial_only(&who).await
+    };
     session.close().await;
     checked?;
     let what = format!("connect PQ git.zt ({fqn}) on 127.0.0.1:{port}");
@@ -292,7 +298,13 @@ pub async fn dial(
             caller.org
         )
     })?;
-    let checked = session.dial_only(&who).await;
+    let bin = zt::resolve_or_install().await?;
+    let caps = zt::proxy_caps(&bin)?;
+    let checked = if caps.dial_only {
+        Ok(())
+    } else {
+        session.dial_only(&who).await
+    };
     session.close().await;
     checked?;
     let (id, what) = (format!("dial-{fqn}"), format!("dial {fqn} on :{port}"));
@@ -327,10 +339,20 @@ async fn tunnel(
 ) -> Result<()> {
     let bin = zt::resolve_or_install().await?;
     let command = signer.tunnel_command(cfg)?;
+    let caps = if matches!(mode, zt::Mode::Proxy { .. }) {
+        zt::proxy_caps(&bin)?
+    } else {
+        zt::ProxyCaps::default()
+    };
     if !install.install {
         if let zt::Mode::Proxy { port, .. } = &mode {
+            let where_bound = if caps.bind {
+                "127.0.0.1"
+            } else {
+                "every interface"
+            };
             println!(
-                "{} listening on every interface at :{port} (zt's proxy mode)",
+                "{} listening on {where_bound}:{port} (zt's proxy mode)",
                 "→".green()
             );
         }
@@ -338,7 +360,11 @@ async fn tunnel(
             zt::Mode::Host => Guard::Host(zt::Watch::new(&command)),
             zt::Mode::Proxy { port, .. } => Guard::Proxy(*port),
         };
-        return supervise(&bin, &zt::args(&mode, &command), guard).await;
+        let argv = match &mode {
+            zt::Mode::Host => zt::args(&mode, &command),
+            zt::Mode::Proxy { service, port } => zt::proxy_args(service, *port, &command, caps),
+        };
+        return supervise(&bin, &argv, guard).await;
     }
     // A unit that can never sign in is not worth installing.
     network::run_token_command(&command)

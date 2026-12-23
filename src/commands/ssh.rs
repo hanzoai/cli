@@ -20,7 +20,7 @@ use crate::config::Config;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -68,28 +68,33 @@ async fn over_zt(
     let service = service_name(machine);
     let caller = Caller::sign_in(cfg, None).await?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
-    let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
-        anyhow!("{who} has no identity on Hanzo ZT: ask an admin to grant dial on {service}")
-    })?;
-    // A dial whose identity may host something would also become a host for
-    // it (see `Session::dial_only`); refuse before any listener opens.
-    let checked = session.dial_only(&who).await;
-    session.close().await;
-    checked?;
-
     let bin = zt::resolve_or_install().await?;
-    if !binds_loopback(&bin)? {
+    let caps = zt::proxy_caps(&bin)?;
+    if !caps.bind {
         bail!(
             "{} cannot keep its listener on this machine (no `tunnel proxy --bind`): \
              upgrade zt, or use --via access",
             bin.display()
         );
     }
+    let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
+        anyhow!("{who} has no identity on Hanzo ZT: ask an admin to grant dial on {service}")
+    })?;
+    // Older zt builds host Bind-permitted services even in proxy mode; only skip
+    // the preflight refusal when `zt tunnel proxy --dial-only` is supported.
+    let checked = if caps.dial_only {
+        Ok(())
+    } else {
+        session.dial_only(&who).await
+    };
+    session.close().await;
+    checked?;
+
     let port = free_port()?;
     let token_command = Signer::default().tunnel_command(cfg)?;
     let mut tunnel = Tunnel(
         Command::new(&bin)
-            .args(proxy_args(&service, port, &token_command))
+            .args(zt::proxy_args(&service, port, &token_command, caps))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -148,16 +153,17 @@ fn host_key_alias(machine: &str) -> String {
 }
 
 /// `zt tunnel proxy SERVICE:PORT --bind 127.0.0.1 …`.
+#[cfg(test)]
 fn proxy_args(service: &str, port: u16, token_command: &str) -> Vec<String> {
-    let mut a = zt::args(
-        &zt::Mode::Proxy {
-            service: service.to_string(),
-            port,
-        },
+    zt::proxy_args(
+        service,
+        port,
         token_command,
-    );
-    a.extend(["--bind".to_string(), Ipv4Addr::LOCALHOST.to_string()]);
-    a
+        zt::ProxyCaps {
+            bind: true,
+            dial_only: false,
+        },
+    )
 }
 
 fn destination(host: &str, user: Option<&str>) -> String {
@@ -210,17 +216,9 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Whether this zt can keep a proxy listener on loopback.
-fn binds_loopback(bin: &PathBuf) -> Result<bool> {
-    let out = Command::new(bin)
-        .args(["tunnel", "proxy", "--help"])
-        .output()
-        .with_context(|| format!("running {} tunnel proxy --help", bin.display()))?;
-    Ok(help_has_bind(&String::from_utf8_lossy(&out.stdout)))
-}
-
+#[cfg(test)]
 fn help_has_bind(help: &str) -> bool {
-    help.lines().any(|l| l.trim_start().starts_with("--bind "))
+    zt::ProxyCaps::from_help(help).bind
 }
 
 /// A loopback port free right now. The listener closes before zt opens it; a
