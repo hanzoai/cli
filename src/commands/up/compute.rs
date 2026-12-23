@@ -14,7 +14,9 @@
 //! `—`, never 0.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -626,7 +628,12 @@ impl Board {
                 // Each GPU's own readings, where this machine has `nvidia-smi`.
                 // The driver and CUDA versions do not change while it runs.
                 let versions = probe_versions().await;
-                while let Some(rows) = probe_gpus().await {
+                loop {
+                    let rows = match probe_gpus().await {
+                        GpuProbe::Live(rows) | GpuProbe::Cached(rows) => rows,
+                        GpuProbe::Busy => Vec::new(),
+                        GpuProbe::Unavailable => break,
+                    };
                     let gpus = Gpus {
                         rows,
                         driver: versions.0.clone(),
@@ -2495,44 +2502,201 @@ pub fn parse_nvidia_smi(csv: &str) -> Vec<GpuLive> {
         .collect()
 }
 
-/// Asks `nvidia-smi` about every GPU; `None` where this machine has none to ask.
-async fn probe_gpus() -> Option<Vec<GpuLive>> {
-    let run = |fields: &str| {
-        tokio::process::Command::new("nvidia-smi")
-            .arg(format!("--query-gpu={fields}"))
-            .arg("--format=csv,noheader,nounits")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-    };
-    let out = tokio::time::timeout(Duration::from_secs(4), run(SMI_FIELDS))
-        .await
-        .ok()?
-        .ok()?;
-    if out.status.success() {
-        return Some(parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)));
+/// Process-wide single-flight lock preventing overlapping `nvidia-smi` spawns.
+/// If a child blocks in kernel `D` state (e.g. NVIDIA RM write lock contention),
+/// the guard stays held by the reaper task until that child actually exits so
+/// subsequent ticks never pile up hundreds of stuck `nvidia-smi` processes.
+static NVIDIA_SMI_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Last successful `nvidia-smi` snapshot, returned gracefully when a new probe
+/// is skipped because an earlier child is still in flight or timed out.
+static LAST_GPU_SNAPSHOT: OnceLock<Mutex<Option<Vec<GpuLive>>>> = OnceLock::new();
+
+/// Per-invocation timeout before unblocking the caller and signaling the child.
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// RAII single-flight guard for `nvidia-smi`. Always resets `NVIDIA_SMI_IN_FLIGHT`
+/// on normal completion, early return, or panic unwind.
+struct NvidiaSmiGuard;
+
+impl NvidiaSmiGuard {
+    fn try_acquire() -> Option<Self> {
+        NVIDIA_SMI_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
     }
-    // A driver that has renamed the throttle field still answers for the rest.
-    let short = SMI_FIELDS.rsplit_once(',')?.0;
-    let out = tokio::time::timeout(Duration::from_secs(4), run(short))
+}
+
+impl Drop for NvidiaSmiGuard {
+    fn drop(&mut self) {
+        NVIDIA_SMI_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn nvidia_smi_in_flight() -> bool {
+    NVIDIA_SMI_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+fn last_gpu_snapshot() -> Option<Vec<GpuLive>> {
+    LAST_GPU_SNAPSHOT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn store_gpu_snapshot(rows: Vec<GpuLive>) {
+    *LAST_GPU_SNAPSHOT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(rows);
+}
+
+#[derive(Debug)]
+enum SmiRun {
+    Output(std::process::Output),
+    NotFound,
+    BusyOrTimedOut,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum GpuProbe {
+    Live(Vec<GpuLive>),
+    Cached(Vec<GpuLive>),
+    Busy,
+    Unavailable,
+}
+
+/// Runs `program` under the process-wide `NVIDIA_SMI_IN_FLIGHT` single-flight
+/// guard with a bounded timeout. On timeout the caller is unblocked immediately
+/// while the reaper task signals kill and holds the guard until the child exits
+/// (critical when a child is stuck in uninterruptible Linux kernel `D` state).
+async fn run_nvidia_smi_guarded(program: &str, args: &[&str], timeout: Duration) -> SmiRun {
+    let Some(guard) = NvidiaSmiGuard::try_acquire() else {
+        return SmiRun::BusyOrTimedOut;
+    };
+    let mut child = match tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SmiRun::NotFound,
+        Err(_) => return SmiRun::BusyOrTimedOut,
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<std::process::Output>>();
+    tokio::spawn(async move {
+        let guard = guard;
+        let stdout_pipe = child.stdout.take();
+        let read_stdout = async move {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+            }
+            buf
+        };
+        match tokio::time::timeout(timeout, async {
+            let (stdout, status) = tokio::join!(read_stdout, child.wait());
+            status.map(|status| std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            })
+        })
         .await
-        .ok()?
-        .ok()?;
-    out.status
-        .success()
-        .then(|| parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout)))
+        {
+            Ok(Ok(output)) => {
+                // Child already exited and was reaped; release the guard before
+                // waking the caller so an immediate follow-up sees the slot free.
+                drop(guard);
+                let _ = tx.send(Some(output));
+            }
+            Ok(Err(_)) => {
+                drop(guard);
+                let _ = tx.send(None);
+            }
+            Err(_) => {
+                // Timed out: unblock the caller right away, signal kill, and keep
+                // `guard` held until the child is actually reaped.
+                let _ = tx.send(None);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                drop(guard);
+            }
+        }
+    });
+
+    match rx.await {
+        Ok(Some(out)) => SmiRun::Output(out),
+        _ => SmiRun::BusyOrTimedOut,
+    }
+}
+
+/// Asks `nvidia-smi` about every GPU with single-flight protection. Returns the
+/// last cached snapshot (or `Busy`) if another probe is still in flight or
+/// timed out, and `Unavailable` where this machine has no `nvidia-smi`.
+async fn probe_gpus() -> GpuProbe {
+    probe_gpus_with("nvidia-smi", NVIDIA_SMI_TIMEOUT).await
+}
+
+async fn probe_gpus_with(program: &str, timeout: Duration) -> GpuProbe {
+    let query_full = format!("--query-gpu={SMI_FIELDS}");
+    let cached_or_busy = || match last_gpu_snapshot() {
+        Some(prev) => GpuProbe::Cached(prev),
+        None => GpuProbe::Busy,
+    };
+
+    match run_nvidia_smi_guarded(
+        program,
+        &[&query_full, "--format=csv,noheader,nounits"],
+        timeout,
+    )
+    .await
+    {
+        SmiRun::NotFound => return GpuProbe::Unavailable,
+        SmiRun::BusyOrTimedOut => return cached_or_busy(),
+        SmiRun::Output(out) if out.status.success() => {
+            let rows = parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout));
+            store_gpu_snapshot(rows.clone());
+            return GpuProbe::Live(rows);
+        }
+        SmiRun::Output(_) => {}
+    }
+
+    // A driver that has renamed the throttle field still answers for the rest.
+    let Some((short, _)) = SMI_FIELDS.rsplit_once(',') else {
+        return GpuProbe::Unavailable;
+    };
+    let query_short = format!("--query-gpu={short}");
+    match run_nvidia_smi_guarded(
+        program,
+        &[&query_short, "--format=csv,noheader,nounits"],
+        timeout,
+    )
+    .await
+    {
+        SmiRun::NotFound => GpuProbe::Unavailable,
+        SmiRun::BusyOrTimedOut => cached_or_busy(),
+        SmiRun::Output(out) if out.status.success() => {
+            let rows = parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout));
+            store_gpu_snapshot(rows.clone());
+            GpuProbe::Live(rows)
+        }
+        SmiRun::Output(_) => GpuProbe::Unavailable,
+    }
 }
 
 /// The driver and CUDA versions, once: from `nvidia-smi`'s own header, else the
 /// kernel module's `/proc/driver/nvidia/version`. A field that is not a version
 /// number (a driver that prints `Deprecated, see …`) is unknown and left out.
 async fn probe_versions() -> (Option<String>, Option<String>) {
-    let out = tokio::process::Command::new("nvidia-smi")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let text = match tokio::time::timeout(Duration::from_secs(4), out).await {
-        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).to_string(),
+    let text = match run_nvidia_smi_guarded("nvidia-smi", &[], NVIDIA_SMI_TIMEOUT).await {
+        SmiRun::Output(out) => String::from_utf8_lossy(&out.stdout).to_string(),
         _ => String::new(),
     };
     let (driver, cuda) = parse_versions(&text);

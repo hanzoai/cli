@@ -1964,3 +1964,125 @@ fn review_flip_gpu_sends_nothing_to_an_http_proxy() {
         "the proxy was reached"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nvidia_smi_single_flight_prevents_overlapping_probes_and_recovers_from_panic_and_timeout()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Panic safety: dropping `NvidiaSmiGuard` during unwind clears the atomic.
+    assert!(!nvidia_smi_in_flight());
+    let panicked = std::panic::catch_unwind(|| {
+        let _guard = NvidiaSmiGuard::try_acquire().expect("acquire before panic");
+        assert!(nvidia_smi_in_flight());
+        assert!(
+            NvidiaSmiGuard::try_acquire().is_none(),
+            "second acquire must fail while guard is held"
+        );
+        panic!("simulated panic while holding nvidia-smi guard");
+    });
+    assert!(panicked.is_err());
+    assert!(
+        !nvidia_smi_in_flight(),
+        "guard must reset NVIDIA_SMI_IN_FLIGHT on panic unwind"
+    );
+
+    // 2. Concurrent callers must not spawn overlapping probes; skipped callers get cached snapshot.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let count_file = dir.path().join("invocations.log");
+    let fake_smi = dir.path().join("fake-nvidia-smi");
+    let script = format!(
+        "#!/bin/sh\necho hit >> '{}'\nsleep 0.25\nprintf '%s' '{}'\n",
+        count_file.display(),
+        SMI_VAN.replace('\'', "'\\''")
+    );
+    std::fs::write(&fake_smi, script).expect("write fake-nvidia-smi");
+    std::fs::set_permissions(&fake_smi, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod +x");
+    let prog = fake_smi.to_string_lossy().to_string();
+
+    // Seed cache with one live probe first so overlapping callers can verify cached fallback.
+    let initial = probe_gpus_with(&prog, Duration::from_secs(2)).await;
+    let expected_rows = match initial {
+        GpuProbe::Live(rows) => {
+            assert_eq!(rows.len(), 2);
+            rows
+        }
+        other => panic!("expected initial Live probe, got {other:?}"),
+    };
+    assert!(!nvidia_smi_in_flight());
+    // Clear invocation counter before the concurrent storm.
+    std::fs::write(&count_file, "").expect("reset counter");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let p = prog.clone();
+        handles.push(tokio::spawn(async move {
+            probe_gpus_with(&p, Duration::from_secs(2)).await
+        }));
+    }
+
+    let mut live_count = 0usize;
+    let mut cached_count = 0usize;
+    for h in handles {
+        match h.await.expect("join") {
+            GpuProbe::Live(rows) => {
+                assert_eq!(rows, expected_rows);
+                live_count += 1;
+            }
+            GpuProbe::Cached(rows) => {
+                assert_eq!(rows, expected_rows);
+                cached_count += 1;
+            }
+            other => panic!("unexpected probe outcome during concurrent storm: {other:?}"),
+        }
+    }
+    assert_eq!(live_count, 1, "exactly one caller should execute the probe");
+    assert_eq!(
+        cached_count, 7,
+        "all overlapping callers must fall back to the cached snapshot"
+    );
+    let hits = std::fs::read_to_string(&count_file)
+        .expect("read counter")
+        .lines()
+        .count();
+    assert_eq!(hits, 1, "only 1 subprocess may have been spawned, got {hits}");
+    assert!(
+        !nvidia_smi_in_flight(),
+        "guard must reset cleanly once the in-flight probe exits"
+    );
+
+    // 3. Timeout: caller unblocks promptly with cached snapshot, child is killed & reaped, guard resets.
+    let slow_smi = dir.path().join("slow-nvidia-smi");
+    std::fs::write(&slow_smi, "#!/bin/sh\nsleep 10\n").expect("write slow-nvidia-smi");
+    std::fs::set_permissions(&slow_smi, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod +x");
+    let slow_prog = slow_smi.to_string_lossy().to_string();
+
+    let t0 = std::time::Instant::now();
+    let timed_out = probe_gpus_with(&slow_prog, Duration::from_millis(80)).await;
+    assert_eq!(
+        timed_out,
+        GpuProbe::Cached(expected_rows),
+        "timed-out probe should return cached snapshot gracefully"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "caller must unblock promptly at timeout"
+    );
+
+    // Wait briefly for the reaper task to finish killing & reaping the timed-out child.
+    let mut cleared = false;
+    for _ in 0..80 {
+        if !nvidia_smi_in_flight() {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cleared,
+        "guard must reset once the timed-out child is killed and reaped"
+    );
+}
