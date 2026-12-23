@@ -209,8 +209,13 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             }) => {
                 commands::link::connect_ssh(&mut config, machine, port, user, signer, args).await?;
             }
-            Some(LinkCommands::Git { port, host, signer }) => {
-                commands::link::connect_git(&mut config, port, host, signer).await?;
+            Some(LinkCommands::Git {
+                port,
+                host,
+                members,
+                signer,
+            }) => {
+                commands::link::connect_git(&mut config, port, host, members, signer).await?;
             }
             Some(LinkCommands::Ls { signer }) => {
                 commands::link::status(&mut config, signer).await?

@@ -744,6 +744,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
                 json!({
                     "port": { "type": "integer", "description": "Local git.zt tunnel port (default 2224 for client, 2222 for --host)" },
                     "host": { "type": "boolean", "description": "Host git over ZT instead of connecting as client" },
+                    "members": { "type": "boolean", "description": "With host: publish git for every member of the org to dial" },
                     "install": { "type": "boolean", "description": "Install persistent service unit" }
                 }),
                 &[],

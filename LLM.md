@@ -588,8 +588,12 @@ hanzo link folders                           this machine's granted folders
   `<name>.<org>.zt`; then `POST /v1/network/identities {roles:["<name>-host"]}` with
   the HOST's token. Cloud refuses a `-host` role for a service the org lacks, so the
   order is fixed (`hanzo up --link` had it backwards through `net`). Publishing,
-  unpublishing and roles are a STEWARD's (org admin, platform, or the org's machine
-  client — cloud 29df3216cb); a 403 says so and points at `--token-command`.
+  unpublishing, joining and roles are a STEWARD's (org admin, platform, or the org's
+  machine client); a 403 says so and points at `--token-command`.
+- **Dialing takes a grant.** A service of the org's is dialed with its `<name>-dial`
+  role (`Caller::take_dial`, asked only when the fabric does not already admit the
+  caller), or by every member when published with `members: true`
+  (`link git --host --members`).
 - **The platform's objects are invisible here, by design.** `engine.hanzo` and
   `k8s.hanzo` and their identities (`grid.hanzo`, `link.hanzo`, `dgx.hanzo`) carry
   role `platform`, are pinned by universe `infra/aws/k8s/link-fabric.sh`, and never
@@ -599,7 +603,7 @@ hanzo link folders                           this machine's granted folders
   of a tenant steward's `DELETE`, which removes an identity left with no org role.
   So bare `link` and `link dial` skip the ensure for it, `link host NAME` refuses
   it, and `link host` with no NAME touches no API (dgx's engine host). `link dial`
-  ensures an identity only for a service its org lists.
+  takes a role only for a service its org lists.
 - **HOSTING AND DIALING ARE TWO IDENTITIES — the rule, enforced.** zt has no
   dial-only mode: `zt tunnel proxy` also HOSTS every service its identity may bind.
   A dialer that may bind is one more terminator for those services, forwarding to

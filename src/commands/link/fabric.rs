@@ -65,7 +65,7 @@ pub async fn connect_ssh(
     }
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let target = format!("127.0.0.1:{port}");
-    let dns = self::publish(&caller, "ssh", &target).await?;
+    let dns = self::publish(&caller, "ssh", &target, false).await?;
     println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
     tunnel(cfg, &signer, zt::Mode::Host).await
 }
@@ -83,19 +83,20 @@ pub(super) fn default_git_port(host_mode: bool) -> u16 {
     }
 }
 
-/// `hanzo link git [--port PORT] [--host]` — configure and connect PQ `git.zt`
+/// `hanzo link git [--port PORT] [--host [--members]]` — configure and connect PQ `git.zt`
 /// automatically over Hanzo ZT (or host local git over ZT with `--host`).
 pub async fn connect_git(
     cfg: &mut Config,
     port: Option<u16>,
     host_mode: bool,
+    members: bool,
     signer: Signer,
 ) -> Result<()> {
     let port = port.unwrap_or_else(|| default_git_port(host_mode));
     if host_mode {
         let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
         let target = format!("127.0.0.1:{port}");
-        let dns = self::publish(&caller, "git", &target).await?;
+        let dns = self::publish(&caller, "git", &target, members).await?;
         println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
         return tunnel(cfg, &signer, zt::Mode::Host).await;
     }
@@ -108,8 +109,12 @@ pub async fn connect_git(
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
     let caps = zt::proxy_caps(&bin)?;
-    let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
-        anyhow!("{who} has no identity on Hanzo ZT — run `hanzo link` first to join the fabric")
+    let session = admitted(&caller, &fqn).await?.ok_or_else(|| {
+        anyhow!(
+            "{who} has no identity on Hanzo ZT: an admin of {} (or its machine client) joins \
+             the fabric with `hanzo link`",
+            caller.org
+        )
     })?;
     let checked = if caps.dial_only {
         Ok(())
@@ -185,11 +190,12 @@ pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
 pub async fn host(
     cfg: &mut Config,
     publish: Option<(String, String)>,
+    members: bool,
     signer: Signer,
 ) -> Result<()> {
     if let Some((name, target)) = publish {
         let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
-        let dns = self::publish(&caller, &name, &target).await?;
+        let dns = self::publish(&caller, &name, &target, members).await?;
         println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
     }
     tunnel(cfg, &signer, zt::Mode::Host).await
@@ -199,20 +205,26 @@ pub async fn host(
 /// identity: those roles are universe's `link-fabric.sh` to set, and an org role
 /// would put the identity in reach of a tenant steward's DELETE. `session` is the
 /// caller's own, `None` when it has no identity on the fabric yet. Returns the
-/// identity's name.
+/// identity's name. Joining is a steward's act: a member already there keeps
+/// their identity, and one who is not gets cloud's refusal.
 pub(super) async fn join(caller: &Caller, session: Option<&zt::Session>) -> Result<String> {
-    if let Some(s) = session {
-        let me = s.me().await?;
-        if me.platform() {
-            return Ok(format!("{} (the platform's)", me.name));
-        }
+    let me = match session {
+        Some(s) => Some(s.me().await?),
+        None => None,
+    };
+    if let Some(me) = me.as_ref().filter(|me| me.platform()) {
+        return Ok(format!("{} (the platform's)", me.name));
     }
-    Ok(caller.ensure(&[]).await?.name)
+    match caller.ensure(&[]).await {
+        Ok(id) => Ok(id.name),
+        Err(e) => me.map(|me| me.name).ok_or(e),
+    }
 }
 
 /// Put `name` on the caller's org network, forwarding to `target`, and make the
-/// caller its host. Idempotent. Returns the name the fabric answers at.
-pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String> {
+/// caller its host. `members` opens it to every identity of the org. Idempotent.
+/// Returns the name the fabric answers at.
+pub async fn publish(caller: &Caller, name: &str, target: &str, members: bool) -> Result<String> {
     let name = network::label(name)?;
     let (host, port) = network::host_port(target)?;
     if let Some(s) = zt::Session::open(&caller.token).await? {
@@ -238,14 +250,37 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
             "{} {fqn} is already published (`hanzo link rm {name}` first to point it elsewhere)",
             "·".dimmed()
         );
+        if members {
+            println!(
+                "{} --members takes effect when a service is published: it was left as it is",
+                "·".dimmed()
+            );
+        }
         format!("{fqn}.zt")
     } else {
-        caller.publish(&name, &host, port).await?.dns
+        caller.publish(&name, &host, port, members).await?.dns
     };
     // The role names the service, and cloud refuses one for a service the org
     // does not have — so it is taken after the publish, never before.
     caller.ensure(&[format!("{name}-host")]).await?;
     Ok(dns)
+}
+
+/// The caller's session once it may dial `fqn`: a service of the org's the fabric
+/// does not admit it to yet takes its dial role first. The platform's identity is
+/// left alone.
+async fn admitted(caller: &Caller, fqn: &str) -> Result<Option<zt::Session>> {
+    let session = zt::Session::open(&caller.token).await?;
+    if let Some(s) = &session {
+        if s.me().await?.platform() || s.dials(fqn).await? {
+            return Ok(session);
+        }
+    }
+    caller.take_dial(fqn).await?;
+    match session {
+        Some(s) => Ok(Some(s)),
+        None => zt::Session::open(&caller.token).await,
+    }
 }
 
 /// `hanzo link dial SERVICE PORT` — carry local `PORT` to a service.
@@ -267,13 +302,11 @@ pub async fn dial(cfg: &mut Config, service: String, port: u16, signer: Signer) 
         }
     };
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
-    let mut session = zt::Session::open(&caller.token).await?;
-    if listed {
-        join(&caller, session.as_ref()).await?;
-        if session.is_none() {
-            session = zt::Session::open(&caller.token).await?;
-        }
-    }
+    let session = if listed {
+        admitted(&caller, &fqn).await?
+    } else {
+        zt::Session::open(&caller.token).await?
+    };
     let session = session.ok_or_else(|| {
         anyhow!(
             "{who} has no identity on Hanzo ZT, and {fqn} is not {}'s to put it there",

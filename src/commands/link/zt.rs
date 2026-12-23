@@ -202,6 +202,17 @@ impl Session {
     /// service breaks for every caller, and a dialer reaching its own service
     /// hangs every other circuit.
     pub async fn bindable(&self) -> Result<Vec<(String, String)>> {
+        self.granted("Bind").await
+    }
+
+    /// Whether this identity may dial the service named `service`.
+    pub async fn dials(&self, service: &str) -> Result<bool> {
+        let dialable = self.granted("Dial").await?;
+        Ok(dialable.iter().any(|(_, name)| name == service))
+    }
+
+    /// The services this identity is granted `permission` on, by id and name.
+    async fn granted(&self, permission: &str) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         let mut offset = 0;
         loop {
@@ -212,7 +223,7 @@ impl Session {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            out.extend(bound(data));
+            out.extend(granting(data, permission));
             offset += data.len();
             let total = page["meta"]["pagination"]["totalCount"]
                 .as_u64()
@@ -261,14 +272,14 @@ impl Session {
     }
 }
 
-/// The services a page grants `Bind` on, by id and name.
-fn bound(services: &[Value]) -> Vec<(String, String)> {
+/// The services a page grants `permission` on, by id and name.
+fn granting(services: &[Value], permission: &str) -> Vec<(String, String)> {
     services
         .iter()
         .filter(|s| {
             s["permissions"]
                 .as_array()
-                .is_some_and(|p| p.iter().any(|p| p == "Bind"))
+                .is_some_and(|p| p.iter().any(|p| p == permission))
         })
         .filter_map(|s| {
             Some((
@@ -457,7 +468,7 @@ mod tests {
             {"id": "3", "name": "engine.hanzo", "permissions": ["Bind"]},
             {"id": "4", "name": "odd.acme"}
         ]);
-        let names: Vec<String> = bound(page.as_array().unwrap())
+        let names: Vec<String> = granting(page.as_array().unwrap(), "Bind")
             .into_iter()
             .map(|(_, n)| n)
             .collect();

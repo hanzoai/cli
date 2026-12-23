@@ -6,7 +6,8 @@
 //! whose externalId is the token's `sub` exists, carrying the org's role — and the
 //! tunnel then signs in with that same token. A service is `<name>.<org>` on the
 //! fabric, answering at `<name>.<org>.zt`; hosting it takes the `<name>-host`
-//! role. Publishing, unpublishing and taking a role are a STEWARD's acts (an
+//! role, dialing it the `<name>-dial` role unless it is published for members.
+//! Joining, publishing, unpublishing and taking a role are a STEWARD's acts (an
 //! admin of the org, or the org's own machine client), and a refusal says so.
 //!
 //! Services and identities the platform holds for itself (they carry the
@@ -133,14 +134,56 @@ impl Caller {
         let v = self
             .send(Method::POST, "/v1/network/identities", Some(body))
             .await
-            .map_err(|e| steward(e, "taking a role on the network", &self.org))?;
+            .map_err(|e| {
+                let what = if roles.is_empty() {
+                    "joining"
+                } else {
+                    "taking a role on the network"
+                };
+                steward(e, what, &self.org)
+            })?;
         serde_json::from_value(v).context("decode network identity")
     }
 
+    /// Take `fqn`'s dial role, for an identity the fabric does not let dial it
+    /// yet. Only a service of the org's has one to take; anything else is the
+    /// fabric's to decide and nothing is asked.
+    pub async fn take_dial(&self, fqn: &str) -> Result<()> {
+        let org = &self.org;
+        let Some(label) = fqn
+            .strip_suffix(&format!(".{org}"))
+            .filter(|l| !l.contains('.'))
+        else {
+            return Ok(());
+        };
+        let body = json!({ "roles": [format!("{label}-dial")] });
+        match self
+            .send(Method::POST, "/v1/network/identities", Some(body))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if refused(&e) => Err(anyhow!(
+                "{fqn} is not open to {org}'s members: an admin of {org} (or its machine client, \
+                 with --token-command) dials it, or joins you and republishes it with --members"
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Publish `name` on the org's network, forwarding to `host:port` on whichever
-    /// identity carries its host role.
-    pub async fn publish(&self, name: &str, host: &str, port: u16) -> Result<Published> {
-        let body = json!({ "name": name, "host": host, "port": port });
+    /// identity carries its host role. `members` opens it to every identity of the
+    /// org; otherwise only holders of its dial role reach it.
+    pub async fn publish(
+        &self,
+        name: &str,
+        host: &str,
+        port: u16,
+        members: bool,
+    ) -> Result<Published> {
+        let mut body = json!({ "name": name, "host": host, "port": port });
+        if members {
+            body["members"] = Value::Bool(true);
+        }
         let v = self
             .send(Method::POST, "/v1/network/services", Some(body))
             .await
@@ -176,16 +219,24 @@ impl Caller {
     }
 }
 
+/// Whether the server answered 403.
+fn refused(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<hanzo_client::Error>(),
+        Some(hanzo_client::Error::Api { status: 403, .. })
+    )
+}
+
 /// A 403 from the network is the steward rule; say who may, beside what the
 /// server said.
 fn steward(e: anyhow::Error, what: &str, org: &str) -> anyhow::Error {
-    match e.downcast_ref::<hanzo_client::Error>() {
-        Some(hanzo_client::Error::Api { status: 403, .. }) => anyhow!(
-            "{e}\n{what} on {org}'s network is for a steward: an admin of {org}, or {org}'s own \
-             machine client (pass its token with --token-command)"
-        ),
-        _ => e,
+    if !refused(&e) {
+        return e;
     }
+    anyhow!(
+        "{e}\n{what} on {org}'s network is for a steward: an admin of {org}, or {org}'s own \
+         machine client (pass its token with --token-command)"
+    )
 }
 
 /// Run a token command the way zt does — no shell, split on whitespace — and
@@ -481,7 +532,7 @@ pub(crate) mod tests {
     async fn publish_sends_the_service_and_returns_its_dns() {
         let fake = Fake::serve(201, r#"{"id":"svc_1","name":"web","dns":"web.acme.zt"}"#).await;
         let p = caller(&fake.base, None)
-            .publish("web", "127.0.0.1", 8080)
+            .publish("web", "127.0.0.1", 8080, false)
             .await
             .unwrap();
         assert_eq!(p.dns, "web.acme.zt");
@@ -506,13 +557,90 @@ pub(crate) mod tests {
         )
         .await;
         let err = caller(&fake.base, None)
-            .publish("web", "127.0.0.1", 8080)
+            .publish("web", "127.0.0.1", 8080, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("403"), "{msg}");
         assert!(msg.contains("is for a steward: an admin of acme"), "{msg}");
         assert!(msg.contains("--token-command"), "{msg}");
+    }
+
+    /// A service published for the org's members says so; otherwise the field
+    /// is left out.
+    #[tokio::test]
+    async fn publish_for_members_says_so() {
+        let fake = Fake::serve(201, r#"{"id":"svc_1","name":"git","dns":"git.acme.zt"}"#).await;
+        caller(&fake.base, None)
+            .publish("git", "127.0.0.1", 2222, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&fake.one().4).unwrap(),
+            json!({"name": "git", "host": "127.0.0.1", "port": 2222, "members": true})
+        );
+    }
+
+    /// Dialing a service of the org's takes its dial role.
+    #[tokio::test]
+    async fn dialing_takes_the_services_dial_role() {
+        let fake = Fake::serve(201, r#"{"id":"idn_1","name":"box","externalId":"sub_1"}"#).await;
+        caller(&fake.base, None)
+            .take_dial("web.acme")
+            .await
+            .unwrap();
+        let (method, path, _, _, body) = fake.one();
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("POST", "/v1/network/identities")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"roles": ["web-dial"]})
+        );
+    }
+
+    /// A member is refused the role: one error that says why and what opens it.
+    #[tokio::test]
+    async fn a_member_dials_only_a_service_open_to_them() {
+        let refused = r#"{"error":"joining the network is for an admin of the org"}"#;
+        let fake = Fake::serve(403, refused).await;
+        let err = caller(&fake.base, None)
+            .take_dial("web.acme")
+            .await
+            .unwrap_err();
+        assert_eq!(err.chain().count(), 1, "{err:?}");
+        let err = err.to_string();
+        assert!(
+            err.contains("web.acme is not open to acme's members"),
+            "{err}"
+        );
+        assert!(err.contains("--members"), "{err}");
+    }
+
+    /// Another org's service, and a fabric name no publish makes, are the
+    /// fabric's to decide: no role is asked for.
+    #[tokio::test]
+    async fn no_dial_role_is_asked_for_a_service_not_the_orgs() {
+        let fake = Fake::serve(500, "{}").await;
+        let c = caller(&fake.base, None);
+        c.take_dial("git.hanzo").await.unwrap();
+        c.take_dial("ssh.dgx.acme").await.unwrap();
+    }
+
+    /// A member nobody has put on the network is told so once, in words.
+    #[tokio::test]
+    async fn a_member_without_a_grant_is_told_who_joins_them() {
+        let fake = Fake::serve(403, r#"{"error":"joining the network is for a steward"}"#).await;
+        let err = crate::commands::link::fabric::join(&caller(&fake.base, None), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.chain().count(), 1, "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("joining on acme's network is for a steward"),
+            "{msg}"
+        );
     }
 
     #[tokio::test]

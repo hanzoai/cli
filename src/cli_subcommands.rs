@@ -464,6 +464,9 @@ pub(crate) enum LinkCommands {
         /// Host local git over Hanzo ZT instead of connecting as client
         #[arg(long)]
         host: bool,
+        /// With --host: publish git for every member of the org to dial
+        #[arg(long, requires = "host")]
+        members: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
     },
