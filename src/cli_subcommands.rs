@@ -357,9 +357,11 @@ pub(crate) enum BotCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ComputeCommands {
-    /// Fleet devices, provider accounts, usage, and target selection
-    Devices(commands::devices::DevicesArgs),
-    /// Discover linked compute fleet workers (`/v1/fleet/workers`)
+    /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/devices`)
+    Machines(commands::machines::MachinesArgs),
+    /// Available GPUs across linked and cloud machines (`/v1/gpus`)
+    Gpus(commands::machines::GpusArgs),
+    /// Discover linked compute fleet machines (`/v1/devices`)
     Fleet(commands::science::MachinesArgs),
     /// Manage the local microVM (`start|stop|resize|status`) or pass args through to `hanzo-vm`
     #[command(disable_help_flag = true)]
@@ -450,24 +452,20 @@ pub(crate) enum LinkCommands {
         user: Option<String>,
         #[command(flatten)]
         signer: commands::link::Signer,
-        #[command(flatten)]
-        install: commands::link::Install,
         /// Additional arguments forwarded to `ssh` when connecting to a machine
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Configure and connect PQ `git.zt` automatically over Hanzo ZT
     Git {
-        /// Local tunnel port for `git.zt`
-        #[arg(long, default_value_t = 2222, value_parser = clap::value_parser!(u16).range(1..))]
-        port: u16,
+        /// Local tunnel port for `git.zt` (default 2224 for client, 2222 for --host)
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
         /// Host local git over Hanzo ZT instead of connecting as client
         #[arg(long)]
         host: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
-        #[command(flatten)]
-        install: commands::link::Install,
     },
     /// List active Hanzo ZT linked services and machine link status
     Ls {
@@ -481,13 +479,9 @@ pub(crate) enum LinkCommands {
         signer: commands::link::Signer,
     },
     /// Grant a local folder to cloud coding runs
-    Grant {
-        folder: PathBuf,
-    },
+    Grant { folder: PathBuf },
     /// Revoke a granted local folder
-    Revoke {
-        folder: PathBuf,
-    },
+    Revoke { folder: PathBuf },
     /// List folders granted to cloud coding runs
     Folders,
     /// Inspect, export, diff, and sync `~/.hanzo/dev/AGENTS.md` across linked machines
@@ -758,6 +752,8 @@ pub(crate) enum CloudCommands {
         user: Option<String>,
         #[arg(long, value_enum, default_value_t)]
         via: commands::ssh::Via,
+        #[command(flatten)]
+        signer: commands::link::Signer,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -851,9 +847,15 @@ pub(crate) enum CloudCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ServiceCommands {
-    Start { name: String },
-    Stop { name: String },
-    Restart { name: String },
+    Start {
+        name: String,
+    },
+    Stop {
+        name: String,
+    },
+    Restart {
+        name: String,
+    },
     List {
         #[arg(long)]
         json: bool,
@@ -862,8 +864,12 @@ pub(crate) enum ServiceCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum AppCommands {
-    Start { name: Option<String> },
-    Stop { name: Option<String> },
+    Start {
+        name: Option<String>,
+    },
+    Stop {
+        name: Option<String>,
+    },
     List {
         #[arg(long)]
         json: bool,
@@ -933,7 +939,9 @@ pub(crate) enum UpCommands {
 pub(crate) enum NetworkCommands {
     List,
     Current,
-    Use { name: String },
+    Use {
+        name: String,
+    },
     Status {
         #[arg(long)]
         json: bool,
@@ -1206,6 +1214,15 @@ pub(crate) enum AuthCommands {
         #[arg(long)]
         network: Option<String>,
     },
+    /// Git credential helper for factory.hanzo.ai and git.hanzo.ai
+    #[command(name = "git-credential")]
+    GitCredential {
+        /// Git credential operation (`get`, `store`, or `erase`)
+        #[arg(value_enum)]
+        operation: commands::auth::GitCredentialOp,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+    },
     /// Manage SSH public keys via Hanzo IAM (`list`, `add`, `delete`)
     #[command(name = "ssh-key")]
     SshKey {
@@ -1223,10 +1240,10 @@ pub(crate) enum AuthCommands {
         #[arg(long, value_name = "PATH")]
         key: Option<std::path::PathBuf>,
         /// Requested certificate lifetime (e.g. `1h`, `4h`, `8h`)
-        #[arg(long, default_value = "4h")]
+        #[arg(long, default_value = commands::auth::DEFAULT_SSH_CERT_TTL)]
         ttl: String,
         /// Target audience embedded in `aud@hanzo.ai` (defaults to `hanzo-git`)
-        #[arg(long, default_value = "hanzo-git")]
+        #[arg(long, default_value = commands::auth::DEFAULT_SSH_CERT_AUDIENCE)]
         audience: String,
         /// Optional comma-separated IP/CIDR list for the `source-address` critical option
         #[arg(long, value_name = "CIDR")]

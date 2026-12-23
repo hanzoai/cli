@@ -337,7 +337,7 @@ pub async fn session(config: &mut Config, mut args: SessionArgs, target: Target)
                 {
                     std::env::set_var(hanzo_gen::learning::ENGINE_URL_ENV, &url);
                 }
-                eprintln!("project learning: auto-enabled for local private AI ({url})");
+                tracing::debug!("project learning: auto-enabled for local private AI ({url})");
             }
         }
     }

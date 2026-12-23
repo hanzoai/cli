@@ -627,7 +627,87 @@ fn build_remote_compile_command(
     cmd
 }
 
-/// Pure-Rust `.hmem` v1 binary compiler with SPDX license check + 13-gram decontamination gate.
+fn collect_hmem_facts_from_path(
+    input: &Path,
+    domain: &str,
+    license: &str,
+    out: &mut Vec<hanzo_gen::learning::hmem::HmemFact>,
+) -> Result<()> {
+    use hanzo_gen::learning::hmem::{derive_cue_from_text, HmemFact};
+
+    let mut files = Vec::new();
+    if input.is_file() {
+        files.push(input.to_path_buf());
+    } else if input.is_dir() {
+        let mut stack = vec![input.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
+            entries.sort();
+            for p in entries {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+    }
+
+    for file in files {
+        let fname = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname == "license" || fname.starts_with("license.") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let src_label = file.display().to_string();
+        for (idx, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let trimmed = line.trim();
+            let text = if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("principle")
+                            .or_else(|| v.get("text"))
+                            .or_else(|| v.get("content"))
+                            .or_else(|| v.get("question"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| trimmed.to_string())
+            } else {
+                trimmed.to_string()
+            };
+            let clean = text.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            out.push(HmemFact {
+                fact_id: format!("{domain}:{}:{idx}", out.len()),
+                cue: derive_cue_from_text(clean),
+                principle: clean.to_string(),
+                equation_or_mechanism: String::new(),
+                domain_dimension: domain.to_string(),
+                l3_ptr: format!("{src_label}#L{}", idx + 1),
+                source_repo: src_label.clone(),
+                license: license.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Pure-Rust `.hmem` v1 binary compiler powered by `hanzo_gen::learning::hmem`
+/// (parallel PLE-hashed quantized memory bank compiler) with SPDX license check +
+/// inverted-index 13-gram decontamination gate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_hmem_v1_sources(
     pkg_name: Option<&str>,
@@ -640,6 +720,11 @@ pub(crate) fn compile_hmem_v1_sources(
     manifest: &str,
     register_pkg: bool,
 ) -> Result<Value> {
+    use hanzo_gen::learning::hmem::{
+        compile_hmem_from_facts, derive_cue_from_text, CollisionPolicy, HmemCompileConfig,
+        HmemFact, PleHashConfig, RowQuant, DEFAULT_HEAD_WIDTH, HMEM_COMPILER_VERSION,
+    };
+
     if inputs.is_empty() {
         bail!("no corpus inputs found for `hanzo memory build`");
     }
@@ -649,6 +734,8 @@ pub(crate) fn compile_hmem_v1_sources(
     let mut ds_hasher = Sha256::new();
     let mut proof_hasher = Sha256::new();
     let mut from_list = Vec::with_capacity(inputs.len());
+    let mut first_report = None;
+    let mut facts = Vec::new();
 
     for input in inputs {
         // Also detect embedded restrictive license on each input path
@@ -670,42 +757,83 @@ pub(crate) fn compile_hmem_v1_sources(
         proof_hasher.update(report.proof_sha256.as_bytes());
         proof_hasher.update(b"\n");
         from_list.push(input.display().to_string());
+        if first_report.is_none() {
+            first_report = Some(report);
+        }
+        collect_hmem_facts_from_path(input, domain, &clean_license, &mut facts)?;
     }
 
-    let dataset_sha256 = if inputs.len() == 1 {
-        run_decontam(&inputs[0], manifest, DEFAULT_NGRAM_SIZE)?.dataset_sha256
+    let (dataset_sha256, decontam_proof_sha256) = if inputs.len() == 1 {
+        let rep = first_report.expect("non-empty inputs");
+        (rep.dataset_sha256, rep.proof_sha256)
     } else {
-        let mut s = String::with_capacity(64);
+        let mut ds = String::with_capacity(64);
         for b in ds_hasher.finalize() {
-            let _ = write!(s, "{b:02x}");
+            let _ = write!(ds, "{b:02x}");
         }
-        s
-    };
-    let decontam_proof_sha256 = if inputs.len() == 1 {
-        run_decontam(&inputs[0], manifest, DEFAULT_NGRAM_SIZE)?.proof_sha256
-    } else {
-        let mut s = String::with_capacity(64);
+        let mut pr = String::with_capacity(64);
         for b in proof_hasher.finalize() {
-            let _ = write!(s, "{b:02x}");
+            let _ = write!(pr, "{b:02x}");
         }
-        s
+        (ds, pr)
     };
 
-    let mut meta = Map::from_iter([
-        ("format".into(), json!("hmem.v1")),
-        ("compiler".into(), json!("hanzo-cli-rust")),
-        ("domain".into(), json!(domain)),
-        ("quant".into(), json!(quant.as_str())),
-        ("quant_mode".into(), json!(quant.compiler_arg())),
-        ("license".into(), json!(clean_license)),
-        ("dataset_sha256".into(), json!(dataset_sha256)),
-        ("decontam_policy".into(), json!(DECONTAM_POLICY)),
-        ("decontam_manifest".into(), json!(manifest)),
-        ("decontam_passed".into(), json!(true)),
-        ("decontam_proof_sha256".into(), json!(decontam_proof_sha256)),
-        ("records_indexed".into(), json!(total_records)),
-        ("created_at".into(), json!(Utc::now().to_rfc3339())),
-    ]);
+    let bank_id = pkg_name.unwrap_or(domain).to_string();
+    let row_quant = match quant {
+        MemoryQuant::Int4 => RowQuant::Int4,
+        MemoryQuant::Int8 => RowQuant::Int8,
+        MemoryQuant::Fp16 | MemoryQuant::F32 => RowQuant::F32,
+    };
+    let compile_cfg = HmemCompileConfig {
+        bank_id: bank_id.clone(),
+        namespace: format!("domain/{domain}"),
+        head_width: DEFAULT_HEAD_WIDTH,
+        quant: row_quant,
+        ple: PleHashConfig::zen7_default(),
+        collision_policy: CollisionPolicy::Average,
+        source_repo: from_list.join(","),
+        base_model_sha256: base_model_sha256.map(str::to_string),
+        ..Default::default()
+    };
+    if facts.is_empty() {
+        facts.push(HmemFact {
+            fact_id: format!("{bank_id}:0"),
+            cue: derive_cue_from_text(&format!("{bank_id} {domain}")),
+            principle: format!("Verified memory bank {bank_id} for domain {domain}"),
+            equation_or_mechanism: String::new(),
+            domain_dimension: domain.to_string(),
+            l3_ptr: from_list.first().cloned().unwrap_or_default(),
+            source_repo: from_list.first().cloned().unwrap_or_default(),
+            license: clean_license.clone(),
+        });
+    }
+    let (bank, compile_report) = compile_hmem_from_facts(&facts, &compile_cfg)?;
+
+    let mut meta = match serde_json::to_value(&bank)? {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    meta.insert("format".into(), json!("hmem.v1"));
+    meta.insert("compiler".into(), json!(HMEM_COMPILER_VERSION));
+    meta.insert("domain".into(), json!(domain));
+    meta.insert("quant_mode".into(), json!(quant.compiler_arg()));
+    meta.insert("license".into(), json!(clean_license));
+    meta.insert("dataset_sha256".into(), json!(dataset_sha256));
+    meta.insert("decontam_policy".into(), json!(DECONTAM_POLICY));
+    meta.insert("decontam_manifest".into(), json!(manifest));
+    meta.insert("decontam_passed".into(), json!(true));
+    meta.insert("decontam_proof_sha256".into(), json!(decontam_proof_sha256));
+    meta.insert("records_indexed".into(), json!(total_records));
+    meta.insert("hmem_unique_rows".into(), json!(compile_report.unique_rows));
+    meta.insert(
+        "hmem_content_sha256".into(),
+        json!(compile_report.content_sha256),
+    );
+    meta.insert(
+        "hmem_ple_fingerprint".into(),
+        json!(compile_report.ple_hash_fingerprint),
+    );
+    meta.insert("created_at".into(), json!(Utc::now().to_rfc3339()));
     if let Some(name) = pkg_name {
         meta.insert("name".into(), json!(name));
         meta.insert("bank_id".into(), json!(name));
@@ -950,8 +1078,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         let (workers, authorized) = match seam {
             Some(s) if !wants_local => {
                 let tok_ok = s.current_token().ok().is_some_and(|t| !t.trim().is_empty());
-                let w = if tok_ok && matches!(eff_on, ExecTarget::Auto | ExecTarget::Node(_))
-                {
+                let w = if tok_ok && matches!(eff_on, ExecTarget::Auto | ExecTarget::Node(_)) {
                     runtime::fetch_fleet_workers(s).await.unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1138,9 +1265,7 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
 
     // Enforce permissive SPDX license (fail closed on missing/restrictive license!).
     let raw_license = non_empty_opt(args.license.as_deref())
-        .or_else(|| {
-            non_empty_opt(validated.metadata.get("license").and_then(Value::as_str))
-        })
+        .or_else(|| non_empty_opt(validated.metadata.get("license").and_then(Value::as_str)))
         .or_else(|| pkg_entry.as_ref().map(|p| p.license.clone()))
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -1369,10 +1494,7 @@ fn default_bank_cache_dir() -> PathBuf {
     {
         return PathBuf::from(dir.trim());
     }
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("hanzo")
-        .join("memory-banks")
+    crate::paths::cache_dir().join("memory-banks")
 }
 
 async fn download_verified_hmem(
@@ -1536,13 +1658,16 @@ pub(crate) async fn mount_bank(seam: &Seam, args: &MountArgs, cache_dir: &Path) 
             .get("data")
             .filter(|v| v.is_object())
             .unwrap_or(&dl_resp);
-        let url = non_empty_opt(str_field(payload, &["download_url", "url"]))
-            .ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing download_url"))?;
+        let url = non_empty_opt(str_field(payload, &["download_url", "url"])).ok_or_else(|| {
+            anyhow::anyhow!("download response for '{bank_id}' missing download_url")
+        })?;
         let expected_sha = normalize_sha256(
             payload
                 .get("sha256")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("download response for '{bank_id}' missing sha256"))?,
+                .ok_or_else(|| {
+                    anyhow::anyhow!("download response for '{bank_id}' missing sha256")
+                })?,
             "download sha256",
         )?;
         let dest = cache_dir.join(format!("{bank_id}-{}.hmem", &expected_sha[..12]));
@@ -1995,7 +2120,9 @@ mod tests {
     #[test]
     fn one_verb_per_operation_and_cli_parsing() {
         let root = crate::Cli::command();
-        let mem = root.find_subcommand("memory").expect("memory group mounted");
+        let mem = root
+            .find_subcommand("memory")
+            .expect("memory group mounted");
         assert_eq!(
             (
                 mem.get_visible_aliases().count(),
@@ -2065,7 +2192,12 @@ mod tests {
             panic!("build")
         };
         assert_eq!(
-            (t.quant, t.study.as_deref(), t.exec.effective_on(), t.exec.json),
+            (
+                t.quant,
+                t.study.as_deref(),
+                t.exec.effective_on(),
+                t.exec.json
+            ),
             (
                 MemoryQuant::Int4,
                 Some("st-1"),
@@ -2102,7 +2234,10 @@ mod tests {
         else {
             panic!("publish")
         };
-        assert_eq!((p.license.as_deref(), p.price_per_call), (Some("apache-2.0"), Some(50)));
+        assert_eq!(
+            (p.license.as_deref(), p.price_per_call),
+            (Some("apache-2.0"), Some(50))
+        );
 
         let MemoryCommands::Buy(b) = TestCli::try_parse_from(["hanzo", "buy", "bank-1"])
             .unwrap()
@@ -2112,7 +2247,13 @@ mod tests {
         };
         assert_eq!(b.mode, PurchaseMode::Metered);
         let MemoryCommands::Mount(m) = TestCli::try_parse_from([
-            "hanzo", "mount", "bank-1", "--model", "zen7", "--namespace", "chem",
+            "hanzo",
+            "mount",
+            "bank-1",
+            "--model",
+            "zen7",
+            "--namespace",
+            "chem",
         ])
         .unwrap()
         .memory
@@ -2183,18 +2324,18 @@ mod tests {
         assert_eq!(verified["verified"], json!(true));
 
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/fleet/workers") => MockResp::Json(
+            ("GET", "/v1/devices") => MockResp::Json(
                 200,
-                json!({"workers": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
+                json!({"devices": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
             ),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
             ("GET", p)
-                if p == "/v1/flow/namespaces/runs/activities"
-                    || p.starts_with("/v1/flow/namespaces/runs/activities?") =>
+                if p == "/v1/workflow/namespaces/gpu-jobs/activities"
+                    || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
             {
                 MockResp::Json(200, json!({"activities": []}))
             }
-            ("POST", "/v1/flow/namespaces/runs/activities") => MockResp::Json(
+            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(
                 200,
                 json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"}),
             ),
@@ -2235,10 +2376,13 @@ mod tests {
         let log = reqs.lock().unwrap();
         let post = log
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/flow/namespaces/runs/activities")
+            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
             .unwrap();
         let cmd = post.body["input"]["command"].as_str().unwrap();
-        assert!(!cmd.contains("python"), "must not shell out to python: {cmd}");
+        assert!(
+            !cmd.contains("python"),
+            "must not shell out to python: {cmd}"
+        );
         for needle in [
             "hanzo memory build",
             "gpqa-exclusion-manifest-v1",
@@ -2264,12 +2408,16 @@ mod tests {
         std::fs::write(&valid_path, &hmem_bytes).unwrap();
 
         let no_cert_path = dir.path().join("nocert.hmem");
-        let no_cert_bytes = make_valid_hmem(&json!({"bank_id": "chem-v1", "license": "apache-2.0"}));
+        let no_cert_bytes =
+            make_valid_hmem(&json!({"bank_id": "chem-v1", "license": "apache-2.0"}));
         std::fs::write(&no_cert_path, &no_cert_bytes).unwrap();
 
         let bad_path = dir.path().join("bad.hmem");
-        std::fs::write(&bad_path, b"NOPE\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00{}")
-            .unwrap();
+        std::fs::write(
+            &bad_path,
+            b"NOPE\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00{}",
+        )
+        .unwrap();
 
         let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/v1/chain/hanzo/rpc") => {
@@ -2434,12 +2582,18 @@ mod tests {
         .await;
         *cloud_url_slot.lock().unwrap() = cloud_url.clone();
 
-        let (engine_url, engine_reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/memory/banks/mount") => MockResp::Json(200, json!({"action": "mount", "mvcc_rev": 2})),
-            ("POST", "/v1/memory/banks/unmount") => MockResp::Json(200, json!({"action": "unmount", "mvcc_rev": 3, "removed": true})),
-            _ => MockResp::Json(404, json!({"error": "not found"})),
-        })
-        .await;
+        let (engine_url, engine_reqs) =
+            spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/v1/memory/banks/mount") => {
+                    MockResp::Json(200, json!({"action": "mount", "mvcc_rev": 2}))
+                }
+                ("POST", "/v1/memory/banks/unmount") => MockResp::Json(
+                    200,
+                    json!({"action": "unmount", "mvcc_rev": 3, "removed": true}),
+                ),
+                _ => MockResp::Json(404, json!({"error": "not found"})),
+            })
+            .await;
         let seam = Seam::for_http_test(&cloud_url, "tok-market", None);
 
         assert_eq!(

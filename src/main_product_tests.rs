@@ -30,20 +30,35 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
 
     // `factory` keeps status/runs/build/cancel/rerun — NO nested `factory git` or `factory ci`.
     let factory = merged.find_subcommand("factory").expect("factory");
-    assert!(factory.find_subcommand("git").is_none(), "factory git must be removed");
-    assert!(factory.find_subcommand("ci").is_none(), "factory ci must be removed");
+    assert!(
+        factory.find_subcommand("git").is_none(),
+        "factory git must be removed"
+    );
+    assert!(
+        factory.find_subcommand("ci").is_none(),
+        "factory ci must be removed"
+    );
     for verb in ["status", "runs", "cancel", "rerun", "build"] {
         assert!(factory.find_subcommand(verb).is_some(), "factory {verb}");
     }
 
     // Flat top-level `git`, `ci`, `cd` resolve cleanly to their backing product & local ops.
     for (argv, expected_path) in [
-        (["hanzo", "git", "repos", "list"].as_slice(), "/v1/git/repos"),
+        (
+            ["hanzo", "git", "repos", "list"].as_slice(),
+            "/v1/git/repos",
+        ),
         (["hanzo", "git", "keys", "list"].as_slice(), "/v1/git/keys"),
         (["hanzo", "ci", "runs"].as_slice(), "/v1/ci/runs"),
-        (["hanzo", "cd", "applications", "list"].as_slice(), "/v1/deploy/applications"),
+        (
+            ["hanzo", "cd", "applications", "list"].as_slice(),
+            "/v1/deploy/applications",
+        ),
         (["hanzo", "cd", "live"].as_slice(), "/v1/deploy/live"),
-        (["hanzo", "cd", "clusters"].as_slice(), "/v1/deploy/clusters"),
+        (
+            ["hanzo", "cd", "clusters"].as_slice(),
+            "/v1/deploy/clusters",
+        ),
     ] {
         let m = merged
             .clone()
@@ -72,13 +87,34 @@ fn generated_cloud_products_resolve_under_cloud_and_absorbed_canonical_nouns() {
 
     // Mounted under `hanzo cloud <product>`
     for (argv, expected_path) in [
-        (["hanzo", "cloud", "code", "search"].as_slice(), "/v1/code/search"),
-        (["hanzo", "cloud", "code", "index"].as_slice(), "/v1/code/index"),
-        (["hanzo", "cloud", "billing", "invoices", "list"].as_slice(), "/v1/billing/invoices"),
-        (["hanzo", "cloud", "models", "list"].as_slice(), "/v1/models"),
-        (["hanzo", "cloud", "kms", "health"].as_slice(), "/v1/kms/health"),
-        (["hanzo", "cloud", "kms", "secrets", "list"].as_slice(), "/v1/kms/secrets"),
-        (["hanzo", "cloud", "eval", "datasets", "list"].as_slice(), "/v1/eval/datasets"),
+        (
+            ["hanzo", "cloud", "code", "search"].as_slice(),
+            "/v1/code/search",
+        ),
+        (
+            ["hanzo", "cloud", "code", "index"].as_slice(),
+            "/v1/code/index",
+        ),
+        (
+            ["hanzo", "cloud", "billing", "invoices", "list"].as_slice(),
+            "/v1/billing/invoices",
+        ),
+        (
+            ["hanzo", "cloud", "models", "list"].as_slice(),
+            "/v1/models",
+        ),
+        (
+            ["hanzo", "cloud", "kms", "health"].as_slice(),
+            "/v1/kms/health",
+        ),
+        (
+            ["hanzo", "cloud", "kms", "secrets", "list"].as_slice(),
+            "/v1/kms/secrets",
+        ),
+        (
+            ["hanzo", "cloud", "eval", "datasets", "list"].as_slice(),
+            "/v1/eval/datasets",
+        ),
     ] {
         let m = merged
             .clone()
@@ -95,7 +131,14 @@ fn generated_cloud_products_resolve_under_cloud_and_absorbed_canonical_nouns() {
     // Local hand-written commands resolve locally (None from product::resolve)
     let m = merged
         .clone()
-        .try_get_matches_from(["hanzo", "cloud", "kms", "sign", "a.bin", "--ephemeral-dry-run"])
+        .try_get_matches_from([
+            "hanzo",
+            "cloud",
+            "kms",
+            "sign",
+            "a.bin",
+            "--ephemeral-dry-run",
+        ])
         .expect("local cloud kms sign parses");
     assert!(commands::product::resolve(&hand, &m).is_none());
 }
@@ -113,18 +156,15 @@ fn science_absorbs_eval_and_research_artifacts() {
     let Some(Commands::Science(s)) = Cli::from_arg_matches(&m).unwrap().command else {
         panic!("expected Science")
     };
-    assert!(matches!(s.command, Some(commands::science::ScienceCommand::Eval(_))));
+    assert!(matches!(
+        s.command,
+        Some(commands::science::ScienceCommand::Eval(_))
+    ));
 
     let m = merged
         .clone()
         .try_get_matches_from([
-            "hanzo",
-            "science",
-            "eval",
-            "run",
-            "--suite",
-            "core",
-            "--json",
+            "hanzo", "science", "eval", "run", "--suite", "core", "--json",
         ])
         .expect("`hanzo science eval run` parses");
     assert!(commands::product::resolve(&hand, &m).is_none());
@@ -229,15 +269,19 @@ fn agent_owns_mcp_autopilot_rsi_bot_inbox_prompt() {
 }
 
 #[test]
-fn compute_owns_devices_fleet_vm_runner_status_and_link_is_top_level() {
+fn compute_owns_machines_gpus_fleet_vm_runner_status_and_link_is_top_level() {
     let hand = Cli::command();
     let merged = commands::product::augment(hand.clone());
 
     for argv in [
-        ["hanzo", "compute", "devices", "--class", "cuda", "--state", "online", "--json"].as_slice(),
-        ["hanzo", "compute", "devices", "accounts", "--json"].as_slice(),
-        ["hanzo", "compute", "devices", "usage", "--json"].as_slice(),
-        ["hanzo", "compute", "devices", "use", "dev_dgx01", "--json"].as_slice(),
+        [
+            "hanzo", "compute", "machines", "--class", "cuda", "--state", "online", "--json",
+        ]
+        .as_slice(),
+        ["hanzo", "compute", "machines", "accounts", "--json"].as_slice(),
+        ["hanzo", "compute", "machines", "usage", "--json"].as_slice(),
+        ["hanzo", "compute", "machines", "use", "mch_dgx01", "--json"].as_slice(),
+        ["hanzo", "compute", "gpus", "--json"].as_slice(),
         ["hanzo", "link", "ls"].as_slice(),
         ["hanzo", "link", "ssh"].as_slice(),
         ["hanzo", "link", "git"].as_slice(),
@@ -257,12 +301,34 @@ fn compute_owns_devices_fleet_vm_runner_status_and_link_is_top_level() {
         );
     }
 
+    // `hanzo devices` and `hanzo compute devices` are spelled `compute machines`.
+    assert!(
+        merged.find_subcommand("devices").is_none(),
+        "top-level `devices` subcommand must be deleted"
+    );
+    assert!(
+        merged
+            .find_subcommand("compute")
+            .unwrap()
+            .find_subcommand("devices")
+            .is_none(),
+        "`hanzo compute devices` must be deleted"
+    );
+    for gone in [
+        ["hanzo", "compute", "devices"].as_slice(),
+        ["hanzo", "cloud", "devices"].as_slice(),
+    ] {
+        assert!(
+            merged.clone().try_get_matches_from(gone).is_err(),
+            "{gone:?} must be deleted"
+        );
+    }
+
     // Absorbed generated `/v1/compute/clusters` resolves directly under `hanzo compute`.
     let m = merged
         .try_get_matches_from(["hanzo", "compute", "clusters", "list"])
         .expect("absorbed `hanzo compute clusters list` parses");
-    let Some(commands::product::Resolved::Leaf { op, .. }) =
-        commands::product::resolve(&hand, &m)
+    let Some(commands::product::Resolved::Leaf { op, .. }) = commands::product::resolve(&hand, &m)
     else {
         panic!("`hanzo compute clusters list` must resolve to /v1/compute/clusters")
     };

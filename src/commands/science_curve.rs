@@ -277,10 +277,7 @@ impl SseEventParser {
 
 async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     let gate = fetch_promotion_gate(seam, &args.study, None).await?;
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities",
-        enc(&args.namespace)
-    );
+    let path = crate::runtime::jobs::workflow_activities_path(&args.namespace);
     let acts = seam
         .send_json(
             Method::GET,
@@ -374,7 +371,7 @@ pub(crate) async fn watch_sse_events(
 
 pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<Value> {
     let ns = args.namespace.trim();
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let existing = seam
         .send_json(
             Method::GET,

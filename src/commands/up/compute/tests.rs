@@ -271,14 +271,62 @@ fn values_read_like_sparkdash() {
     );
     assert_eq!(load_color(90.0), Color::Red);
     assert_eq!(
-        product("Advanced Micro Devices, Inc. [AMD/ATI] Strix [Radeon 8060S]"),
-        "Radeon 8060S"
+        product("Advanced Micro Devices, Inc. [AMD/ATI] Strix Halo [Radeon 8060S]"),
+        "AMD Radeon 8060S Strix Halo"
+    );
+    assert_eq!(
+        product("Advanced Micro Devices, Inc. [AMD/ATI] Strix Halo [Radeon Graphi"),
+        "AMD Strix Halo"
     );
     assert_eq!(
         product("Advanced Micro Devices, Inc. [AMD/ATI] Device 1586"),
-        "AMD/ATI Device 1586"
+        "AMD Device 1586"
     );
-    assert_eq!(product("GB10"), "GB10");
+    assert_eq!(product("GB10"), "NVIDIA GB10");
+    assert_eq!(product("Radeon 8060S Graphics"), "AMD Radeon 8060S");
+    let strix_full = Spec {
+        gpus: vec![Gpu {
+            vendor: "amd".into(),
+            model: "Advanced Micro Devices, Inc. [AMD/ATI] Strix Halo [Radeon 8060S]".into(),
+            memory: 0,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(gpu_display(&strix_full, 30), "AMD Radeon 8060S Strix Halo");
+    assert_eq!(gpu_display(&strix_full, 23), "Radeon 8060S Strix Halo");
+    assert_eq!(gpu_display(&strix_full, 17), "AMD Radeon 8060S");
+    assert_eq!(gpu_display(&strix_full, 12), "Radeon 8060S");
+    let gb10 = Spec {
+        gpus: vec![Gpu {
+            vendor: "nvidia".into(),
+            model: "GB10".into(),
+            memory: 0,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(gpu_display(&gb10, 17), "NVIDIA GB10");
+    assert_eq!(gpu_display(&gb10, 11), "NVIDIA GB10");
+    assert_eq!(gpu_display(&gb10, 8), "GB10");
+    let m4 = Spec {
+        gpus: vec![Gpu {
+            vendor: "apple".into(),
+            model: "Apple M4 Max".into(),
+            memory: 0,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(gpu_display(&m4, 17), "Apple M4 Max");
+    assert_eq!(gpu_display(&m4, 11), "M4 Max");
+    let strix_trunc = Spec {
+        gpus: vec![Gpu {
+            vendor: "amd".into(),
+            model: "Advanced Micro Devices, Inc. [AMD/ATI] Strix Halo [Radeon Graphi".into(),
+            memory: 0,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(gpu_display(&strix_trunc, 17), "AMD Strix Halo");
+    assert_eq!(gpu_display(&strix_trunc, 11), "Strix Halo");
 }
 
 #[test]
@@ -351,7 +399,7 @@ fn renders_the_home_page() {
         .map(|c| c.symbol())
         .collect();
     for want in [
-        "dgx · GB10",
+        "dgx · NVIDIA GB10",
         "unified",
         "gpu 71.4 · cpu",
         "qwen3.8-flash-next",
@@ -473,16 +521,46 @@ fn a_host_named_dbc_whose_heartbeat_names_isis_renders_isis() {
 }
 
 #[test]
-fn a_mesh_row_without_a_record_is_unregistered_never_matched_by_name() {
+fn a_mesh_row_without_a_record_is_never_matched_by_name() {
     let mut b = Board::default();
     b.apply(Update::ClusterNodes(vec![mesh("van", None)]));
     b.apply(registry(&["van"]));
-    let names: Vec<String> = b.units().into_iter().map(|u| u.label).collect();
-    assert_eq!(
-        names,
-        ["unregistered van", "van"],
-        "a record whose name is the card's host name is still not the card's record"
-    );
+    let units = b.units();
+    assert_eq!(units.len(), 2);
+    assert!(units.iter().any(|u| u.label == "van" && u.record.is_none()));
+    assert!(units
+        .iter()
+        .any(|u| u.label == "van" && u.record.as_deref() == Some("dev_van")));
+}
+
+#[test]
+fn authenticated_heartbeat_without_device_id_joins_by_hostname_and_dedupes() {
+    let mut b = Board::default();
+    let mut dgx = target("tgt_dgx", "dgx", "online", "2026-12-21T00:00:00Z");
+    dgx.device_id = None;
+    let mut evo = target("tgt_evo", "evo.lan", "online", "2026-12-21T00:00:00Z");
+    evo.device_id = None;
+    b.apply(Update::Fleet(Ok(vec![dgx, evo])));
+    b.apply(registry(&["dgx", "evo", "ra"]));
+    let units = b.units();
+    let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert_eq!(names, ["dgx", "evo", "ra"]);
+    assert_eq!(units[0].record.as_deref(), Some("dev_dgx"));
+    assert_eq!(units[1].record.as_deref(), Some("dev_evo"));
+    assert_eq!(units[2].record.as_deref(), Some("dev_ra"));
+}
+
+#[test]
+fn unsigned_mesh_card_does_not_suppress_offline_linked_record() {
+    let mut b = Board::default();
+    b.apply(Update::ClusterNodes(vec![mesh("isis", None)]));
+    b.apply(registry(&["isis"]));
+    let units = b.units();
+    assert_eq!(units.len(), 2);
+    assert!(units
+        .iter()
+        .any(|u| u.record.as_deref() == Some("dev_isis") && u.host.is_empty()));
+    assert!(units.iter().any(|u| u.record.is_none() && u.host == "isis"));
 }
 
 #[test]
@@ -503,7 +581,7 @@ fn signed_out_or_unread_the_page_names_no_machine_but_this_one() {
     b.apply(registry(&["isis", "dgx"]));
     assert_eq!(
         names(&b),
-        ["isis", "unregistered dgx", "dgx"],
+        ["isis", "dgx", "dgx"],
         "this machine by its own id; the card that names no record is not matched by name"
     );
 
@@ -667,20 +745,14 @@ fn canonical_os_arch_and_mesh_gpu_model_merge_consistently() {
     let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
     assert_eq!(
         names,
-        [
-            "unregistered dbc",
-            "unregistered dgx",
-            "unregistered ra",
-            "dgx",
-            "isis"
-        ],
+        ["dbc", "dgx", "ra", "dgx", "isis"],
         "a card's device_id names no record: cards are unsigned"
     );
     let card = |label: &str| units.iter().find(|u| u.label == label).expect(label);
     for (label, os, gpu) in [
-        ("unregistered dgx", "linux", "NVIDIA GB10"),
-        ("unregistered dbc", "darwin", "Apple M4 Max"),
-        ("unregistered ra", "darwin", "Apple M4 Max"),
+        ("dgx", "linux", "NVIDIA GB10"),
+        ("dbc", "darwin", "Apple M4 Max"),
+        ("ra", "darwin", "Apple M4 Max"),
     ] {
         let u = card(label);
         assert_eq!((u.spec.os.as_str(), u.spec.arch.as_str()), (os, "arm64"));
@@ -820,7 +892,7 @@ fn the_machines_table_shows_what_each_policy_holds_back() {
     let wide = draw(220);
     assert!(wide.contains("CAP"), "{wide}");
     assert!(wide.contains("cpu 8/20 mem 48/128G"));
-    assert!(wide.contains("off · GB10"));
+    assert!(wide.contains("off · NVIDIA GB10"));
     // Narrow: the capacity column goes, the GPU column still says off.
     let narrow = draw(136);
     assert!(!narrow.contains("cpu 8/20"));
@@ -1195,7 +1267,7 @@ async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
     let units = b.units();
     let van = units
         .iter()
-        .find(|u| u.label == "unregistered van")
+        .find(|u| u.label == "van" && u.record.is_none())
         .unwrap();
     assert!(van.online && !van.beat);
     assert_eq!(van.metrics.mem_used, 13421772800);
@@ -1205,7 +1277,7 @@ async fn a_sibling_is_read_off_its_own_hanzod_and_slow_ones_do_not_block() {
     assert_eq!(van.reason, Some("no heartbeat"));
     let gone = units
         .iter()
-        .find(|u| u.label == "unregistered gone")
+        .find(|u| u.label == "gone" && u.record.is_none())
         .unwrap();
     assert_eq!(gone.reason, Some("not reachable"));
     assert!(gone.metrics.mem_used == 0, "never invented");
@@ -1243,7 +1315,7 @@ fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
         !text.contains("fleet unavailable") && !text.contains("connection refused"),
         "{text}"
     );
-    assert!(text.contains("unregistered evo"), "{text}");
+    assert!(text.contains("evo"), "{text}");
     b.apply(Update::Fleet(Err(
         "the hanzo/z session has ended (token refresh refused (400 Bad Request): invalid_grant)"
             .into(),
@@ -1408,15 +1480,15 @@ fn gpus_are_counted_named_and_remembered_as_discrete_or_unified() {
     );
     assert_eq!(
         gpu_name(&spec(vec![gpu("RTX 6000", 0), gpu("RTX 6000", 0)])),
-        "2× RTX 6000"
+        "2× NVIDIA RTX 6000"
     );
     assert_eq!(
         gpu_name(&spec((0..8).map(|_| gpu("H100", 0)).collect())),
-        "8× H100"
+        "8× NVIDIA H100"
     );
     assert_eq!(
         gpu_name(&spec(vec![gpu("H100", 0), gpu("L4", 0)])),
-        "1× H100 + 1× L4"
+        "1× NVIDIA H100 + 1× NVIDIA L4"
     );
 
     let van = van().units().remove(0);
@@ -1747,7 +1819,7 @@ fn review_a_mesh_card_cannot_take_another_records_name() {
     assert!(!units[isis].runs("evil"));
     assert!(units
         .iter()
-        .any(|u| u.label == "unregistered evil" && u.host == "evil"));
+        .any(|u| u.label == "evil" && u.host == "evil" && u.record.is_none()));
     b.selected = isis;
     assert_eq!(
         b.toggle_gpu(),
@@ -1767,7 +1839,7 @@ fn review_a_record_joins_one_group() {
     b.apply(Update::ClusterNodes(vec![mesh("evil", Some("dev_isis"))]));
     b.apply(registry(&["isis"]));
     let names: Vec<String> = b.units().into_iter().map(|u| u.label).collect();
-    assert_eq!(names, ["isis", "unregistered evil"]);
+    assert_eq!(names, ["isis", "evil"]);
 }
 
 #[test]
@@ -1793,10 +1865,7 @@ fn review_a_record_joins_this_machine_first_then_the_newest_heartbeat() {
     b.apply(registry(&["isis", "x"]));
     let units = b.units();
     let names: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
-    assert_eq!(
-        names,
-        ["isis", "unregistered a", "unregistered dbc-old", "x"]
-    );
+    assert_eq!(names, ["isis", "a", "dbc-old", "x"]);
     assert!(units[0].local);
     assert_eq!(units[3].host, "b");
     assert_eq!(units[3].record.as_deref(), Some("dev_x"));
@@ -1816,11 +1885,7 @@ fn review_an_upgrade_without_relink_learns_this_machines_id() {
     b.apply(Update::Fleet(Ok(vec![beat])));
     b.apply(registry(&["isis"]));
     let names = |b: &Board| -> Vec<String> { b.units().into_iter().map(|u| u.label).collect() };
-    assert_eq!(
-        names(&b),
-        ["unregistered dbc", "isis"],
-        "until the link answers"
-    );
+    assert_eq!(names(&b), ["dbc", "isis"], "until the link answers");
 
     b.apply(Update::Device(Err("timed out reaching cloud".into())));
     assert_eq!(b.device, None);

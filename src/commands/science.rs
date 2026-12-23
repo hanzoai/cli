@@ -91,7 +91,7 @@ const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
-const FLEET_WORKERS_PATH: &str = "/v1/fleet/workers";
+const MACHINES_PATH: &str = "/v1/devices";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
 const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
@@ -280,9 +280,9 @@ pub enum ScienceCommand {
     },
     /// List recorded benchmark runs (`GET /v1/science/runs`)
     Runs(RunListArgs),
-    /// Discover linked compute machines (`/v1/fleet/workers`)
+    /// Discover linked compute machines (`/v1/devices`)
     Machines(MachinesArgs),
-    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/flow/namespaces/runs/activities`)
+    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
@@ -290,7 +290,7 @@ pub enum ScienceCommand {
     Ledger(LedgerArgs),
     /// Start, pre-register, or dispatch a science run (`hanzo science run <target>`)
     Run(Box<RunCreateArgs>),
-    /// Dispatch a managed Science job (`/v1/flow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    /// Dispatch a managed Science job (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
     Dispatch(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
@@ -695,7 +695,7 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 
 impl DispatchJobArgs {
     /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/flow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
     pub fn uses_gpu_queue(&self) -> bool {
         let has_queue_flags = self.target.is_some()
             || self.backend.is_some()
@@ -1603,13 +1603,14 @@ fn normalize_machines(
         std::collections::HashMap::new();
 
     if let Some(resp) = fleet_resp {
-        for raw in extract_rows(resp, &["workers", "data", "machines"]) {
+        for raw in extract_rows(resp, &["devices", "machines", "workers", "data"]) {
             let Some(obj) = raw.as_object() else {
                 continue;
             };
             let id = obj
                 .get("id")
                 .or_else(|| obj.get("hostname"))
+                .or_else(|| obj.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1619,12 +1620,14 @@ fn normalize_machines(
             }
             let hostname = obj
                 .get("hostname")
+                .or_else(|| obj.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id);
             let status = obj
                 .get("status")
+                .or_else(|| obj.get("state"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1660,7 +1663,8 @@ fn normalize_machines(
                 row.insert("memory_gb".into(), json!(mem_gb));
             }
             row.insert("backends".into(), json!(backends));
-            row.entry("task_queue".to_string()).or_insert_with(|| json!(queue));
+            row.entry("task_queue".to_string())
+                .or_insert_with(|| json!(queue));
 
             let key = id.to_ascii_lowercase();
             if !by_key.contains_key(&key) {
@@ -1676,7 +1680,7 @@ fn normalize_machines(
     }
 
     if let Some(resp) = targets_resp {
-        for raw in extract_rows(resp, &["targets", "data", "machines"]) {
+        for raw in extract_rows(resp, &["targets", "data", "devices", "machines"]) {
             let Some(obj) = raw.as_object() else {
                 continue;
             };
@@ -1817,8 +1821,14 @@ fn normalize_machines(
         }
     }
 
-    let want_cap = capability.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
-    let want_backend = backend.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_uppercase);
+    let want_cap = capability
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let want_backend = backend
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
 
     let mut out = Vec::new();
     for key in ordered_keys {
@@ -1883,7 +1893,7 @@ async fn fetch_machines(
     let fleet = seam
         .send_json(
             Method::GET,
-            FLEET_WORKERS_PATH,
+            MACHINES_PATH,
             &[],
             None,
             "list linked compute machines",
@@ -1942,10 +1952,7 @@ fn why_job_waiting(row: &Value, machines: &[Value]) -> Option<String> {
 
     let held = |m: &Value| -> Option<String> {
         let id = m.get("id").and_then(Value::as_str).unwrap_or("machine");
-        let status = m
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("offline");
+        let status = m.get("status").and_then(Value::as_str).unwrap_or("offline");
         if !ONLINE_MACHINE_STATES.contains(&status.to_ascii_lowercase().as_str()) {
             return Some(format!(
                 "{id} is {status}; it claims nothing until it is back online"
@@ -2047,13 +2054,7 @@ fn why_job_waiting(row: &Value, machines: &[Value]) -> Option<String> {
         } else {
             let reasons: Vec<Option<String>> = online.iter().map(|m| held(m)).collect();
             if reasons.iter().all(Option::is_some) {
-                Some(
-                    reasons
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                )
+                Some(reasons.into_iter().flatten().collect::<Vec<_>>().join("; "))
             } else {
                 None
             }
@@ -2138,7 +2139,7 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
         ns
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let mut results: Vec<Value> = Vec::new();
     let mut cursor = String::new();
     let mut seen_cursors = std::collections::HashSet::new();
@@ -2204,42 +2205,8 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
     }))
 }
 
-async fn resolve_job_run_id(
-    seam: &Seam,
-    ns: &str,
-    job_id: &str,
-    explicit: Option<&str>,
-) -> String {
-    if let Some(rid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return rid.to_string();
-    }
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
-    if let Ok(resp) = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".to_string()],
-            None,
-            "resolve job run id",
-        )
-        .await
-    {
-        for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-            if let Some(row) = normalize_job_row(raw) {
-                if row.get("id").and_then(Value::as_str) == Some(job_id) {
-                    if let Some(rid) = row
-                        .get("runId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return rid.to_string();
-                    }
-                }
-            }
-        }
-    }
-    job_id.to_string()
+async fn resolve_job_run_id(seam: &Seam, ns: &str, job_id: &str, explicit: Option<&str>) -> String {
+    crate::runtime::jobs::resolve_workflow_run_id(seam, ns, job_id, explicit).await
 }
 
 async fn get_job(
@@ -2256,12 +2223,7 @@ async fn get_job(
         ns
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}",
-        enc(ns),
-        enc(job_id),
-        enc(&rid)
-    );
+    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, &rid);
     let mut val = seam
         .send_json(Method::GET, &path, &[], None, "inspect science job")
         .await?;
@@ -2288,12 +2250,7 @@ async fn cancel_job(
         ns
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}/cancel",
-        enc(ns),
-        enc(job_id),
-        enc(&rid)
-    );
+    let path = crate::runtime::jobs::workflow_activity_cancel_path(ns, job_id, &rid);
     let reason = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2323,7 +2280,9 @@ pub fn parse_targets(target: Option<&str>) -> Vec<String> {
 /// Map `None`, `"any"`, or `"runs"` to shared `"runs"`, and `<machine>` to `"gpu:<machine>"`.
 pub fn resolve_task_queue(target: Option<&str>) -> String {
     let cleaned = target.map(str::trim).unwrap_or("");
-    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("any") || cleaned == DEFAULT_JOBS_NAMESPACE
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("any")
+        || cleaned == DEFAULT_JOBS_NAMESPACE
     {
         return DEFAULT_JOBS_NAMESPACE.to_string();
     }
@@ -2494,12 +2453,7 @@ fn is_terminal_activity(val: &Value) -> bool {
 }
 
 async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}",
-        enc(ns),
-        enc(job_id),
-        enc(run_id)
-    );
+    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, run_id);
     let mut val = seam
         .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
         .await?;
@@ -2571,7 +2525,7 @@ async fn find_active_duplicate_in_namespace(
     dedup_key: &str,
     explicit_idem: Option<&str>,
 ) -> Result<Option<Value>> {
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let resp = match seam
         .send_json(
             Method::GET,
@@ -2600,10 +2554,7 @@ async fn find_active_duplicate_in_namespace(
             .unwrap_or("");
         let row_type = row
             .get("type")
-            .and_then(|t| {
-                t.as_str()
-                    .or_else(|| t.get("name").and_then(Value::as_str))
-            })
+            .and_then(|t| t.as_str().or_else(|| t.get("name").and_then(Value::as_str)))
             .or_else(|| row.pointer("/activityType/name").and_then(Value::as_str))
             .unwrap_or("");
         let row_input = row.get("input").and_then(Value::as_object);
@@ -2765,9 +2716,10 @@ async fn dispatch_single_gpu_activity(
         Some(secs) => format!("{}s", secs.max(60)),
         None => "1800s".to_string(),
     };
-    let client_wait_timeout_seconds = opts
-        .wait
-        .then(|| opts.wait_timeout_seconds.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS) as f64);
+    let client_wait_timeout_seconds = opts.wait.then(|| {
+        opts.wait_timeout_seconds
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS) as f64
+    });
 
     let explicit_idem = opts
         .idempotency_key
@@ -2901,7 +2853,7 @@ async fn dispatch_single_gpu_activity(
         "requestId": req_id,
     });
 
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(ns));
+    let path = crate::runtime::jobs::workflow_activities_path(ns);
     let resp = seam
         .send_json(
             Method::POST,
@@ -2980,7 +2932,9 @@ async fn dispatch_single_gpu_activity(
         &resolved_id,
         ns,
         Some(machine_name),
-        opts.activity_type.as_deref().unwrap_or(DEFAULT_ACTIVITY_TYPE),
+        opts.activity_type
+            .as_deref()
+            .unwrap_or(DEFAULT_ACTIVITY_TYPE),
     );
     Ok(Value::Object(out))
 }
@@ -3232,7 +3186,7 @@ async fn wait_gpu_job(
     }
 }
 
-/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/flow/namespaces/<ns>/activities`.
+/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
 pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -3367,7 +3321,9 @@ pub(crate) async fn dispatch_gpu_queue(
     }
 
     if opts.wait && !opts.dry_run {
-        let wait_secs = opts.wait_timeout_seconds.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
+        let wait_secs = opts
+            .wait_timeout_seconds
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let timeout = Duration::from_secs(wait_secs.max(1));
         let mut completed = Vec::with_capacity(dispatched.len());
         for d in dispatched {
@@ -3407,7 +3363,10 @@ pub(crate) async fn dispatch_gpu_queue(
                         obj.entry(key.to_string()).or_insert_with(|| v.clone());
                     }
                 }
-                obj.insert("client_wait_timeout_seconds".into(), json!(wait_secs as f64));
+                obj.insert(
+                    "client_wait_timeout_seconds".into(),
+                    json!(wait_secs as f64),
+                );
             }
             completed.push(res);
         }
@@ -3746,13 +3705,21 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             if !clean_protects.is_empty() {
                 cmd.push_str(&format!(" --protect {}", clean_protects.join(",")));
             }
-            if let Some(m) = model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(m) = model_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 cmd.push_str(&format!(" {m}"));
             }
             if let Some(s) = study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cmd.push_str(&format!(" --study {s}"));
             }
-            if let Some(b) = benchmark.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(b) = benchmark
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 cmd.push_str(&format!(" --benchmark {b}"));
             }
             let out = dispatch_gpu_queue(
@@ -4249,14 +4216,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 namespace,
                 json,
             }) => {
-                let val = cancel_job(
-                    &seam,
-                    &namespace,
-                    &id,
-                    run_id.as_deref(),
-                    reason.as_deref(),
-                )
-                .await?;
+                let val = cancel_job(&seam, &namespace, &id, run_id.as_deref(), reason.as_deref())
+                    .await?;
                 emit(&val, json || default_json)
             }
         },
@@ -4581,7 +4542,14 @@ mod tests {
             &["hanzo", "radar", "zen7", "--json"],
             &["hanzo", "report", "zen7", "--json"],
             &["hanzo", "reproduce", "run-1", "--dry-run", "--json"],
-            &["hanzo", "promote", "zen7-cand", "--protect", "safety", "--json"],
+            &[
+                "hanzo",
+                "promote",
+                "zen7-cand",
+                "--protect",
+                "safety",
+                "--json",
+            ],
             &[
                 "hanzo",
                 "evolve",
@@ -5135,19 +5103,46 @@ mod tests {
     fn parses_the_listing_verbs_with_their_defaults_and_flags() {
         let ok_cases: &[&[&str]] = &[
             &["hanzo", "studies", "--limit", "3", "--json"],
-            &["hanzo", "studies", "--program", "zen", "--limit", "5", "--json"],
+            &[
+                "hanzo",
+                "studies",
+                "--program",
+                "zen",
+                "--limit",
+                "5",
+                "--json",
+            ],
             &["hanzo", "runs", "--limit", "3", "--json"],
             &["hanzo", "runs", "--study", "s1", "--limit", "2", "--json"],
             &["hanzo", "programs", "--limit", "4", "--json"],
             &["hanzo", "hypotheses", "--limit", "2", "--json"],
             &["hanzo", "machines", "--json"],
             &["hanzo", "machines", "--exclude-busy", "--json"],
-            &["hanzo", "machines", "--include-offline", "--backend", "CUDA", "--limit", "2", "--json"],
+            &[
+                "hanzo",
+                "machines",
+                "--include-offline",
+                "--backend",
+                "CUDA",
+                "--limit",
+                "2",
+                "--json",
+            ],
             &["hanzo", "jobs"],
             &["hanzo", "jobs", "--limit", "3", "--json"],
-            &["hanzo", "jobs", "--limit", "3", "--active", "--target", "dgx", "--json"],
+            &[
+                "hanzo", "jobs", "--limit", "3", "--active", "--target", "dgx", "--json",
+            ],
             &["hanzo", "jobs", "cancel", "job-123"],
-            &["hanzo", "jobs", "cancel", "job-123", "--reason", "superseded", "--json"],
+            &[
+                "hanzo",
+                "jobs",
+                "cancel",
+                "job-123",
+                "--reason",
+                "superseded",
+                "--json",
+            ],
             &["hanzo", "status", "run-123", "--json"],
         ];
         for argv in ok_cases {
@@ -5191,28 +5186,74 @@ mod tests {
             _ => None,
         };
         for old in [
-            "program", "study", "hypothesis", "start", "watch", "machine", "fleet", "job", "queue",
-            "get", "list", "ls", "create",
+            "program",
+            "study",
+            "hypothesis",
+            "start",
+            "watch",
+            "machine",
+            "fleet",
+            "job",
+            "queue",
+            "get",
+            "list",
+            "ls",
+            "create",
         ] {
             assert!(word(&["hanzo", old]).is_some(), "`{old}` is no verb");
         }
         for twin in [
             &["hanzo", "studies", "list"][..],
             &["hanzo", "runs", "ls"],
-            &["hanzo", "runs", "create", "--study", "s", "--benchmark", "b"],
+            &[
+                "hanzo",
+                "runs",
+                "create",
+                "--study",
+                "s",
+                "--benchmark",
+                "b",
+            ],
             &["hanzo", "jobs", "list"],
             &["hanzo", "jobs", "get", "job-1"],
-            &["hanzo", "dispatch", "submit", "--kind", "build", "--command", "x"],
+            &[
+                "hanzo",
+                "dispatch",
+                "submit",
+                "--kind",
+                "build",
+                "--command",
+                "x",
+            ],
             &["hanzo", "dispatch", "cancel", "d1"],
             &["hanzo", "jobs", "--gpu", "dgx"],
-            &["hanzo", "dispatch", "--study-id", "s", "--kind", "build", "--command", "x"],
+            &[
+                "hanzo",
+                "dispatch",
+                "--study-id",
+                "s",
+                "--kind",
+                "build",
+                "--command",
+                "x",
+            ],
         ] {
             assert!(TestCli::try_parse_from(twin).is_err(), "{twin:?}");
         }
         let cmd = <TestCli as clap::CommandFactory>::command();
         for sub in cmd.get_subcommands() {
-            assert_eq!(sub.get_visible_aliases().count(), 0, "`{}` has an alias", sub.get_name());
-            assert_eq!(sub.get_all_aliases().count(), 0, "`{}` has an alias", sub.get_name());
+            assert_eq!(
+                sub.get_visible_aliases().count(),
+                0,
+                "`{}` has an alias",
+                sub.get_name()
+            );
+            assert_eq!(
+                sub.get_all_aliases().count(),
+                0,
+                "`{}` has an alias",
+                sub.get_name()
+            );
         }
     }
 
@@ -5228,7 +5269,10 @@ mod tests {
 
         let studies = json!({"studies": [{"id": "s1"}, {"id": "s2"}]});
         assert_eq!(
-            apply_limit(studies, Some(1))["studies"].as_array().unwrap().len(),
+            apply_limit(studies, Some(1))["studies"]
+                .as_array()
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -5238,10 +5282,10 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/fleet/workers") => (
+                ("GET", "/v1/devices") => (
                     200,
                     json!({
-                        "workers": [
+                        "devices": [
                             {"id": "dgx", "hostname": "dgx", "status": "online", "busy": false, "gpus": [{"name": "NVIDIA GB10"}]},
                             {"id": "evo", "hostname": "evo", "status": "busy", "busy": true, "busyReason": "gpu_utilization_high", "gpus": [{"name": "AMD Strix Halo"}]},
                             {"id": "offline-box", "hostname": "offline-box", "status": "offline", "busy": false}
@@ -5249,7 +5293,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => (
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
                     200,
                     json!({
                         "activities": [
@@ -5259,7 +5303,7 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/flow/namespaces/runs/activities/job-1/run-sched-1") => (
+                ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
                     200,
                     json!({
                         "activityId": "job-1",
@@ -5268,7 +5312,7 @@ mod tests {
                         "taskQueue": "gpu:evo"
                     }),
                 ),
-                ("POST", "/v1/flow/namespaces/runs/activities/job-1/run-sched-1/cancel") => (
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
                     200,
                     json!({"activityId": "job-1", "runId": "run-sched-1", "canceled": true}),
                 ),
@@ -5344,9 +5388,7 @@ mod tests {
 
         // 4. status resolves run (including upstream-wrapped science envelope) -> study (with research fallback) -> job
         reqs.lock().unwrap().clear();
-        let st_run = lookup_status(&seam, "run-hit", None, "runs")
-            .await
-            .unwrap();
+        let st_run = lookup_status(&seam, "run-hit", None, "runs").await.unwrap();
         assert_eq!(st_run["kind"], json!("run"));
         assert_eq!(reqs.lock().unwrap().len(), 1);
 
@@ -5358,9 +5400,7 @@ mod tests {
         assert_eq!(reqs.lock().unwrap().len(), 4);
 
         reqs.lock().unwrap().clear();
-        let st_job = lookup_status(&seam, "job-1", None, "runs")
-            .await
-            .unwrap();
+        let st_job = lookup_status(&seam, "job-1", None, "runs").await.unwrap();
         assert_eq!(st_job["kind"], json!("job"));
         assert_eq!(st_job["data"]["runId"], json!("run-sched-1"));
 
@@ -5368,7 +5408,10 @@ mod tests {
         let err = lookup_status(&seam, "missing-id", None, "runs")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("no run, study, or job found"), "{err}");
+        assert!(
+            err.to_string().contains("no run, study, or job found"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5478,15 +5521,30 @@ mod tests {
         // Deterministic canonical SHA-256 contract under `runs` namespace + volatile key stripping.
         let mut p1 = Map::new();
         p1.insert("command".into(), json!("echo hi"));
-        let k1 = compute_dedup_key("runs", "gpu:dgx", "research.bench", &p1, Some("eval-gpqa-1"));
+        let k1 = compute_dedup_key(
+            "runs",
+            "gpu:dgx",
+            "research.bench",
+            &p1,
+            Some("eval-gpqa-1"),
+        );
         assert_eq!(k1.len(), 64);
         assert_eq!(
             k1,
-            compute_dedup_key("runs", "gpu:dgx", "research.bench", &p1, Some("eval-gpqa-1"))
+            compute_dedup_key(
+                "runs",
+                "gpu:dgx",
+                "research.bench",
+                &p1,
+                Some("eval-gpqa-1")
+            )
         );
 
         let mut p2 = Map::new();
-        p2.insert("command".into(), json!("  hanzo   eval   run --suite core  "));
+        p2.insert(
+            "command".into(),
+            json!("  hanzo   eval   run --suite core  "),
+        );
         p2.insert("when_idle_only".into(), json!(true));
         p2.insert("allow_when_busy".into(), json!(false));
         p2.insert("_dedup_key".into(), json!("ignored"));
@@ -5510,10 +5568,10 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let busy_now = all_busy_bg.load(std::sync::atomic::Ordering::SeqCst);
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/fleet/workers") => (
+                ("GET", "/v1/devices") => (
                     200,
                     json!({
-                        "workers": [
+                        "devices": [
                             {
                                 "id": "van",
                                 "hostname": "van",
@@ -5564,10 +5622,10 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
                     (200, json!({"activities": []}))
                 }
-                ("POST", "/v1/flow/namespaces/runs/activities") => (
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
                         "activityId": req.body["activityId"],
@@ -5607,10 +5665,13 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].path, "/v1/flow/namespaces/runs/activities");
+        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
         assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
-        assert_eq!(posts[0].body["activityType"]["name"], json!("research.bench"));
+        assert_eq!(
+            posts[0].body["activityType"]["name"],
+            json!("research.bench")
+        );
         assert_eq!(posts[0].body["startToCloseTimeout"], json!("900s"));
         assert_eq!(posts[0].body["input"]["required_backend"], json!("CUDA"));
         assert_eq!(posts[0].body["input"]["min_memory_gb"], json!(60.0));
@@ -5650,10 +5711,10 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/fleet/workers") => (
+                ("GET", "/v1/devices") => (
                     200,
                     json!({
-                        "workers": [{
+                        "devices": [{
                             "id": "dgx",
                             "hostname": "dgx",
                             "status": "online",
@@ -5664,13 +5725,13 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
                     (200, json!({"activities": vals}))
                 }
-                ("GET", p) if p.starts_with("/v1/flow/namespaces/runs/activities/") => {
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
                     let tail = p
-                        .strip_prefix("/v1/flow/namespaces/runs/activities/")
+                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
                         .unwrap_or("");
                     let aid = tail.split('/').next().unwrap_or("");
                     if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
@@ -5679,7 +5740,7 @@ mod tests {
                         (404, json!({"error": "not found"}))
                     }
                 }
-                ("POST", "/v1/flow/namespaces/runs/activities") => {
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
                     let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
                     let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
                     let saved = json!({
@@ -5883,17 +5944,17 @@ mod tests {
                     }
 
                     let (status, resp_body) = match (method, path) {
-                        ("GET", "/v1/fleet/workers") => (
+                        ("GET", "/v1/devices") => (
                             200,
-                            json!({"workers": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
+                            json!({"devices": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                         ("GET", p)
-                            if p.starts_with("/v1/flow/namespaces/runs/activities?") =>
+                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
                         {
                             (200, json!({"activities": []}))
                         }
-                        ("POST", "/v1/flow/namespaces/runs/activities") => {
+                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
                             let jid = body["activityId"].as_str().unwrap_or("").to_string();
                             *saved_id.lock().unwrap() = jid.clone();
                             (
@@ -5908,7 +5969,7 @@ mod tests {
                             )
                         }
                         ("GET", p)
-                            if p.starts_with("/v1/flow/namespaces/runs/activities/") =>
+                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") =>
                         {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {

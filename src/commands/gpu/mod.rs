@@ -4,7 +4,7 @@
 //! `GET /v1/gpus/queue`, `POST /v1/gpus/run`, `POST /v1/gpus/:id/run`,
 //! `DELETE /v1/gpus/queue/:id`) through [`Seam`] using the active Hanzo IAM
 //! session (`store::active_token`, `HANZO_API_KEY`, or `HANZO_API_TOKEN`) and
-//! `--as <ORG>` org context. Composes cleanly with `hanzo devices` (`/v1/devices`).
+//! `--as <ORG>` org context. Composes cleanly with `hanzo machines` (`/v1/devices`).
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -13,7 +13,7 @@ use hanzo_client::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::commands::devices;
+use crate::commands::machines;
 use crate::commands::product::{enc, Seam};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
@@ -79,7 +79,7 @@ pub struct GpuArgs {
     #[command(subcommand)]
     pub command: Option<GpuCommand>,
 
-    /// Filter GPUs by linked device ID (from `hanzo devices`)
+    /// Filter GPUs by linked device ID (from `hanzo machines`)
     #[arg(long, value_name = "ID")]
     pub device: Option<String>,
 
@@ -105,7 +105,7 @@ pub enum GpuCommand {
     /// List available org GPUs (`GET /v1/gpus`)
     #[command(visible_alias = "ls")]
     List {
-        /// Filter GPUs by linked device ID (from `hanzo devices`)
+        /// Filter GPUs by linked device ID (from `hanzo machines`)
         #[arg(long, value_name = "ID")]
         device: Option<String>,
         /// Filter GPUs by compute backend (`cuda`, `metal`, `rocm`)
@@ -722,7 +722,7 @@ async fn cancel(cfg: &mut Config, job_id: &str, as_json: bool) -> Result<()> {
 
 pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
     if gpus.is_empty() {
-        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo devices`\n"
+        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo machines`\n"
             .to_string();
     }
     let mut out = String::new();
@@ -748,7 +748,7 @@ pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
         let name = if g.name.is_empty() { "-" } else { g.name.as_str() };
         let mem = g
             .effective_memory_gb()
-            .map(devices::memory)
+            .map(machines::memory)
             .unwrap_or_else(|| "-".to_string());
         let util = g
             .utilization_pct
@@ -791,9 +791,9 @@ pub(crate) fn render_gpu_detail(g: &Gpu) -> String {
     if let Some(mem) = g.effective_memory_gb() {
         let used = g
             .memory_used_gb
-            .map(|u| format!(" ({} used)", devices::memory(u)))
+            .map(|u| format!(" ({} used)", machines::memory(u)))
             .unwrap_or_default();
-        out.push_str(&format!("Memory:      {}{used}\n", devices::memory(mem)));
+        out.push_str(&format!("Memory:      {}{used}\n", machines::memory(mem)));
     }
     if let Some(util) = g.utilization_pct {
         out.push_str(&format!("Utilization: {util:.0}%\n"));

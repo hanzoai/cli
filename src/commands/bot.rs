@@ -843,8 +843,14 @@ mod tests {
         );
 
         let argv = build_gateway_argv(19001, false);
-        assert!(!argv.contains(&"none".to_string()), "gateway argv must never disable auth");
-        let auth_idx = argv.iter().position(|a| a == "--auth").expect("--auth flag required");
+        assert!(
+            !argv.contains(&"none".to_string()),
+            "gateway argv must never disable auth"
+        );
+        let auth_idx = argv
+            .iter()
+            .position(|a| a == "--auth")
+            .expect("--auth flag required");
         assert_eq!(argv.get(auth_idx + 1).map(String::as_str), Some("token"));
     }
 }

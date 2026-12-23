@@ -742,7 +742,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             "Configure and connect PQ git.zt automatically over Hanzo ZT",
             obj_schema(
                 json!({
-                    "port": { "type": "integer", "description": "Local git.zt tunnel port (default 2222)" },
+                    "port": { "type": "integer", "description": "Local git.zt tunnel port (default 2224 for client, 2222 for --host)" },
                     "host": { "type": "boolean", "description": "Host git over ZT instead of connecting as client" },
                     "install": { "type": "boolean", "description": "Install persistent service unit" }
                 }),
@@ -1073,6 +1073,23 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["science", "wedge"],
+            "Run pure-Rust Frontier Wedge evaluators (omniscience, gdp-pdf-mirror, terminal-bench)",
+            obj_schema(
+                json!({
+                    "wedge": { "type": "string" },
+                    "suite": { "type": "string" },
+                    "engine_url": { "type": "string" },
+                    "checkpoint_sha256": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["wedge", "suite", "engine_url", "checkpoint_sha256"],
+            ),
+            &["science:write"],
+            true,
+            false,
+        ),
+        builtin(
             &["science", "reproduce"],
             "Reproduce a recorded run from its immutable reproducibility pin",
             obj_schema(
@@ -1260,15 +1277,32 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["data", "decontam"],
-            "Run 13-gram and embedding decontamination against sealed benchmark splits",
+            &["data", "filter"],
+            "Filter a corpus against sealed benchmark splits (inverted-index 13-gram + TF-IDF gate) and emit clean JSONL or proof report",
             obj_schema(
                 json!({
                     "input": { "type": "string" },
                     "manifest": { "type": "string" },
+                    "out": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
                 &["input"],
+            ),
+            &["data:write"],
+            true,
+            false,
+        ),
+        builtin(
+            &["data", "compile"],
+            "Unpack, filter, and compile a corpus directly into a pure-Rust .hmem v1 memory bank",
+            obj_schema(
+                json!({
+                    "input": { "type": "string" },
+                    "out": { "type": "string" },
+                    "quant": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["input", "out"],
             ),
             &["data:write"],
             true,

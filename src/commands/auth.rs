@@ -6,26 +6,29 @@
 //! active identity changes ONLY by explicit `login`/`switch`. There is exactly one
 //! implementation of each behavior — this module re-parents it, never re-writes.
 //!
-//! | verb     | does                                             |
-//! |----------|--------------------------------------------------|
-//! | `login`  | sign in through Hanzo IAM; store the session     |
-//! | `logout` | sign out one identity (or `--all`)               |
-//! | `whoami` | the active identity + its org (`--json`)         |
-//! | `list`   | every identity, the active one marked (`--json`) |
-//! | `switch`   | make an identity the active one, everywhere      |
-//! | `token`    | print the active (or `--as`) short-lived token   |
-//! | `ssh-cert` | obtain a short-lived IAM SSH user certificate    |
+//! | verb             | does                                             |
+//! |------------------|--------------------------------------------------|
+//! | `login`          | sign in through Hanzo IAM; store the session     |
+//! | `logout`         | sign out one identity (or `--all`)               |
+//! | `whoami`         | the active identity + its org (`--json`)         |
+//! | `list`           | every identity, the active one marked (`--json`) |
+//! | `switch`         | make an identity the active one, everywhere      |
+//! | `token`          | print the active (or `--as`) short-lived token   |
+//! | `ssh-cert`       | obtain a short-lived IAM SSH user certificate    |
+//! | `git-credential` | git credential helper for the Factory over HTTPS |
 //!
 //! `hanzo-mcp`'s `auth` tool answers `whoami`, `list` and `switch` with the same
-//! names; `login`, `logout`, `token`, and `ssh-cert` stay here, because a
-//! credential never reaches an agent.
+//! names; `login`, `logout`, `token`, `ssh-cert` and `git-credential` stay here,
+//! because a credential never reaches an agent.
 
 use std::fs;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use clap::ValueEnum;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +118,66 @@ pub async fn token(cfg: &mut Config, brand: &str) -> Result<()> {
     Ok(())
 }
 
+/// Hosts whose HTTPS git `hanzo auth git-credential` answers for.
+const GIT_HOSTS: &[&str] = &["factory.hanzo.ai", "git.hanzo.ai"];
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum GitCredentialOp {
+    /// Emit credentials for factory.hanzo.ai or git.hanzo.ai
+    Get,
+    /// No-op (the token is never written to disk)
+    Store,
+    /// No-op (use `hanzo auth logout` to sign out)
+    Erase,
+}
+
+/// Whether git is asking for a Factory host over HTTPS. Reads git's `key=value`
+/// lines up to a blank line. Plain `http` is never answered: the answer is a
+/// bearer token.
+fn asks_for_factory<R: BufRead>(reader: R) -> Result<bool> {
+    let (mut https, mut host) = (false, false);
+    for line in reader.lines() {
+        let line = line.context("reading git credential input")?;
+        if line.is_empty() {
+            break;
+        }
+        match line.split_once('=') {
+            Some(("protocol", v)) => https = v == "https",
+            Some(("host", v)) => host = GIT_HOSTS.contains(&v.to_ascii_lowercase().as_str()),
+            _ => {}
+        }
+    }
+    Ok(https && host)
+}
+
+/// `hanzo auth git-credential <get|store|erase>` — git credential helper for the
+/// Factory, which takes the IAM access token as the password. Every other host is
+/// ignored, and nothing is written to disk or git config.
+pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) -> Result<()> {
+    if op != GitCredentialOp::Get || !asks_for_factory(std::io::stdin().lock())? {
+        return Ok(());
+    }
+    store::pin(cfg, brand)?;
+    if !context_switch::is_saved_org_override(cfg, brand) {
+        store::within(cfg, brand)?;
+    }
+    let (id, tok) = store::active_token(cfg, brand)
+        .await?
+        .ok_or_else(|| anyhow!("not signed in: run \"hanzo auth login\""))?;
+    if store::spent(&tok.access_token) {
+        bail!("{}", store::signed_out(brand, &id));
+    }
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "username={}", id.name)?;
+    writeln!(out, "password={}", tok.access_token)?;
+    Ok(())
+}
+
+/// Certificate lifetime asked for when none is named.
+pub const DEFAULT_SSH_CERT_TTL: &str = "4h";
+/// Audience a certificate is issued for when none is named.
+pub const DEFAULT_SSH_CERT_AUDIENCE: &str = "hanzo-git";
+
 /// Options for `hanzo auth ssh-cert`.
 #[derive(Debug, Clone)]
 pub struct SshCertOptions {
@@ -168,10 +231,23 @@ const ALLOWED_SSH_CERT_KEY_PREFIXES: &[&str] = &[
     "ssh-rsa ",
 ];
 
-/// `hanzo auth ssh-cert` — request a short-lived OpenSSH user certificate from
-/// Hanzo IAM (`/v1/iam/ssh/certificate`), write `<key>-cert.pub`, and optionally
-/// configure `~/.ssh/config` for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo`.
-pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Result<()> {
+/// A certificate minted and written beside its key.
+pub(crate) struct Minted {
+    /// The identity it was minted for.
+    id: crate::iam::identity::Identity,
+    resp: SshCertResponse,
+    key_path: PathBuf,
+    cert_path: PathBuf,
+}
+
+/// Mint a short-lived OpenSSH user certificate from Hanzo IAM
+/// (`/v1/iam/ssh/certificate`) and write `<key>-cert.pub`, refreshing the session
+/// first when it is about to run out. Prints nothing.
+pub(crate) async fn mint_ssh_cert(
+    cfg: &mut Config,
+    brand: &str,
+    opts: &SshCertOptions,
+) -> Result<Minted> {
     store::pin(cfg, brand)?;
     if !context_switch::is_saved_org_override(cfg, brand) {
         store::within(cfg, brand)?;
@@ -186,8 +262,8 @@ pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Re
     let origin = resolve_ssh_ca_origin(brand, opts.issuer.as_deref())?;
     let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
 
-    let key_path = match opts.key_path {
-        Some(p) => p,
+    let key_path = match &opts.key_path {
+        Some(p) => p.clone(),
         None => default_ssh_key_path()?,
     };
     let pub_key = ensure_ssh_keypair(&key_path)?;
@@ -205,6 +281,23 @@ pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Re
 
     let cert_path = cert_path_for_key(&key_path);
     write_certificate_atomic(&cert_path, &resp.certificate)?;
+    Ok(Minted {
+        id,
+        resp,
+        key_path,
+        cert_path,
+    })
+}
+
+/// `hanzo auth ssh-cert` — [`mint_ssh_cert`], report it, and optionally
+/// configure `~/.ssh/config` for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo`.
+pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Result<()> {
+    let Minted {
+        id,
+        resp,
+        key_path,
+        cert_path,
+    } = mint_ssh_cert(cfg, brand, &opts).await?;
 
     let ssh_config_path = if opts.configure_ssh {
         let cfg_path = default_ssh_config_path()?;
@@ -555,6 +648,18 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn git_credential_answers_only_https_factory_hosts() {
+        let asks = |input: &str| asks_for_factory(std::io::Cursor::new(input.to_string())).unwrap();
+        assert!(asks("protocol=https\nhost=factory.hanzo.ai\n\n"));
+        assert!(asks("protocol=https\nhost=GIT.HANZO.AI\n"));
+        assert!(!asks("protocol=http\nhost=factory.hanzo.ai\n\n"));
+        assert!(!asks("host=factory.hanzo.ai\n\n"));
+        assert!(!asks("protocol=https\nhost=github.com\n\n"));
+        assert!(!asks("protocol=https\nhost=git.hanzo.ai.evil.com\n\n"));
+        assert!(!asks("protocol=https\n\nhost=factory.hanzo.ai\n"));
     }
 
     #[test]

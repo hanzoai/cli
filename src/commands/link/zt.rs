@@ -100,6 +100,7 @@ pub fn args(mode: &Mode, token_command: &str) -> Vec<String> {
         Mode::Proxy { service, port } => {
             a.push("proxy".into());
             a.push(format!("{service}:{port}"));
+            a.extend(["--bind", "127.0.0.1"].map(String::from));
         }
     }
     a.extend(["--controller", CONTROLLER, "--token-command", token_command].map(String::from));
@@ -436,7 +437,10 @@ mod tests {
             },
             "hanzo auth token",
         );
-        assert_eq!(a[..3], ["tunnel", "proxy", "k8s.hanzo:26443"]);
+        assert_eq!(
+            a[..5],
+            ["tunnel", "proxy", "k8s.hanzo:26443", "--bind", "127.0.0.1"]
+        );
         assert_eq!(
             a.last().unwrap(),
             "hanzo auth token",

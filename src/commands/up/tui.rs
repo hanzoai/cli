@@ -2820,7 +2820,7 @@ mod tests {
     /// Two registry records: `isis` online with an engine exposing two models, `ra`
     /// offline with none.
     fn fleet_fixture() -> Fleet {
-        let devices = crate::commands::devices::decode_devices(&serde_json::json!({
+        let machines = crate::commands::machines::decode_machines(&serde_json::json!({
             "devices": [
                 {"id": "dev_isis", "name": "isis", "os": "darwin", "arch": "arm64",
                  "state": "online", "accelerator": "Apple M4 Max", "memory_gb": 128,
@@ -2833,7 +2833,7 @@ mod tests {
         }))
         .unwrap();
         Ok(crate::commands::monitor::ClusterTelemetry {
-            nodes: devices
+            nodes: machines
                 .iter()
                 .map(crate::commands::monitor::node_stats)
                 .collect(),

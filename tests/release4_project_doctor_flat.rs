@@ -28,10 +28,10 @@ async fn spawn_mock_api() -> String {
                 let path = parts.next().unwrap_or("");
 
                 let (status, body) = match (method, path) {
-                    ("GET", "/v1/fleet/workers") => (
+                    ("GET", "/v1/devices") => (
                         200,
                         json!({
-                            "workers": [
+                            "devices": [
                                 {
                                     "id": "dev_dgx_999",
                                     "hostname": "dgx",
@@ -56,7 +56,9 @@ async fn spawn_mock_api() -> String {
                     ),
                     ("GET", "/v1/flow/status") => (200, json!({"status": "ok"}).to_string()),
                     ("GET", "/v1/research/runs") => (200, json!({"data": []}).to_string()),
-                    ("GET", "/v1/billing/balance") => (401, json!({"error": "unauthorized"}).to_string()),
+                    ("GET", "/v1/billing/balance") => {
+                        (401, json!({"error": "unauthorized"}).to_string())
+                    }
                     _ => (404, json!({"error": "not found"}).to_string()),
                 };
                 let resp = format!(
@@ -109,7 +111,10 @@ fn flat_git_ci_cd_top_level_commands_exist_and_nested_factory_git_ci_are_rejecte
     assert!(root_help.status.success());
     let root_text = String::from_utf8_lossy(&root_help.stdout);
     for cmd in ["git", "ci", "cd", "factory"] {
-        assert!(root_text.contains(cmd), "root help missing `{cmd}`:\n{root_text}");
+        assert!(
+            root_text.contains(cmd),
+            "root help missing `{cmd}`:\n{root_text}"
+        );
     }
 
     // `hanzo git --help` exposes repos, keys, workflows, runners, pulls
@@ -117,14 +122,26 @@ fn flat_git_ci_cd_top_level_commands_exist_and_nested_factory_git_ci_are_rejecte
     assert!(git_help.status.success());
     let git_text = String::from_utf8_lossy(&git_help.stdout);
     for sub in ["repos", "keys", "workflows", "runners", "pools"] {
-        assert!(git_text.contains(sub), "git help missing `{sub}`:\n{git_text}");
+        assert!(
+            git_text.contains(sub),
+            "git help missing `{sub}`:\n{git_text}"
+        );
     }
 
     // `hanzo ci --help` exposes runs, status, build, cancel, rerun, runners, pools, workflows
     let ci_help = run_hanzo_in(home.path(), home.path(), &["ci", "--help"], None, None);
     assert!(ci_help.status.success());
     let ci_text = String::from_utf8_lossy(&ci_help.stdout);
-    for sub in ["runs", "status", "build", "cancel", "rerun", "runners", "pools", "workflows"] {
+    for sub in [
+        "runs",
+        "status",
+        "build",
+        "cancel",
+        "rerun",
+        "runners",
+        "pools",
+        "workflows",
+    ] {
         assert!(ci_text.contains(sub), "ci help missing `{sub}`:\n{ci_text}");
     }
 
@@ -132,7 +149,16 @@ fn flat_git_ci_cd_top_level_commands_exist_and_nested_factory_git_ci_are_rejecte
     let cd_help = run_hanzo_in(home.path(), home.path(), &["cd", "--help"], None, None);
     assert!(cd_help.status.success());
     let cd_text = String::from_utf8_lossy(&cd_help.stdout);
-    for sub in ["applications", "clusters", "health", "live", "projects", "release", "pin", "checksums"] {
+    for sub in [
+        "applications",
+        "clusters",
+        "health",
+        "live",
+        "projects",
+        "release",
+        "pin",
+        "checksums",
+    ] {
         assert!(cd_text.contains(sub), "cd help missing `{sub}`:\n{cd_text}");
     }
 
@@ -160,8 +186,16 @@ fn flat_git_ci_cd_top_level_commands_exist_and_nested_factory_git_ci_are_rejecte
     }
     for line in factory_text.lines() {
         let first = line.split_whitespace().next();
-        assert_ne!(first, Some("git"), "factory help must not list `git`:\n{factory_text}");
-        assert_ne!(first, Some("ci"), "factory help must not list `ci`:\n{factory_text}");
+        assert_ne!(
+            first,
+            Some("git"),
+            "factory help must not list `git`:\n{factory_text}"
+        );
+        assert_ne!(
+            first,
+            Some("ci"),
+            "factory help must not list `ci`:\n{factory_text}"
+        );
     }
 }
 
@@ -186,7 +220,10 @@ async fn hanzo_init_and_toml_upward_discovery_inheritance_override_and_reproduci
 
     // 2. Second `hanzo init` without `--force` refuses overwrite
     let init_dup = run_hanzo_in(&project_root, home.path(), &["init"], None, None);
-    assert!(!init_dup.status.success(), "must refuse overwrite without --force");
+    assert!(
+        !init_dup.status.success(),
+        "must refuse overwrite without --force"
+    );
     assert!(
         String::from_utf8_lossy(&init_dup.stderr).contains("--force"),
         "{}",
@@ -296,14 +333,27 @@ max_usd = 100
     assert_eq!(eval_plan["vram_gib"], json!(64));
     assert_eq!(eval_plan["budget_usd"], json!(100.0));
     assert_eq!(eval_plan["suite"], json!("gpqa,aime,swe-bench"));
-    assert_eq!(eval_plan["benchmarks"], json!(["gpqa", "aime", "swe-bench"]));
-    assert_eq!(eval_plan["reproducibility"]["config_sha256"], json!(sha_train));
+    assert_eq!(
+        eval_plan["benchmarks"],
+        json!(["gpqa", "aime", "swe-bench"])
+    );
+    assert_eq!(
+        eval_plan["reproducibility"]["config_sha256"],
+        json!(sha_train)
+    );
 
     // 6. `hanzo science evolve --target math --dry-run --json` inherits model, protect, vram, budget, pin
     let evolve_out = run_hanzo_in(
         &nested,
         home.path(),
-        &["science", "evolve", "--target", "math", "--dry-run", "--json"],
+        &[
+            "science",
+            "evolve",
+            "--target",
+            "math",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-test"),
     );
@@ -503,7 +553,10 @@ async fn hanzo_doctor_json_and_fix_covers_all_8_domains_and_repairs_safe_local_i
     assert!(cur_check.status.success());
     let rep_cur: Value =
         serde_json::from_slice(&cur_check.stdout).expect("valid offline doctor JSON");
-    let sf_before = find_check(rep_cur["checks"].as_array().unwrap(), "permissions.state_files");
+    let sf_before = find_check(
+        rep_cur["checks"].as_array().unwrap(),
+        "permissions.state_files",
+    );
     assert_eq!(sf_before["status"], json!("warn"));
     assert_eq!(sf_before["fixable"], json!(true));
     assert_eq!(sf_before["fixed"], json!(false));

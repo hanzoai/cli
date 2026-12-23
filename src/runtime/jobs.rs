@@ -19,6 +19,47 @@ use crate::runtime::target::sanitize_human_name;
 
 pub const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 pub const DEFAULT_FLOW_NAMESPACE: &str = "runs";
+pub const DEFAULT_WORKFLOW_NAMESPACE: &str = "gpu-jobs";
+
+/// Map the user-facing/default namespace (`""` or `"runs"`) to the live
+/// `hanzod` / cloud workflow namespace (`"gpu-jobs"`), preserving explicit
+/// custom namespaces verbatim.
+pub fn workflow_namespace(namespace: &str) -> &str {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_FLOW_NAMESPACE {
+        DEFAULT_WORKFLOW_NAMESPACE
+    } else {
+        trimmed
+    }
+}
+
+/// Build `/v1/workflow/namespaces/{ns}/activities` (defaulting to `gpu-jobs`).
+pub fn workflow_activities_path(namespace: &str) -> String {
+    format!(
+        "/v1/workflow/namespaces/{}/activities",
+        enc(workflow_namespace(namespace))
+    )
+}
+
+/// Build `/v1/workflow/namespaces/{ns}/activities/{id}/{run_id}`.
+pub fn workflow_activity_path(namespace: &str, id: &str, run_id: &str) -> String {
+    format!(
+        "/v1/workflow/namespaces/{}/activities/{}/{}",
+        enc(workflow_namespace(namespace)),
+        enc(id),
+        enc(run_id)
+    )
+}
+
+/// Build `/v1/workflow/namespaces/{ns}/activities/{id}/{run_id}/cancel`.
+pub fn workflow_activity_cancel_path(namespace: &str, id: &str, run_id: &str) -> String {
+    format!(
+        "/v1/workflow/namespaces/{}/activities/{}/{}/cancel",
+        enc(workflow_namespace(namespace)),
+        enc(id),
+        enc(run_id)
+    )
+}
 
 pub const TERMINAL_FLOW_SSE_EVENTS: &[&str] = &[
     "activity.completed",
@@ -258,8 +299,8 @@ pub fn load_last_run() -> Result<Option<LastRunRecord>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     if raw.trim().is_empty() {
         return Ok(None);
     }
@@ -336,7 +377,7 @@ pub async fn stream_flow_events_resumable(
     mut on_event: impl FnMut(&FlowSseEvent),
 ) -> Result<Vec<FlowSseEvent>> {
     let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-    let mut query = vec![format!("namespace={}", enc(namespace))];
+    let mut query = vec![format!("namespace={}", enc(workflow_namespace(namespace)))];
     if tracked.len() == 1 {
         if let Some(only) = tracked.iter().next() {
             query.push(format!("run_id={}", enc(only)));
@@ -494,12 +535,97 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
     }
 }
 
+/// Resolve the latest/active `runId` for a workflow activity `id` in `namespace`
+/// by scanning `/v1/workflow/namespaces/{ns}/activities`. Prefers an active
+/// (non-terminal) execution over a terminal one, and the latest `startTime`
+/// among matches. Falls back to `id` when no matching entry is listed.
+pub async fn resolve_workflow_run_id(
+    seam: &Seam,
+    namespace: &str,
+    id: &str,
+    explicit: Option<&str>,
+) -> String {
+    if let Some(rid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return rid.to_string();
+    }
+    let path = workflow_activities_path(namespace);
+    let mut cursor = String::new();
+    let mut seen_cursors = HashSet::new();
+    let mut best: Option<(bool, String, String)> = None; // (is_active, start_time, run_id)
+
+    for _ in 0..10 {
+        let mut q = vec!["pageSize=100".to_string()];
+        if !cursor.is_empty() {
+            q.push(format!("cursor={}", enc(&cursor)));
+        }
+        let Ok(resp) = seam
+            .send_json(Method::GET, &path, &q, None, "resolve workflow run id")
+            .await
+        else {
+            break;
+        };
+        let items = resp
+            .get("activities")
+            .or_else(|| resp.get("runs"))
+            .or_else(|| resp.get("data"))
+            .or_else(|| resp.get("jobs"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in &items {
+            let aid = item
+                .pointer("/execution/workflowId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| jstr(item, &["activityId", "id", "workflow_id"]));
+            if aid != id {
+                continue;
+            }
+            let rid = item
+                .pointer("/execution/runId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| jstr(item, &["runId", "run_id"]))
+                .trim();
+            if rid.is_empty() {
+                continue;
+            }
+            let (_, active) = normalize_run_status(jstr(item, &["status", "state"]));
+            let start_time = jstr(item, &["startTime", "start_time", "createdAt"]).to_string();
+            let take = match &best {
+                None => true,
+                Some((best_active, best_start, _)) => {
+                    (active && !best_active)
+                        || (active == *best_active && start_time >= *best_start)
+                }
+            };
+            if take {
+                best = Some((active, start_time, rid.to_string()));
+            }
+        }
+        let next = resp
+            .get("nextCursor")
+            .or_else(|| resp.get("nextPageToken"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if next.is_empty() || !seen_cursors.insert(next.clone()) {
+            break;
+        }
+        cursor = next;
+    }
+
+    best.map(|(_, _, rid)| rid)
+        .unwrap_or_else(|| id.to_string())
+}
+
 pub async fn list_flow_runs(
     seam: &Seam,
     namespace: &str,
     include_all: bool,
 ) -> Result<Vec<FlowRunSummary>> {
-    let path = format!("/v1/flow/namespaces/{}/activities", enc(namespace));
+    let path = workflow_activities_path(namespace);
     let query = vec!["limit=100".to_string()];
     let raw = seam
         .send_json(Method::GET, &path, &query, None, "list flow runs")
@@ -514,27 +640,37 @@ pub async fn list_flow_runs(
 
     let mut runs = Vec::new();
     for item in items {
-        let id = jstr(&item, &["activityId", "id", "workflow_id"]).to_string();
+        let id = item
+            .pointer("/execution/workflowId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| jstr(&item, &["activityId", "id", "workflow_id"]))
+            .to_string();
         if id.is_empty() {
             continue;
         }
-        let run_id = {
-            let r = jstr(&item, &["runId", "run_id"]);
-            if r.is_empty() {
-                id.clone()
-            } else {
-                r.to_string()
-            }
-        };
+        let run_id = item
+            .pointer("/execution/runId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let r = jstr(&item, &["runId", "run_id"]);
+                if r.is_empty() {
+                    id.clone()
+                } else {
+                    r.to_string()
+                }
+            });
         let raw_status = jstr(&item, &["status", "state"]);
         let (status, active) = normalize_run_status(raw_status);
         if !include_all && !active {
             continue;
         }
         let kind = item
-            .get("activityType")
-            .and_then(|v| v.get("name"))
+            .pointer("/type/name")
             .and_then(Value::as_str)
+            .or_else(|| item.pointer("/activityType/name").and_then(Value::as_str))
             .or_else(|| item.get("type").and_then(Value::as_str))
             .unwrap_or("run")
             .to_string();
@@ -553,12 +689,8 @@ pub async fn list_flow_runs(
 }
 
 pub async fn fetch_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}",
-        enc(namespace),
-        enc(id),
-        enc(id)
-    );
+    let rid = resolve_workflow_run_id(seam, namespace, id, None).await;
+    let path = workflow_activity_path(namespace, id, &rid);
     let raw = seam
         .send_json(Method::GET, &path, &[], None, "fetch flow run")
         .await?;
@@ -566,12 +698,8 @@ pub async fn fetch_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Va
 }
 
 pub async fn cancel_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let flow_path = format!(
-        "/v1/flow/namespaces/{}/activities/{}/{}/cancel",
-        enc(namespace),
-        enc(id),
-        enc(id)
-    );
+    let rid = resolve_workflow_run_id(seam, namespace, id, None).await;
+    let flow_path = workflow_activity_cancel_path(namespace, id, &rid);
     let val = match seam
         .send_json(
             Method::POST,
@@ -589,7 +717,7 @@ pub async fn cancel_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<V
 }
 
 pub async fn resume_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let flow_path = format!("/v1/flow/namespaces/{}/activities", enc(namespace));
+    let flow_path = workflow_activities_path(namespace);
     let resume_id = format!("{id}-resume-{:08x}", rand::random::<u32>());
     let body = json!({
         "id": resume_id,
@@ -616,7 +744,7 @@ pub async fn retry_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Va
     let nonce = rand::random::<u64>();
     let retry_id = format!("{id}-retry-{:08x}", (nonce & 0xffff_ffff) as u32);
     let idempotency_key = format!("retry-{id}-{nonce:016x}");
-    let post_path = format!("/v1/flow/namespaces/{}/activities", enc(namespace));
+    let post_path = workflow_activities_path(namespace);
     let activity_type = existing
         .get("type")
         .and_then(Value::as_str)
@@ -754,6 +882,39 @@ mod tests {
     }
 
     #[test]
+    fn workflow_activity_url_builder_targets_gpu_jobs_by_default() {
+        assert_eq!(workflow_namespace(""), "gpu-jobs");
+        assert_eq!(workflow_namespace("runs"), "gpu-jobs");
+        assert_eq!(workflow_namespace("gpu-jobs"), "gpu-jobs");
+        assert_eq!(workflow_namespace("fleet"), "fleet");
+
+        assert_eq!(
+            workflow_activities_path(""),
+            "/v1/workflow/namespaces/gpu-jobs/activities"
+        );
+        assert_eq!(
+            workflow_activities_path("runs"),
+            "/v1/workflow/namespaces/gpu-jobs/activities"
+        );
+        assert_eq!(
+            workflow_activities_path("gpu-jobs"),
+            "/v1/workflow/namespaces/gpu-jobs/activities"
+        );
+        assert_eq!(
+            workflow_activities_path("custom-ns"),
+            "/v1/workflow/namespaces/custom-ns/activities"
+        );
+        assert_eq!(
+            workflow_activity_path("runs", "aa-wedges-35b-ckpt2-zen7-dgx-v3", "a166d93e"),
+            "/v1/workflow/namespaces/gpu-jobs/activities/aa-wedges-35b-ckpt2-zen7-dgx-v3/a166d93e"
+        );
+        assert_eq!(
+            workflow_activity_cancel_path("gpu-jobs", "job-1", "run-1"),
+            "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-1/cancel"
+        );
+    }
+
+    #[test]
     fn sanitize_flow_value_strips_internal_queues_and_device_ids() {
         let raw = json!({
             "activityId": "run-7",
@@ -825,7 +986,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(seen_last_event_id.lock().unwrap().as_deref(), Some("evt-prev-9"));
+        assert_eq!(
+            seen_last_event_id.lock().unwrap().as_deref(),
+            Some("evt-prev-9")
+        );
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].message.as_deref(), Some("step 1"));
         assert!(events[1].is_terminal());

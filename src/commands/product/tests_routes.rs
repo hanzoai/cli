@@ -232,9 +232,8 @@ fn every_operation_of_an_absorbed_product_resolves_to_its_own_route() {
 fn a_local_alias_owns_its_spelling_and_the_generated_verb_stands_down() {
     // Verify the collision law on a synthetic local command carrying an alias
     // (the shipped CLI itself carries zero aliases under the strict one-way rule).
-    let synthetic = Command::new("hanzo").subcommand(
-        Command::new("agent").subcommand(Command::new("local-list").alias("list")),
-    );
+    let synthetic = Command::new("hanzo")
+        .subcommand(Command::new("agent").subcommand(Command::new("local-list").alias("list")));
     let merged = augment(synthetic);
     let here = merged.find_subcommand("agent").expect("agent");
     let answering: Vec<&str> = here
@@ -273,8 +272,14 @@ fn a_reservation_must_name_a_command_that_exists() {
             "{p} is absorbed, not mounted"
         );
     }
-    assert!(is_product("deploy"), "cloud serves /v1/deploy/* — `deploy` is a product");
-    assert!(!local.contains("deploy"), "no local `deploy` command may reclaim the name silently");
+    assert!(
+        is_product("deploy"),
+        "cloud serves /v1/deploy/* — `deploy` is a product"
+    );
+    assert!(
+        !local.contains("deploy"),
+        "no local `deploy` command may reclaim the name silently"
+    );
     assert!(
         OPS.iter()
             .any(|o| o.product == "deploy" && o.path == "/v1/deploy/applications"),

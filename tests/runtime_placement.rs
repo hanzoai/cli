@@ -40,7 +40,7 @@ async fn spawn_mock_fleet(workers: Value) -> (String, Arc<Mutex<Vec<RecordedReq>
                 });
 
                 let (status, body) = match (method.as_str(), path.as_str()) {
-                    ("GET", "/v1/fleet/workers") => (200, workers_ref.to_string()),
+                    ("GET", "/v1/devices") => (200, workers_ref.to_string()),
                     _ => (404, json!({ "error": "not found" }).to_string()),
                 };
                 let resp = format!(
@@ -131,8 +131,21 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
     // 1. `hanzo model train zen7 --on dgx --gpu 1 --vram 64GB --budget '10 USD' --timeout 2h --dry-run --json`
     let out = run_hanzo(
         &[
-            "model", "train", "zen7", "--on", "dgx", "--gpu", "1", "--vram", "64GB", "--budget",
-            "10 USD", "--timeout", "2h", "--dry-run", "--json",
+            "model",
+            "train",
+            "zen7",
+            "--on",
+            "dgx",
+            "--gpu",
+            "1",
+            "--vram",
+            "64GB",
+            "--budget",
+            "10 USD",
+            "--timeout",
+            "2h",
+            "--dry-run",
+            "--json",
         ],
         Some(&api_url),
         Some("tok-test"),
@@ -157,8 +170,21 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
     // Also bare numeric budget `10`
     let out_bare = run_hanzo(
         &[
-            "model", "train", "zen7", "--on", "dgx", "--gpu", "1", "--vram", "64GB", "--budget",
-            "10", "--timeout", "2h", "--dry-run", "--json",
+            "model",
+            "train",
+            "zen7",
+            "--on",
+            "dgx",
+            "--gpu",
+            "1",
+            "--vram",
+            "64GB",
+            "--budget",
+            "10",
+            "--timeout",
+            "2h",
+            "--dry-run",
+            "--json",
         ],
         Some(&api_url),
         Some("tok-test"),
@@ -167,7 +193,15 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
 
     // 2. `hanzo science eval zen7 --on auto --dry-run --json` (both offline and online)
     let eval_offline = run_hanzo(
-        &["science", "eval", "zen7", "--on", "auto", "--dry-run", "--json"],
+        &[
+            "science",
+            "eval",
+            "zen7",
+            "--on",
+            "auto",
+            "--dry-run",
+            "--json",
+        ],
         None,
         None,
     );
@@ -186,7 +220,15 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
 
     // Online auto picks lowest-load idle node (`evo`, load 5 < `dgx`, load 12)
     let eval_online = run_hanzo(
-        &["science", "eval", "zen7", "--on", "auto", "--dry-run", "--json"],
+        &[
+            "science",
+            "eval",
+            "zen7",
+            "--on",
+            "auto",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-test"),
     );
@@ -208,72 +250,178 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
         (
             "model distill",
             vec![
-                "model", "distill", "--teacher", "zen7", "--student", "zen7-mini", "--on",
-                "cloud", "--budget", "10USD", "--timeout", "30m", "--dry-run", "--json",
+                "model",
+                "distill",
+                "--teacher",
+                "zen7",
+                "--student",
+                "zen7-mini",
+                "--on",
+                "cloud",
+                "--budget",
+                "10USD",
+                "--timeout",
+                "30m",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "model edit",
             vec![
-                "model", "edit", "zen7", "--on", "dgx", "--gpu", "1", "--vram", "64GB",
-                "--dry-run", "--json",
+                "model",
+                "edit",
+                "zen7",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "64GB",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "model learn",
             vec![
-                "model", "learn", "status", "--on", "dgx", "--gpu", "1", "--vram", "64GB",
-                "--dry-run", "--json",
+                "model",
+                "learn",
+                "status",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "64GB",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "model serve",
             vec![
-                "model", "serve", "zen7", "--on", "dgx", "--gpu", "1", "--vram", "64GB",
-                "--dry-run", "--json",
+                "model",
+                "serve",
+                "zen7",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "64GB",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "science evolve",
             vec![
-                "science", "evolve", "zen7", "--target", "math,code", "--protect", "safety",
-                "--on", "dgx", "--gpu", "1", "--vram", "64GB", "--budget", "$10", "--timeout",
-                "1h30m", "--dry-run", "--json",
+                "science",
+                "evolve",
+                "zen7",
+                "--target",
+                "math,code",
+                "--protect",
+                "safety",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "64GB",
+                "--budget",
+                "$10",
+                "--timeout",
+                "1h30m",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "science run",
             vec![
-                "science", "run", "--study", "st-1", "--benchmark", "gpqa", "--on", "dgx",
-                "--gpu", "1", "--vram", "64GB", "--dry-run", "--json",
+                "science",
+                "run",
+                "--study",
+                "st-1",
+                "--benchmark",
+                "gpqa",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "64GB",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "science dispatch",
             vec![
-                "science", "dispatch", "--on", "dgx", "--gpu", "1", "--vram", "65536MB",
-                "--budget", "10.50", "--timeout", "90s", "--dry-run", "--json",
+                "science",
+                "dispatch",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "65536MB",
+                "--budget",
+                "10.50",
+                "--timeout",
+                "90s",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "memory build",
             vec![
-                "memory", "build", "--from", &corpus_str, "--domain", "science.chem",
-                "--base-model", &sha, "--out", "out.hmem", "--on", "local", "--dry-run", "--json",
+                "memory",
+                "build",
+                "--from",
+                &corpus_str,
+                "--domain",
+                "science.chem",
+                "--base-model",
+                &sha,
+                "--out",
+                "out.hmem",
+                "--on",
+                "local",
+                "--dry-run",
+                "--json",
             ],
         ),
         (
             "run",
             vec![
-                "run", "zen7", "--on", "dgx", "--gpu", "1", "--vram", "64GB", "--budget", "10",
-                "--timeout", "2h", "--dry-run", "--json",
+                "run",
+                "zen7",
+                "--on",
+                "dgx",
+                "--gpu",
+                "1",
+                "--vram",
+                "64GB",
+                "--budget",
+                "10",
+                "--timeout",
+                "2h",
+                "--dry-run",
+                "--json",
             ],
         ),
     ] {
         let res = run_hanzo(&argv, Some(&api_url), Some("tok-test"));
         let s_out = String::from_utf8_lossy(&res.stdout);
         let s_err = String::from_utf8_lossy(&res.stderr);
-        assert!(res.status.success(), "{label} failed:\nstdout={s_out}\nstderr={s_err}");
+        assert!(
+            res.status.success(),
+            "{label} failed:\nstdout={s_out}\nstderr={s_err}"
+        );
         assert_no_internal_leaks(&s_out);
         assert_no_internal_leaks(&s_err);
         let parsed: Value = serde_json::from_str(&s_out)
@@ -286,8 +434,8 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
     assert!(
         recorded
             .iter()
-            .all(|r| r.method == "GET" && r.path == "/v1/fleet/workers"),
-        "dry-run must only query GET /v1/fleet/workers: {recorded:?}"
+            .all(|r| r.method == "GET" && r.path == "/v1/devices"),
+        "dry-run must only query GET /v1/devices: {recorded:?}"
     );
 }
 
@@ -298,19 +446,38 @@ async fn placement_refusals_fail_closed_without_leaking_internal_identifiers() {
     // Insufficient VRAM on dgx (has 128 GiB, requested 256 GiB)
     let vram = run_hanzo(
         &[
-            "model", "train", "zen7", "--on", "dgx", "--vram", "256GB", "--dry-run", "--json",
+            "model",
+            "train",
+            "zen7",
+            "--on",
+            "dgx",
+            "--vram",
+            "256GB",
+            "--dry-run",
+            "--json",
         ],
         Some(&api_url),
         Some("tok-test"),
     );
     assert!(!vram.status.success());
     let vram_err = String::from_utf8_lossy(&vram.stderr);
-    assert!(vram_err.contains("128 GiB VRAM") && vram_err.contains("256 GiB"), "{vram_err}");
+    assert!(
+        vram_err.contains("128 GiB VRAM") && vram_err.contains("256 GiB"),
+        "{vram_err}"
+    );
     assert_no_internal_leaks(&vram_err);
 
     // Offline node refusal (`ra`)
     let offline = run_hanzo(
-        &["model", "train", "zen7", "--on", "ra", "--dry-run", "--json"],
+        &[
+            "model",
+            "train",
+            "zen7",
+            "--on",
+            "ra",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-test"),
     );
@@ -321,7 +488,15 @@ async fn placement_refusals_fail_closed_without_leaking_internal_identifiers() {
 
     // Unauthorized worker refusal (`locked`)
     let unauth_w = run_hanzo(
-        &["model", "train", "zen7", "--on", "locked", "--dry-run", "--json"],
+        &[
+            "model",
+            "train",
+            "zen7",
+            "--on",
+            "locked",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         Some("tok-test"),
     );
@@ -332,7 +507,15 @@ async fn placement_refusals_fail_closed_without_leaking_internal_identifiers() {
 
     // Unauthenticated session refusal (`--on dgx` with no API key)
     let unauth_s = run_hanzo(
-        &["model", "train", "zen7", "--on", "dgx", "--dry-run", "--json"],
+        &[
+            "model",
+            "train",
+            "zen7",
+            "--on",
+            "dgx",
+            "--dry-run",
+            "--json",
+        ],
         Some(&api_url),
         None,
     );

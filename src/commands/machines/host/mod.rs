@@ -1,8 +1,8 @@
-//! This host as a device in `/v1/devices`: its persistent Ed25519 key, its link
+//! This host as a machine in `/v1/devices`: its persistent Ed25519 key, its link
 //! under the signed-in person, and its signed heartbeat. A heartbeat is a JSON
 //! document sent as a string and signed over `hanzo-source-heartbeat/2`, the id and
 //! the document's SHA-256 (cloud `apps/device/device.go beatMessage`), so every
-//! field it reports is covered. When linking encounters a revoked device key,
+//! field it reports is covered. When linking encounters a revoked machine key,
 //! the local key is automatically rotated to a fresh Ed25519 keypair and retried
 //! once. The provider accounts this host seals into KMS are here too.
 
@@ -217,12 +217,12 @@ fn is_revoked_reply(reply: &Reply) -> bool {
     detail.contains("revoked")
 }
 
-/// Best-effort share of a linked device with the active org (`share_scope: "org"`).
-async fn share_device_org(seam: &Seam, id: &str) -> bool {
+/// Best-effort share of a linked machine with the active org (`PATCH /v1/devices/{id}`).
+async fn share_machine_org(seam: &Seam, id: &str) -> bool {
     match seam
         .send(
             Method::PATCH,
-            &format!("/v1/devices/{id}/share"),
+            &format!("/v1/devices/{id}"),
             &[],
             Some(json!({ "share_scope": "org" })),
         )
@@ -232,14 +232,14 @@ async fn share_device_org(seam: &Seam, id: &str) -> bool {
         Ok(reply) => {
             let detail = refusal(&reply.body).unwrap_or_else(|| reply.body.to_string());
             tracing::warn!(
-                device_id = %id,
+                machine_id = %id,
                 status = reply.status,
-                "could not set device share_scope=org: {detail}"
+                "could not set machine share_scope=org: {detail}"
             );
             false
         }
         Err(e) => {
-            tracing::warn!(device_id = %id, "could not set device share_scope=org: {e:#}");
+            tracing::warn!(machine_id = %id, "could not set machine share_scope=org: {e:#}");
             false
         }
     }
@@ -311,7 +311,7 @@ async fn register(
                 if record.share_scope == "org" {
                     true
                 } else {
-                    share_device_org(seam, &record.id).await
+                    share_machine_org(seam, &record.id).await
                 }
             } else {
                 false
@@ -369,16 +369,16 @@ async fn register(
             return Err(Revoked.into());
         }
     }
-    let linked = expect_ok(reply, "link device")?;
+    let linked = expect_ok(reply, "link machine")?;
     let id = linked
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("cloud did not return a device id"))?
+        .ok_or_else(|| anyhow!("cloud did not return a machine id"))?
         .to_string();
     record_id(cfg, &id)?;
 
     let shared_with_org = if opts.share_org {
-        share_device_org(seam, &id).await
+        share_machine_org(seam, &id).await
     } else {
         false
     };
@@ -425,8 +425,8 @@ async fn holder(
     own: Option<&str>,
     zap: Option<&str>,
     providers: &[MachineProvider],
-) -> Result<Option<(super::Device, Value)>> {
-    let (_, mut records) = super::fetch_devices(seam, None, None).await?;
+) -> Result<Option<(super::Machine, Value)>> {
+    let (_, mut records) = super::fetch_machines(seam, None, None).await?;
     records.retain(|d| d.owned && d.state != "revoked");
     records.sort_by_key(|d| Some(d.id.as_str()) != own);
     let mut unproven = None;
@@ -445,10 +445,10 @@ async fn holder(
             (401 | 404 | 410, _) => continue,
             (429, Some(TOO_SOON)) | (409, Some(NOT_NEWER)) => Value::Null,
             (409 | 429, _) => {
-                unproven = expect_ok(reply, "device heartbeat").err();
+                unproven = expect_ok(reply, "machine heartbeat").err();
                 continue;
             }
-            _ => expect_ok(reply, "device heartbeat")?,
+            _ => expect_ok(reply, "machine heartbeat")?,
         };
         return Ok(Some((record, body)));
     }
@@ -458,8 +458,8 @@ async fn holder(
     }
 }
 
-/// The ZAP endpoint a device advertises: the one asked for, else its own on
-/// zap.hanzo.ai.
+/// The ZAP endpoint a machine advertises: the one asked for, else its own on
+/// zap.hanzo.ai (`/v1/dev/zap/{id}`).
 fn zap_for(zap: Option<&str>, id: &str) -> String {
     zap.map(str::to_string)
         .unwrap_or_else(|| format!("https://zap.hanzo.ai/v1/dev/zap/{id}"))
@@ -653,7 +653,7 @@ async fn send_heartbeat(
     if reply.status == 410 {
         return Err(Revoked.into());
     }
-    expect_ok(reply, "device heartbeat")
+    expect_ok(reply, "machine heartbeat")
 }
 
 /// One heartbeat for the record `id`, signed by this machine's key, with cloud's
@@ -726,12 +726,12 @@ impl std::fmt::Display for Revoked {
 impl std::error::Error for Revoked {}
 
 fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
-    let hint = if !(id.starts_with("dev_") || id.starts_with("src_")) {
-        "`hanzo devices revoke` takes a device id (dev_…), not a hostname — run `hanzo devices` to see linked device ids"
+    let hint = if !(id.starts_with("mch_") || id.starts_with("dev_") || id.starts_with("src_")) {
+        "`hanzo compute machines revoke` takes a machine id (mch_… / dev_…), not a hostname — run `hanzo compute machines` to see linked machine ids"
     } else {
-        "that device is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo devices` to check"
+        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo compute machines` to check"
     };
-    anyhow!("revoke device failed (404): {detail}\n  hint: {hint}")
+    anyhow!("revoke machine failed (404): {detail}\n  hint: {hint}")
 }
 
 pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
@@ -751,8 +751,8 @@ pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
             .unwrap_or_else(|| "source not found".to_string());
         return Err(format_revoke_not_found(id, &detail));
     }
-    expect_ok(reply, "revoke device")?;
-    println!("{} revoked device {id}", "✓".green());
+    expect_ok(reply, "revoke machine")?;
+    println!("{} revoked machine {id}", "✓".green());
     Ok(())
 }
 
@@ -855,13 +855,7 @@ pub fn heartbeat_signing_message(id: &str, doc: &str) -> String {
 }
 
 pub fn machine_key_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
-        .ok_or_else(|| anyhow!("cannot locate config directory"))?
-        .join("hanzo");
-    std::fs::create_dir_all(&dir)?;
-    // Keep existing on-disk filename so already-linked machines preserve their device key.
-    Ok(dir.join("source-key.ed25519"))
+    crate::paths::machine_key_path()
 }
 
 /// Deterministic node identifier derived from the machine's Ed25519 public key.
