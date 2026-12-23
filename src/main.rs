@@ -531,9 +531,27 @@ pub(crate) fn backend_flags(cmd: &clap::Command, argv: Vec<String>) -> Vec<Strin
     hanzo_gen::args::expand(cmd, argv)
 }
 
-/// A lone unquoted word that is no command but nearly one (`hanzo stauts`), or
-/// exactly ONE command deeper in the tree (`hanzo balance` for `hanzo cloud billing
-/// balance`), is a typo, not a coding task.
+const MAX_MISSPELLED_SUGGESTIONS: usize = 5;
+
+fn format_suggestions(paths: &[String], extra: usize) -> String {
+    let quoted: Vec<String> = paths.iter().map(|p| format!("`hanzo {p}`")).collect();
+    if extra > 0 {
+        return format!("{} (+{extra} more)", quoted.join(", "));
+    }
+    match quoted.as_slice() {
+        [a] => a.clone(),
+        [a, b] => format!("{a} or {b}"),
+        [head @ .., last] => format!("{}, or {last}", head.join(", ")),
+        [] => String::new(),
+    }
+}
+
+/// A lone unquoted word that is no top-level command but nearly one (`hanzo stauts`),
+/// or matches one or more commands deeper in the tree (`hanzo balance` for `hanzo cloud
+/// billing balance`, or ambiguous nested verbs), is a command mistake, not a coding
+/// task: the flattened session positional would otherwise start an agent on it. A
+/// one-word task meant as one runs explicitly as `hanzo dev "<task>"`. When both
+/// fit, exact nested paths are named first and the near top-level command second.
 pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String> {
     let at = leading_globals(argv);
     let word = argv.get(at)?;
@@ -553,15 +571,34 @@ pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String>
         .map(|(_, name)| name.to_string());
     let mut found = Vec::new();
     nested(cmd, word, &mut Vec::new(), &mut found);
-    let exact = commands::verb::moved(word).map(str::to_string).or(match found.as_slice() {
-        [only] => Some(only.clone()),
-        _ => None,
-    });
-    let mean = match (exact, near) {
-        (Some(path), Some(name)) => format!("`hanzo {path}` or `hanzo {name}`"),
-        (Some(only), None) | (None, Some(only)) => format!("`hanzo {only}`"),
-        (None, None) => return None,
-    };
+    let mut suggestions: Vec<String> = Vec::new();
+    let mut extra = 0usize;
+    if let Some(moved) = commands::verb::moved(word) {
+        suggestions.push(moved.to_string());
+    } else if !found.is_empty() {
+        for path in found {
+            if !suggestions.contains(&path) {
+                if suggestions.len() < MAX_MISSPELLED_SUGGESTIONS {
+                    suggestions.push(path);
+                } else {
+                    extra += 1;
+                }
+            }
+        }
+    }
+    if let Some(name) = near {
+        if !suggestions.contains(&name) {
+            if extra == 0 && suggestions.len() < MAX_MISSPELLED_SUGGESTIONS {
+                suggestions.push(name);
+            } else {
+                extra += 1;
+            }
+        }
+    }
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mean = format_suggestions(&suggestions, extra);
     Some(format!(
         "no command `{word}`: did you mean {mean}? As a coding task: `hanzo dev \"{word}\"`"
     ))
