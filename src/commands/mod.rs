@@ -10,6 +10,7 @@ pub mod term;
 pub mod auth;
 pub mod bot;
 pub mod build;
+pub mod cd;
 pub mod chain;
 pub mod channels;
 pub mod config;

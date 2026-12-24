@@ -940,6 +940,80 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["cd", "status"],
+            "Delivery plane health and Hanzo CD GitOps status",
+            obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
+            &["cd:read"],
+            false,
+            false,
+        ),
+        builtin(
+            &["cd", "gitops"],
+            "List Hanzo CD GitOps applications and applied revisions",
+            obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
+            &["cd:read"],
+            false,
+            false,
+        ),
+        builtin(
+            &["cd", "sync"],
+            "Sync one CD application or roll back to a revision",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "revision": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["cd", "rollback"],
+            "Roll back an application or site to a recorded revision",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "revision": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name", "revision"],
+            ),
+            &["cd:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["cd", "reconcile"],
+            "Run the embedded GitOps reconciler",
+            obj_schema(
+                json!({
+                    "source": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["cd:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["cd", "diff"],
+            "Inspect live vs desired manifest drift for a CD application",
+            obj_schema(
+                json!({
+                    "app": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["app"],
+            ),
+            &["cd:read"],
+            false,
+            false,
+        ),
+        builtin(
             &["cd", "pin"],
             "Pin a release artifact digest immutably for delivery",
             obj_schema(

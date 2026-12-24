@@ -78,6 +78,56 @@ pub(crate) enum CiCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum CdCommands {
+    /// Delivery plane health and Hanzo CD GitOps application status
+    Status {
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Hanzo CD GitOps applications, applied revisions, and sync state (`/v1/deploy/gitops`)
+    Gitops {
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sync one application (or roll back when `--revision` is passed) (`/v1/deploy/applications/{name}/sync`)
+    Sync {
+        /// Application name (DNS-1123 label, e.g. `universe-cd`, `cloud`, `site-<slug>`)
+        name: String,
+        /// Optional historical revision to roll back to
+        #[arg(long)]
+        revision: Option<String>,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back an application or site to a previously deployed revision
+    Rollback {
+        /// Application or site name (e.g. `cloud`, `site-<slug>`)
+        name: String,
+        /// Historical commit SHA or release id from `status.history`
+        revision: String,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the embedded GitOps reconciler (`/v1/deploy/reconcile`)
+    Reconcile {
+        /// Optional single Application CR name to reconcile (omit for all discovered sources)
+        #[arg(long)]
+        source: Option<String>,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect live vs desired manifest drift for a CD Application (`/v1/platform/apps/{app}/diff`)
+    Diff {
+        /// Application name
+        app: String,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify an immutable 40-char Git commit SHA pin (and optional repo HEAD / version / tag match)
     Pin(commands::release::PinCheckArgs),
     /// Generate or strictly verify cross-platform SHA-256 release checksum manifests (`SHA256SUMS`)
