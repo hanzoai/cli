@@ -331,8 +331,8 @@ pub async fn up(
         collect_orphan_vm(&dir, "hanzo down")?;
         let _ = vm::resolve_or_install().await?;
         write_state(&dir, "starting");
-        spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true, &kms_env)?;
-        wait_ready_state(&dir)?;
+        let mut sup = spawn_supervisor(&dir, &boot, cfg.org.as_deref(), true, &kms_env)?;
+        wait_ready_state_for(&dir, Some(&mut sup))?;
         resumed_from_state = true;
     }
 
@@ -370,8 +370,8 @@ pub async fn up(
     vm::ensure_checkpoint(&bin, &checkpoint(), &k3s_install)?;
 
     write_state(&dir, "starting");
-    spawn_supervisor(&dir, &boot, cfg.org.as_deref(), false, &kms_env)?;
-    wait_ready_state(&dir)?;
+    let mut sup = spawn_supervisor(&dir, &boot, cfg.org.as_deref(), false, &kms_env)?;
+    wait_ready_state_for(&dir, Some(&mut sup))?;
     write_state(&dir, "cloud-starting");
     KubeClient::from_kubeconfig(&kubeconfig_path()?)?
         .rollout("hanzo", "cloud", UP_TIMEOUT)
@@ -531,13 +531,47 @@ pub fn ca(env_only: bool, path_only: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn supervisor_args(boot: &Boot, org: Option<&str>, runtime_only: bool) -> Vec<String> {
+    let mut args = vec!["cloud".to_string(), "up".to_string()];
+    if let Some(org) = org {
+        args.extend(["--as".to_string(), org.to_string()]);
+    }
+    args.extend([
+        "--cpus".to_string(),
+        boot.cpus.to_string(),
+        "--memory".to_string(),
+        boot.memory_mb.to_string(),
+        "--disk-size".to_string(),
+        boot.disk_mb.to_string(),
+        "--cloud".to_string(),
+        boot.cloud.clone(),
+    ]);
+    if let Some(staged) = boot.staged.as_deref() {
+        args.extend(["--staged".to_string(), staged.to_string()]);
+    }
+    if let Some(issuer) = boot.iam_issuer.as_deref() {
+        args.extend(["--iam-issuer".to_string(), issuer.to_string()]);
+    }
+    if let Some(ai_url) = boot.ai_base_url.as_deref() {
+        args.extend(["--ai-base-url".to_string(), ai_url.to_string()]);
+    }
+    if boot.strict_registry {
+        args.push("--strict-registry".to_string());
+    }
+    args.push("supervise".to_string());
+    if runtime_only {
+        args.push("--runtime-only".to_string());
+    }
+    args
+}
+
 fn spawn_supervisor(
     dir: &Path,
     boot: &Boot,
     org: Option<&str>,
     runtime_only: bool,
     extra_env: &std::collections::BTreeMap<String, String>,
-) -> Result<u32> {
+) -> Result<std::process::Child> {
     let exe = std::env::current_exe().context("resolving our own binary")?;
     let path = dir.join("supervisor.log");
     let log = std::fs::OpenOptions::new()
@@ -548,36 +582,7 @@ fn spawn_supervisor(
         .and_then(|f| f.set_len(0).map(|()| f))
         .with_context(|| format!("creating {}", path.display()))?;
     let mut cmd = Command::new(exe);
-    if let Some(org) = org {
-        cmd.args(["--as", org]);
-    }
-    cmd.args([
-        "up",
-        "--cpus",
-        &boot.cpus.to_string(),
-        "--memory",
-        &boot.memory_mb.to_string(),
-        "--disk-size",
-        &boot.disk_mb.to_string(),
-        "--cloud",
-        &boot.cloud,
-    ]);
-    if let Some(staged) = boot.staged.as_deref() {
-        cmd.args(["--staged", staged]);
-    }
-    if let Some(issuer) = boot.iam_issuer.as_deref() {
-        cmd.args(["--iam-issuer", issuer]);
-    }
-    if let Some(ai_url) = boot.ai_base_url.as_deref() {
-        cmd.args(["--ai-base-url", ai_url]);
-    }
-    if boot.strict_registry {
-        cmd.arg("--strict-registry");
-    }
-    cmd.arg("supervise");
-    if runtime_only {
-        cmd.arg("--runtime-only");
-    }
+    cmd.args(supervisor_args(boot, org, runtime_only));
     for (k, v) in extra_env {
         if std::env::var(k)
             .ok()
@@ -598,11 +603,31 @@ fn spawn_supervisor(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd.spawn().context("starting the k3s supervisor")?;
-    Ok(child.id())
+    cmd.spawn().context("starting the k3s supervisor")
+}
+
+fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join(" | "))
 }
 
 pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
+    wait_ready_state_for(dir, None)
+}
+
+pub(crate) fn wait_ready_state_for(
+    dir: &Path,
+    mut supervisor: Option<&mut std::process::Child>,
+) -> Result<()> {
     use std::io::{IsTerminal, Write};
     const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let log = dir.join("supervisor.log");
@@ -632,6 +657,29 @@ pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
                 bail!("{s} — see {}", log.display())
             }
             _ => {}
+        }
+        if let Some(child) = supervisor.as_deref_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                clear(drew);
+                if let Some(s) = read_state(dir) {
+                    if matches!(
+                        s.as_str(),
+                        "ready" | "runtime-ready" | "stopped" | "cloud-starting"
+                    ) {
+                        return Ok(());
+                    }
+                    if s.starts_with("error") || s.starts_with("down") {
+                        bail!("{s} — see {}", log.display());
+                    }
+                }
+                let detail = log_tail(&log, 6)
+                    .map(|t| format!(": {t}"))
+                    .unwrap_or_default();
+                bail!(
+                    "k3s supervisor exited before ready ({status}){detail} — see {}",
+                    log.display()
+                );
+            }
         }
         let now = Instant::now();
         if now >= deadline {
@@ -797,14 +845,14 @@ pub async fn start(cfg: &mut Config, boot: Boot, native: bool) -> Result<()> {
     }
 
     write_state(&dir, "starting");
-    spawn_supervisor(
+    let mut sup = spawn_supervisor(
         &dir,
         &boot,
         cfg.org.as_deref(),
         true,
         &std::collections::BTreeMap::new(),
     )?;
-    wait_ready_state(&dir)?;
+    wait_ready_state_for(&dir, Some(&mut sup))?;
 
     let kc = kubeconfig_path()?;
     if kc.is_file() {

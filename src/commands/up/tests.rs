@@ -596,6 +596,32 @@ fn the_state_file_carries_the_phase() {
     assert!(wait_ready_state(dir.path()).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn wait_ready_state_for_fails_immediately_when_supervisor_exits_early() {
+    let dir = tempfile::tempdir().unwrap();
+    write_state(dir.path(), "starting");
+    let log_path = dir.path().join("supervisor.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "echo 'error: unexpected argument --cpus' >&2; exit 2"])
+        .stderr(std::process::Stdio::from(log))
+        .spawn()
+        .unwrap();
+
+    let started = Instant::now();
+    let err = wait_ready_state_for(dir.path(), Some(&mut child))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "must fail immediately instead of hanging 300s (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(err.contains("exited before ready"), "{err}");
+    assert!(err.contains("unexpected argument --cpus"), "{err}");
+}
+
 #[test]
 fn the_measurement_is_filed_and_reads_back() {
     let dir = tempfile::tempdir().unwrap();
