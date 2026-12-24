@@ -366,8 +366,7 @@ pub async fn up(
         ..boot
     };
     let bin = vm::resolve_or_install().await?;
-    let k3s_install = install_cmd(boot.strict_registry)?;
-    vm::ensure_checkpoint(&bin, &checkpoint(), &k3s_install)?;
+    ensure_k3s_checkpoint(&bin, boot.strict_registry).await?;
 
     write_state(&dir, "starting");
     let mut sup = spawn_supervisor(&dir, &boot, cfg.org.as_deref(), false, &kms_env)?;
@@ -388,6 +387,60 @@ pub async fn up(
         return tui::run_dashboard();
     }
     res
+}
+
+fn is_mount_unsupported_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unexpected argument '--mount'")
+        || lower.contains("virtiofsd not found")
+        || lower.contains("guest does not support directory mounts")
+}
+
+/// Ensure the base k3s airgap checkpoint exists. Downloads `k3s` and its
+/// airgap images tarball in parallel on the host into `~/.hanzo/cache/k3s/<arch>/`
+/// and mounts them read-only into an offline checkpoint VM (zero guest proxy
+/// download). Falls back to the legacy in-guest `curl` path only if `--mount`
+/// is unavailable on this host.
+async fn ensure_k3s_checkpoint(bin: &Path, strict_registry: bool) -> Result<()> {
+    let cp = checkpoint();
+    vm::preflight_boot(bin)?;
+    if vm::checkpoint_exists(bin, &cp)? {
+        return Ok(());
+    }
+    let plan = manifest::k3s_artifacts(strict_registry)?;
+
+    if vm::supports_checkpoint_mount() {
+        let cache_dir = manifest::k3s_cache_dir()?;
+        println!(
+            "{} preparing k3s artifacts in {} …",
+            "→".cyan(),
+            cache_dir.display()
+        );
+        manifest::download_k3s_cache(&plan, &cache_dir).await?;
+        let install = manifest::mounted_install_cmd_for(&plan);
+        let opts = vm::CheckpointOptions {
+            allow_net: false,
+            cpus: Some(vm::checkpoint_cpus()),
+            mounts: vec![(cache_dir, manifest::K3S_CACHE_MOUNT.to_string())],
+        };
+        match vm::ensure_checkpoint_with(bin, &cp, &install, &opts) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_mount_unsupported_error(&err.to_string()) => {
+                crate::warn(&format!(
+                    "host-mounted checkpoint creation unavailable ({err:#}); falling back to in-guest download"
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let install = install_cmd(strict_registry)?;
+    let opts = vm::CheckpointOptions {
+        allow_net: true,
+        cpus: Some(vm::checkpoint_cpus()),
+        mounts: Vec::new(),
+    };
+    vm::ensure_checkpoint_with(bin, &cp, &install, &opts)
 }
 
 fn collect_orphan_vm(dir: &Path, hint: &str) -> Result<()> {
@@ -840,8 +893,7 @@ pub async fn start(cfg: &mut Config, boot: Boot, native: bool) -> Result<()> {
     collect_orphan_vm(&dir, "hanzo stop")?;
     let bin = vm::resolve_or_install().await?;
     if !persist::has_state_checkpoint() {
-        let k3s_install = install_cmd(boot.strict_registry)?;
-        vm::ensure_checkpoint(&bin, &checkpoint(), &k3s_install)?;
+        ensure_k3s_checkpoint(&bin, boot.strict_registry).await?;
     }
 
     write_state(&dir, "starting");

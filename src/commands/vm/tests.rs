@@ -409,3 +409,64 @@ fn arm64_requires_a_positive_capability_and_preserves_nonboot_commands() {
         "--help".into()
     ]));
 }
+
+#[test]
+fn checkpoint_args_with_offline_mount_omits_allow_net_and_sets_cpus_and_mount() {
+    let opts = CheckpointOptions {
+        allow_net: false,
+        cpus: Some(4),
+        mounts: vec![(
+            PathBuf::from("/tmp/k3s-cache"),
+            "/mnt/k3s-cache".to_string(),
+        )],
+    };
+    let args = checkpoint_args_with(
+        "k3s-2.2.0-airgap",
+        "cp /mnt/k3s-cache/k3s /usr/local/bin/k3s",
+        &opts,
+    );
+    assert_eq!(
+        args,
+        vec![
+            "checkpoint",
+            "create",
+            "k3s-2.2.0-airgap",
+            "--cpus",
+            "4",
+            "--mount",
+            "/tmp/k3s-cache:/mnt/k3s-cache",
+            "--",
+            "sh",
+            "-c",
+            "cp /mnt/k3s-cache/k3s /usr/local/bin/k3s",
+        ]
+    );
+    assert!(!args.iter().any(|a| a == "--allow-net"));
+}
+
+#[test]
+fn checkpoint_cpus_scales_and_caps_cleanly() {
+    assert_eq!(checkpoint_cpus_for(0), 1);
+    assert_eq!(checkpoint_cpus_for(1), 1);
+    assert_eq!(checkpoint_cpus_for(2), 2);
+    assert_eq!(checkpoint_cpus_for(3), 3);
+    assert_eq!(checkpoint_cpus_for(4), 4);
+    assert_eq!(checkpoint_cpus_for(16), 4);
+}
+
+#[test]
+fn mount_cwd_resolves_single_and_shared_ancestors() {
+    assert!(mount_cwd(&[]).is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+
+    let single = mount_cwd(&[(a.clone(), "/mnt/a".into())]).unwrap();
+    assert_eq!(single, std::fs::canonicalize(&a).unwrap());
+
+    let shared = mount_cwd(&[(a, "/mnt/a".into()), (b, "/mnt/b".into())]).unwrap();
+    assert_eq!(shared, std::fs::canonicalize(dir.path()).unwrap());
+}

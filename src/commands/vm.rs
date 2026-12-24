@@ -268,6 +268,29 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn find_virtiofsd() -> Option<PathBuf> {
+    if let Ok(found) = which::which("virtiofsd") {
+        return Some(found);
+    }
+    let fallback = dirs::home_dir()?.join(".local/bin/virtiofsd");
+    is_executable_file(&fallback).then_some(fallback)
+}
+
+/// Whether `hanzo-vm checkpoint create --mount` is supported on this host.
+/// macOS Virtualization.framework and Linux aarch64 KVM have built-in virtiofs;
+/// Linux x86-64 (cloud-hypervisor) requires `virtiofsd` on PATH or `~/.local/bin`.
+pub(crate) fn supports_checkpoint_mount() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        find_virtiofsd().is_some()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        true
+    }
+}
+
 /// Whether `cloud-hypervisor` — what `hanzo-vm` drives on Linux x86-64 — is
 /// on PATH or in `~/.local/bin`. Only that platform needs it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -454,22 +477,92 @@ pub(crate) fn run_args(
     args
 }
 
-/// Create checkpoint `name` when the store lacks it — in the FOREGROUND, with
-/// inherited stdio, so its one-time download is visible rather than a silent
-/// minute.
-pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result<()> {
-    preflight_boot(bin)?;
+/// Options for `hanzo-vm checkpoint create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckpointOptions {
+    /// Whether to pass `--allow-net` to the checkpoint build VM.
+    pub allow_net: bool,
+    /// Optional `--cpus <N>` override for faster checkpoint creation.
+    pub cpus: Option<u32>,
+    /// Read-only host→guest virtiofs mounts (`(host_dir, guest_dir)`).
+    pub mounts: Vec<(PathBuf, String)>,
+}
+
+impl Default for CheckpointOptions {
+    fn default() -> Self {
+        Self {
+            allow_net: true,
+            cpus: None,
+            mounts: Vec::new(),
+        }
+    }
+}
+
+/// Host-scaled vCPU count for checkpoint creation: 4 when the host has >= 4
+/// CPUs, capped cleanly at 4 (and at least 1).
+pub(crate) fn checkpoint_cpus_for(host_cpus: usize) -> u32 {
+    host_cpus.clamp(1, 4) as u32
+}
+
+pub(crate) fn checkpoint_cpus() -> u32 {
+    let host = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    checkpoint_cpus_for(host)
+}
+
+/// Whether `hanzo-vm checkpoint list` already contains `name`.
+pub(crate) fn checkpoint_exists(bin: &Path, name: &str) -> Result<bool> {
     let out = Command::new(bin)
         .args(["checkpoint", "list"])
         .output()
         .with_context(|| format!("running {} checkpoint list", bin.display()))?;
-    if has_checkpoint(&String::from_utf8_lossy(&out.stdout), name) {
+    Ok(has_checkpoint(&String::from_utf8_lossy(&out.stdout), name))
+}
+
+/// Common ancestor directory for `--mount` host paths so `hanzo-vm`'s CWD
+/// containment check (`host.starts_with(cwd)` and `cwd != "/"`) succeeds
+/// regardless of where the user invoked `hanzo`.
+fn mount_cwd(mounts: &[(PathBuf, String)]) -> Option<PathBuf> {
+    let mut iter = mounts
+        .iter()
+        .map(|(host, _)| std::fs::canonicalize(host).unwrap_or_else(|_| host.clone()));
+    let mut common = iter.next()?;
+    for path in iter {
+        while !path.starts_with(&common) {
+            common = common.parent()?.to_path_buf();
+        }
+    }
+    (common != Path::new("/")).then_some(common)
+}
+
+/// Create checkpoint `name` when the store lacks it — in the FOREGROUND, with
+/// inherited stdio, so its one-time download is visible rather than a silent
+/// minute.
+pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result<()> {
+    ensure_checkpoint_with(bin, name, install, &CheckpointOptions::default())
+}
+
+/// Create checkpoint `name` when the store lacks it using explicit VM options
+/// (CPU count, network gating, and read-only host mounts).
+pub(crate) fn ensure_checkpoint_with(
+    bin: &Path,
+    name: &str,
+    install: &str,
+    opts: &CheckpointOptions,
+) -> Result<()> {
+    preflight_boot(bin)?;
+    if checkpoint_exists(bin, name)? {
         return Ok(());
     }
     println!("{} creating the {name} checkpoint (once)…", "→".cyan());
-    let mut child = Command::new(bin)
-        .args(checkpoint_args(name, install))
-        .stderr(std::process::Stdio::piped())
+    let mut cmd = Command::new(bin);
+    cmd.args(checkpoint_args_with(name, install, opts))
+        .stderr(std::process::Stdio::piped());
+    if let Some(cwd) = mount_cwd(&opts.mounts) {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("running {} checkpoint create", bin.display()))?;
     // stderr is still shown as it comes; its last lines also ride in the error,
@@ -519,21 +612,31 @@ fn create_failure(status: impl std::fmt::Display, tail: &[String]) -> String {
     }
 }
 
+/// The one-time checkpoint argv with explicit options (CPU count, network flag,
+/// and read-only host mounts).
+pub(crate) fn checkpoint_args_with(
+    name: &str,
+    install: &str,
+    opts: &CheckpointOptions,
+) -> Vec<String> {
+    let mut args = vec!["checkpoint".into(), "create".into(), name.into()];
+    if let Some(cpus) = opts.cpus {
+        args.extend(["--cpus".into(), cpus.to_string()]);
+    }
+    if opts.allow_net {
+        args.push("--allow-net".into());
+    }
+    for (host, guest) in &opts.mounts {
+        args.extend(["--mount".into(), format!("{}:{guest}", host.display())]);
+    }
+    args.extend(["--".into(), "sh".into(), "-c".into(), install.into()]);
+    args
+}
+
 /// The one-time checkpoint: `install` run in the base image, the disk saved as
 /// `name`.
 pub(crate) fn checkpoint_args(name: &str, install: &str) -> Vec<String> {
-    [
-        "checkpoint",
-        "create",
-        name,
-        "--allow-net",
-        "--",
-        "sh",
-        "-c",
-        install,
-    ]
-    .map(String::from)
-    .to_vec()
+    checkpoint_args_with(name, install, &CheckpointOptions::default())
 }
 
 /// Whether `hanzo-vm checkpoint list` names ours (the first column of a row).
