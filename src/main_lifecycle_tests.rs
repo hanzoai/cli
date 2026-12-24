@@ -162,3 +162,38 @@ fn lifecycle_resource_flags_validate_cleanly() {
         .to_string();
     assert!(low_up_disk.contains("16384 MiB"), "{low_up_disk}");
 }
+
+#[test]
+fn supervisor_args_parse_directly_as_cloud_up_supervise() {
+    let boot = commands::up::Boot {
+        cpus: 4,
+        memory_mb: 4096,
+        disk_mb: 32768,
+        cloud: commands::up::CLOUD.to_string(),
+        staged: None,
+        iam_issuer: None,
+        ai_base_url: None,
+        strict_registry: false,
+        local: None,
+    };
+    for (org, runtime_only) in [(Some("hanzo"), false), (None, true)] {
+        let mut argv = vec!["hanzo".to_string()];
+        argv.extend(commands::up::supervisor_args(&boot, org, runtime_only));
+        // Must parse cleanly even without hoist(), directly through Cli::try_parse_from.
+        let cli =
+            Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert_eq!(cli.org.as_deref(), org);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Cloud {
+                command: Some(CloudCommands::Up {
+                    cpus: 4,
+                    memory: 4096,
+                    disk_size: 32768,
+                    command: Some(UpCommands::Supervise { runtime_only: rt }),
+                    ..
+                })
+            }) if rt == runtime_only
+        ));
+    }
+}
