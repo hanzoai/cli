@@ -831,6 +831,24 @@ pub(crate) enum CloudCommands {
     },
     /// Configure opt-in resource contribution limits, schedule, and signed consent
     Contribute {
+        /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
+        #[arg(long)]
+        zen8_beta: bool,
+        /// Optional Stake-for-SI amount (LUX/AI/ZOO) for concave sub-linear SI weight preview/recording
+        #[arg(long, value_name = "AMOUNT")]
+        stake: Option<f64>,
+        /// Show contribution & Zen 8 Beta status without modifying local policy
+        #[arg(long)]
+        status: bool,
+        /// Authorize sharing idle local compute limits
+        #[arg(long, visible_alias = "yes")]
+        consent: bool,
+        /// Push the signed policy to local hanzod immediately (fail if unavailable)
+        #[arg(long)]
+        sync: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         command: Option<ContributeCommands>,
     },
@@ -1060,6 +1078,12 @@ pub(crate) enum NetworkCommands {
 #[derive(Subcommand)]
 pub(crate) enum ContributeCommands {
     Status {
+        /// Display Zen 8 Open Network 48h cohort unlock timeline and Stake-for-SI preview
+        #[arg(long)]
+        zen8_beta: bool,
+        /// Optional Stake-for-SI amount (LUX/AI/ZOO) for multiplier preview
+        #[arg(long, value_name = "AMOUNT")]
+        stake: Option<f64>,
         #[arg(long)]
         json: bool,
     },
@@ -1078,7 +1102,13 @@ pub(crate) enum ContributeCommands {
         schedule: Option<String>,
         #[arg(long)]
         network: Option<String>,
+        /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
         #[arg(long)]
+        zen8_beta: bool,
+        /// Optional Stake-for-SI amount (LUX/AI/ZOO) for concave sub-linear SI weight preview/recording
+        #[arg(long, value_name = "AMOUNT")]
+        stake: Option<f64>,
+        #[arg(long, visible_alias = "yes")]
         consent: bool,
         #[arg(long)]
         sync: bool,
