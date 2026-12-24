@@ -278,6 +278,22 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
         return print_subcommand_help("cd");
     };
     match command {
+        CdCommands::Status { json } => commands::cd::status(config, json).await,
+        CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
+        CdCommands::Sync {
+            name,
+            revision,
+            json,
+        } => commands::cd::sync(config, &name, revision.as_deref(), json).await,
+        CdCommands::Rollback {
+            name,
+            revision,
+            json,
+        } => commands::cd::rollback(config, &name, &revision, json).await,
+        CdCommands::Reconcile { source, json } => {
+            commands::cd::reconcile(config, source.as_deref(), json).await
+        }
+        CdCommands::Diff { app, json } => commands::cd::diff(config, &app, json).await,
         CdCommands::Pin(args) => {
             commands::release::run(config, commands::release::ReleaseCommands::PinCheck(args)).await
         }
