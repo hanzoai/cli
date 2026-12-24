@@ -1,8 +1,11 @@
 //! Workload manifests, static `hanzo.config.{json,ts}` discovery, and OCI
 //! registry policy for `hanzo up`.
 
-use anyhow::{bail, Context, Result};
-use std::path::Path;
+use anyhow::{anyhow, bail, Context, Result};
+use colored::*;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 
 use super::budget;
 use super::{
@@ -808,10 +811,29 @@ pub(crate) fn is_hanzo_artifact_url(url: &str) -> bool {
     .any(|prefix| trimmed.starts_with(prefix))
 }
 
-pub(crate) fn install_cmd_for(
+/// Read-only guest mountpoint for the host-side k3s artifact cache during
+/// offline checkpoint creation.
+pub(crate) const K3S_CACHE_MOUNT: &str = "/mnt/k3s-cache";
+
+/// Resolved k3s download plan for the current host architecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct K3sArtifacts {
+    /// Download URL for the `k3s` binary.
+    pub binary_url: String,
+    /// Optional `(filename, download_url)` for the airgap images tarball.
+    /// `None` when `HANZO_K3S_URL` overrides only the binary URL.
+    pub airgap: Option<(String, String)>,
+    /// True when `HANZO_K3S_URL` was explicitly set by the caller.
+    pub custom_url: bool,
+}
+
+/// Resolve the k3s artifact URLs while enforcing `--strict-registry` and
+/// `HANZO_K3S_URL` policy. Shared by both the host-side parallel downloader
+/// and the legacy in-guest `curl` fallback.
+pub(crate) fn k3s_artifacts_for(
     strict_registry: bool,
     k3s_url_override: Option<&str>,
-) -> Result<String> {
+) -> Result<K3sArtifacts> {
     if let Some(u) = k3s_url_override.map(str::trim).filter(|s| !s.is_empty()) {
         if strict_registry && !is_hanzo_artifact_url(u) {
             bail!(
@@ -819,9 +841,11 @@ pub(crate) fn install_cmd_for(
                  set HANZO_K3S_URL to a verified Hanzo-owned endpoint (pkg.hanzo.ai / oci.hanzo.ai)"
             );
         }
-        return Ok(format!(
-            "curl -fsSLo /usr/local/bin/k3s '{u}' && chmod +x /usr/local/bin/k3s"
-        ));
+        return Ok(K3sArtifacts {
+            binary_url: u.to_string(),
+            airgap: None,
+            custom_url: true,
+        });
     }
     if strict_registry {
         bail!(
@@ -829,17 +853,263 @@ pub(crate) fn install_cmd_for(
              set HANZO_K3S_URL to a verified Hanzo-owned k3s mirror (pkg.hanzo.ai / oci.hanzo.ai)"
         );
     }
-    let bin_url = format!(
+    let binary_url = format!(
         "https://github.com/k3s-io/k3s/releases/latest/download/{}",
         k3s_asset()
     );
-    let airgap = k3s_airgap_asset();
-    let airgap_url = format!("https://github.com/k3s-io/k3s/releases/latest/download/{airgap}");
-    Ok(format!(
-        "curl -fsSLo /usr/local/bin/k3s '{bin_url}' && chmod +x /usr/local/bin/k3s && \
-         mkdir -p {DATA}/agent/images && \
-         curl -fsSLo {DATA}/agent/images/{airgap} '{airgap_url}'"
-    ))
+    let airgap_name = k3s_airgap_asset().to_string();
+    let airgap_url =
+        format!("https://github.com/k3s-io/k3s/releases/latest/download/{airgap_name}");
+    Ok(K3sArtifacts {
+        binary_url,
+        airgap: Some((airgap_name, airgap_url)),
+        custom_url: false,
+    })
+}
+
+pub(crate) fn k3s_artifacts(strict_registry: bool) -> Result<K3sArtifacts> {
+    let env_url = std::env::var("HANZO_K3S_URL").ok();
+    k3s_artifacts_for(strict_registry, env_url.as_deref())
+}
+
+/// Host cache directory for k3s binaries & airgap tarballs:
+/// `<home>/.hanzo/cache/k3s/<arch>/`.
+pub(crate) fn k3s_cache_dir_in(home: &Path, arch: &str) -> PathBuf {
+    home.join(".hanzo").join("cache").join("k3s").join(arch)
+}
+
+pub(crate) fn k3s_cache_dir() -> Result<PathBuf> {
+    let home = super::home_root().ok_or_else(|| anyhow!("no home directory"))?;
+    Ok(k3s_cache_dir_in(&home, image::architecture()))
+}
+
+/// Shell script executed inside the guest VM when the host k3s cache directory
+/// is mounted read-only at [`K3S_CACHE_MOUNT`]. Zero guest networking required.
+pub(crate) fn mounted_install_cmd_for(plan: &K3sArtifacts) -> String {
+    match &plan.airgap {
+        None => {
+            format!("cp {K3S_CACHE_MOUNT}/k3s /usr/local/bin/k3s && chmod +x /usr/local/bin/k3s")
+        }
+        Some((airgap, _)) => format!(
+            "cp {K3S_CACHE_MOUNT}/k3s /usr/local/bin/k3s && chmod +x /usr/local/bin/k3s && \
+             mkdir -p {DATA}/agent/images && \
+             cp {K3S_CACHE_MOUNT}/{airgap} {DATA}/agent/images/{airgap}"
+        ),
+    }
+}
+
+fn url_marker_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    dest.with_file_name(format!("{name}.url"))
+}
+
+fn is_cached_valid(dest: &Path, url: &str, require_url_match: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(dest) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    match std::fs::read_to_string(url_marker_path(dest)) {
+        Ok(recorded) => recorded.trim() == url,
+        Err(_) => !require_url_match,
+    }
+}
+
+async fn download_to_cache_file(
+    http: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    label: &str,
+    require_url_match: bool,
+) -> Result<()> {
+    if is_cached_valid(dest, url, require_url_match) {
+        let size_mb =
+            std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        println!("  {} {label} (cached, {size_mb:.1} MB)", "✓".green());
+        return Ok(());
+    }
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+
+    let started = Instant::now();
+    let mut resp = http
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("downloading {label} from {url}"))?;
+    if !resp.status().is_success() {
+        bail!("downloading {label} from {url}: HTTP {}", resp.status());
+    }
+
+    let total = resp.content_length();
+    match total {
+        Some(n) => println!(
+            "  {} downloading {label} ({:.1} MB) …",
+            "↓".cyan(),
+            n as f64 / (1024.0 * 1024.0)
+        ),
+        None => println!("  {} downloading {label} …", "↓".cyan()),
+    }
+
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp = dest.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let write_res: Result<u64> = async {
+        let mut file = tokio::fs::File::create(&tmp)
+            .await
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        let mut written: u64 = 0;
+        let mut next_pct: u64 = 25;
+        let mut last_log = Instant::now();
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .with_context(|| format!("reading {label} from {url}"))?
+        {
+            file.write_all(&chunk)
+                .await
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            written += chunk.len() as u64;
+
+            if let Some(expected) = total.filter(|&t| t > 0) {
+                let pct = written.saturating_mul(100) / expected;
+                if (pct >= next_pct && pct < 100)
+                    || (last_log.elapsed() >= Duration::from_secs(5) && pct < 100)
+                {
+                    eprintln!(
+                        "    {label}: {:.1} / {:.1} MB ({pct}%)",
+                        written as f64 / (1024.0 * 1024.0),
+                        expected as f64 / (1024.0 * 1024.0),
+                    );
+                    while next_pct <= pct {
+                        next_pct += 25;
+                    }
+                    last_log = Instant::now();
+                }
+            } else if last_log.elapsed() >= Duration::from_secs(5) {
+                eprintln!(
+                    "    {label}: {:.1} MB downloaded",
+                    written as f64 / (1024.0 * 1024.0)
+                );
+                last_log = Instant::now();
+            }
+        }
+
+        if written == 0 {
+            bail!("downloaded {label} from {url} is empty (0 bytes)");
+        }
+        if let Some(expected) = total {
+            if written != expected {
+                bail!(
+                    "truncated download for {label} from {url}: got {written} bytes, expected {expected}"
+                );
+            }
+        }
+        file.flush()
+            .await
+            .with_context(|| format!("flushing {}", tmp.display()))?;
+        file.sync_all()
+            .await
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+        Ok(written)
+    }
+    .await;
+
+    let written = match write_res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+    };
+
+    tokio::fs::rename(&tmp, dest)
+        .await
+        .with_context(|| format!("committing {} to {}", tmp.display(), dest.display()))?;
+    let _ = tokio::fs::write(url_marker_path(dest), url).await;
+
+    println!(
+        "  {} {label} ({:.1} MB in {:.1}s)",
+        "✓".green(),
+        written as f64 / (1024.0 * 1024.0),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Download `k3s` and (when present) its airgap images tarball in parallel on
+/// the host into `cache_dir` using atomic `.tmp` → rename, skipping already
+/// cached valid non-empty files.
+pub(crate) async fn download_k3s_cache_with(
+    http: &reqwest::Client,
+    plan: &K3sArtifacts,
+    cache_dir: &Path,
+) -> Result<()> {
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .with_context(|| format!("creating {}", cache_dir.display()))?;
+    let bin_dest = cache_dir.join("k3s");
+    match &plan.airgap {
+        Some((airgap_name, airgap_url)) => {
+            let airgap_dest = cache_dir.join(airgap_name);
+            tokio::try_join!(
+                download_to_cache_file(http, &plan.binary_url, &bin_dest, "k3s", plan.custom_url),
+                download_to_cache_file(
+                    http,
+                    airgap_url,
+                    &airgap_dest,
+                    airgap_name,
+                    plan.custom_url
+                ),
+            )?;
+        }
+        None => {
+            download_to_cache_file(http, &plan.binary_url, &bin_dest, "k3s", plan.custom_url)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn download_k3s_cache(plan: &K3sArtifacts, cache_dir: &Path) -> Result<()> {
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent(concat!("hanzo-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("building HTTP client for k3s cache download")?;
+    download_k3s_cache_with(&http, plan, cache_dir).await
+}
+
+pub(crate) fn install_cmd_for(
+    strict_registry: bool,
+    k3s_url_override: Option<&str>,
+) -> Result<String> {
+    let plan = k3s_artifacts_for(strict_registry, k3s_url_override)?;
+    match plan.airgap {
+        None => Ok(format!(
+            "curl -fsSLo /usr/local/bin/k3s '{}' && chmod +x /usr/local/bin/k3s",
+            plan.binary_url
+        )),
+        Some((airgap, airgap_url)) => Ok(format!(
+            "curl -fsSLo /usr/local/bin/k3s '{}' && chmod +x /usr/local/bin/k3s && \
+             mkdir -p {DATA}/agent/images && \
+             curl -fsSLo {DATA}/agent/images/{airgap} '{airgap_url}'",
+            plan.binary_url
+        )),
+    }
 }
 
 pub(crate) fn install_cmd(strict_registry: bool) -> Result<String> {

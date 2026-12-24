@@ -478,6 +478,215 @@ fn install_cmd_for_enforces_strict_registry() {
 }
 
 #[test]
+fn host_cached_k3s_checkpoint_mounts_offline_without_allow_net() {
+    let home = Path::new("/Users/example");
+    let cache_dir = k3s_cache_dir_in(home, image::architecture());
+    assert_eq!(
+        cache_dir,
+        home.join(".hanzo")
+            .join("cache")
+            .join("k3s")
+            .join(image::architecture())
+    );
+
+    let plan = k3s_artifacts_for(false, None).unwrap();
+    assert!(!plan.custom_url);
+    assert!(plan.binary_url.ends_with(k3s_asset()));
+    assert_eq!(
+        plan.airgap.as_ref().map(|(n, _)| n.as_str()),
+        Some(k3s_airgap_asset())
+    );
+
+    let install = mounted_install_cmd_for(&plan);
+    assert!(!install.contains("curl"), "{install}");
+    assert!(
+        install.contains("cp /mnt/k3s-cache/k3s /usr/local/bin/k3s"),
+        "{install}"
+    );
+    assert!(install.contains("chmod +x /usr/local/bin/k3s"), "{install}");
+    assert!(
+        install.contains(&format!(
+            "cp /mnt/k3s-cache/{} {DATA}/agent/images/{}",
+            k3s_airgap_asset(),
+            k3s_airgap_asset()
+        )),
+        "{install}"
+    );
+
+    let cp = checkpoint();
+    let opts = vm::CheckpointOptions {
+        allow_net: false,
+        cpus: Some(4),
+        mounts: vec![(cache_dir.clone(), K3S_CACHE_MOUNT.to_string())],
+    };
+    let args = vm::checkpoint_args_with(&cp, &install, &opts);
+    assert!(!args.iter().any(|a| a == "--allow-net"), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--cpus", "4"]), "{args:?}");
+    let expected_mount = format!("{}:{K3S_CACHE_MOUNT}", cache_dir.display());
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--mount", expected_mount.as_str()]),
+        "{args:?}"
+    );
+}
+
+#[test]
+fn k3s_artifacts_for_enforces_strict_registry_and_custom_url() {
+    let err = k3s_artifacts_for(true, None).unwrap_err().to_string();
+    assert!(err.contains("refusing GitHub k3s download"), "{err}");
+
+    let err = k3s_artifacts_for(
+        true,
+        Some("https://github.com/k3s-io/k3s/releases/download/v1.31/k3s"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("refusing non-Hanzo k3s artifact URL"), "{err}");
+
+    let plan = k3s_artifacts_for(true, Some("https://pkg.hanzo.ai/k3s/v1.31/k3s-arm64")).unwrap();
+    assert_eq!(plan.binary_url, "https://pkg.hanzo.ai/k3s/v1.31/k3s-arm64");
+    assert!(plan.airgap.is_none());
+    assert!(plan.custom_url);
+
+    let install = mounted_install_cmd_for(&plan);
+    assert_eq!(
+        install,
+        "cp /mnt/k3s-cache/k3s /usr/local/bin/k3s && chmod +x /usr/local/bin/k3s"
+    );
+}
+
+#[test]
+fn mount_unsupported_error_detection_is_targeted() {
+    assert!(is_mount_unsupported_error(
+        "checkpoint create failed: error: unexpected argument '--mount' found"
+    ));
+    assert!(is_mount_unsupported_error(
+        "checkpoint create failed: virtiofsd not found on PATH or in ~/.local/bin"
+    ));
+    assert!(is_mount_unsupported_error(
+        "checkpoint create failed: guest does not support directory mounts"
+    ));
+    assert!(!is_mount_unsupported_error(
+        "checkpoint create failed: no space left on device"
+    ));
+}
+
+#[tokio::test]
+async fn host_k3s_downloader_fetches_in_parallel_caches_atomically_and_honors_url_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits_conn = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                hits_conn.fetch_add(1, Ordering::SeqCst);
+                let body: &[u8] = match path {
+                    "/k3s" => b"ELF-k3s-default-binary",
+                    "/k3s-custom" => b"ELF-k3s-custom-binary",
+                    "/airgap.tar.zst" => b"ZSTD-airgap-images-payload",
+                    _ => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    let cache = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::new();
+    let plan = K3sArtifacts {
+        binary_url: format!("http://{addr}/k3s"),
+        airgap: Some((
+            "k3s-airgap-images-test.tar.zst".to_string(),
+            format!("http://{addr}/airgap.tar.zst"),
+        )),
+        custom_url: false,
+    };
+
+    // 1. Cold cache: downloads both files in parallel cleanly, leaving no .tmp files.
+    download_k3s_cache_with(&http, &plan, cache.path())
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read(cache.path().join("k3s")).unwrap(),
+        b"ELF-k3s-default-binary"
+    );
+    assert_eq!(
+        std::fs::read(cache.path().join("k3s-airgap-images-test.tar.zst")).unwrap(),
+        b"ZSTD-airgap-images-payload"
+    );
+    for entry in std::fs::read_dir(cache.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+    }
+
+    // 2. Warm cache: skips both downloads completely (zero HTTP hits).
+    download_k3s_cache_with(&http, &plan, cache.path())
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 3. Zero-byte cached file is treated as invalid and re-downloaded.
+    std::fs::write(cache.path().join("k3s"), b"").unwrap();
+    download_k3s_cache_with(&http, &plan, cache.path())
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        std::fs::read(cache.path().join("k3s")).unwrap(),
+        b"ELF-k3s-default-binary"
+    );
+
+    // 4. Explicit HANZO_K3S_URL invalidates the previously cached default binary.
+    let custom_plan = K3sArtifacts {
+        binary_url: format!("http://{addr}/k3s-custom"),
+        airgap: None,
+        custom_url: true,
+    };
+    download_k3s_cache_with(&http, &custom_plan, cache.path())
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        std::fs::read(cache.path().join("k3s")).unwrap(),
+        b"ELF-k3s-custom-binary"
+    );
+
+    server.abort();
+}
+
+#[test]
 fn a_node_is_ready_when_its_status_says_so() {
     assert!(node_ready(
         "k3s-node   Ready    control-plane   30s   v1.30.0\n"
