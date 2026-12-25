@@ -346,8 +346,8 @@ mod tests {
         let url = spawn_mock(vec![serde_json::json!({
             "device_code": "dc-1",
             "user_code": "WDJB-MJHT",
-            "verification_uri": "https://iam.hanzo.ai/device",
-            "verification_uri_complete": "https://iam.hanzo.ai/device/WDJB-MJHT",
+            "verification_uri": "https://hanzo.ai/device",
+            "verification_uri_complete": "https://hanzo.ai/device/WDJB-MJHT",
             "expires_in": 900,
             "interval": 1,
         })]);
