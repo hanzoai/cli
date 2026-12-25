@@ -297,14 +297,42 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
             continue;
         }
 
-        if comm.contains("llama")
+        let bin_name = args
+            .split_whitespace()
+            .next()
+            .and_then(|bin| std::path::Path::new(bin).file_name())
+            .and_then(|n| n.to_str());
+        let is_hanzo_engine = comm.starts_with("hanzo-engine")
+            || bin_name.is_some_and(|n| n.starts_with("hanzo-engine"));
+
+        if is_hanzo_engine
+            || comm.contains("llama")
             || comm.contains("mlx")
             || comm.contains("omlx")
+            || comm.contains("vllm")
+            || comm.contains("sglang")
             || comm == "engine"
             || args.contains("mlx_lm.server")
         {
+            let display_name = if is_hanzo_engine {
+                bin_name.unwrap_or(comm).to_string()
+            } else {
+                comm.to_string()
+            };
+            let detail = if is_hanzo_engine && !args.is_empty() {
+                let mut parts = vec![format!("process={display_name}")];
+                let tokens: Vec<&str> = args.split_whitespace().collect();
+                for w in tokens.windows(2) {
+                    if matches!(w[0], "--file" | "--served-model-name" | "--port" | "-m") {
+                        parts.push(format!("{}={}", w[0].trim_start_matches('-'), w[1]));
+                    }
+                }
+                parts.join(" ")
+            } else {
+                format!("process={comm}")
+            };
             t.workloads.push(UnifiedWorkload {
-                name: comm.to_string(),
+                name: display_name,
                 runtime: WorkloadRuntime::Inference,
                 host: hostname.to_string(),
                 pid,
@@ -312,7 +340,7 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
                 status: "Process present; serving unverified".to_string(),
                 cpu_pct: cpu,
                 mem_pct: mem,
-                detail: format!("process={comm}"),
+                detail,
                 unhealthy: false,
             });
         }
@@ -770,5 +798,27 @@ mod tests {
         let (_root, procs) = host();
         let t = tally_processes("dgx", &procs, &[p]);
         assert_eq!(t.pods[&0].procs, 3);
+    }
+
+    #[test]
+    fn truncated_hanzo_engine_comm_is_detected_as_inference() {
+        let procs = vec![Proc {
+            pid: Some(920867),
+            ppid: Some(1),
+            comm: "hanzo-engine-1.".to_string(),
+            args: "/home/z/.local/bin/hanzo-engine-1.7.122-e23afe035-rocm from-config --file /home/z/.config/hanzo/zen7-4model-evo.toml".to_string(),
+            cpu: 12.5,
+            mem: 1.3,
+            place: Place::Host,
+        }];
+        let t = tally_processes("evo", &procs, &[]);
+        let inf: Vec<_> = t
+            .workloads
+            .iter()
+            .filter(|w| w.runtime == WorkloadRuntime::Inference)
+            .collect();
+        assert_eq!(inf.len(), 1);
+        assert_eq!(inf[0].name, "hanzo-engine-1.7.122-e23afe035-rocm");
+        assert!(inf[0].detail.contains("file=/home/z/.config/hanzo/zen7-4model-evo.toml"));
     }
 }
