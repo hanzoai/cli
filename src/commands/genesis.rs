@@ -170,6 +170,39 @@ fn contribution_path() -> Result<PathBuf> {
     Ok(participation::data_dir()?.join("contribution.json"))
 }
 
+/// Mirror path watched by `hanzod::network_worker` (`~/.hanzo/contribute/policy.json`).
+fn hanzod_contribute_policy_path() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    Ok(home.join(".hanzo").join("contribute").join("policy.json"))
+}
+
+fn mirror_hanzod_contribute_policy(policy: &ContributionPolicy, share_scope: &str) -> Result<()> {
+    let dst = hanzod_contribute_policy_path()?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut val = serde_json::to_value(policy)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("share_scope".to_string(), json!(share_scope));
+    }
+    let bytes = serde_json::to_vec_pretty(&val)?;
+    let tmp = dst.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &dst).with_context(|| format!("installing {}", dst.display()))?;
+    Ok(())
+}
+
 pub(crate) fn load_contribution_policy() -> Result<Option<ContributionPolicy>> {
     let path = contribution_path()?;
     if !path.is_file() {
@@ -581,6 +614,8 @@ pub async fn contribute_enable_with_zen8(
     let path = contribution_path()?;
     std::fs::write(&path, serde_json::to_vec_pretty(&policy)?)
         .with_context(|| format!("writing contribution policy {}", path.display()))?;
+    let effective_scope = if zen8_beta { "network" } else { "org" };
+    mirror_hanzod_contribute_policy(&policy, effective_scope)?;
 
     let mut hanzod_synced = false;
     if let Ok(val) = serde_json::to_value(&policy) {
@@ -589,15 +624,19 @@ pub async fn contribute_enable_with_zen8(
             .is_ok()
         {
             hanzod_synced = true;
-        } else if sync_remote {
-            bail!(
-                "--sync requested, but local hanzod refused or is not running (`hanzo host start`)"
-            );
         }
     }
     if zen8_beta {
         let share_body = json!({ "share_scope": "network" });
-        let _ = daemon::node(Method::PUT, daemon::NODE_SHARE_POLICY, Some(&share_body)).await;
+        if daemon::node(Method::PUT, daemon::NODE_SHARE_POLICY, Some(&share_body))
+            .await
+            .is_ok()
+        {
+            hanzod_synced = true;
+        }
+    }
+    if sync_remote && !hanzod_synced {
+        bail!("--sync requested, but local hanzod refused or is not running (`hanzo host start`)");
     }
 
     let stake_mult = stake_amount.map(zen8_stake_multiplier);
@@ -665,9 +704,17 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
     let path = contribution_path()?;
     std::fs::write(&path, serde_json::to_vec_pretty(&policy)?)
         .with_context(|| format!("writing contribution policy {}", path.display()))?;
+    let _ = mirror_hanzod_contribute_policy(&policy, "personal");
 
     let drained = participation::mine_call(Method::DELETE, None).await.is_ok();
     let hanzod_synced = daemon::node(Method::DELETE, daemon::NODE_CONTRIBUTE, None)
+        .await
+        .is_ok()
+        || daemon::node(
+            Method::PUT,
+            daemon::NODE_SHARE_POLICY,
+            Some(&json!({ "share_scope": "personal" })),
+        )
         .await
         .is_ok();
 
@@ -1832,8 +1879,8 @@ mod tests {
         }
 
         // 4. Flat top-level `hanzo contribute status`
-        let cli_flat_status =
-            Cli::try_parse_from(["hanzo", "contribute", "status", "--json"]).expect("parse flat status");
+        let cli_flat_status = Cli::try_parse_from(["hanzo", "contribute", "status", "--json"])
+            .expect("parse flat status");
         match cli_flat_status.command {
             Some(Commands::Contribute {
                 command: Some(ContributeCommands::Status { json, .. }),
