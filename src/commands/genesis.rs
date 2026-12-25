@@ -33,6 +33,7 @@ const VALIDATOR_NETWORKS: [&str; 3] = ["mainnet", "testnet", "devnet"];
 // ---------------------------------------------------------------------------
 
 pub const ZEN8_MIN_AVAILABILITY_PCT: f64 = 99.0;
+#[allow(dead_code)]
 pub const ZEN8_MIN_AVAILABILITY_RATIO: f64 = 0.99;
 pub const ZEN8_QUALIFICATION_HOURS: u32 = 24;
 pub const ZEN8_COMMITTED_EPOCH_HOURS: u32 = 24;
@@ -60,6 +61,7 @@ pub fn zen8_stake_multiplier(stake_amount: f64) -> f64 {
 ///
 /// Returns `0.0` whenever `base_compute <= 0.0` or `availability_ratio <= 0.99`
 /// (whales without real `> 99%` verified compute receive `0.0` SI).
+#[allow(dead_code)]
 pub fn compute_zen8_si_weight(
     base_compute: f64,
     availability_ratio: f64,

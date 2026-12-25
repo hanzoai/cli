@@ -90,6 +90,9 @@ pub struct KmsSignArgs {
     /// Generate an ephemeral in-memory Ed25519 minisign keypair with ZERO KMS/network calls
     #[arg(long)]
     pub ephemeral_dry_run: bool,
+    /// Explicit local IAM account (`owner/name`, e.g. `admin/a`) whose bearer token authenticates KMS requests (decoupled from `--as <ORG>` / `X-Org-Id`)
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub account: Option<String>,
     /// OIDC audience requested from GitHub Actions (defaults to IAM issuer URL)
     #[arg(long)]
     pub oidc_audience: Option<String>,
@@ -138,6 +141,9 @@ pub struct KmsVerifyArgs {
     /// Release version (for envelope online verification)
     #[arg(long)]
     pub release_version: Option<String>,
+    /// Explicit local IAM account (`owner/name`, e.g. `admin/a`) whose bearer token authenticates KMS requests (decoupled from `--as <ORG>` / `X-Org-Id`)
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub account: Option<String>,
     /// OIDC audience requested from GitHub Actions
     #[arg(long)]
     pub oidc_audience: Option<String>,
@@ -156,6 +162,9 @@ pub struct KmsVerifyArgs {
 pub struct KmsKeysPublicArgs {
     /// Non-exportable signing key reference
     pub key_ref: String,
+    /// Explicit local IAM account (`owner/name`, e.g. `admin/a`) whose bearer token authenticates KMS requests (decoupled from `--as <ORG>` / `X-Org-Id`)
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub account: Option<String>,
     /// OIDC audience requested from GitHub Actions
     #[arg(long)]
     pub oidc_audience: Option<String>,
@@ -208,6 +217,9 @@ pub struct KmsKeysImportArgs {
     /// Optional 16-hex minisign key ID when importing a raw Ed25519 seed
     #[arg(long)]
     pub minisign_key_id: Option<String>,
+    /// Explicit local IAM account (`owner/name`, e.g. `admin/a`) whose bearer token authenticates KMS requests (decoupled from `--as <ORG>` / `X-Org-Id`)
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub account: Option<String>,
     /// OIDC audience requested from GitHub Actions
     #[arg(long)]
     pub oidc_audience: Option<String>,
@@ -592,6 +604,21 @@ fn build_http_client() -> Result<reqwest::Client> {
         .context("failed constructing HTTP client")
 }
 
+/// Attach `Authorization: Bearer` and optional `X-Org-Id` selection header to a KMS HTTP request.
+fn apply_kms_auth(
+    req: reqwest::RequestBuilder,
+    bearer_token: &Zeroizing<String>,
+    target_org: Option<&str>,
+) -> Result<reqwest::RequestBuilder> {
+    let mut req = req.bearer_auth(bearer_token.as_str());
+    if let Some(org) = target_org.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = reqwest::header::HeaderValue::from_str(org)
+            .with_context(|| format!("invalid X-Org-Id header value `{org}`"))?;
+        req = req.header("X-Org-Id", val);
+    }
+    Ok(req)
+}
+
 /// Sign an artifact either via `--ephemeral-dry-run` (zero network/KMS calls) or
 /// remotely via `POST /v1/kms/sign`, verifying against `GET /v1/kms/keys/<keyRef>/public`
 /// and optional `--expected-pubkey` before atomically writing `.sig`.
@@ -704,12 +731,21 @@ pub async fn sign_artifact(config: &Config, args: &KmsSignArgs) -> Result<SignOu
         config,
         args.iam_url.as_deref(),
         args.oidc_audience.as_deref(),
+        args.account.as_deref(),
     )
     .await?;
+    let target_org = oidc::resolve_target_org(config);
     let kms_base = oidc::resolve_kms_url(config, args.kms_url.as_deref());
 
     // Fetch public key metadata first so we fail closed before signing if --expected-pubkey mismatches.
-    let key_info = fetch_public_key(&http, &kms_base, &bearer.token, &key_ref).await?;
+    let key_info = fetch_public_key(
+        &http,
+        &kms_base,
+        &bearer.token,
+        target_org.as_deref(),
+        &key_ref,
+    )
+    .await?;
     if key_info.disabled {
         bail!("KMS signing key `{key_ref}` is disabled");
     }
@@ -742,9 +778,7 @@ pub async fn sign_artifact(config: &Config, args: &KmsSignArgs) -> Result<SignOu
     };
 
     let sign_url = format!("{kms_base}/v1/kms/sign");
-    let resp = http
-        .post(&sign_url)
-        .bearer_auth(bearer.token.as_str())
+    let resp = apply_kms_auth(http.post(&sign_url), &bearer.token, target_org.as_deref())?
         .json(&req_body)
         .send()
         .await
@@ -880,10 +914,19 @@ pub async fn verify_artifact(config: &Config, args: &KmsVerifyArgs) -> Result<Ve
             config,
             args.iam_url.as_deref(),
             args.oidc_audience.as_deref(),
+            args.account.as_deref(),
         )
         .await?;
+        let target_org = oidc::resolve_target_org(config);
         let kms_base = oidc::resolve_kms_url(config, args.kms_url.as_deref());
-        let key_info = fetch_public_key(&http, &kms_base, &bearer.token, &key_ref).await?;
+        let key_info = fetch_public_key(
+            &http,
+            &kms_base,
+            &bearer.token,
+            target_org.as_deref(),
+            &key_ref,
+        )
+        .await?;
         if let Some(ref explicit_pk) = resolved_pubkey {
             verify_pubkey_matches(&key_info.algorithm, &key_info.public_key, explicit_pk)
                 .context("--pubkey does not match public key returned by KMS")?;
@@ -919,13 +962,15 @@ pub async fn verify_artifact(config: &Config, args: &KmsVerifyArgs) -> Result<Ve
                 provenance_digest: args.provenance_digest.clone(),
                 release_version: args.release_version.clone(),
             };
-            let resp = http
-                .post(&verify_url)
-                .bearer_auth(bearer.token.as_str())
-                .json(&req)
-                .send()
-                .await
-                .with_context(|| format!("POST {verify_url} failed"))?;
+            let resp = apply_kms_auth(
+                http.post(&verify_url),
+                &bearer.token,
+                target_org.as_deref(),
+            )?
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {verify_url} failed"))?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
@@ -998,13 +1043,12 @@ pub async fn fetch_public_key(
     http: &reqwest::Client,
     kms_base: &str,
     bearer_token: &Zeroizing<String>,
+    target_org: Option<&str>,
     key_ref: &str,
 ) -> Result<KmsPublicKeyResponse> {
     let encoded = utf8_percent_encode(key_ref, PATH_SEGMENT_SET).to_string();
     let url = format!("{kms_base}/v1/kms/keys/{encoded}/public");
-    let resp = http
-        .get(&url)
-        .bearer_auth(bearer_token.as_str())
+    let resp = apply_kms_auth(http.get(&url), bearer_token, target_org)?
         .send()
         .await
         .with_context(|| format!("GET {url} failed"))?;
@@ -1033,10 +1077,19 @@ async fn fetch_public_key_cmd(
         config,
         args.iam_url.as_deref(),
         args.oidc_audience.as_deref(),
+        args.account.as_deref(),
     )
     .await?;
+    let target_org = oidc::resolve_target_org(config);
     let kms_base = oidc::resolve_kms_url(config, args.kms_url.as_deref());
-    fetch_public_key(&http, &kms_base, &bearer.token, &key_ref).await
+    fetch_public_key(
+        &http,
+        &kms_base,
+        &bearer.token,
+        target_org.as_deref(),
+        &key_ref,
+    )
+    .await
 }
 
 /// Write-only SuperAdmin sealed key import (`POST /v1/kms/keys/import`).
@@ -1062,8 +1115,10 @@ pub async fn import_key_with_material(
         config,
         args.iam_url.as_deref(),
         args.oidc_audience.as_deref(),
+        args.account.as_deref(),
     )
     .await?;
+    let target_org = oidc::resolve_target_org(config);
     let kms_base = oidc::resolve_kms_url(config, args.kms_url.as_deref());
     let url = format!("{kms_base}/v1/kms/keys/import");
 
@@ -1081,9 +1136,7 @@ pub async fn import_key_with_material(
         rotate: args.rotate,
     };
 
-    let resp = http
-        .post(&url)
-        .bearer_auth(bearer.token.as_str())
+    let resp = apply_kms_auth(http.post(&url), &bearer.token, target_org.as_deref())?
         .json(&payload)
         .send()
         .await

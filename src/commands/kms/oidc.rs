@@ -1,14 +1,18 @@
-//! Short-lived IAM Bearer token acquisition for KMS remote signing.
+//! Short-lived IAM Bearer token acquisition and target-org header resolution for KMS remote signing.
 //!
 //! Resolution order (strictly fail-closed, never falls back to raw signing keys):
-//! 1. GitHub Actions OIDC workload exchange (`ACTIONS_ID_TOKEN_REQUEST_URL` +
+//! 1. Explicit `--account <owner/name>`: resolves and refreshes that exact local
+//!    IAM identity from the credential store (decoupled from `--as <ORG>` / `X-Org-Id`).
+//! 2. GitHub Actions OIDC workload exchange (`ACTIONS_ID_TOKEN_REQUEST_URL` +
 //!    `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) -> `POST <iam>/v1/iam/oauth/token` with
 //!    `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` (`<= 300s` TTL).
-//! 2. Explicit `HANZO_TOKEN` environment variable.
-//! 3. Active `hanzo auth` session token from the local credential store.
+//! 3. Explicit `HANZO_TOKEN` environment variable.
+//! 4. Local `hanzo auth` session token from the credential store (preserving an
+//!    active `admin/*` SuperAdmin principal when `--as <ORG>` targets another org).
 
 use crate::commands::network;
 use crate::config::Config;
+use crate::iam::identity::{Identity, Selector};
 use crate::iam::paths::{self, DEFAULT_BRAND};
 use crate::iam::store;
 use anyhow::{bail, Context, Result};
@@ -78,15 +82,140 @@ pub fn resolve_kms_url(config: &Config, explicit: Option<&str>) -> String {
     "https://api.hanzo.ai".to_string()
 }
 
-/// Acquire a short-lived IAM Bearer token using OIDC workload exchange (CI),
-/// `HANZO_TOKEN`, or the active `hanzo auth` session. Fails closed if none
-/// is available.
+/// Resolve the target organization slug sent as `X-Org-Id` on KMS API calls.
+///
+/// Reads `config.org` (`--as <ORG>`, `default_org`, or `HANZO_ORG`). When the
+/// caller passes an `owner/name` selector via `--as`, extracts the `owner` org
+/// segment so `X-Org-Id` always carries a clean org slug.
+pub fn resolve_target_org(config: &Config) -> Option<String> {
+    let raw = config.org.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let org = raw.split('/').next().unwrap_or(raw).trim();
+    (!org.is_empty()).then(|| org.to_string())
+}
+
+/// Resolve which local IAM principal (`owner/name`) authenticates a KMS call,
+/// cleanly decoupled from the target org (`X-Org-Id` from `--as <ORG>`).
+///
+/// Resolution order (fail-closed):
+/// 1. Explicit `--account <owner/name>`: must parse as an exact `owner/name`
+///    identity and exist in the local store. Never falls back to another account.
+/// 2. Explicit `--as <owner/name>` pin when `--account` is omitted: must exist
+///    in the local store.
+/// 3. Active identity (`store::active`):
+///    - If active is SuperAdmin (`owner == "admin"`), ALWAYS keep it even when
+///      `--as <org>` targets another org (so `* admin/a` + `--as hanzo` sends
+///      `Authorization: Bearer <admin/a>` + `X-Org-Id: hanzo` instead of
+///      silently switching to `hanzo/a`).
+///    - Otherwise, if `--as <org>` names a different org for which an org-active
+///      identity is held (`store::active_in`), use that org's identity; else keep
+///      the active identity (for multi-org membership via `X-Org-Id`).
+/// 4. If no default active identity is set, fall back to `store::acting`.
+pub fn resolve_local_principal(
+    config: &Config,
+    explicit_account: Option<&str>,
+) -> Result<Option<Identity>> {
+    let held = store::list(config, DEFAULT_BRAND);
+
+    if let Some(raw) = explicit_account.map(str::trim).filter(|s| !s.is_empty()) {
+        let sel = raw.parse::<Selector>().with_context(|| {
+            format!("invalid --account `{raw}`: expected `owner/name` (e.g. `admin/a`)")
+        })?;
+        let Selector::Exact(id) = sel else {
+            bail!(
+                "invalid --account `{raw}`: expected exact `owner/name` identity (e.g. `admin/a`)"
+            );
+        };
+        if !held.contains(&id) {
+            bail!(
+                "no {DEFAULT_BRAND} identity `{id}` is signed in on this machine; \
+                 run `hanzo auth list` to inspect stored accounts or \
+                 `hanzo --as {} auth login --account {id}` to sign in",
+                id.owner
+            );
+        }
+        return Ok(Some(id));
+    }
+
+    if let Some(raw_org) = config
+        .org
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.contains('/'))
+    {
+        let Selector::Exact(id) = raw_org.parse::<Selector>()? else {
+            bail!("invalid --as `{raw_org}`: expected `<org>` or `<owner/name>`");
+        };
+        if !held.contains(&id) {
+            bail!("you hold no {DEFAULT_BRAND} identity `{id}`; `hanzo auth list` lists them");
+        }
+        return Ok(Some(id));
+    }
+
+    if let Some(active) = store::active(config, DEFAULT_BRAND) {
+        if active.owner == "admin" {
+            return Ok(Some(active));
+        }
+        if let Some(target_org) = resolve_target_org(config) {
+            if active.owner != target_org {
+                if let Some(org_id) = store::active_in(config, DEFAULT_BRAND, &target_org) {
+                    return Ok(Some(org_id));
+                }
+            }
+        }
+        return Ok(Some(active));
+    }
+
+    Ok(store::acting(config, DEFAULT_BRAND))
+}
+
+async fn load_local_principal_token(config: &Config, id: &Identity) -> Result<AcquiredToken> {
+    // Pin an in-memory clone to `id` (`owner/name`) so `store::active_token` loads
+    // and (when expiring) refreshes THAT exact principal under the per-slot RFC 9700
+    // lock without mutating `config.org` (`X-Org-Id`) or persisted active state.
+    let mut pinned = config.clone();
+    pinned.org = Some(id.to_string());
+    pinned.org_from = None;
+    store::pin(&mut pinned, DEFAULT_BRAND)?;
+
+    let Some((resolved, tokens)) = store::active_token(&mut pinned, DEFAULT_BRAND).await? else {
+        bail!(
+            "credential for {DEFAULT_BRAND} identity `{id}` is missing from the local vault — \
+             run `hanzo --as {} auth login --account {id}` to sign in",
+            id.owner
+        );
+    };
+    let access = tokens.access_token.trim().to_string();
+    if access.is_empty() {
+        bail!(
+            "stored credential for {DEFAULT_BRAND} identity `{resolved}` has an empty access token — \
+             run `hanzo --as {} auth login --account {resolved}`",
+            resolved.owner
+        );
+    }
+    Ok(AcquiredToken {
+        token: Zeroizing::new(access),
+    })
+}
+
+/// Acquire a short-lived IAM Bearer token using explicit `--account`, OIDC
+/// workload exchange (CI), `HANZO_TOKEN`, or the local `hanzo auth` session.
+/// Fails closed if none is available.
 pub async fn acquire_bearer_token(
     http: &reqwest::Client,
     config: &Config,
     iam_url_override: Option<&str>,
     oidc_audience: Option<&str>,
+    account: Option<&str>,
 ) -> Result<AcquiredToken> {
+    if let Some(explicit) = account.map(str::trim).filter(|s| !s.is_empty()) {
+        let id = resolve_local_principal(config, Some(explicit))?
+            .expect("explicit --account resolves to an exact identity or fails closed");
+        return load_local_principal_token(config, &id).await;
+    }
+
     let oidc_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -114,19 +243,13 @@ pub async fn acquire_bearer_token(
         }
     }
 
-    if let Some(id) = store::active(config, DEFAULT_BRAND) {
-        if let Ok(Some(tokens)) = store::token_for(config, DEFAULT_BRAND, &id) {
-            if !tokens.access_token.trim().is_empty() {
-                return Ok(AcquiredToken {
-                    token: Zeroizing::new(tokens.access_token),
-                });
-            }
-        }
+    if let Some(id) = resolve_local_principal(config, None)? {
+        return load_local_principal_token(config, &id).await;
     }
 
     bail!(
         "KMS authentication required: enable GitHub Actions OIDC (`permissions: {{ id-token: write }}`), \
-         set HANZO_TOKEN, or sign in with `hanzo auth login`"
+         set HANZO_TOKEN, pass --account <owner/name>, or sign in with `hanzo auth login`"
     )
 }
 
