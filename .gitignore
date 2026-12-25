@@ -14,3 +14,6 @@ __pycache__/
 
 # Local-only agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md are tracked symlinks to LLM.md).
 QWEN.md
+
+# Local test & codegen scratch logs
+*.log
