@@ -1,6 +1,7 @@
 //! `hanzo watch` — the SOLE watch command across the Hanzo CLI.
 //!
-//! Pure event-driven Server-Sent Events (SSE) stream over `/v1/flow/events`
+//! `hanzo watch leaderboard.feed` subscribes to binary events on `/v1/zap`.
+//! Flow runs use Server-Sent Events (SSE) over `/v1/flow/events`
 //! with `Last-Event-ID` cursor persistence in `~/.hanzo/state/sse-cursor`
 //! (zero polling, zero sleep). Watches flow runs until terminal completion or timeout.
 
@@ -13,11 +14,11 @@ use std::time::Duration;
 use crate::commands::product::Seam;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+#[cfg(test)]
+use crate::runtime::jobs::SseEventParser;
 pub use crate::runtime::jobs::{
     stream_flow_events_resumable, FlowSseEvent, DEFAULT_FLOW_NAMESPACE,
 };
-#[cfg(test)]
-use crate::runtime::jobs::SseEventParser;
 
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -50,6 +51,31 @@ pub(crate) async fn stream_flow_events(
 }
 
 pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
+    if !args.last
+        && args.target.as_deref() == Some("leaderboard.feed")
+        && args.namespace == DEFAULT_FLOW_NAMESPACE
+    {
+        // This projection is public and never needs an IAM grant.
+        let api = crate::commands::network::active(cfg).api;
+        let client = hanzo_client::Client::new("").base(api);
+        let watch = async {
+            let mut feed = client.subscribe_zap("leaderboard.feed", 0).await?;
+            while let Some(event) = feed.next_event().await? {
+                let line = hanzo_client::zap::LeaderboardLine::parse(event.payload)?;
+                if args.json {
+                    println!("{}", serde_json::to_string(&line)?);
+                } else {
+                    println!(
+                        "[{}] {} {} {}",
+                        line.at, line.handle, line.kind, line.detail
+                    );
+                }
+            }
+            Ok(())
+        };
+        return tokio::time::timeout(Duration::from_secs(args.timeout_secs.max(1)), watch).await?;
+    }
+
     let mut tracked = HashSet::new();
     let namespace = if args.last {
         let (id, ns) = crate::runtime::jobs::resolve_run_target(

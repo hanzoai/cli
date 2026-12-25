@@ -36,6 +36,7 @@ mod grant;
 mod http;
 mod result;
 mod retry;
+pub mod zap;
 
 use std::sync::Arc;
 
