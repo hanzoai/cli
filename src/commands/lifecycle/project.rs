@@ -737,7 +737,7 @@ spec:
             - name: PORT
               value: \"{port}\"
             - name: HANZO_API_URL
-              value: \"http://cloud.hanzo.svc.cluster.local:8080\"
+              value: \"http://cloud-http.zt:8000\"
 ---
 apiVersion: v1
 kind: Service
@@ -805,5 +805,25 @@ mod project_dir_tests {
         );
         let found = resolve_registered_app(&state, None, Some(dir.path())).expect("resolve app");
         assert_eq!(found.slug, "demo");
+    }
+
+    #[test]
+    fn render_app_k8s_manifest_uses_zt_overlay_api_url() {
+        let app = RegisteredApp {
+            slug: "demo".into(),
+            name: "Demo".into(),
+            project_dir: "/tmp/demo".into(),
+            namespace: "hanzo-app-demo".into(),
+            kind: "package.json".into(),
+            image: None,
+            command: None,
+            container_port: 3000,
+            node_port: 30100,
+            desired_running: true,
+            local_pid: None,
+        };
+        let yaml = render_app_k8s_manifest(&app, "oci.hanzo.ai/hanzo/demo:0.1.0");
+        assert!(yaml.contains("http://cloud-http.zt:8000"), "{yaml}");
+        assert!(!yaml.contains(".svc.cluster.local"), "{yaml}");
     }
 }
