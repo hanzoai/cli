@@ -911,6 +911,7 @@ impl Seam {
     /// the bytes; over HTTP it is the response body.
     pub(crate) async fn fetch_bytes(&self, path: &str) -> Result<(u16, Vec<u8>)> {
         let target = target(path, &[])?;
+        let token = self.current_token()?;
         let override_base = std::env::var("HANZO_API_URL")
             .ok()
             .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -919,13 +920,13 @@ impl Seam {
             (Some(base), _) => base.clone(),
             #[cfg(unix)]
             (None, Origin::Local(sock)) => {
-                return zap::send_bytes(sock, &Method::GET, &target, &self.token, None).await;
+                return zap::send_bytes(sock, &Method::GET, &target, &token, None).await;
             }
             #[cfg(not(unix))]
             (None, Origin::Local(base)) => base.clone(),
             (None, Origin::Http(base)) => base.clone(),
         };
-        let mut request = Request::new(Method::GET, format!("{base}{target}")).token(&self.token);
+        let mut request = Request::new(Method::GET, format!("{base}{target}")).token(&token);
         if let Some(org) = &self.org {
             request = request.org(org);
         }
@@ -1337,31 +1338,41 @@ mod auth_hint_tests {
 
     #[tokio::test]
     async fn seam_rereads_rotated_credential_file_and_fails_closed_when_removed() {
+        use crate::commands::science::fetch_artifact;
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU16, Ordering};
         use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(AtomicU16::new(200));
+        let fixture_status = Arc::clone(&status);
         let seen_clone = Arc::clone(&seen_auth);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let seen = Arc::clone(&seen_clone);
+                let code = fixture_status.load(Ordering::SeqCst);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if let Some(auth) = req.lines().find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("authorization")
-                            .then(|| v.trim().to_string())
-                    }) {
-                        seen.lock().unwrap().push(auth);
+                    let mut lines = BufReader::new(&mut stream).lines();
+                    let mut auth = String::new();
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("authorization") {
+                                auth = value.trim().to_owned();
+                            }
+                        }
                     }
+                    // Count even a request sent without a bearer.
+                    seen.lock().unwrap().push(auth);
                     let body = r#"{"ok":true}"#;
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {code} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -1389,6 +1400,10 @@ mod auth_hint_tests {
         .await
         .unwrap();
 
+        let body = br#"{"ok":true}"#;
+        let pin = format!("{:x}", Sha256::digest(body));
+        assert_eq!(fetch_artifact(&seam, &pin).await.unwrap(), body.as_slice());
+
         // Atomic rotation to tok-v2
         let next = dir.path().join("run.token.next");
         std::fs::write(&next, "tok-v2\n").unwrap();
@@ -1404,8 +1419,21 @@ mod auth_hint_tests {
         .await
         .unwrap();
 
-        // Remove file -> must fail closed WITHOUT sending any third request
+        assert_eq!(fetch_artifact(&seam, &pin).await.unwrap(), body.as_slice());
+        // A matching digest cannot turn a pending or partial reply into a complete artifact.
+        for code in [202, 206] {
+            status.store(code, Ordering::SeqCst);
+            let err = fetch_artifact(&seam, &pin).await.unwrap_err();
+            assert!(err.to_string().contains(&format!("({code})")));
+            assert!(!err.to_string().contains("true"));
+        }
+        status.store(200, Ordering::SeqCst);
+        std::fs::write(&cred, " \n").unwrap();
+        assert!(fetch_artifact(&seam, &pin).await.is_err());
+
+        // Empty and missing files must prevent further wire calls.
         std::fs::remove_file(&cred).unwrap();
+        assert!(fetch_artifact(&seam, &pin).await.is_err());
         assert!(seam
             .send_json(
                 hanzo_client::Method::GET,
@@ -1419,7 +1447,14 @@ mod auth_hint_tests {
 
         assert_eq!(
             *seen_auth.lock().unwrap(),
-            vec!["Bearer tok-v1".to_string(), "Bearer tok-v2".to_string()]
+            vec![
+                "Bearer tok-v1",
+                "Bearer tok-v1",
+                "Bearer tok-v2",
+                "Bearer tok-v2",
+                "Bearer tok-v2",
+                "Bearer tok-v2",
+            ]
         );
     }
 
