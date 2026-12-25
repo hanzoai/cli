@@ -294,6 +294,7 @@ async fn oidc_exchange_kms_sign_offline_and_online_verify_and_pubkey_mismatch() 
         approval_id: None,
         expected_pubkey: Some(wrong_key.tauri_public_key().to_string()),
         ephemeral_dry_run: false,
+        account: None,
         oidc_audience: Some(base_url.clone()),
         kms_url: Some(base_url.clone()),
         iam_url: Some(base_url.clone()),
@@ -332,6 +333,7 @@ async fn oidc_exchange_kms_sign_offline_and_online_verify_and_pubkey_mismatch() 
         commit_sha: Some(commit.clone()),
         provenance_digest: None,
         release_version: Some("1.2.10".to_string()),
+        account: None,
         oidc_audience: Some(base_url.clone()),
         kms_url: Some(base_url.clone()),
         iam_url: Some(base_url.clone()),
@@ -360,6 +362,7 @@ async fn oidc_exchange_kms_sign_offline_and_online_verify_and_pubkey_mismatch() 
             provenance_digest: None,
             workflow_ref: None,
             workflow_sha: None,
+            account: None,
             oidc_audience: Some(base_url.clone()),
             kms_url: Some(base_url.clone()),
             iam_url: Some(base_url.clone()),
@@ -447,6 +450,7 @@ async fn ephemeral_dry_run_makes_zero_network_calls() {
             approval_id: None,
             expected_pubkey: None,
             ephemeral_dry_run: true,
+            account: None,
             oidc_audience: None,
             kms_url: Some(canary_url.clone()),
             iam_url: Some(canary_url.clone()),
@@ -691,6 +695,7 @@ async fn kms_keys_import_write_only_never_echoes_private_key() {
         require_approval: false,
         rotate: false,
         minisign_key_id: None,
+        account: None,
         oidc_audience: None,
         kms_url: Some(base_url),
         iam_url: None,
@@ -851,4 +856,530 @@ fn extract_pubkey_prefers_hanzo_json_first_with_tauri_conf_fallback() {
     })
     .unwrap();
     assert_eq!(pk_explicit, key_tauri.tauri_public_key());
+}
+
+fn make_test_jwt(owner: &str, name: &str, exp: i64) -> String {
+    use base64::Engine;
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = format!(
+        r#"{{"iss":"https://hanzo.ai","owner":"{owner}","name":"{name}","sub":"u-{owner}-{name}","exp":{exp}}}"#
+    );
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+    format!("{header}.{payload}.sig")
+}
+
+#[test]
+fn resolve_principal_and_target_org_decouple_superadmin_and_account_flag() {
+    use crate::config::StoredIdentity;
+
+    let mut cfg = Config::default();
+    cfg.auth.identities = vec![
+        StoredIdentity {
+            brand: "hanzo".to_string(),
+            owner: "admin".to_string(),
+            name: "a".to_string(),
+        },
+        StoredIdentity {
+            brand: "hanzo".to_string(),
+            owner: "hanzo".to_string(),
+            name: "a".to_string(),
+        },
+        StoredIdentity {
+            brand: "hanzo".to_string(),
+            owner: "lux".to_string(),
+            name: "a".to_string(),
+        },
+    ];
+    cfg.auth
+        .active
+        .insert("hanzo".to_string(), "admin/a".to_string());
+    cfg.org = Some("hanzo".to_string());
+    cfg.org_from = Some("--as");
+
+    // 1. Active `* admin/a` + `--as hanzo` (no --account): keeps `admin/a` as bearer
+    //    and sends `X-Org-Id: hanzo` (never silently downgrades to `hanzo/a`).
+    assert_eq!(
+        oidc::resolve_local_principal(&cfg, None)
+            .unwrap()
+            .map(|id| id.to_string()),
+        Some("admin/a".to_string())
+    );
+    assert_eq!(oidc::resolve_target_org(&cfg).as_deref(), Some("hanzo"));
+
+    // 2. Active `* admin/a` + explicit `--account hanzo/a` + `--as hanzo`: honors `--account`.
+    assert_eq!(
+        oidc::resolve_local_principal(&cfg, Some("hanzo/a"))
+            .unwrap()
+            .map(|id| id.to_string()),
+        Some("hanzo/a".to_string())
+    );
+
+    // 3. Active `* hanzo/a` + explicit `--account admin/a` + `--as hanzo`: authenticates
+    //    as `admin/a` while targeting org `hanzo`.
+    cfg.auth
+        .active
+        .insert("hanzo".to_string(), "hanzo/a".to_string());
+    assert_eq!(
+        oidc::resolve_local_principal(&cfg, Some("admin/a"))
+            .unwrap()
+            .map(|id| id.to_string()),
+        Some("admin/a".to_string())
+    );
+    assert_eq!(oidc::resolve_target_org(&cfg).as_deref(), Some("hanzo"));
+
+    // 4. Active `* hanzo/a` (non-admin) + `--as lux` (no --account): selects held `lux/a`.
+    cfg.org = Some("lux".to_string());
+    assert_eq!(
+        oidc::resolve_local_principal(&cfg, None)
+            .unwrap()
+            .map(|id| id.to_string()),
+        Some("lux/a".to_string())
+    );
+    assert_eq!(oidc::resolve_target_org(&cfg).as_deref(), Some("lux"));
+
+    // 5. Active `* hanzo/a` + `--as zoo` (no `zoo/*` held): keeps `hanzo/a` + `X-Org-Id: zoo`.
+    cfg.org = Some("zoo".to_string());
+    assert_eq!(
+        oidc::resolve_local_principal(&cfg, None)
+            .unwrap()
+            .map(|id| id.to_string()),
+        Some("hanzo/a".to_string())
+    );
+    assert_eq!(oidc::resolve_target_org(&cfg).as_deref(), Some("zoo"));
+
+    // 6. `--as admin/a` pin extracts org `admin` for X-Org-Id and selects `admin/a`.
+    cfg.org = Some("admin/a".to_string());
+    assert_eq!(
+        oidc::resolve_local_principal(&cfg, None)
+            .unwrap()
+            .map(|id| id.to_string()),
+        Some("admin/a".to_string())
+    );
+    assert_eq!(oidc::resolve_target_org(&cfg).as_deref(), Some("admin"));
+
+    // 7. Unknown or malformed `--account` fails closed.
+    let err_missing = oidc::resolve_local_principal(&cfg, Some("ghost/user"))
+        .expect_err("unknown --account must fail closed");
+    assert!(
+        err_missing.to_string().contains("ghost/user"),
+        "unexpected error: {err_missing:#}"
+    );
+    let err_bare = oidc::resolve_local_principal(&cfg, Some("admin"))
+        .expect_err("bare org without /name must fail closed");
+    assert!(
+        err_bare.to_string().contains("owner/name"),
+        "unexpected error: {err_bare:#}"
+    );
+}
+
+#[tokio::test]
+async fn kms_and_release_sign_updater_decouple_account_bearer_from_x_org_id() {
+    let _lock = ENV_MUTEX.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_data = tmp.path().join("xdg-data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+
+    let _env = EnvGuard::set(&[
+        ("HOME", Some(home.to_str().unwrap())),
+        ("XDG_DATA_HOME", Some(xdg_data.to_str().unwrap())),
+        ("ACTIONS_ID_TOKEN_REQUEST_URL", None),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", None),
+        ("HANZO_TOKEN", Some("stale-env-token-must-not-shadow-account")),
+    ]);
+
+    let future_exp = chrono::Utc::now().timestamp() + 3600;
+    let admin_jwt = make_test_jwt("admin", "a", future_exp);
+    let hanzo_jwt = make_test_jwt("hanzo", "a", future_exp);
+
+    let cfg_path = tmp.path().join("config.toml");
+    let mut cfg = Config::load(Some(cfg_path)).unwrap();
+    let vault = crate::iam::token::FileVault::resolve().unwrap();
+    let admin_tok = crate::iam::token::TokenSet {
+        access_token: admin_jwt.clone(),
+        token_type: "Bearer".to_string(),
+        refresh_token: None,
+        id_token: None,
+        expires_in: Some(3600),
+        scope: None,
+    };
+    let hanzo_tok = crate::iam::token::TokenSet {
+        access_token: hanzo_jwt.clone(),
+        token_type: "Bearer".to_string(),
+        refresh_token: None,
+        id_token: None,
+        expires_in: Some(3600),
+        scope: None,
+    };
+    // File both `admin/a` and `hanzo/a`, leaving `hanzo/a` as active first.
+    crate::iam::store::file_in(&vault, &mut cfg, "hanzo", &admin_tok, true).unwrap();
+    crate::iam::store::file_in(&vault, &mut cfg, "hanzo", &hanzo_tok, true).unwrap();
+    cfg.org = Some("hanzo".to_string());
+    cfg.org_from = Some("--as");
+
+    let server_key = Arc::new(minisign::EphemeralMinisignKey::generate().unwrap());
+    let sk = Arc::clone(&server_key);
+    let expected_auth = format!("Bearer {admin_jwt}");
+    let forbidden_auth = format!("Bearer {hanzo_jwt}");
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&call_count);
+
+    let (base_url, handle) = spawn_mock_server(move |req| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let auth = req.header("authorization").unwrap_or("");
+        let org = req.header("x-org-id").unwrap_or("");
+        if auth == forbidden_auth {
+            return (
+                403,
+                r#"{"error":"hanzo/a is not authorized to sign with key desktop-updater in org hanzo"}"#
+                    .to_string(),
+            );
+        }
+        assert_eq!(auth, expected_auth, "expected admin/a bearer token");
+        assert_eq!(org, "hanzo", "expected X-Org-Id: hanzo header on {}", req.path);
+
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/kms/keys/desktop-updater/public") => {
+                let body = serde_json::json!({
+                    "key_id": "desktop-updater",
+                    "key_version": 1,
+                    "algorithm": "ed25519-minisign",
+                    "public_key": sk.tauri_public_key(),
+                    "minisign_key_id": sk.key_id_hex(),
+                    "minisign_public_key": sk.raw_public_key(),
+                    "non_exportable": true,
+                    "disabled": false,
+                    "created_at": "2026-12-25T00:00:00Z"
+                });
+                (200, body.to_string())
+            }
+            ("POST", "/v1/kms/sign") => {
+                let input: KmsSignRequest = serde_json::from_str(&req.body).unwrap();
+                let b2_bytes =
+                    minisign::hex_decode(input.artifact_blake2b512.as_deref().unwrap()).unwrap();
+                let mut b2_arr = [0u8; 64];
+                b2_arr.copy_from_slice(&b2_bytes);
+                let tc = format!(
+                    "timestamp:1700000000\trepo:{}\tcommit:{}\tsha256:{}",
+                    input.repo_id, input.commit_sha, input.artifact_sha256
+                );
+                let (_raw, tauri_sig) = sk.sign_prehashed(&b2_arr, &tc).unwrap();
+                let receipt = serde_json::json!({
+                    "signature": tauri_sig,
+                    "public_key": sk.tauri_public_key(),
+                    "minisign_public_key": sk.raw_public_key(),
+                    "key_id": "desktop-updater",
+                    "key_version": 1,
+                    "algorithm": "ed25519-minisign",
+                    "mode": "digest",
+                    "artifact_sha256": input.artifact_sha256,
+                    "commit_sha": input.commit_sha,
+                    "provenance_digest": input.provenance_digest,
+                    "repo_id": input.repo_id,
+                    "release_version": input.release_version,
+                    "caller_sub": "admin/a",
+                    "trusted_comment": tc,
+                    "signed_at": "2026-12-25T00:00:00Z",
+                    "audit_id": "aud_admin_hanzo_001"
+                });
+                (200, receipt.to_string())
+            }
+            ("POST", "/v1/kms/verify") => (
+                200,
+                serde_json::json!({
+                    "valid": true,
+                    "key_id": "desktop-updater",
+                    "key_version": 1,
+                    "algorithm": "ed25519-minisign",
+                    "trusted_comment": "verified-admin-in-hanzo"
+                })
+                .to_string(),
+            ),
+            ("POST", "/v1/kms/keys/import") => (
+                200,
+                serde_json::json!({
+                    "key_id": "desktop-updater",
+                    "key_version": 2,
+                    "algorithm": "ed25519-minisign",
+                    "public_key": sk.tauri_public_key(),
+                    "non_exportable": true,
+                    "disabled": false,
+                    "created_at": "2026-12-25T00:00:00Z"
+                })
+                .to_string(),
+            ),
+            _ => (404, format!(r#"{{"error":"unhandled {} {}"}}"#, req.method, req.path)),
+        }
+    })
+    .await;
+
+    let artifact = tmp.path().join("Hanzo_Desktop_2.0.0_aarch64.app.tar.gz");
+    std::fs::write(&artifact, b"signed-macos-updater-payload").unwrap();
+    let manifest = tmp.path().join("latest.json");
+    let commit = "b".repeat(40);
+
+    // Case A: `* hanzo/a` is active, HANZO_TOKEN is set to a stale value, caller passes
+    // `--account admin/a --as hanzo` -> MUST send admin/a bearer + X-Org-Id: hanzo!
+    let upd = release::sign_updater(
+        &cfg,
+        &SignUpdaterArgs {
+            artifacts: vec![artifact.clone()],
+            key: Some("desktop-updater".to_string()),
+            expected_pubkey: Some(server_key.tauri_public_key().to_string()),
+            manifest: Some(manifest.clone()),
+            version: Some("2.0.0".to_string()),
+            base_url: Some("https://releases.hanzo.ai/desktop/v2.0.0".to_string()),
+            repo_id: Some("hanzoai/desktop".to_string()),
+            commit_sha: Some(commit.clone()),
+            provenance_digest: None,
+            workflow_ref: None,
+            workflow_sha: None,
+            account: Some("admin/a".to_string()),
+            oidc_audience: None,
+            kms_url: Some(base_url.clone()),
+            iam_url: Some(base_url.clone()),
+            ephemeral_dry_run: false,
+            json: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd.signed.len(), 1);
+    assert_eq!(upd.signed[0].audit_id.as_deref(), Some("aud_admin_hanzo_001"));
+
+    // Verify `kms verify --online`, `kms keys public`, and `kms keys import` also honor
+    // `--account admin/a` + `X-Org-Id: hanzo`.
+    let vout = verify_artifact(
+        &cfg,
+        &KmsVerifyArgs {
+            artifact: artifact.clone(),
+            sig: None,
+            key: Some("desktop-updater".to_string()),
+            pubkey: None,
+            online: true,
+            algorithm: Some("ed25519-minisign".to_string()),
+            mode: Some("digest".to_string()),
+            repo_id: Some("hanzoai/desktop".to_string()),
+            commit_sha: Some(commit.clone()),
+            provenance_digest: None,
+            release_version: Some("2.0.0".to_string()),
+            account: Some("admin/a".to_string()),
+            oidc_audience: None,
+            kms_url: Some(base_url.clone()),
+            iam_url: Some(base_url.clone()),
+            json: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(vout.valid && vout.verified_offline && vout.verified_online);
+
+    let pk_info = fetch_public_key_cmd(
+        &cfg,
+        &KmsKeysPublicArgs {
+            key_ref: "desktop-updater".to_string(),
+            account: Some("admin/a".to_string()),
+            oidc_audience: None,
+            kms_url: Some(base_url.clone()),
+            iam_url: Some(base_url.clone()),
+            json: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pk_info.key_id, "desktop-updater");
+
+    let imp_info = import_key_with_material(
+        &cfg,
+        &KmsKeysImportArgs {
+            key: "desktop-updater".to_string(),
+            algorithm: "ed25519-minisign".to_string(),
+            from_stdin: true,
+            from_file: None,
+            passphrase_env: None,
+            allowed_callers: vec![],
+            allowed_repos: vec![],
+            allowed_workflows: vec![],
+            allowed_modes: vec![],
+            require_approval: false,
+            rotate: true,
+            minisign_key_id: None,
+            account: Some("admin/a".to_string()),
+            oidc_audience: None,
+            kms_url: Some(base_url.clone()),
+            iam_url: Some(base_url.clone()),
+            json: true,
+        },
+        Zeroizing::new("RW_DUMMY_SEALED_PRIVATE_MATERIAL".to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(imp_info.key_version, 2);
+
+    // Case B: `* admin/a` is active, `+ hanzo/a` also exists, NO `HANZO_TOKEN`, NO `--account`,
+    // `--as hanzo` -> MUST stay on `admin/a` bearer + send `X-Org-Id: hanzo`!
+    std::env::remove_var("HANZO_TOKEN");
+    crate::iam::store::file_in(&vault, &mut cfg, "hanzo", &admin_tok, true).unwrap();
+    let upd_active_admin = release::sign_updater(
+        &cfg,
+        &SignUpdaterArgs {
+            artifacts: vec![artifact.clone()],
+            key: Some("desktop-updater".to_string()),
+            expected_pubkey: Some(server_key.tauri_public_key().to_string()),
+            manifest: Some(manifest),
+            version: Some("2.0.0".to_string()),
+            base_url: None,
+            repo_id: Some("hanzoai/desktop".to_string()),
+            commit_sha: Some(commit.clone()),
+            provenance_digest: None,
+            workflow_ref: None,
+            workflow_sha: None,
+            account: None,
+            oidc_audience: None,
+            kms_url: Some(base_url.clone()),
+            iam_url: Some(base_url.clone()),
+            ephemeral_dry_run: false,
+            json: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd_active_admin.signed.len(), 1);
+
+    // Case C: Unknown `--account ghost/user` fails closed BEFORE any HTTP call.
+    let before = call_count.load(Ordering::SeqCst);
+    let err = release::sign_updater(
+        &cfg,
+        &SignUpdaterArgs {
+            artifacts: vec![artifact],
+            key: Some("desktop-updater".to_string()),
+            expected_pubkey: None,
+            manifest: None,
+            version: None,
+            base_url: None,
+            repo_id: Some("hanzoai/desktop".to_string()),
+            commit_sha: Some(commit),
+            provenance_digest: None,
+            workflow_ref: None,
+            workflow_sha: None,
+            account: Some("ghost/user".to_string()),
+            oidc_audience: None,
+            kms_url: Some(base_url),
+            iam_url: None,
+            ephemeral_dry_run: false,
+            json: true,
+        },
+    )
+    .await
+    .expect_err("unknown --account must fail closed");
+    assert!(err.to_string().contains("ghost/user"));
+    assert_eq!(call_count.load(Ordering::SeqCst), before);
+
+    handle.abort();
+}
+
+#[test]
+fn cli_parses_account_and_as_flags_on_release_and_kms_commands() {
+    use crate::{Cli, CloudCommands, Commands};
+    use clap::Parser;
+
+    // 1. `hanzo cloud release sign-updater --account admin/a --as hanzo ...`
+    let cli = Cli::try_parse_from([
+        "hanzo",
+        "cloud",
+        "release",
+        "sign-updater",
+        "--account",
+        "admin/a",
+        "--as",
+        "hanzo",
+        "--key",
+        "desktop-updater",
+        "Hanzo_Desktop.app.tar.gz",
+    ])
+    .expect("parse sign-updater with --account and --as");
+    assert_eq!(cli.org.as_deref(), Some("hanzo"));
+    match cli.command {
+        Some(Commands::Cloud {
+            command: Some(CloudCommands::Release {
+                command: release::ReleaseCommands::SignUpdater(args),
+            }),
+        }) => {
+            assert_eq!(args.account.as_deref(), Some("admin/a"));
+            assert_eq!(args.key.as_deref(), Some("desktop-updater"));
+        }
+        _ => panic!("expected Cloud::Release::SignUpdater"),
+    }
+
+    // 2. `hanzo --as hanzo cloud release sign-updater --account admin/a ...`
+    //    (hoisted through `crate::hoist` exactly as `main()` processes leading globals).
+    let hoisted = crate::hoist(
+        &<Cli as clap::CommandFactory>::command(),
+        [
+            "hanzo",
+            "--as",
+            "hanzo",
+            "cloud",
+            "release",
+            "sign-updater",
+            "--account",
+            "admin/a",
+            "--key",
+            "desktop-updater",
+            "Hanzo_Desktop.app.tar.gz",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    let cli2 = Cli::try_parse_from(hoisted)
+        .expect("parse sign-updater with hoisted leading --as and --account");
+    assert_eq!(cli2.org.as_deref(), Some("hanzo"));
+
+    // 3. `hanzo cloud kms sign --account admin/a --as hanzo ...`
+    let cli3 = Cli::try_parse_from([
+        "hanzo",
+        "cloud",
+        "kms",
+        "sign",
+        "--account",
+        "admin/a",
+        "--as",
+        "hanzo",
+        "--key",
+        "desktop-updater",
+        "artifact.bin",
+    ])
+    .expect("parse kms sign with --account and --as");
+    assert_eq!(cli3.org.as_deref(), Some("hanzo"));
+    match cli3.command {
+        Some(Commands::Cloud {
+            command: Some(CloudCommands::Kms {
+                command: KmsCommands::Sign(args),
+            }),
+        }) => assert_eq!(args.account.as_deref(), Some("admin/a")),
+        _ => panic!("expected Cloud::Kms::Sign"),
+    }
+
+    // 4. `hanzo cloud kms verify`, `keys public`, and `keys import` with `--account` + `--as`
+    for argv in [
+        vec![
+            "hanzo", "cloud", "kms", "verify", "--account", "admin/a", "--as", "hanzo", "--key",
+            "desktop-updater", "artifact.bin",
+        ],
+        vec![
+            "hanzo", "cloud", "kms", "keys", "public", "desktop-updater", "--account", "admin/a",
+            "--as", "hanzo",
+        ],
+        vec![
+            "hanzo", "cloud", "kms", "keys", "import", "--key", "desktop-updater", "--algorithm",
+            "ed25519-minisign", "--from-stdin", "--account", "admin/a", "--as", "hanzo",
+        ],
+    ] {
+        let parsed = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed {argv:?}: {e}"));
+        assert_eq!(parsed.org.as_deref(), Some("hanzo"));
+    }
 }

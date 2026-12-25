@@ -102,6 +102,9 @@ pub struct SignUpdaterArgs {
     /// Immutable workflow commit SHA
     #[arg(long)]
     pub workflow_sha: Option<String>,
+    /// Explicit local IAM account (`owner/name`, e.g. `admin/a`) whose bearer token authenticates KMS requests (decoupled from `--as <ORG>` / `X-Org-Id`)
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub account: Option<String>,
     /// OIDC audience requested from GitHub Actions
     #[arg(long)]
     pub oidc_audience: Option<String>,
@@ -656,6 +659,7 @@ pub async fn sign_updater(config: &Config, args: &SignUpdaterArgs) -> Result<Sig
             approval_id: None,
             expected_pubkey: args.expected_pubkey.clone(),
             ephemeral_dry_run: args.ephemeral_dry_run,
+            account: args.account.clone(),
             oidc_audience: args.oidc_audience.clone(),
             kms_url: args.kms_url.clone(),
             iam_url: args.iam_url.clone(),

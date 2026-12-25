@@ -801,10 +801,10 @@ mod tests {
 
     #[test]
     fn extracts_title_and_h1_from_rendered_dom() {
-        let html = r#"<!doctype html><html><head><title>Antje Worring · Co-CEO Hanzo AI</title><style>body{color:#fff}</style></head><body><h1><span>Antje</span> Worring</h1><script>var x = 1;</script><p>San Francisco</p></body></html>"#;
+        let html = r#"<!doctype html><html><head><title>Antje Worring · CEO Hanzo AI</title><style>body{color:#fff}</style></head><body><h1><span>Antje</span> Worring</h1><script>var x = 1;</script><p>San Francisco</p></body></html>"#;
         assert_eq!(
             extract_tag(html, "title").as_deref(),
-            Some("Antje Worring · Co-CEO Hanzo AI")
+            Some("Antje Worring · CEO Hanzo AI")
         );
         assert_eq!(extract_tag(html, "h1").as_deref(), Some("Antje Worring"));
         let stripped = strip_html_tags(html);
