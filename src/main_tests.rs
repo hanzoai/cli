@@ -13,7 +13,7 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_4_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_5_onboarding_verbs() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
@@ -22,10 +22,10 @@ fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_4_onboarding_v
         "dev", "console", "factory", "git", "ci", "cd", "science", "model", "data", "memory",
         "agent", "compute", "gpu", "cloud", "auth", "config", // 8 universal lifecycle verbs
         "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
-        // 4 onboarding & connection verbs
-        "login", "init", "link", "doctor",
+        // 5 onboarding & connection verbs
+        "login", "init", "link", "contribute", "doctor",
     ];
-    assert_eq!(expected.len(), 28);
+    assert_eq!(expected.len(), 29);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -38,13 +38,13 @@ fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_4_onboarding_v
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 28"
+        "hand-written top-level commands must match exact 29"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 28 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 29 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 28);
+    assert_eq!(merged.get_subcommands().count(), 29);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");

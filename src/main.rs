@@ -1,3 +1,5 @@
+#![deny(warnings)]
+
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
