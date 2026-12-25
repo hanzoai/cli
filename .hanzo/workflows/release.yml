@@ -11,7 +11,7 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
     paths:
-      - '.github/workflows/release.yml'
+      - '.hanzo/workflows/release.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'install.sh'

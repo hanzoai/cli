@@ -23,7 +23,7 @@ pub enum ReleaseCommands {
     SignUpdater(Box<SignUpdaterArgs>),
     /// Generate an ephemeral in-memory minisign keypair and sign artifacts with ZERO KMS/network calls
     DryRunSign(DryRunSignArgs),
-    /// Extract the Tauri updater minisign public key from `src-tauri/` or `tauri.conf.json`
+    /// Extract the updater minisign public key from `hanzo.json` (first) or `tauri.conf.json` (fallback)
     ExtractPubkey(ExtractPubkeyArgs),
 }
 
@@ -75,7 +75,7 @@ pub struct SignUpdaterArgs {
     /// Non-exportable KMS signing key reference (required unless `--ephemeral-dry-run`)
     #[arg(long)]
     pub key: Option<String>,
-    /// Expected updater public key (inline, `@file`, `.pubkey`, `tauri.conf.json`, or `src-tauri/` dir)
+    /// Expected updater public key (inline, `@file`, `.pubkey`, `hanzo.json`, `tauri.conf.json`, or `src-tauri/` dir)
     #[arg(long)]
     pub expected_pubkey: Option<String>,
     /// Optional Tauri updater manifest (`latest.json`) to create or update atomically
@@ -137,7 +137,8 @@ pub struct DryRunSignArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct ExtractPubkeyArgs {
-    /// Path to `src-tauri/` directory or `tauri.conf.json`
+    /// Path to a directory (checks `hanzo.json` first, falls back to `tauri.conf.json`) or an explicit config/key file
+    #[arg(default_value = ".")]
     pub source: PathBuf,
     /// Optional output path (writes to stdout if omitted)
     #[arg(long, short = 'o')]
@@ -263,17 +264,27 @@ pub async fn run(config: &Config, command: ReleaseCommands) -> Result<()> {
             Ok(())
         }
         ReleaseCommands::ExtractPubkey(args) => {
-            let pk = minisign::resolve_pubkey_input(&args.source.display().to_string())?;
-            minisign::parse_minisign_public_key(&pk)
-                .context("extracted updater pubkey is not a valid minisign public key")?;
-            if let Some(ref out_path) = args.out {
-                minisign::write_file_atomic(out_path, format!("{pk}\n").as_bytes())?;
-            } else {
+            let pk = extract_pubkey(&args)?;
+            if args.out.is_none() {
                 println!("{pk}");
             }
             Ok(())
         }
     }
+}
+
+/// Extract and validate an updater minisign public key from `hanzo.json`
+/// (checked first across `hanzo.json`, `src-tauri/hanzo.json`,
+/// `desktop/src-tauri/hanzo.json`, with `tauri.conf.json` fallback) or an
+/// explicit config/key file, optionally writing it atomically to `args.out`.
+pub fn extract_pubkey(args: &ExtractPubkeyArgs) -> Result<String> {
+    let pk = minisign::resolve_pubkey_input(&args.source.display().to_string())?;
+    minisign::parse_minisign_public_key(&pk)
+        .context("extracted updater pubkey is not a valid minisign public key")?;
+    if let Some(ref out_path) = args.out {
+        minisign::write_file_atomic(out_path, format!("{pk}\n").as_bytes())?;
+    }
+    Ok(pk)
 }
 
 /// Strictly validate an immutable 40-char lowercase hexadecimal commit SHA.

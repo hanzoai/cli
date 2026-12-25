@@ -1,6 +1,6 @@
 //! `hanzo ssh MACHINE` — a shell on a Hanzo machine, signed in as you.
 //!
-//! A machine's sshd is never a public route. Reaching one takes a hanzo.id
+//! A machine's sshd is never a public route. Reaching one takes a hanzo.ai
 //! sign-in, and the network decides who may dial which machine:
 //!
 //! - `--via zt` (the default) dials the fabric service `ssh.MACHINE.hanzo`. The

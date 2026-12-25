@@ -224,8 +224,27 @@ fn parse_minisign_pub_bytes(raw: &[u8]) -> Result<([u8; 8], [u8; 32])> {
     Ok((key_id, pub_key))
 }
 
-/// Resolve a `--pubkey` / `--expected-pubkey` CLI argument, accepting:
-/// - `@<path>` or an existing filesystem path (`.pubkey`, `.pub`, `tauri.conf.json`, or `src-tauri/` dir)
+/// Canonical desktop config paths checked during directory auto-discovery.
+///
+/// Checks `hanzo.json` FIRST (`hanzo.json`, `src-tauri/hanzo.json`,
+/// `desktop/src-tauri/hanzo.json`) before falling back to `tauri.release.conf.json`
+/// and `tauri.conf.json` (required while upstream `tauri-utils 2.11` hardcodes
+/// `tauri.conf.json`).
+pub const DESKTOP_CONFIG_CANDIDATES: &[&str] = &[
+    "hanzo.json",
+    "src-tauri/hanzo.json",
+    "desktop/src-tauri/hanzo.json",
+    "tauri.release.conf.json",
+    "tauri.conf.json",
+    "src-tauri/tauri.release.conf.json",
+    "src-tauri/tauri.conf.json",
+    "desktop/src-tauri/tauri.release.conf.json",
+    "desktop/src-tauri/tauri.conf.json",
+];
+
+/// Resolve a `--pubkey` / `--expected-pubkey` / `extract-pubkey` CLI argument, accepting:
+/// - `@<path>` or an existing filesystem path (`.pubkey`, `.pub`, an explicit `.json` config file,
+///   or a directory auto-discovering `hanzo.json` first with `tauri.conf.json` fallback)
 /// - Raw inline minisign or Tauri base64 public key text
 pub fn resolve_pubkey_input(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -238,27 +257,27 @@ pub fn resolve_pubkey_input(raw: &str) -> Result<String> {
     });
     if let Some(path) = candidate_path {
         if path.is_dir() {
-            for cfg in ["tauri.release.conf.json", "tauri.conf.json"] {
+            for cfg in DESKTOP_CONFIG_CANDIDATES {
                 let p = path.join(cfg);
                 if p.is_file() {
-                    if let Some(pk) = extract_pubkey_from_tauri_conf(&p)? {
+                    if let Some(pk) = extract_pubkey_from_config(&p)? {
                         return Ok(pk);
                     }
                 }
             }
             bail!(
-                "no non-empty updater pubkey found in tauri config under {}",
+                "no non-empty updater pubkey found in hanzo.json or tauri.conf.json under {}",
                 path.display()
             );
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading public key file {}", path.display()))?;
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            if let Some(pk) = extract_pubkey_from_tauri_conf_text(&text)? {
+            if let Some(pk) = extract_pubkey_from_config_text(&text)? {
                 return Ok(pk);
             }
             bail!(
-                "JSON file {} has no non-empty plugins.updater.pubkey or tauri.updater.pubkey",
+                "JSON file {} has no non-empty plugins.updater.pubkey, updater.pubkey, or tauri.updater.pubkey",
                 path.display()
             );
         }
@@ -267,17 +286,18 @@ pub fn resolve_pubkey_input(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn extract_pubkey_from_tauri_conf(path: &Path) -> Result<Option<String>> {
+fn extract_pubkey_from_config(path: &Path) -> Result<Option<String>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed reading {}", path.display()))?;
-    extract_pubkey_from_tauri_conf_text(&text)
+    extract_pubkey_from_config_text(&text)
 }
 
-fn extract_pubkey_from_tauri_conf_text(text: &str) -> Result<Option<String>> {
+fn extract_pubkey_from_config_text(text: &str) -> Result<Option<String>> {
     let val: serde_json::Value =
-        serde_json::from_str(text).context("failed parsing tauri config JSON")?;
+        serde_json::from_str(text).context("failed parsing config JSON")?;
     let pk = val
         .pointer("/plugins/updater/pubkey")
+        .or_else(|| val.pointer("/updater/pubkey"))
         .or_else(|| val.pointer("/tauri/updater/pubkey"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)

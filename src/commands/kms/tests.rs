@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::release::{
-    self, ChecksumsArgs, DryRunSignArgs, PinCheckArgs, SignUpdaterArgs,
+    self, ChecksumsArgs, DryRunSignArgs, ExtractPubkeyArgs, PinCheckArgs, SignUpdaterArgs,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -718,4 +718,137 @@ async fn kms_keys_import_write_only_never_echoes_private_key() {
     );
 
     handle.abort();
+}
+
+#[test]
+fn extract_pubkey_prefers_hanzo_json_first_with_tauri_conf_fallback() {
+    let key_direct = minisign::EphemeralMinisignKey::generate().unwrap();
+    let key_src_tauri = minisign::EphemeralMinisignKey::generate().unwrap();
+    let key_desktop = minisign::EphemeralMinisignKey::generate().unwrap();
+    let key_tauri_release = minisign::EphemeralMinisignKey::generate().unwrap();
+    let key_tauri = minisign::EphemeralMinisignKey::generate().unwrap();
+
+    let write_conf = |path: &Path, pubkey: &str| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let body = serde_json::json!({
+            "plugins": {
+                "updater": {
+                    "pubkey": pubkey
+                }
+            }
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+    };
+
+    // 1. Empty directory fails closed cleanly.
+    let empty_dir = TempDir::new().unwrap();
+    let err = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: empty_dir.path().to_path_buf(),
+        out: None,
+    })
+    .expect_err("empty directory must fail closed");
+    assert!(
+        err.to_string().contains("hanzo.json"),
+        "expected error mentioning hanzo.json, got: {err:#}"
+    );
+
+    // 2. Legacy fallback: directory containing only `tauri.conf.json` resolves cleanly
+    //    (required while upstream tauri-utils 2.11 hardcodes `tauri.conf.json`).
+    let tauri_only = TempDir::new().unwrap();
+    write_conf(
+        &tauri_only.path().join("desktop/src-tauri/tauri.conf.json"),
+        key_tauri.tauri_public_key(),
+    );
+    let pk_tauri_dir = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: tauri_only.path().join("desktop/src-tauri"),
+        out: None,
+    })
+    .unwrap();
+    assert_eq!(pk_tauri_dir, key_tauri.tauri_public_key());
+    let pk_tauri_root = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: tauri_only.path().to_path_buf(),
+        out: None,
+    })
+    .unwrap();
+    assert_eq!(pk_tauri_root, key_tauri.tauri_public_key());
+
+    // 3. `tauri.release.conf.json` takes precedence over `tauri.conf.json` when no `hanzo.json` exists.
+    write_conf(
+        &tauri_only
+            .path()
+            .join("desktop/src-tauri/tauri.release.conf.json"),
+        key_tauri_release.tauri_public_key(),
+    );
+    let pk_tauri_rel = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: tauri_only.path().join("desktop/src-tauri"),
+        out: None,
+    })
+    .unwrap();
+    assert_eq!(pk_tauri_rel, key_tauri_release.tauri_public_key());
+
+    // 4. `desktop/src-tauri/hanzo.json` takes precedence over ALL `tauri*.conf.json` files
+    //    (even when root `hanzo.json` has no updater pubkey).
+    write_conf(
+        &tauri_only.path().join("desktop/src-tauri/hanzo.json"),
+        key_desktop.tauri_public_key(),
+    );
+    std::fs::write(
+        tauri_only.path().join("hanzo.json"),
+        r#"{"name":"hanzo-monorepo"}"#,
+    )
+    .unwrap();
+    let out_file = tauri_only.path().join("extracted.pubkey");
+    let pk_desktop = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: tauri_only.path().to_path_buf(),
+        out: Some(out_file.clone()),
+    })
+    .unwrap();
+    assert_eq!(pk_desktop, key_desktop.tauri_public_key());
+    assert_eq!(
+        std::fs::read_to_string(&out_file).unwrap().trim(),
+        key_desktop.tauri_public_key()
+    );
+
+    // 5. `src-tauri/hanzo.json` takes precedence over `desktop/src-tauri/hanzo.json`.
+    write_conf(
+        &tauri_only.path().join("src-tauri/hanzo.json"),
+        key_src_tauri.tauri_public_key(),
+    );
+    let pk_src_tauri = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: tauri_only.path().to_path_buf(),
+        out: None,
+    })
+    .unwrap();
+    assert_eq!(pk_src_tauri, key_src_tauri.tauri_public_key());
+
+    // 6. Direct `hanzo.json` in passed directory (`src-tauri/`) wins over sibling `tauri*.conf.json`.
+    let src_tauri_dir = TempDir::new().unwrap();
+    write_conf(
+        &src_tauri_dir.path().join("tauri.release.conf.json"),
+        key_tauri_release.tauri_public_key(),
+    );
+    write_conf(
+        &src_tauri_dir.path().join("tauri.conf.json"),
+        key_tauri.tauri_public_key(),
+    );
+    write_conf(
+        &src_tauri_dir.path().join("hanzo.json"),
+        key_direct.tauri_public_key(),
+    );
+    let pk_direct = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: src_tauri_dir.path().to_path_buf(),
+        out: None,
+    })
+    .unwrap();
+    assert_eq!(pk_direct, key_direct.tauri_public_key());
+
+    // 7. Explicit file path argument resolves that exact file directly.
+    let pk_explicit = release::extract_pubkey(&ExtractPubkeyArgs {
+        source: src_tauri_dir.path().join("tauri.conf.json"),
+        out: None,
+    })
+    .unwrap();
+    assert_eq!(pk_explicit, key_tauri.tauri_public_key());
 }

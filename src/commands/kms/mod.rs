@@ -84,7 +84,7 @@ pub struct KmsSignArgs {
     /// Optional release approval ID
     #[arg(long)]
     pub approval_id: Option<String>,
-    /// Expected public key (inline text, Tauri base64, `@file`, or path to `.pubkey`/`tauri.conf.json`)
+    /// Expected public key (inline text, Tauri base64, `@file`, or path to `.pubkey`/`hanzo.json`/`tauri.conf.json`/dir)
     #[arg(long)]
     pub expected_pubkey: Option<String>,
     /// Generate an ephemeral in-memory Ed25519 minisign keypair with ZERO KMS/network calls
@@ -114,7 +114,7 @@ pub struct KmsVerifyArgs {
     /// Signing key reference in KMS (fetches public half from `GET /v1/kms/keys/<keyRef>/public`)
     #[arg(long)]
     pub key: Option<String>,
-    /// Public key (inline text, Tauri base64, `@file`, or path to `.pubkey`/`tauri.conf.json`)
+    /// Public key (inline text, Tauri base64, `@file`, or path to `.pubkey`/`hanzo.json`/`tauri.conf.json`/dir)
     #[arg(long)]
     pub pubkey: Option<String>,
     /// Also verify online via `POST /v1/kms/verify`
