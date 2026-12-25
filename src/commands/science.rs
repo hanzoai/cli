@@ -3601,6 +3601,9 @@ pub async fn fetch_artifact(seam: &Seam, sha256: &str) -> Result<Vec<u8>> {
             crate::commands::product::SIGNED_OUT_HINT
         );
     }
+    if status != 200 && (200..300).contains(&status) {
+        bail!("artifact {want} requires a complete response ({status})");
+    }
     if !(200..300).contains(&status) {
         bail!(
             "artifact {want} failed ({status}): {}",
