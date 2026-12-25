@@ -28,6 +28,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
 use clap::ValueEnum;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -261,6 +262,7 @@ pub(crate) async fn mint_ssh_cert(
 
     let origin = resolve_ssh_ca_origin(brand, opts.issuer.as_deref())?;
     let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
+    let token_endpoint = paths::endpoint(&origin, paths::TOKEN);
 
     let key_path = match &opts.key_path {
         Some(p) => p.clone(),
@@ -269,9 +271,13 @@ pub(crate) async fn mint_ssh_cert(
     let pub_key = ensure_ssh_keypair(&key_path)?;
     let normalized_pub = validate_ssh_public_key(&pub_key)?;
 
+    let bearer = exchange_ssh_cert_bearer(&token_endpoint, &tok.access_token, &opts.audience)
+        .await
+        .unwrap_or_else(|| tok.access_token.clone());
+
     let resp = request_ssh_certificate(
         &endpoint,
-        &tok.access_token,
+        &bearer,
         &normalized_pub,
         &opts.ttl,
         &opts.audience,
@@ -467,6 +473,78 @@ fn validate_ssh_public_key(raw: &str) -> Result<String> {
         );
     }
     Ok(trimmed.to_string())
+}
+
+const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const SUBJECT_TOKEN_TYPE_ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+#[derive(Debug, Deserialize)]
+struct TokenExchangeResponse {
+    access_token: String,
+}
+
+fn token_has_audience(jwt: &str, audience: &str) -> bool {
+    let Some(payload) = jwt.split('.').nth(1) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => s == audience,
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().any(|v| v.as_str() == Some(audience))
+        }
+        _ => false,
+    }
+}
+
+/// Narrow the active CLI access token to `audience` (e.g. `hanzo-git`) via
+/// Hanzo IAM's RFC 8693 public self-exchange (`azp == client_id`) before
+/// calling `POST /v1/iam/ssh/certificate`. Returns `None` when no exchange is
+/// needed or the issuer does not complete it, letting the caller present the
+/// original token and surface the SSH CA's exact response.
+async fn exchange_ssh_cert_bearer(
+    token_endpoint: &str,
+    subject_token: &str,
+    audience: &str,
+) -> Option<String> {
+    let audience = audience.trim();
+    if audience.is_empty() || token_has_audience(subject_token, audience) {
+        return None;
+    }
+    let client_id = crate::iam::identity::party(subject_token)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let resp = client
+        .post(token_endpoint)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
+        .form(&[
+            ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE),
+            ("client_id", client_id.as_str()),
+            ("subject_token", subject_token),
+            ("subject_token_type", SUBJECT_TOKEN_TYPE_ACCESS),
+            ("audience", audience),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: TokenExchangeResponse = resp.json().await.ok()?;
+    let tok = parsed.access_token.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
 }
 
 async fn request_ssh_certificate(
@@ -786,5 +864,49 @@ mod tests {
         server.await.unwrap();
         assert!(err.to_string().contains("503"));
         assert!(err.to_string().contains("ssh ca is not configured"));
+    }
+
+    #[tokio::test]
+    async fn exchange_ssh_cert_bearer_exchanges_audience_for_public_client() {
+        use base64::Engine;
+
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"ML-DSA-65","typ":"JWT"}"#);
+        let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"owner":"admin","name":"z","sub":"u-1","azp":"admin-cli","aud":["admin-cli"]}"#,
+        );
+        let subject_jwt = format!("{hdr}.{pay}.sig");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("POST /v1/iam/oauth/token HTTP/1.1"), "{req}");
+            assert!(
+                req.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"),
+                "{req}"
+            );
+            assert!(req.contains("client_id=admin-cli"), "{req}");
+            assert!(req.contains("audience=hanzo-git"), "{req}");
+
+            let body = r#"{"access_token":"exchanged-hanzo-git-jwt","token_type":"Bearer","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let endpoint = format!("http://{addr}{}", paths::TOKEN);
+        let exchanged = exchange_ssh_cert_bearer(&endpoint, &subject_jwt, "hanzo-git")
+            .await
+            .expect("expected RFC 8693 self-exchange token");
+        server.await.unwrap();
+        assert_eq!(exchanged, "exchanged-hanzo-git-jwt");
     }
 }
