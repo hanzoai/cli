@@ -254,14 +254,24 @@ impl Subscription {
                     self.done = true;
                     return Ok(None);
                 }
-                Message::Push(ev) if ev.sequence <= self.cursor => continue,
+                // A snapshot is sorted by event time, independently of its
+                // process-local display IDs. Sequence zero never resumes.
+                Message::Push(ev)
+                    if self.topic != "leaderboard.feed"
+                        && ev.sequence != 0
+                        && ev.sequence <= self.cursor =>
+                {
+                    continue
+                }
                 Message::Push(ev) => {
                     let i = frame.len() - ev.payload.len();
                     break (start + i, start + i + ev.payload.len(), ev.sequence);
                 }
             }
         };
-        self.cursor = sequence;
+        if self.topic != "leaderboard.feed" && sequence != 0 {
+            self.cursor = sequence;
+        }
         Ok(Some(Event {
             sequence,
             payload: &self.pending[start..end],
