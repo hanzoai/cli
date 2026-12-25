@@ -320,45 +320,56 @@ impl KubeProvider {
         kind: ResourceKind,
         namespace: Option<&str>,
     ) -> Result<Vec<ResourceRow>> {
-        let client = self.client()?;
-        let path = kind.list_path(namespace);
-        match client.get_json_once(&path).await {
-            Ok(val) => {
-                self.health = ClusterHealth::Connected;
-                let items = val
-                    .get("items")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut rows: Vec<ResourceRow> =
-                    items.iter().map(|item| parse_row(kind, item)).collect();
-                rows.sort_by(|a, b| {
-                    b.unhealthy
-                        .cmp(&a.unhealthy)
-                        .then_with(|| a.namespace.cmp(&b.namespace))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
-                Ok(rows)
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
-                    self.health = ClusterHealth::Unauthorized(msg.clone());
-                } else {
-                    self.health = ClusterHealth::Degraded(msg.clone());
+        let direct_err = match self.client() {
+            Ok(client) => {
+                let path = kind.list_path(namespace);
+                match client.get_json_once(&path).await {
+                    Ok(val) => {
+                        self.health = ClusterHealth::Connected;
+                        let items = val
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut rows: Vec<ResourceRow> =
+                            items.iter().map(|item| parse_row(kind, item)).collect();
+                        rows.sort_by(|a, b| {
+                            b.unhealthy
+                                .cmp(&a.unhealthy)
+                                .then_with(|| a.namespace.cmp(&b.namespace))
+                                .then_with(|| a.name.cmp(&b.name))
+                        });
+                        return Ok(rows);
+                    }
+                    Err(e) => e,
                 }
-                Err(e)
+            }
+            Err(e) => e,
+        };
+
+        // Fallback to local hanzod ZAP `/v1/cluster/workloads` when direct k8s API is unreachable.
+        if let Ok(rows) = hanzod_rows(kind, namespace).await {
+            if !rows.is_empty() || matches!(kind, ResourceKind::Pods | ResourceKind::Nodes) {
+                self.health = ClusterHealth::Connected;
+                return Ok(rows);
             }
         }
+
+        let msg = format!("{direct_err:#}");
+        if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+            self.health = ClusterHealth::Unauthorized(msg.clone());
+        } else {
+            self.health = ClusterHealth::Degraded(msg.clone());
+        }
+        Err(direct_err)
     }
 
     /// Pods for a census: the cluster's own answer, else the one hanzod serves at
     /// `/v1/cluster/workloads` to a machine that holds no credentials for the API.
     pub async fn census_pods(&mut self, namespace: Option<&str>) -> Vec<ResourceRow> {
-        if let Ok(rows) = self.list(ResourceKind::Pods, namespace).await {
-            return rows;
-        }
-        hanzod_pods(namespace).await.unwrap_or_default()
+        self.list(ResourceKind::Pods, namespace)
+            .await
+            .unwrap_or_default()
     }
 
     /// Dynamic API discovery across `/api/v1` and `/apis` (including CRDs).
@@ -660,10 +671,10 @@ pub fn redact_secrets(val: &mut Value) {
     }
 }
 
-/// The Pods of `GET /v1/cluster/workloads` on the local hanzod, over its socket.
-/// Never starts a daemon: no socket, no pods.
+/// Kubernetes resource rows from `GET /v1/cluster/workloads` on the local hanzod, over its socket.
+/// Never starts a daemon: no socket, no rows.
 #[cfg(unix)]
-async fn hanzod_pods(namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
+async fn hanzod_rows(kind: ResourceKind, namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
     let sock = crate::commands::host::zap_socket()?;
     if std::fs::symlink_metadata(&sock).is_err() {
         bail!("no hanzod socket at {}", sock.display());
@@ -681,26 +692,102 @@ async fn hanzod_pods(namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
     if !(200..300).contains(&reply.status) {
         bail!("hanzod /v1/cluster/workloads answered {}", reply.status);
     }
-    Ok(pod_rows(&reply.body, namespace))
+    Ok(hanzod_rows_from_body(&reply.body, kind, namespace))
 }
 
 #[cfg(not(unix))]
-async fn hanzod_pods(_namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
+async fn hanzod_rows(_kind: ResourceKind, _namespace: Option<&str>) -> Result<Vec<ResourceRow>> {
     bail!("hanzod serves its cluster over a unix socket")
 }
 
-/// The Pod rows of a `{"workloads": {"items": [...]}}` answer, in `namespace` (all
-/// when `None`), sorted as `KubeProvider::list` sorts them.
-fn pod_rows(body: &Value, namespace: Option<&str>) -> Vec<ResourceRow> {
-    let mut rows: Vec<ResourceRow> = body
+fn k8s_kind_name(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::Pods => "Pod",
+        ResourceKind::Nodes => "Node",
+        ResourceKind::Deployments => "Deployment",
+        ResourceKind::StatefulSets => "StatefulSet",
+        ResourceKind::DaemonSets => "DaemonSet",
+        ResourceKind::ReplicaSets => "ReplicaSet",
+        ResourceKind::Services => "Service",
+        ResourceKind::Ingresses => "Ingress",
+        ResourceKind::Jobs => "Job",
+        ResourceKind::CronJobs => "CronJob",
+        ResourceKind::Namespaces => "Namespace",
+        ResourceKind::PersistentVolumes => "PersistentVolume",
+        ResourceKind::PersistentVolumeClaims => "PersistentVolumeClaim",
+        ResourceKind::ConfigMaps => "ConfigMap",
+        ResourceKind::Secrets => "Secret",
+        ResourceKind::Events => "Event",
+        ResourceKind::Crds => "CustomResourceDefinition",
+        ResourceKind::HelmReleases => "HelmChart",
+        ResourceKind::Rbac => "ClusterRole",
+    }
+}
+
+/// Extract rows for `kind` from a `{"workloads": {"items": [...]}}` hanzod answer.
+/// For `Nodes`, synthesizes node summaries from pod `spec.nodeName` when explicit
+/// `Node` objects are not included in `/v1/cluster/workloads`.
+fn hanzod_rows_from_body(
+    body: &Value,
+    kind: ResourceKind,
+    namespace: Option<&str>,
+) -> Vec<ResourceRow> {
+    let want_kind = k8s_kind_name(kind);
+    let items = body
         .pointer("/workloads/items")
         .and_then(|v| v.as_array())
         .into_iter()
-        .flatten()
-        .filter(|item| item.get("kind").and_then(|k| k.as_str()) == Some("Pod"))
-        .map(|item| parse_row(ResourceKind::Pods, item))
-        .filter(|r| namespace.is_none_or(|ns| r.namespace == ns))
+        .flatten();
+
+    let mut rows: Vec<ResourceRow> = items
+        .clone()
+        .filter(|item| item.get("kind").and_then(|k| k.as_str()) == Some(want_kind))
+        .map(|item| parse_row(kind, item))
+        .filter(|r| kind.is_cluster_scoped() || namespace.is_none_or(|ns| r.namespace == ns))
         .collect();
+
+    if rows.is_empty() && kind == ResourceKind::Nodes {
+        let mut by_node: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        for item in items.filter(|i| i.get("kind").and_then(|k| k.as_str()) == Some("Pod")) {
+            let node = item
+                .pointer("/spec/nodeName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if node.is_empty() {
+                continue;
+            }
+            let entry = by_node.entry(node.to_string()).or_insert((0, 0));
+            entry.0 += 1;
+            let phase = item
+                .pointer("/status/phase")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if phase == "Running" {
+                entry.1 += 1;
+            }
+        }
+        rows = by_node
+            .into_iter()
+            .map(|(node, (total, running))| ResourceRow {
+                kind: ResourceKind::Nodes,
+                namespace: String::new(),
+                name: node.clone(),
+                status: "Ready (hanzod)".to_string(),
+                ready: format!("{running}/{total} pods"),
+                restarts: 0,
+                age: "-".to_string(),
+                node,
+                detail: "via hanzod /v1/cluster/workloads".to_string(),
+                unhealthy: running == 0 && total > 0,
+                owner: String::new(),
+                uid: String::new(),
+                containers: Vec::new(),
+            })
+            .collect();
+    }
+
     rows.sort_by(|a, b| {
         b.unhealthy
             .cmp(&a.unhealthy)
@@ -708,6 +795,13 @@ fn pod_rows(body: &Value, namespace: Option<&str>) -> Vec<ResourceRow> {
             .then_with(|| a.name.cmp(&b.name))
     });
     rows
+}
+
+/// The Pod rows of a `{"workloads": {"items": [...]}}` answer, in `namespace` (all
+/// when `None`), sorted as `KubeProvider::list` sorts them.
+#[cfg(test)]
+fn pod_rows(body: &Value, namespace: Option<&str>) -> Vec<ResourceRow> {
+    hanzod_rows_from_body(body, ResourceKind::Pods, namespace)
 }
 
 /// The runtime ids (`containerd://<id>` without its scheme) of every container a Pod
@@ -1179,5 +1273,14 @@ mod tests {
         assert_eq!(hanzo[0].containers, ["aa11", "bb22", "cc33"]);
         assert_eq!(hanzo[0].node, "dgx");
         assert!(pod_rows(&serde_json::json!({"error": "x"}), None).is_empty());
+
+        let nodes = hanzod_rows_from_body(&answer, ResourceKind::Nodes, None);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "dgx");
+        assert_eq!(nodes[0].ready, "1/1 pods");
+
+        let svcs = hanzod_rows_from_body(&answer, ResourceKind::Services, Some("hanzo"));
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].name, "cloud");
     }
 }
