@@ -110,7 +110,10 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                         }
                     }
                     ("PATCH", path) => {
-                        let id = path.strip_prefix("/v1/devices/").unwrap();
+                        let id = path
+                            .strip_prefix("/v1/devices/")
+                            .and_then(|p| p.strip_suffix("/share"))
+                            .expect("PATCH must target /v1/devices/{id}/share");
                         let scope = body["share_scope"].as_str().unwrap_or("").to_string();
                         match held.iter_mut().find(|h| h.id == id) {
                             Some(h) => {
@@ -281,7 +284,7 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
             key_path: &key_path,
             name: None,
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
@@ -315,7 +318,7 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
             key_path: &key_path,
             name: None,
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
@@ -357,7 +360,7 @@ async fn a_beat_refused_as_too_soon_or_not_newer_still_names_the_holder() {
                 key_path: &key_path,
                 name: None,
                 zap: None,
-                share_org: true,
+                share_scope: "org",
                 worker_url: None,
             },
         )
@@ -402,7 +405,7 @@ async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
             key_path: &key_path,
             name: None,
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
@@ -423,7 +426,7 @@ async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
             key_path: &key_path,
             name: None,
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
@@ -458,7 +461,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
             key_path: &key_path,
             name: None,
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
@@ -478,7 +481,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
             key_path: &key_path,
             name: Some("isis".into()),
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
@@ -519,7 +522,7 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
                 key_path: &key_path,
                 name: Some("evo".into()),
                 zap: None,
-                share_org: true,
+                share_scope: "org",
                 worker_url: None,
             },
         )
@@ -528,7 +531,7 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
 
         assert!(got.rotated, "status {status}: expected key rotation");
         assert_eq!(got.id, "dev_new", "status {status}");
-        assert!(got.shared_with_org, "status {status}");
+        assert_eq!(got.share_scope, "org", "status {status}");
 
         let new_kp = load_or_create_keypair(&key_path).unwrap();
         let new_pub = key_of(&new_kp);
@@ -555,7 +558,7 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
             [
                 "POST /v1/devices",
                 "POST /v1/devices",
-                "PATCH /v1/devices/dev_new",
+                "PATCH /v1/devices/dev_new/share",
                 "POST /v1/devices/dev_new/heartbeat",
             ],
             "status {status}"
@@ -587,19 +590,19 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
             key_path: &key_path,
             name: Some("dgx".into()),
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: None,
         },
     )
     .await
     .unwrap();
-    assert!(got.shared_with_org);
+    assert_eq!(got.share_scope, "org");
     assert_eq!(records.lock().unwrap()[0].share_scope, "org");
     assert_eq!(
         log.lock().unwrap().as_slice(),
         [
             "POST /v1/devices",
-            "PATCH /v1/devices/dev_new",
+            "PATCH /v1/devices/dev_new/share",
             "POST /v1/devices/dev_new/heartbeat",
         ]
     );
@@ -620,17 +623,50 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
             key_path: &key_path2,
             name: Some("laptop".into()),
             zap: None,
-            share_org: false,
+            share_scope: "personal",
             worker_url: None,
         },
     )
     .await
     .unwrap();
-    assert!(!got2.shared_with_org);
+    assert_eq!(got2.share_scope, "personal");
     assert_eq!(records2.lock().unwrap()[0].share_scope, "personal");
     assert_eq!(
         log2.lock().unwrap().as_slice(),
         ["POST /v1/devices", "POST /v1/devices/dev_new/heartbeat"]
+    );
+
+    // `--contribute` sets `share_scope: "network"` via PATCH /v1/devices/{id}/share.
+    let tmp3 = tempfile::tempdir().unwrap();
+    let (key_path3, _) = write_keypair(tmp3.path());
+    let (base3, records3, log3) = fake_registry(vec![]).await;
+    let seam3 = Seam::for_http_test(&base3, "test-jwt", None);
+    let mut cfg3 = Config::default();
+    cfg3.set_path_for_test(tmp3.path().join("config.toml"));
+
+    let got3 = register(
+        &seam3,
+        &mut cfg3,
+        &[],
+        LinkOptions {
+            key_path: &key_path3,
+            name: Some("dgx".into()),
+            zap: None,
+            share_scope: "network",
+            worker_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(got3.share_scope, "network");
+    assert_eq!(records3.lock().unwrap()[0].share_scope, "network");
+    assert_eq!(
+        log3.lock().unwrap().as_slice(),
+        [
+            "POST /v1/devices",
+            "PATCH /v1/devices/dev_new/share",
+            "POST /v1/devices/dev_new/heartbeat",
+        ]
     );
 }
 
@@ -654,7 +690,7 @@ async fn link_syncs_local_hanzod_worker_and_ignores_absent_daemon() {
             key_path: &key_path,
             name: Some("evo".into()),
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: Some(&worker_url),
         },
     )
@@ -678,7 +714,7 @@ async fn link_syncs_local_hanzod_worker_and_ignores_absent_daemon() {
             key_path: &key_path,
             name: Some("evo".into()),
             zap: None,
-            share_org: true,
+            share_scope: "org",
             worker_url: Some(&dead_url),
         },
     )

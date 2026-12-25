@@ -249,10 +249,16 @@ pub struct LinkOpts {
     #[arg(long)]
     pub share_providers: bool,
     /// Keep this machine private to your personal account instead of sharing with the active org
-    #[arg(long)]
+    #[arg(long, conflicts_with = "contribute")]
     pub private: bool,
+    /// Opt this machine into the Zen 8 Open Network (`share_scope=network`, 48h >99% idle-only)
+    #[arg(long, conflicts_with = "private")]
+    pub contribute: bool,
+    /// Optional Stake-for-SI amount (LUX/AI/ZOO) paired with `--contribute`
+    #[arg(long, value_name = "AMOUNT", requires = "contribute")]
+    pub stake: Option<f64>,
     /// Link this host and send one signed heartbeat, then exit (for cron/tests)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub once: bool,
     /// Emit raw JSON for the machine link response
     #[arg(long)]
@@ -266,6 +272,7 @@ impl LinkOpts {
             zap: self.zap.clone(),
             share_providers: self.share_providers,
             private: self.private,
+            contribute: self.contribute,
             once: self.once,
             json: self.json,
         }
@@ -276,9 +283,32 @@ impl LinkOpts {
             || self.zap.is_some()
             || self.share_providers
             || self.private
+            || self.contribute
             || self.once
             || self.json
     }
+}
+
+async fn apply_contribute_opt_in(cfg: &Config, opts: &LinkOpts) -> Result<()> {
+    if !opts.contribute {
+        return Ok(());
+    }
+    crate::commands::genesis::contribute_enable_with_zen8(
+        cfg,
+        vec![],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+        true,
+        opts.stake,
+        opts.json,
+    )
+    .await
 }
 
 async fn join_zt(caller: &Caller, quiet: bool) {
@@ -317,6 +347,7 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
             join_zt(&caller, opts.json).await;
         }
         crate::commands::machines::host::link(cfg, opts.host_opts()).await?;
+        apply_contribute_opt_in(cfg, &opts).await?;
         return Ok(());
     }
 
@@ -344,6 +375,7 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
             None
         }
     };
+    apply_contribute_opt_in(cfg, &opts).await?;
 
     // Hold this machine open as a run-target, so the fleet knows its CPU and GPUs
     // and the console has a machine to group the shell under. A BEAT, not a single

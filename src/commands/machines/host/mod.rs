@@ -47,7 +47,7 @@ struct LinkOutcome {
     beat_reply: Value,
     providers: Vec<MachineProvider>,
     rotated: bool,
-    shared_with_org: bool,
+    share_scope: String,
     worker_synced: bool,
 }
 
@@ -55,7 +55,7 @@ struct LinkOptions<'a> {
     key_path: &'a Path,
     name: Option<String>,
     zap: Option<String>,
-    share_org: bool,
+    share_scope: &'static str,
     worker_url: Option<&'a str>,
 }
 
@@ -109,7 +109,7 @@ async fn relink(cfg: &mut Config) -> Option<Result<LinkOutcome>> {
     Some(
         tokio::time::timeout(
             Duration::from_secs(8),
-            register_and_heartbeat(cfg, None, None, false, true),
+            register_and_heartbeat(cfg, None, None, false, "org"),
         )
         .await
         .unwrap_or_else(|_| Err(anyhow!("timed out reaching cloud"))),
@@ -134,7 +134,7 @@ async fn register_and_heartbeat(
     name: Option<String>,
     zap: Option<String>,
     share_providers: bool,
-    share_org: bool,
+    share_scope: &'static str,
 ) -> Result<LinkOutcome> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let key_path = machine_key_path()?;
@@ -153,7 +153,7 @@ async fn register_and_heartbeat(
         linked,
         beat_reply,
         rotated,
-        shared_with_org,
+        share_scope,
         worker_synced,
     } = register(
         &seam,
@@ -163,7 +163,7 @@ async fn register_and_heartbeat(
             key_path: &key_path,
             name,
             zap,
-            share_org,
+            share_scope,
             worker_url,
         },
     )
@@ -180,7 +180,7 @@ async fn register_and_heartbeat(
         beat_reply,
         providers,
         rotated,
-        shared_with_org,
+        share_scope,
         worker_synced,
     })
 }
@@ -198,7 +198,7 @@ struct Registered {
     linked: Value,
     beat_reply: Value,
     rotated: bool,
-    shared_with_org: bool,
+    share_scope: String,
     worker_synced: bool,
 }
 
@@ -217,14 +217,14 @@ fn is_revoked_reply(reply: &Reply) -> bool {
     detail.contains("revoked")
 }
 
-/// Best-effort share of a linked machine with the active org (`PATCH /v1/devices/{id}`).
-async fn share_machine_org(seam: &Seam, id: &str) -> bool {
+/// Best-effort share scope update on a linked machine (`PATCH /v1/devices/{id}/share`).
+async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
     match seam
         .send(
             Method::PATCH,
-            &format!("/v1/devices/{id}"),
+            &format!("/v1/devices/{id}/share"),
             &[],
-            Some(json!({ "share_scope": "org" })),
+            Some(json!({ "share_scope": scope })),
         )
         .await
     {
@@ -234,12 +234,13 @@ async fn share_machine_org(seam: &Seam, id: &str) -> bool {
             tracing::warn!(
                 machine_id = %id,
                 status = reply.status,
-                "could not set machine share_scope=org: {detail}"
+                share_scope = %scope,
+                "could not set machine share_scope={scope}: {detail}"
             );
             false
         }
         Err(e) => {
-            tracing::warn!(machine_id = %id, "could not set machine share_scope=org: {e:#}");
+            tracing::warn!(machine_id = %id, share_scope = %scope, "could not set machine share_scope={scope}: {e:#}");
             false
         }
     }
@@ -307,14 +308,16 @@ async fn register(
             holder(seam, &kp, own.as_deref(), opts.zap.as_deref(), providers).await?
         {
             record_id(cfg, &record.id)?;
-            let shared_with_org = if opts.share_org {
-                if record.share_scope == "org" {
-                    true
-                } else {
-                    share_machine_org(seam, &record.id).await
-                }
+            let effective_scope = if opts.share_scope == "personal" {
+                "personal".to_string()
+            } else if record.share_scope == opts.share_scope {
+                opts.share_scope.to_string()
+            } else if set_machine_share_scope(seam, &record.id, opts.share_scope).await {
+                opts.share_scope.to_string()
+            } else if record.share_scope.is_empty() {
+                "personal".to_string()
             } else {
-                false
+                record.share_scope.clone()
             };
             let worker_synced = match opts.worker_url {
                 Some(url) => sync_hanzod_worker(url, &record.id).await,
@@ -333,7 +336,7 @@ async fn register(
                 id: record.id,
                 beat_reply,
                 rotated: false,
-                shared_with_org,
+                share_scope: effective_scope,
                 worker_synced,
             });
         }
@@ -349,6 +352,9 @@ async fn register(
             "version": VERSION,
             "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
         });
+        if opts.share_scope != "personal" {
+            link_body["share_scope"] = json!(opts.share_scope);
+        }
         if let Some(z) = opts.zap.as_deref().filter(|s| !s.trim().is_empty()) {
             link_body["zap"] = json!(z);
         }
@@ -377,10 +383,14 @@ async fn register(
         .to_string();
     record_id(cfg, &id)?;
 
-    let shared_with_org = if opts.share_org {
-        share_machine_org(seam, &id).await
+    let effective_scope = if opts.share_scope != "personal" {
+        if set_machine_share_scope(seam, &id, opts.share_scope).await {
+            opts.share_scope.to_string()
+        } else {
+            "personal".to_string()
+        }
     } else {
-        false
+        "personal".to_string()
     };
     let worker_synced = match opts.worker_url {
         Some(url) => sync_hanzod_worker(url, &id).await,
@@ -398,7 +408,7 @@ async fn register(
         linked,
         beat_reply,
         rotated,
-        shared_with_org,
+        share_scope: effective_scope,
         worker_synced,
     })
 }
@@ -493,11 +503,25 @@ pub struct HostLinkOpts {
     pub zap: Option<String>,
     pub share_providers: bool,
     pub private: bool,
+    pub contribute: bool,
     pub once: bool,
     pub json: bool,
 }
 
+impl HostLinkOpts {
+    pub(crate) fn requested_share_scope(&self) -> &'static str {
+        if self.private {
+            "personal"
+        } else if self.contribute {
+            "network"
+        } else {
+            "org"
+        }
+    }
+}
+
 pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<HeartbeatGuard>> {
+    let requested_scope = opts.requested_share_scope();
     let LinkOutcome {
         mut seam,
         kp,
@@ -510,14 +534,14 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
         beat_reply,
         providers,
         rotated,
-        shared_with_org,
+        share_scope,
         worker_synced,
     } = register_and_heartbeat(
         cfg,
         opts.name,
         opts.zap,
         opts.share_providers,
-        !opts.private,
+        requested_scope,
     )
     .await?;
 
@@ -530,7 +554,8 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
                 "zap": effective_zap,
                 "providers": providers,
                 "rotated_key": rotated,
-                "share_scope": if shared_with_org { "org" } else { "personal" },
+                "share_scope": share_scope,
+                "contribute": opts.contribute,
                 "hanzod_worker_synced": worker_synced,
             }))?
         );
@@ -546,10 +571,7 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
             providers.len()
         );
         println!("  zap       {effective_zap}");
-        println!(
-            "  scope     {}",
-            if shared_with_org { "org" } else { "personal" }
-        );
+        println!("  scope     {share_scope}");
         if worker_synced {
             println!("  worker    synced local hanzod SSE worker ({id})");
         }

@@ -1160,6 +1160,11 @@ pub(crate) fn create_session_body(
 
 /// The contribution policy hanzod enforces (`hanzo contribute`).
 pub(crate) const NODE_CONTRIBUTE: &str = "/v1/node/contribute";
+/// Local share-policy route that wakes hanzod's Zen 8 community network worker.
+pub(crate) const NODE_SHARE_POLICY: &str = "/v1/node/share-policy";
+/// Read-only status of hanzod's Zen 8 community network worker.
+#[allow(dead_code)]
+pub(crate) const NODE_NETWORK_WORKER: &str = "/v1/node/network-worker";
 /// The mining worker (`hanzo mine start|stop|status`).
 pub(crate) const NODE_MINE: &str = "/v1/node/mine";
 

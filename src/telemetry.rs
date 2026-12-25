@@ -135,6 +135,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Login { .. } => "login",
         Commands::Init { .. } => "init",
         Commands::Link { .. } => "link",
+        Commands::Contribute { .. } => "contribute",
         Commands::Doctor { .. } => "doctor",
     }
 }
