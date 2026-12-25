@@ -32,6 +32,7 @@ pub mod man;
 pub mod mcp;
 pub mod memory;
 pub mod monitor;
+pub mod native_tools;
 pub mod preview;
 pub mod raw;
 pub mod release;

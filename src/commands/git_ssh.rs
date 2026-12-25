@@ -2535,10 +2535,19 @@ impl SshConnection {
                     let mut r = WireReader::new(&pkt[1..]);
                     let _recipient = r.u32()?;
                     let additional = r.u32()?;
-                    let _ =
-                        remote_window.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_add(additional))
-                        });
+                    let mut cur = remote_window.load(Ordering::Acquire);
+                    loop {
+                        let next = cur.saturating_add(additional);
+                        match remote_window.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
                     window_notify.notify_waiters();
                 }
                 MSG_CHANNEL_REQUEST => {

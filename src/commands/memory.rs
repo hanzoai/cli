@@ -2,7 +2,7 @@
 //! local mount registry, and marketplace CLI.
 //!
 //! One verb per operation (zero aliases; zero Python bridges; `--json` only):
-//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`.
+//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`, `ple-bank`.
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -1825,6 +1825,9 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 )
             });
         }
+        MemoryCommands::PleBank { args } => {
+            return crate::commands::native_tools::memory_ple_bank(args);
+        }
         MemoryCommands::List(a) if !a.remote && a.creator.is_none() => {
             let reg = load_local_registry()?;
             let mut pkgs: Vec<&LocalMemoryPackage> = reg
@@ -1997,7 +2000,9 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
             format!("Memory bank earnings: {total}")
         }),
-        MemoryCommands::Inspect(_) | MemoryCommands::Verify(_) => unreachable!(),
+        MemoryCommands::Inspect(_)
+        | MemoryCommands::Verify(_)
+        | MemoryCommands::PleBank { .. } => unreachable!(),
     }
 }
 
@@ -2150,7 +2155,7 @@ mod tests {
             names,
             vec![
                 "build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy",
-                "earnings"
+                "earnings", "ple-bank"
             ]
         );
 

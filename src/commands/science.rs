@@ -413,6 +413,18 @@ pub enum ScienceCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// HIP-0311 HII v1.0, SEI v1.0, and RSI-I v1.0 scoring, ledger recording, verification, and leaderboard export
+    #[command(disable_help_flag = true)]
+    Index {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// 12-gate pure-Rust model qualification suite (`run-suite`, `run-gate`, `check-release`, `stamp-base`, `stamp-provenance`)
+    #[command(disable_help_flag = true)]
+    Gate {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run or queue an evolutionary optimization loop (`runs`)
     Evolve(Box<EvolveArgs>),
     #[command(external_subcommand)]
@@ -3626,6 +3638,12 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Wedge { args }) => {
             return crate::commands::eval::run_gen_subcommand("wedge", args).await;
         }
+        Some(ScienceCommand::Index { args }) => {
+            return crate::commands::native_tools::science_index(args);
+        }
+        Some(ScienceCommand::Gate { args }) => {
+            return crate::commands::native_tools::science_gate(args);
+        }
         Some(ScienceCommand::Evolve(evolve_args)) => {
             let EvolveArgs {
                 target,
@@ -4269,6 +4287,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         }
         Some(ScienceCommand::Eval(_))
         | Some(ScienceCommand::Wedge { .. })
+        | Some(ScienceCommand::Index { .. })
+        | Some(ScienceCommand::Gate { .. })
         | Some(ScienceCommand::Evolve(_)) => unreachable!(),
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {

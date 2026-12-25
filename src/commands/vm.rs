@@ -635,6 +635,7 @@ pub(crate) fn checkpoint_args_with(
 
 /// The one-time checkpoint: `install` run in the base image, the disk saved as
 /// `name`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn checkpoint_args(name: &str, install: &str) -> Vec<String> {
     checkpoint_args_with(name, install, &CheckpointOptions::default())
 }

@@ -42,6 +42,64 @@ pub fn resolve(env: &str, candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().find_map(|c| which::which(c).ok())
 }
 
+/// Resolve a native Hanzo sibling binary across:
+/// 1. Explicit `$env` override (when non-empty and pointing to a file),
+/// 2. The directory containing the current `hanzo` executable,
+/// 3. Standard user bin directories (`$HANZO_HOME/bin`, `~/.hanzo/bin`, `~/.local/bin`),
+/// 4. `PATH` via `which::which`.
+pub fn resolve_sibling(env: &str, candidates: &[&str]) -> Option<PathBuf> {
+    let env_val = std::env::var(env).ok();
+    let mut dirs_to_search = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs_to_search.push(dir.to_path_buf());
+        }
+    }
+    let hanzo_bin = crate::paths::hanzo_home().join("bin");
+    if !dirs_to_search.contains(&hanzo_bin) {
+        dirs_to_search.push(hanzo_bin);
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/bin", ".hanzo/bin"] {
+            let dir = home.join(rel);
+            if !dirs_to_search.contains(&dir) {
+                dirs_to_search.push(dir);
+            }
+        }
+    }
+    resolve_sibling_in_dirs(env_val.as_deref(), &dirs_to_search, candidates)
+        .or_else(|| candidates.iter().find_map(|c| which::which(c).ok()))
+}
+
+pub(crate) fn resolve_sibling_in_dirs(
+    env_override: Option<&str>,
+    search_dirs: &[PathBuf],
+    candidates: &[&str],
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(raw);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    for dir in search_dirs {
+        for name in candidates {
+            let direct = dir.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{name}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Exec `bin args…` in the FOREGROUND, inheriting stdio, and map its exit status
 /// to our result.
 pub fn exec(bin: &Path, args: &[String]) -> Result<()> {

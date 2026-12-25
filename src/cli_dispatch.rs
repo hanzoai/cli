@@ -490,6 +490,11 @@ async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> 
             }
             commands::forward::wsp(args).await
         }
+        ModelCommands::Quantize { args } => commands::native_tools::model_quantize(args),
+        ModelCommands::Qat { args } => commands::native_tools::model_qat(args),
+        ModelCommands::Soup { args } => commands::native_tools::model_soup(args),
+        ModelCommands::Merge { args } => commands::native_tools::model_merge(args),
+        ModelCommands::Pack { args } => commands::native_tools::model_pack(args),
         ModelCommands::Learn(args) => commands::learn::run(config, args).await,
         ModelCommands::Weights { command } => commands::weights::run(command).await,
         ModelCommands::Serve {

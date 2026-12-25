@@ -23,13 +23,16 @@ use crate::config::Config;
 use crate::iam::{paths::DEFAULT_BRAND, store};
 
 /// Canonical systemd service name and path for the hardened `hanzod` daemon on Linux.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub const SYSTEMD_SERVICE_NAME: &str = "hanzo.service";
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/hanzo.service";
 /// Dedicated unprivileged system user/group for `hanzod` on Linux.
 pub const DAEMON_SYSTEM_USER: &str = "hanzo";
 pub const DAEMON_SYSTEM_GROUP: &str = "hanzo";
 pub const DAEMON_SYSTEM_UID: u32 = 65500;
 pub const DAEMON_SYSTEM_GID: u32 = 65500;
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub const DAEMON_SYSTEM_SHELL: &str = "/usr/sbin/nologin";
 pub const DAEMON_STATE_DIR: &str = "/var/lib/hanzo";
 pub const DAEMON_RUN_DIR: &str = "/run/hanzo";
