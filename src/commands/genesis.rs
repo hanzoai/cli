@@ -29,6 +29,108 @@ use std::path::PathBuf;
 const VALIDATOR_NETWORKS: [&str; 3] = ["mainnet", "testnet", "devnet"];
 
 // ---------------------------------------------------------------------------
+// Zen 8 Open Network (48h / >99% availability / Next-Day D+1 / Stake-for-SI)
+// ---------------------------------------------------------------------------
+
+pub const ZEN8_MIN_AVAILABILITY_PCT: f64 = 99.0;
+pub const ZEN8_MIN_AVAILABILITY_RATIO: f64 = 0.99;
+pub const ZEN8_QUALIFICATION_HOURS: u32 = 24;
+pub const ZEN8_COMMITTED_EPOCH_HOURS: u32 = 24;
+pub const ZEN8_EXECUTION_CLASS: &str = "zen8-evo";
+
+// Sub-linear Stake-for-SI curve parameters (exact parity with hanzo/cloud & cohort_scheduler.py).
+pub const ZEN8_STAKE_SCALE_UNITS: f64 = 1000.0;
+pub const ZEN8_STAKE_LOG_ALPHA: f64 = 0.25;
+pub const ZEN8_MAX_STAKE_MULTIPLIER: f64 = 1.50;
+
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// Strictly concave, capped sub-linear Stake-for-SI boost (`0.0 ..= 1.50`, i.e., up to `+150%`).
+pub fn zen8_stake_multiplier(stake_amount: f64) -> f64 {
+    if !stake_amount.is_finite() || stake_amount <= 0.0 {
+        return 0.0;
+    }
+    let raw = ZEN8_STAKE_LOG_ALPHA * (stake_amount / ZEN8_STAKE_SCALE_UNITS).ln_1p();
+    round6(raw.min(ZEN8_MAX_STAKE_MULTIPLIER))
+}
+
+/// Compute SI weight with exact parity to `hanzo/cloud/apps/entitlement::ComputeSIWeight`.
+///
+/// Returns `0.0` whenever `base_compute <= 0.0` or `availability_ratio <= 0.99`
+/// (whales without real `> 99%` verified compute receive `0.0` SI).
+pub fn compute_zen8_si_weight(
+    base_compute: f64,
+    availability_ratio: f64,
+    stake_amount: f64,
+) -> f64 {
+    if !base_compute.is_finite()
+        || base_compute <= 0.0
+        || !availability_ratio.is_finite()
+        || availability_ratio <= ZEN8_MIN_AVAILABILITY_RATIO
+    {
+        return 0.0;
+    }
+    let avail_delta = (availability_ratio - ZEN8_MIN_AVAILABILITY_RATIO).min(0.01);
+    let avail_bonus = round6(1.0 + 10.0 * avail_delta);
+    let stake_mult = zen8_stake_multiplier(stake_amount);
+    round6(base_compute * avail_bonus * (1.0 + stake_mult))
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Zen8ContributionOptions {
+    pub zen8_beta_opt_in: bool,
+    pub min_availability_pct: Option<f64>,
+    pub qualification_hours: Option<u32>,
+    pub committed_epoch_hours: Option<u32>,
+    pub when_idle_only: bool,
+    pub stake_amount: Option<f64>,
+}
+
+impl Zen8ContributionOptions {
+    pub fn zen8_beta(stake_amount: Option<f64>) -> Self {
+        Self {
+            zen8_beta_opt_in: true,
+            min_availability_pct: Some(ZEN8_MIN_AVAILABILITY_PCT),
+            qualification_hours: Some(ZEN8_QUALIFICATION_HOURS),
+            committed_epoch_hours: Some(ZEN8_COMMITTED_EPOCH_HOURS),
+            when_idle_only: true,
+            stake_amount,
+        }
+    }
+
+    fn is_legacy_default(&self) -> bool {
+        !self.zen8_beta_opt_in
+            && self.min_availability_pct.is_none()
+            && self.qualification_hours.is_none()
+            && self.committed_epoch_hours.is_none()
+            && !self.when_idle_only
+            && self.stake_amount.is_none()
+    }
+}
+
+pub fn format_zen8_beta_summary(stake_amount: Option<f64>) -> String {
+    let mut lines = vec![
+        "Zen 8 Open Network (48h Unlock / >99% Availability / Next-Day D+1 Cohort):".to_string(),
+        "  • Stage 1 (0h -> 24h):  24h continuous signed heartbeats at >99% availability (<=864s downtime/24h, max gap 180s)".to_string(),
+        "                          -> Queued strictly for UTC D+1 cohort (0 credit, Zen 8 Beta still LOCKED)".to_string(),
+        "  • Stage 2 (24h -> 48h): 1 full 24h UTC D+1 committed epoch at >99% availability + verified signed work receipts".to_string(),
+        "                          -> Earns compute credit + unlocks zen8-beta entitlement & scoped agent delegation".to_string(),
+        "  • Safety:               when_idle_only=true; dropping <=99% forfeits epoch credit; Byzantine/forged proof slashes 10%–25%".to_string(),
+    ];
+    if let Some(stake) = stake_amount {
+        let mult = zen8_stake_multiplier(stake);
+        let boost_pct = mult * 100.0;
+        let factor = 1.0 + mult;
+        lines.push(format!(
+            "  • Stake-for-SI preview: stake={stake:.2} -> +{boost_pct:.2}% ({factor:.3}x SI weight, log1p cap +150%; 0 compute or <=99% avail => 0 SI)"
+        ));
+    }
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
 // Opt-in resource contribution limits & signed consent (`hanzo contribute`)
 // ---------------------------------------------------------------------------
 
@@ -46,6 +148,18 @@ pub struct ContributionPolicy {
     pub max_gpu_percent: Option<u8>,
     pub hours_per_day: Option<f64>,
     pub schedule: Option<String>,
+    #[serde(default)]
+    pub zen8_beta_opt_in: bool,
+    #[serde(default)]
+    pub min_availability_pct: Option<f64>,
+    #[serde(default)]
+    pub qualification_hours: Option<u32>,
+    #[serde(default)]
+    pub committed_epoch_hours: Option<u32>,
+    #[serde(default)]
+    pub when_idle_only: bool,
+    #[serde(default)]
+    pub stake_amount: Option<f64>,
     pub issued_at_unix: i64,
     pub nonce: String,
     pub payload_sha256: String,
@@ -81,10 +195,11 @@ fn contribution_preimage(
     max_gpu_percent: Option<u8>,
     hours_per_day: Option<f64>,
     schedule: Option<&str>,
+    zen8: &Zen8ContributionOptions,
     issued_at_unix: i64,
     nonce: &str,
 ) -> String {
-    format!(
+    let base = format!(
         "hanzo-contribution-v{version}\n{node_id}\n{network}\n{enabled}\n{consent_granted}\n{}\n{}\n{}\n{}\n{}\n{}\n{issued_at_unix}\n{nonce}",
         execution_classes.join(","),
         max_cpu_cores.map(|v| v.to_string()).unwrap_or_default(),
@@ -92,6 +207,26 @@ fn contribution_preimage(
         max_gpu_percent.map(|v| v.to_string()).unwrap_or_default(),
         hours_per_day.map(|h| format!("{h:.2}")).unwrap_or_default(),
         schedule.unwrap_or(""),
+    );
+    if zen8.is_legacy_default() {
+        return base;
+    }
+    format!(
+        "{base}\nzen8={};min_avail={};qual_h={};epoch_h={};idle_only={};stake={}",
+        zen8.zen8_beta_opt_in,
+        zen8.min_availability_pct
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default(),
+        zen8.qualification_hours
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        zen8.committed_epoch_hours
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        zen8.when_idle_only,
+        zen8.stake_amount
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_default(),
     )
 }
 
@@ -110,6 +245,39 @@ pub fn sign_contribution_policy(
     issued_at_unix: i64,
     nonce: String,
 ) -> ContributionPolicy {
+    sign_contribution_policy_with_zen8(
+        kp,
+        network_name,
+        enabled,
+        consent_granted,
+        execution_classes,
+        max_cpu_cores,
+        max_memory_gb,
+        max_gpu_percent,
+        hours_per_day,
+        schedule,
+        Zen8ContributionOptions::default(),
+        issued_at_unix,
+        nonce,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_contribution_policy_with_zen8(
+    kp: &Ed25519KeyPair,
+    network_name: &str,
+    enabled: bool,
+    consent_granted: bool,
+    execution_classes: Vec<String>,
+    max_cpu_cores: Option<usize>,
+    max_memory_gb: Option<u32>,
+    max_gpu_percent: Option<u8>,
+    hours_per_day: Option<f64>,
+    schedule: Option<String>,
+    zen8: Zen8ContributionOptions,
+    issued_at_unix: i64,
+    nonce: String,
+) -> ContributionPolicy {
     let pub_bytes = kp.public_key().as_ref();
     let node_id = host::node_id_for_public_key(pub_bytes);
     let public_key_b64 = B64.encode(pub_bytes);
@@ -125,6 +293,7 @@ pub fn sign_contribution_policy(
         max_gpu_percent,
         hours_per_day,
         schedule.as_deref(),
+        &zen8,
         issued_at_unix,
         &nonce,
     );
@@ -143,6 +312,12 @@ pub fn sign_contribution_policy(
         max_gpu_percent,
         hours_per_day,
         schedule,
+        zen8_beta_opt_in: zen8.zen8_beta_opt_in,
+        min_availability_pct: zen8.min_availability_pct,
+        qualification_hours: zen8.qualification_hours,
+        committed_epoch_hours: zen8.committed_epoch_hours,
+        when_idle_only: zen8.when_idle_only,
+        stake_amount: zen8.stake_amount,
         issued_at_unix,
         nonce,
         payload_sha256,
@@ -165,6 +340,14 @@ pub fn verify_contribution_policy(policy: &ContributionPolicy) -> Result<()> {
             expected_node_id
         );
     }
+    let zen8 = Zen8ContributionOptions {
+        zen8_beta_opt_in: policy.zen8_beta_opt_in,
+        min_availability_pct: policy.min_availability_pct,
+        qualification_hours: policy.qualification_hours,
+        committed_epoch_hours: policy.committed_epoch_hours,
+        when_idle_only: policy.when_idle_only,
+        stake_amount: policy.stake_amount,
+    };
     let preimage = contribution_preimage(
         policy.version,
         &policy.node_id,
@@ -177,6 +360,7 @@ pub fn verify_contribution_policy(policy: &ContributionPolicy) -> Result<()> {
         policy.max_gpu_percent,
         policy.hours_per_day,
         policy.schedule.as_deref(),
+        &zen8,
         policy.issued_at_unix,
         &policy.nonce,
     );
@@ -222,6 +406,19 @@ fn validate_contribution_bounds(
 }
 
 pub fn contribute_status(json_out: bool) -> Result<()> {
+    contribute_status_with_options(false, None, json_out)
+}
+
+pub fn contribute_status_with_options(
+    show_zen8_beta: bool,
+    stake_preview: Option<f64>,
+    json_out: bool,
+) -> Result<()> {
+    if let Some(s) = stake_preview {
+        if !s.is_finite() || s < 0.0 {
+            bail!("--stake must be a finite non-negative number (got {s})");
+        }
+    }
     let key_path = host::machine_key_path()?;
     let kp = host::load_or_create_keypair(&key_path)?;
     let caps = participation::discover_capabilities_with_key(&kp, &[]);
@@ -231,6 +428,10 @@ pub fn contribute_status(json_out: bool) -> Result<()> {
         verify_contribution_policy(p)?;
     }
 
+    let policy_zen8 = policy.as_ref().is_some_and(|p| p.zen8_beta_opt_in);
+    let effective_stake = stake_preview.or_else(|| policy.as_ref().and_then(|p| p.stake_amount));
+    let stake_mult = effective_stake.map(zen8_stake_multiplier);
+
     if json_out {
         println!(
             "{}",
@@ -239,6 +440,16 @@ pub fn contribute_status(json_out: bool) -> Result<()> {
                 "configured": policy.is_some(),
                 "enabled": policy.as_ref().is_some_and(|p| p.enabled),
                 "consent_granted": policy.as_ref().is_some_and(|p| p.consent_granted),
+                "zen8_beta": {
+                    "opt_in": policy_zen8,
+                    "min_availability_pct": policy.as_ref().and_then(|p| p.min_availability_pct).unwrap_or(ZEN8_MIN_AVAILABILITY_PCT),
+                    "qualification_hours": policy.as_ref().and_then(|p| p.qualification_hours).unwrap_or(ZEN8_QUALIFICATION_HOURS),
+                    "committed_epoch_hours": policy.as_ref().and_then(|p| p.committed_epoch_hours).unwrap_or(ZEN8_COMMITTED_EPOCH_HOURS),
+                    "when_idle_only": policy.as_ref().map(|p| p.when_idle_only).unwrap_or(true),
+                    "stake_amount": effective_stake,
+                    "stake_multiplier": stake_mult,
+                    "stake_multiplier_cap": ZEN8_MAX_STAKE_MULTIPLIER,
+                },
                 "policy": policy,
                 "capabilities": caps,
             }))?
@@ -251,7 +462,9 @@ pub fn contribute_status(json_out: bool) -> Result<()> {
     match policy {
         None => {
             println!("  status    {}", "disabled (opt-in required)".dimmed());
-            println!("  hint      run `hanzo contribute enable --consent [--max-cpu-cores N] [--max-gpu-percent PCT]`");
+            println!(
+                "  hint      run `hanzo cloud contribute --zen8-beta --consent [--stake AMOUNT]`"
+            );
         }
         Some(p) => {
             let state_str = if p.enabled {
@@ -277,7 +490,21 @@ pub fn contribute_status(json_out: bool) -> Result<()> {
             if let Some(ref s) = p.schedule {
                 println!("  schedule  {s}");
             }
+            if p.zen8_beta_opt_in {
+                println!(
+                    "  zen8_beta {} (min_avail>{:.1}%, stage1={}h, stage2={}h, idle_only={})",
+                    "opted-in".green().bold(),
+                    p.min_availability_pct.unwrap_or(ZEN8_MIN_AVAILABILITY_PCT),
+                    p.qualification_hours.unwrap_or(ZEN8_QUALIFICATION_HOURS),
+                    p.committed_epoch_hours
+                        .unwrap_or(ZEN8_COMMITTED_EPOCH_HOURS),
+                    p.when_idle_only,
+                );
+            }
         }
+    }
+    if show_zen8_beta || policy_zen8 || effective_stake.is_some() {
+        println!("\n{}", format_zen8_beta_summary(effective_stake));
     }
     Ok(())
 }
@@ -296,12 +523,59 @@ pub async fn contribute_enable(
     sync_remote: bool,
     json_out: bool,
 ) -> Result<()> {
+    contribute_enable_with_zen8(
+        cfg,
+        classes,
+        max_cpu_cores,
+        max_memory_gb,
+        max_gpu_percent,
+        hours_per_day,
+        schedule,
+        network_name,
+        consent,
+        sync_remote,
+        false,
+        None,
+        json_out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn contribute_enable_with_zen8(
+    cfg: &Config,
+    mut classes: Vec<String>,
+    max_cpu_cores: Option<usize>,
+    max_memory_gb: Option<u32>,
+    max_gpu_percent: Option<u8>,
+    hours_per_day: Option<f64>,
+    schedule: Option<String>,
+    network_name: Option<String>,
+    consent: bool,
+    sync_remote: bool,
+    zen8_beta: bool,
+    stake_amount: Option<f64>,
+    json_out: bool,
+) -> Result<()> {
     if !consent {
         bail!(
             "resource contribution requires explicit opt-in consent: re-run with `--consent` (or `--yes`) to authorize sharing local compute limits"
         );
     }
     validate_contribution_bounds(max_cpu_cores, max_memory_gb, max_gpu_percent, hours_per_day)?;
+    if let Some(s) = stake_amount {
+        if !s.is_finite() || s < 0.0 {
+            bail!("--stake must be a finite non-negative number (got {s})");
+        }
+    }
+
+    if zen8_beta
+        && !classes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(ZEN8_EXECUTION_CLASS))
+    {
+        classes.push(ZEN8_EXECUTION_CLASS.to_string());
+    }
 
     let net = match network_name {
         Some(name) => network::resolve(cfg, &name)
@@ -312,7 +586,18 @@ pub async fn contribute_enable(
     let kp = host::load_or_create_keypair(&key_path)?;
     let caps = participation::discover_capabilities_with_key(&kp, &classes);
 
-    let policy = sign_contribution_policy(
+    let zen8_opts = if zen8_beta {
+        Zen8ContributionOptions::zen8_beta(stake_amount)
+    } else if stake_amount.is_some() {
+        Zen8ContributionOptions {
+            stake_amount,
+            ..Zen8ContributionOptions::default()
+        }
+    } else {
+        Zen8ContributionOptions::default()
+    };
+
+    let policy = sign_contribution_policy_with_zen8(
         &kp,
         &net.name,
         true,
@@ -323,6 +608,7 @@ pub async fn contribute_enable(
         max_gpu_percent,
         hours_per_day,
         schedule,
+        zen8_opts,
         Utc::now().timestamp(),
         participation::random_nonce(),
     );
@@ -346,12 +632,23 @@ pub async fn contribute_enable(
         }
     }
 
+    let stake_mult = stake_amount.map(zen8_stake_multiplier);
+
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "policy": policy,
                 "hanzod_synced": hanzod_synced,
+                "zen8_beta": {
+                    "opt_in": policy.zen8_beta_opt_in,
+                    "min_availability_pct": policy.min_availability_pct,
+                    "qualification_hours": policy.qualification_hours,
+                    "committed_epoch_hours": policy.committed_epoch_hours,
+                    "when_idle_only": policy.when_idle_only,
+                    "stake_amount": policy.stake_amount,
+                    "stake_multiplier": stake_mult,
+                },
             }))?
         );
     } else {
@@ -363,6 +660,9 @@ pub async fn contribute_enable(
             policy.execution_classes.join(","),
             hanzod_synced
         );
+        if zen8_beta {
+            println!("\n{}", format_zen8_beta_summary(stake_amount));
+        }
     }
     Ok(())
 }
@@ -1461,5 +1761,235 @@ mod tests {
             },
         ];
         assert!(compute_reconcile_drift(&state, &running_rows).is_empty());
+    }
+
+    #[test]
+    fn zen8_beta_cli_parsing_supports_direct_and_subcommand_forms() {
+        use crate::{Cli, CloudCommands, Commands, ContributeCommands};
+        use clap::Parser;
+
+        // 1. Direct `hanzo cloud contribute --zen8-beta --stake 1000 --consent`
+        let cli = Cli::try_parse_from([
+            "hanzo",
+            "cloud",
+            "contribute",
+            "--zen8-beta",
+            "--stake",
+            "1000",
+            "--consent",
+        ])
+        .expect("parse direct --zen8-beta");
+        match cli.command {
+            Some(Commands::Cloud {
+                command:
+                    Some(CloudCommands::Contribute {
+                        zen8_beta,
+                        stake,
+                        status,
+                        consent,
+                        command,
+                        ..
+                    }),
+            }) => {
+                assert!(zen8_beta);
+                assert_eq!(stake, Some(1000.0));
+                assert!(!status);
+                assert!(consent);
+                assert!(command.is_none());
+            }
+            _ => panic!("unexpected parsed command for direct --zen8-beta"),
+        }
+
+        // 2. Direct status `hanzo cloud contribute --status --zen8-beta --stake 5000`
+        let cli_status = Cli::try_parse_from([
+            "hanzo",
+            "cloud",
+            "contribute",
+            "--status",
+            "--zen8-beta",
+            "--stake",
+            "5000",
+        ])
+        .expect("parse --status --zen8-beta");
+        match cli_status.command {
+            Some(Commands::Cloud {
+                command:
+                    Some(CloudCommands::Contribute {
+                        zen8_beta,
+                        stake,
+                        status,
+                        command,
+                        ..
+                    }),
+            }) => {
+                assert!(zen8_beta);
+                assert!(status);
+                assert_eq!(stake, Some(5000.0));
+                assert!(command.is_none());
+            }
+            _ => panic!("unexpected parsed command for --status --zen8-beta"),
+        }
+
+        // 3. Subcommand `hanzo cloud contribute enable --consent --zen8-beta --stake 2500`
+        let cli_enable = Cli::try_parse_from([
+            "hanzo",
+            "cloud",
+            "contribute",
+            "enable",
+            "--consent",
+            "--zen8-beta",
+            "--stake",
+            "2500",
+        ])
+        .expect("parse enable --zen8-beta");
+        match cli_enable.command {
+            Some(Commands::Cloud {
+                command:
+                    Some(CloudCommands::Contribute {
+                        command:
+                            Some(ContributeCommands::Enable {
+                                zen8_beta,
+                                stake,
+                                consent,
+                                ..
+                            }),
+                        ..
+                    }),
+            }) => {
+                assert!(zen8_beta);
+                assert!(consent);
+                assert_eq!(stake, Some(2500.0));
+            }
+            _ => panic!("unexpected parsed command for enable --zen8-beta"),
+        }
+    }
+
+    #[test]
+    fn contribution_policy_backwards_compatible_deserialization_and_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = temp_keypair(dir.path());
+        let legacy_signed = sign_contribution_policy(
+            &kp,
+            "mainnet",
+            true,
+            true,
+            vec!["cpu".into(), "metal".into()],
+            Some(8),
+            Some(32),
+            Some(80),
+            Some(12.0),
+            Some("nightly".into()),
+            1_760_000_000,
+            "legacy-nonce-1".into(),
+        );
+
+        // Simulate an older `contribution.json` on disk without ANY Zen 8 fields.
+        let legacy_json = serde_json::json!({
+            "version": legacy_signed.version,
+            "node_id": legacy_signed.node_id,
+            "public_key_b64": legacy_signed.public_key_b64,
+            "network": legacy_signed.network,
+            "enabled": legacy_signed.enabled,
+            "consent_granted": legacy_signed.consent_granted,
+            "execution_classes": legacy_signed.execution_classes,
+            "max_cpu_cores": legacy_signed.max_cpu_cores,
+            "max_memory_gb": legacy_signed.max_memory_gb,
+            "max_gpu_percent": legacy_signed.max_gpu_percent,
+            "hours_per_day": legacy_signed.hours_per_day,
+            "schedule": legacy_signed.schedule,
+            "issued_at_unix": legacy_signed.issued_at_unix,
+            "nonce": legacy_signed.nonce,
+            "payload_sha256": legacy_signed.payload_sha256,
+            "signature_b64": legacy_signed.signature_b64,
+        });
+
+        let parsed: ContributionPolicy =
+            serde_json::from_value(legacy_json).expect("legacy contribution.json deserializes");
+        assert!(!parsed.zen8_beta_opt_in);
+        assert_eq!(parsed.min_availability_pct, None);
+        assert_eq!(parsed.qualification_hours, None);
+        assert_eq!(parsed.committed_epoch_hours, None);
+        assert!(!parsed.when_idle_only);
+        assert_eq!(parsed.stake_amount, None);
+        verify_contribution_policy(&parsed)
+            .expect("legacy signed policy must still verify cleanly");
+    }
+
+    #[test]
+    fn zen8_beta_signed_policy_roundtrip_and_tamper_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = temp_keypair(dir.path());
+        let policy = sign_contribution_policy_with_zen8(
+            &kp,
+            "mainnet",
+            true,
+            true,
+            vec!["cpu".into(), "metal".into(), ZEN8_EXECUTION_CLASS.into()],
+            None,
+            None,
+            None,
+            None,
+            None,
+            Zen8ContributionOptions::zen8_beta(Some(1000.0)),
+            1_798_000_000,
+            "zen8-nonce-1".into(),
+        );
+
+        assert!(policy.zen8_beta_opt_in);
+        assert_eq!(policy.min_availability_pct, Some(99.0));
+        assert_eq!(policy.qualification_hours, Some(24));
+        assert_eq!(policy.committed_epoch_hours, Some(24));
+        assert!(policy.when_idle_only);
+        assert_eq!(policy.stake_amount, Some(1000.0));
+
+        // JSON roundtrip + cryptographic signature verification.
+        let encoded = serde_json::to_string(&policy).expect("serialize policy");
+        let mut decoded: ContributionPolicy =
+            serde_json::from_str(&encoded).expect("deserialize policy");
+        assert_eq!(decoded, policy);
+        verify_contribution_policy(&decoded).expect("zen8 policy verifies after JSON roundtrip");
+
+        // Tampering with Zen 8 fields must break verification.
+        decoded.min_availability_pct = Some(95.0);
+        assert!(
+            verify_contribution_policy(&decoded).is_err(),
+            "tampered min_availability_pct must fail verification"
+        );
+        decoded.min_availability_pct = Some(99.0);
+        decoded.when_idle_only = false;
+        assert!(
+            verify_contribution_policy(&decoded).is_err(),
+            "tampered when_idle_only must fail verification"
+        );
+
+        let summary = format_zen8_beta_summary(Some(1000.0));
+        assert!(summary.contains("Stage 1 (0h -> 24h)"));
+        assert!(summary.contains("Stage 2 (24h -> 48h)"));
+        assert!(summary.contains("Stake-for-SI preview"));
+    }
+
+    #[test]
+    fn zen8_stake_for_si_formula_parity_with_cloud() {
+        // Whale with 0 compute => 0 SI.
+        assert_eq!(compute_zen8_si_weight(0.0, 1.0, 10_000_000.0), 0.0);
+        assert_eq!(compute_zen8_si_weight(-1.0, 1.0, 10_000_000.0), 0.0);
+
+        // Availability <= 0.99 => 0 SI even with real compute + huge stake.
+        assert_eq!(compute_zen8_si_weight(50.0, 0.99, 1_000_000.0), 0.0);
+        assert_eq!(compute_zen8_si_weight(50.0, 0.985, 1_000_000.0), 0.0);
+
+        // Exact 6-decimal parity with hanzo/cloud ComputeSIWeight & cohort_scheduler.py:
+        assert!((compute_zen8_si_weight(10.0, 1.0, 0.0) - 11.0).abs() < 1e-6);
+        let m1k = zen8_stake_multiplier(1000.0);
+        assert!((m1k - 0.173287).abs() < 1e-6);
+        assert!((compute_zen8_si_weight(10.0, 1.0, 1000.0) - 12.906157).abs() < 1e-5);
+
+        // Concave sub-linearity: m(10_000) < 10 * m(1_000)
+        let m10k = zen8_stake_multiplier(10_000.0);
+        assert!(m10k > m1k && m10k < 10.0 * m1k);
+
+        // Hard cap at +150% (2.5x): 10 * 1.10 * 2.50 = 27.5
+        assert_eq!(zen8_stake_multiplier(1e12), ZEN8_MAX_STAKE_MULTIPLIER);
+        assert!((compute_zen8_si_weight(10.0, 1.0, 1e12) - 27.5).abs() < 1e-6);
     }
 }
