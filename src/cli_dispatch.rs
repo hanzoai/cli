@@ -1048,10 +1048,40 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Build(args) => commands::build::run(args).await,
         CloudCommands::Report { args } => commands::doctor::share_report(&args).await,
         CloudCommands::Discover { json } => commands::participation::discover(json),
-        CloudCommands::Contribute { command } => {
-            match command.unwrap_or(ContributeCommands::Status { json: false }) {
-                ContributeCommands::Status { json } => commands::genesis::contribute_status(json),
-                ContributeCommands::Enable {
+        CloudCommands::Contribute {
+            zen8_beta: parent_zen8_beta,
+            stake: parent_stake,
+            status: show_status,
+            consent: parent_consent,
+            sync: parent_sync,
+            json: parent_json,
+            command,
+        } => match command {
+            Some(ContributeCommands::Status {
+                zen8_beta,
+                stake,
+                json,
+            }) => commands::genesis::contribute_status_with_options(
+                zen8_beta || parent_zen8_beta,
+                stake.or(parent_stake),
+                json || parent_json,
+            ),
+            Some(ContributeCommands::Enable {
+                classes,
+                max_cpu_cores,
+                max_memory_gb,
+                max_gpu_percent,
+                hours_per_day,
+                schedule,
+                network,
+                zen8_beta,
+                stake,
+                consent,
+                sync,
+                json,
+            }) => {
+                commands::genesis::contribute_enable_with_zen8(
+                    config,
                     classes,
                     max_cpu_cores,
                     max_memory_gb,
@@ -1059,30 +1089,43 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                     hours_per_day,
                     schedule,
                     network,
-                    consent,
-                    sync,
-                    json,
-                } => {
-                    commands::genesis::contribute_enable(
-                        config,
-                        classes,
-                        max_cpu_cores,
-                        max_memory_gb,
-                        max_gpu_percent,
-                        hours_per_day,
-                        schedule,
-                        network,
-                        consent,
-                        sync,
-                        json,
-                    )
-                    .await
-                }
-                ContributeCommands::Disable { json } => {
-                    commands::genesis::contribute_disable(config, json).await
-                }
+                    consent || parent_consent,
+                    sync || parent_sync,
+                    zen8_beta || parent_zen8_beta,
+                    stake.or(parent_stake),
+                    json || parent_json,
+                )
+                .await
             }
-        }
+            Some(ContributeCommands::Disable { json }) => {
+                commands::genesis::contribute_disable(config, json || parent_json).await
+            }
+            None if show_status || !parent_zen8_beta => {
+                commands::genesis::contribute_status_with_options(
+                    parent_zen8_beta,
+                    parent_stake,
+                    parent_json,
+                )
+            }
+            None => {
+                commands::genesis::contribute_enable_with_zen8(
+                    config,
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    parent_consent,
+                    parent_sync,
+                    true,
+                    parent_stake,
+                    parent_json,
+                )
+                .await
+            }
+        },
         CloudCommands::Join {
             network,
             classes,
