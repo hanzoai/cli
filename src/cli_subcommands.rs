@@ -865,7 +865,8 @@ pub(crate) enum CloudCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Configure opt-in resource contribution limits, schedule, and signed consent
+    /// Configure opt-in resource contribution limits, schedule, and signed consent (compat alias for `hanzo contribute`)
+    #[command(hide = true)]
     Contribute {
         /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
         #[arg(long)]

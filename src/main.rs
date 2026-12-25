@@ -275,7 +275,7 @@ enum Commands {
         memory: commands::init::MemoryArgs,
     },
 
-    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet
+    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet (`--contribute` opts into Zen 8 Open Network)
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Link {
         /// Optional local port or URL to publish over Hanzo ZT (e.g. `3000`, `127.0.0.1:8080`)
@@ -285,6 +285,30 @@ enum Commands {
         command: Option<LinkCommands>,
         #[command(flatten)]
         opts: commands::link::LinkOpts,
+    },
+
+    /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`)
+    Contribute {
+        /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
+        #[arg(long)]
+        zen8_beta: bool,
+        /// Optional Stake-for-SI amount (LUX/AI/ZOO) for concave sub-linear SI weight preview/recording
+        #[arg(long, value_name = "AMOUNT")]
+        stake: Option<f64>,
+        /// Show contribution & Zen 8 Beta status without modifying local policy
+        #[arg(long)]
+        status: bool,
+        /// Authorize sharing idle local compute limits
+        #[arg(long, visible_alias = "yes")]
+        consent: bool,
+        /// Push the signed policy to local hanzod immediately (fail if unavailable)
+        #[arg(long)]
+        sync: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<ContributeCommands>,
     },
 
     /// Check auth, devices, GPU, models, runtimes, endpoints, project, and permissions (`--fix`, `--json`)

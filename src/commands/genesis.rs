@@ -405,10 +405,6 @@ fn validate_contribution_bounds(
     Ok(())
 }
 
-pub fn contribute_status(json_out: bool) -> Result<()> {
-    contribute_status_with_options(false, None, json_out)
-}
-
 pub fn contribute_status_with_options(
     show_zen8_beta: bool,
     stake_preview: Option<f64>,
@@ -463,7 +459,7 @@ pub fn contribute_status_with_options(
         None => {
             println!("  status    {}", "disabled (opt-in required)".dimmed());
             println!(
-                "  hint      run `hanzo cloud contribute --zen8-beta --consent [--stake AMOUNT]`"
+                "  hint      run `hanzo link --contribute` or `hanzo contribute enable --zen8-beta --consent`"
             );
         }
         Some(p) => {
@@ -507,38 +503,6 @@ pub fn contribute_status_with_options(
         println!("\n{}", format_zen8_beta_summary(effective_stake));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn contribute_enable(
-    cfg: &Config,
-    classes: Vec<String>,
-    max_cpu_cores: Option<usize>,
-    max_memory_gb: Option<u32>,
-    max_gpu_percent: Option<u8>,
-    hours_per_day: Option<f64>,
-    schedule: Option<String>,
-    network_name: Option<String>,
-    consent: bool,
-    sync_remote: bool,
-    json_out: bool,
-) -> Result<()> {
-    contribute_enable_with_zen8(
-        cfg,
-        classes,
-        max_cpu_cores,
-        max_memory_gb,
-        max_gpu_percent,
-        hours_per_day,
-        schedule,
-        network_name,
-        consent,
-        sync_remote,
-        false,
-        None,
-        json_out,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,6 +594,10 @@ pub async fn contribute_enable_with_zen8(
                 "--sync requested, but local hanzod refused or is not running (`hanzo host start`)"
             );
         }
+    }
+    if zen8_beta {
+        let share_body = json!({ "share_scope": "network" });
+        let _ = daemon::node(Method::PUT, daemon::NODE_SHARE_POLICY, Some(&share_body)).await;
     }
 
     let stake_mult = stake_amount.map(zen8_stake_multiplier);
@@ -1862,6 +1830,72 @@ mod tests {
             }
             _ => panic!("unexpected parsed command for enable --zen8-beta"),
         }
+
+        // 4. Flat top-level `hanzo contribute status`
+        let cli_flat_status =
+            Cli::try_parse_from(["hanzo", "contribute", "status", "--json"]).expect("parse flat status");
+        match cli_flat_status.command {
+            Some(Commands::Contribute {
+                command: Some(ContributeCommands::Status { json, .. }),
+                ..
+            }) => {
+                assert!(json);
+            }
+            _ => panic!("unexpected parsed command for flat `hanzo contribute status`"),
+        }
+
+        // 5. Flat top-level `hanzo contribute --zen8-beta --stake 1000 --consent`
+        let cli_flat_enable = Cli::try_parse_from([
+            "hanzo",
+            "contribute",
+            "--zen8-beta",
+            "--stake",
+            "1000",
+            "--consent",
+        ])
+        .expect("parse flat contribute");
+        match cli_flat_enable.command {
+            Some(Commands::Contribute {
+                zen8_beta,
+                stake,
+                consent,
+                command,
+                ..
+            }) => {
+                assert!(zen8_beta);
+                assert_eq!(stake, Some(1000.0));
+                assert!(consent);
+                assert!(command.is_none());
+            }
+            _ => panic!("unexpected parsed command for flat `hanzo contribute`"),
+        }
+
+        // 6. Composable `hanzo link --name dgx --contribute --stake 1000`
+        let cli_link = Cli::try_parse_from([
+            "hanzo",
+            "link",
+            "--name",
+            "dgx",
+            "--contribute",
+            "--stake",
+            "1000",
+        ])
+        .expect("parse link --name --contribute");
+        match cli_link.command {
+            Some(Commands::Link { opts, .. }) => {
+                assert_eq!(opts.name.as_deref(), Some("dgx"));
+                assert!(opts.contribute);
+                assert!(!opts.private);
+                assert_eq!(opts.stake, Some(1000.0));
+            }
+            _ => panic!("unexpected parsed command for `hanzo link --contribute`"),
+        }
+
+        // 7. Conflicting `hanzo link --contribute --private` fails closed
+        assert!(
+            Cli::try_parse_from(["hanzo", "link", "--contribute", "--private"]).is_err(),
+            "--contribute and --private must conflict"
+        );
     }
 
     #[test]

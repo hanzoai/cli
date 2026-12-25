@@ -229,6 +229,20 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 commands::link::instructions::run(&mut config, command).await?;
             }
         },
+        Commands::Contribute {
+            zen8_beta,
+            stake,
+            status,
+            consent,
+            sync,
+            json,
+            command,
+        } => {
+            dispatch_contribute(
+                &config, zen8_beta, stake, status, consent, sync, json, command,
+            )
+            .await?;
+        }
         Commands::Doctor {
             verify,
             offline,
@@ -1049,83 +1063,19 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Report { args } => commands::doctor::share_report(&args).await,
         CloudCommands::Discover { json } => commands::participation::discover(json),
         CloudCommands::Contribute {
-            zen8_beta: parent_zen8_beta,
-            stake: parent_stake,
-            status: show_status,
-            consent: parent_consent,
-            sync: parent_sync,
-            json: parent_json,
+            zen8_beta,
+            stake,
+            status,
+            consent,
+            sync,
+            json,
             command,
-        } => match command {
-            Some(ContributeCommands::Status {
-                zen8_beta,
-                stake,
-                json,
-            }) => commands::genesis::contribute_status_with_options(
-                zen8_beta || parent_zen8_beta,
-                stake.or(parent_stake),
-                json || parent_json,
-            ),
-            Some(ContributeCommands::Enable {
-                classes,
-                max_cpu_cores,
-                max_memory_gb,
-                max_gpu_percent,
-                hours_per_day,
-                schedule,
-                network,
-                zen8_beta,
-                stake,
-                consent,
-                sync,
-                json,
-            }) => {
-                commands::genesis::contribute_enable_with_zen8(
-                    config,
-                    classes,
-                    max_cpu_cores,
-                    max_memory_gb,
-                    max_gpu_percent,
-                    hours_per_day,
-                    schedule,
-                    network,
-                    consent || parent_consent,
-                    sync || parent_sync,
-                    zen8_beta || parent_zen8_beta,
-                    stake.or(parent_stake),
-                    json || parent_json,
-                )
-                .await
-            }
-            Some(ContributeCommands::Disable { json }) => {
-                commands::genesis::contribute_disable(config, json || parent_json).await
-            }
-            None if show_status || !parent_zen8_beta => {
-                commands::genesis::contribute_status_with_options(
-                    parent_zen8_beta,
-                    parent_stake,
-                    parent_json,
-                )
-            }
-            None => {
-                commands::genesis::contribute_enable_with_zen8(
-                    config,
-                    vec![],
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    parent_consent,
-                    parent_sync,
-                    true,
-                    parent_stake,
-                    parent_json,
-                )
-                .await
-            }
-        },
+        } => {
+            dispatch_contribute(
+                config, zen8_beta, stake, status, consent, sync, json, command,
+            )
+            .await
+        }
         CloudCommands::Join {
             network,
             classes,
@@ -1360,4 +1310,87 @@ async fn list_models(cfg: &mut crate::config::Config) -> Result<()> {
 async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
     let target = model.unwrap_or("zen7");
     commands::engine::pull(target, node).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_contribute(
+    config: &crate::config::Config,
+    parent_zen8_beta: bool,
+    parent_stake: Option<f64>,
+    show_status: bool,
+    parent_consent: bool,
+    parent_sync: bool,
+    parent_json: bool,
+    command: Option<ContributeCommands>,
+) -> Result<()> {
+    match command {
+        Some(ContributeCommands::Status {
+            zen8_beta,
+            stake,
+            json,
+        }) => commands::genesis::contribute_status_with_options(
+            zen8_beta || parent_zen8_beta,
+            stake.or(parent_stake),
+            json || parent_json,
+        ),
+        Some(ContributeCommands::Enable {
+            classes,
+            max_cpu_cores,
+            max_memory_gb,
+            max_gpu_percent,
+            hours_per_day,
+            schedule,
+            network,
+            zen8_beta,
+            stake,
+            consent,
+            sync,
+            json,
+        }) => {
+            commands::genesis::contribute_enable_with_zen8(
+                config,
+                classes,
+                max_cpu_cores,
+                max_memory_gb,
+                max_gpu_percent,
+                hours_per_day,
+                schedule,
+                network,
+                consent || parent_consent,
+                sync || parent_sync,
+                zen8_beta || parent_zen8_beta,
+                stake.or(parent_stake),
+                json || parent_json,
+            )
+            .await
+        }
+        Some(ContributeCommands::Disable { json }) => {
+            commands::genesis::contribute_disable(config, json || parent_json).await
+        }
+        None if show_status || !parent_zen8_beta => {
+            commands::genesis::contribute_status_with_options(
+                parent_zen8_beta,
+                parent_stake,
+                parent_json,
+            )
+        }
+        None => {
+            commands::genesis::contribute_enable_with_zen8(
+                config,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                parent_consent,
+                parent_sync,
+                true,
+                parent_stake,
+                parent_json,
+            )
+            .await
+        }
+    }
 }
