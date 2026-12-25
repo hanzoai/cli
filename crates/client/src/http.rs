@@ -190,7 +190,7 @@ impl Http {
         Http { client }
     }
 
-    fn prepared(&self, request: &Request) -> reqwest::RequestBuilder {
+    pub(crate) fn prepared(&self, request: &Request) -> reqwest::RequestBuilder {
         let mut call = self.client.request(request.method.clone(), &request.url);
         if let Some(token) = &request.token {
             call = call.bearer_auth(token);
