@@ -183,6 +183,36 @@ pub(crate) enum ModelCommands {
     /// Weight-space programming and surgical model editing (`wsp`)
     #[command(disable_help_flag = true)]
     Edit(commands::forward::Forward),
+    /// Pure-Rust model quantization (`safetensors`, `codecs-check`, `gguf`, `uqff`)
+    #[command(disable_help_flag = true)]
+    Quantize {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pure-Rust BF16-teacher STE/KL quantization-aware training recovery (`recover`, `capture-teacher`, `merge-gguf`, `distill`)
+    #[command(disable_help_flag = true)]
+    Qat {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pure-Rust weight composition and evolutionary delta soups (`soup`, `pareto-soup`, `compose`, `project`, `aggregate`, `compress`)
+    #[command(disable_help_flag = true)]
+    Soup {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pure-Rust LoRA or delta merge into GGUF or safetensors checkpoints
+    #[command(disable_help_flag = true)]
+    Merge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pure-Rust packaging, strict audit, SHA256SUMS, specialist proof, and HF release
+    #[command(disable_help_flag = true)]
+    Pack {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Pure-Rust continuous learning (`status|consent|skills|inspect|export|import|rollback|reset|budget`)
     Learn(commands::learn::LearnArgs),
     /// Manage continuous project-local Zen 7 weights (`.hanzo/weights/` & `.hanzo/memory/`)
@@ -276,6 +306,12 @@ pub(crate) enum MemoryCommands {
     Buy(commands::memory::BuyArgs),
     /// Inspect creator royalties and payouts (`GET /v1/memory/banks/earnings`)
     Earnings(commands::memory::EarningsArgs),
+    /// Zero-VRAM NVMe-mmap ML-DSA-65 signed `.plebank` construction, verification, and query
+    #[command(name = "ple-bank", disable_help_flag = true)]
+    PleBank {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 // ── `hanzo agent` ────────────────────────────────────────────────────────────

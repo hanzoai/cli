@@ -384,6 +384,15 @@ async fn entry() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
+            if let Some(child) = err.downcast_ref::<commands::launch::ChildExited>() {
+                let code = child.status.code().unwrap_or(1);
+                let byte = if code == 0 {
+                    1
+                } else {
+                    (code & 0xff).max(1) as u8
+                };
+                return std::process::ExitCode::from(byte);
+            }
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "Error: {err:#}");
             std::process::ExitCode::FAILURE
