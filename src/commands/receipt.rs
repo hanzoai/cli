@@ -565,6 +565,135 @@ fn read_legacy(o: &Map<String, Value>) -> R<Evidence> {
     Ok(e)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Canonical Emitter (mirrors hanzoai/engine `hanzo-receipt::emit`)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Grade {
+    None,
+    Exact(bool),
+    Regex(bool),
+}
+
+/// One executed item exactly as measured. `None` means not measured.
+#[derive(Debug, Clone)]
+pub struct Measured {
+    pub id: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub ttft_us: Option<u64>,
+    pub prefill_us: Option<u64>,
+    pub decode_us: Option<u64>,
+    pub total_us: u64,
+    pub grade: Grade,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightsScheme {
+    File,
+    ShardedManifest,
+}
+
+#[derive(Debug, Clone)]
+pub struct Weights {
+    pub sha256: String,
+    pub scheme: WeightsScheme,
+}
+
+/// A finished verification run. `weights` is `None` unless hashed over actual bytes on disk
+/// or reported by a verified engine receipt.
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub engine_version: String,
+    pub engine_revision: Option<String>,
+    pub model_id: String,
+    pub weights: Option<Weights>,
+    pub tokenizer_sha256: Option<String>,
+    pub quantization: Option<String>,
+    pub context_length: Option<u64>,
+    pub suite_id: String,
+    pub dataset_sha256: String,
+    pub harness_sha256: String,
+    pub items_total: u64,
+    pub max_tokens: u64,
+    pub started_at: String,
+    pub ended_at: String,
+    pub items: Vec<Measured>,
+}
+
+/// Build and seal a canonical `hanzo.verification-receipt/1` document.
+/// Self-verifies via [`read`] so the emitter cannot produce a document any reader would refuse.
+pub fn emit(run: &Run, include_outputs: bool) -> R<Value> {
+    let items: Vec<Value> = run
+        .items
+        .iter()
+        .map(|m| {
+            let (grader, correct) = match m.grade {
+                Grade::None => ("none", Value::Null),
+                Grade::Exact(b) => ("exact", json!(b)),
+                Grade::Regex(b) => ("regex", json!(b)),
+            };
+            let mut v = json!({
+                "id": m.id,
+                "prompt_tokens": m.prompt_tokens,
+                "completion_tokens": m.completion_tokens,
+                "cached_prompt_tokens": m.cached_prompt_tokens,
+                "ttft_us": m.ttft_us,
+                "prefill_us": m.prefill_us,
+                "decode_us": m.decode_us,
+                "total_us": m.total_us,
+                "grader": grader,
+                "correct": correct,
+                "output_sha256": sha256_hex(m.output.as_bytes()),
+            });
+            if include_outputs {
+                v["output"] = json!(m.output);
+            }
+            v
+        })
+        .collect();
+    let (weights_sha256, weights_scheme) = match &run.weights {
+        Some(w) => (
+            json!(w.sha256),
+            json!(match w.scheme {
+                WeightsScheme::File => "file",
+                WeightsScheme::ShardedManifest => "sharded-manifest",
+            }),
+        ),
+        None => (Value::Null, Value::Null),
+    };
+    let mut receipt = json!({
+        "schema": SCHEMA,
+        "engine": {"version": run.engine_version, "revision": run.engine_revision},
+        "model": {
+            "id": run.model_id,
+            "weights_sha256": weights_sha256,
+            "tokenizer_sha256": run.tokenizer_sha256,
+            "quantization": run.quantization,
+            "context_length": run.context_length,
+            "weights_scheme": weights_scheme,
+        },
+        "suite": {
+            "id": run.suite_id,
+            "dataset_sha256": run.dataset_sha256,
+            "harness_sha256": run.harness_sha256,
+            "items_total": run.items_total,
+            "items_executed": run.items.len() as u64,
+        },
+        "sampling": {"temperature": 0, "max_tokens": run.max_tokens},
+        "items": items,
+        "started_at": run.started_at,
+        "ended_at": run.ended_at,
+    });
+    receipt["receipt_sha256"] = json!(receipt_digest(&receipt)?);
+    read(&receipt)?;
+    Ok(receipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
