@@ -2323,14 +2323,14 @@ pub fn parse_targets(target: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Map `None`, `"any"`, or `"runs"` to shared `"runs"`, and `<machine>` to `"gpu:<machine>"`.
+/// Use MCP's shared priority for untargeted jobs. A namespace is not a worker queue.
 pub fn resolve_task_queue(target: Option<&str>) -> String {
     let cleaned = target.map(str::trim).unwrap_or("");
     if cleaned.is_empty()
         || cleaned.eq_ignore_ascii_case("any")
         || cleaned == DEFAULT_JOBS_NAMESPACE
     {
-        return DEFAULT_JOBS_NAMESPACE.to_string();
+        return "queue:any.p2".to_string();
     }
     if cleaned.starts_with("gpu:") {
         return cleaned.to_string();
@@ -5567,9 +5567,9 @@ mod tests {
 
     #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
-        assert_eq!(resolve_task_queue(None), "runs");
-        assert_eq!(resolve_task_queue(Some("any")), "runs");
-        assert_eq!(resolve_task_queue(Some("runs")), "runs");
+        assert_eq!(resolve_task_queue(None), "queue:any.p2");
+        assert_eq!(resolve_task_queue(Some("any")), "queue:any.p2");
+        assert_eq!(resolve_task_queue(Some("runs")), "queue:any.p2");
         assert_eq!(resolve_task_queue(Some("dgx")), "gpu:dgx");
         assert_eq!(resolve_task_queue(Some("gpu:evo")), "gpu:evo");
 
@@ -5748,12 +5748,16 @@ mod tests {
             .collect();
         assert_eq!(queues, vec!["gpu:dgx", "gpu:ra"]);
 
-        // 3. When all matching machines are busy, falls back to shared `"runs"` queue
+        // 3. A busy fleet sends the job to the shared worker queue.
         reqs.lock().unwrap().clear();
         all_busy.store(true, std::sync::atomic::Ordering::SeqCst);
         let fallback = dispatch_gpu_queue(&seam, &opts).await.unwrap();
         assert_eq!(fallback["machine"], json!("any"));
-        assert_eq!(fallback["taskQueue"], json!("runs"));
+        assert_eq!(fallback["taskQueue"], json!("queue:any.p2"));
+        let requests = reqs.lock().unwrap();
+        let post = requests.iter().find(|r| r.method == "POST").unwrap();
+        assert_eq!(post.body["taskQueue"], json!("queue:any.p2"));
+        assert!(post.body["input"].get("target_machine").is_none());
     }
 
     #[tokio::test]
