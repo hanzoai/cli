@@ -1,5 +1,7 @@
 # LLM.md — hanzoai/cli
 
+Science dispatch and job filters resolve machine names to device IDs before using Flow queues. Use the device ID when several devices share a name.
+
 **What**: the `hanzo` CLI — one Rust binary (crate `hanzo-cli`, bin `hanzo`) that codes
 with an AI agent, signs in, and deploys/manages/interacts with the Hanzo Open AI Cloud,
 plus runs the network. clap + tokio, rustls TLS, no C deps, no daemon.

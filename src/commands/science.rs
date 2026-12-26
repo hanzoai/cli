@@ -2099,6 +2099,32 @@ async fn annotate_waiting_jobs(seam: &Seam, jobs: &mut [Value]) {
     }
 }
 
+fn device_target<'a>(machines: &'a [Value], target: &'a str) -> Result<&'a str> {
+    let name = target.strip_prefix("gpu:").unwrap_or(target);
+    if machines.iter().any(|m| m["id"].as_str() == Some(name)) {
+        return Ok(name);
+    }
+    let mut ids = machines.iter().filter_map(|m| {
+        let host = m["hostname"].as_str()?;
+        let short = host.strip_suffix("-hanzod").unwrap_or(host);
+        if host.eq_ignore_ascii_case(name) || short.eq_ignore_ascii_case(name) {
+            m["id"].as_str()
+        } else {
+            None
+        }
+    });
+    let Some(id) = ids.next() else {
+        if name.starts_with("dev_") || name.starts_with("src_") {
+            return Ok(name);
+        }
+        bail!("unknown machine {name}, use a device ID from hanzo science machines");
+    };
+    if ids.any(|other| other != id) {
+        bail!("multiple devices named {name}, use a device ID");
+    }
+    Ok(id)
+}
+
 fn job_matches_target(task_queue: &str, target: &str) -> bool {
     let clean = target.trim();
     if clean.is_empty() || clean.eq_ignore_ascii_case("any") {
@@ -2156,6 +2182,14 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
     let mut cursor = String::new();
     let mut seen_cursors = std::collections::HashSet::new();
 
+    let target = match args.target.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case("any") => {
+            let machines = fetch_machines(seam, false, true, None, None, None).await?;
+            Some(device_target(&machines, t)?.to_owned())
+        }
+        _ => None,
+    };
+
     for _ in 0..50 {
         let mut q = vec![("pageSize".to_string(), "100".to_string())];
         if !cursor.is_empty() {
@@ -2178,7 +2212,7 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
             if args.active && TERMINAL_ACTIVITY_STATES.contains(&st) {
                 continue;
             }
-            if let Some(ref target) = args.target {
+            if let Some(target) = target.as_deref() {
                 let tq = row
                     .get("taskQueue")
                     .or_else(|| row.get("task_queue"))
@@ -3228,40 +3262,29 @@ pub(crate) async fn dispatch_gpu_queue(
     let multi_mode = opts.fanout || explicit_targets.len() > 1;
 
     if !explicit_targets.is_empty() {
-        let mut status_map: std::collections::HashMap<String, &'static str> =
-            std::collections::HashMap::new();
-        if let Ok(machines) = fetch_machines(seam, false, true, None, None, None).await {
-            for m in machines {
-                let st = m
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let label = if ONLINE_MACHINE_STATES.contains(&st.as_str()) {
-                    "online"
-                } else {
-                    "queued_until_online"
-                };
-                for key in ["id", "hostname"] {
-                    if let Some(v) = m.get(key).and_then(Value::as_str) {
-                        let lower = v.to_ascii_lowercase();
-                        status_map.insert(lower.clone(), label);
-                        if let Some(stripped) = lower.strip_suffix("-hanzod") {
-                            status_map.insert(stripped.to_string(), label);
-                        }
-                    }
-                }
+        let machines = fetch_machines(seam, false, true, None, None, None).await?;
+        let targets = explicit_targets
+            .iter()
+            .map(|target| device_target(&machines, target))
+            .collect::<Result<Vec<_>>>()?;
+        let mut seen = std::collections::HashSet::new();
+        for id in targets {
+            if !seen.insert(id) {
+                continue;
             }
-        }
-        for raw_t in &explicit_targets {
-            let clean_t = raw_t.strip_prefix("gpu:").unwrap_or(raw_t);
-            let m_status = status_map
-                .get(&clean_t.to_ascii_lowercase())
-                .copied()
-                .unwrap_or("queued_until_online");
-            dispatched.push(
-                dispatch_single_gpu_activity(seam, opts, ns, act_type, clean_t, m_status).await?,
-            );
+            let online = machines.iter().any(|m| {
+                m["id"].as_str() == Some(id)
+                    && m["status"].as_str().is_some_and(|s| {
+                        ONLINE_MACHINE_STATES.contains(&s.to_ascii_lowercase().as_str())
+                    })
+            });
+            let status = if online {
+                "online"
+            } else {
+                "queued_until_online"
+            };
+            dispatched
+                .push(dispatch_single_gpu_activity(seam, opts, ns, act_type, id, status).await?);
         }
     } else {
         let mut machines = match fetch_machines(
@@ -5531,6 +5554,18 @@ mod tests {
     }
 
     #[test]
+    fn device_names_must_resolve_to_one_worker() {
+        let machines = [
+            json!({"id":"dev_a","hostname":"dgx-hanzod"}),
+            json!({"id":"dev_b","hostname":"dgx"}),
+        ];
+        assert!(device_target(&machines, "dgx").is_err());
+        assert!(device_target(&machines, "unknown").is_err());
+        assert_eq!(device_target(&machines, "gpu:dev_b").unwrap(), "dev_b");
+        assert_eq!(device_target(&machines[..1], "DGX").unwrap(), "dev_a");
+    }
+
+    #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
         assert_eq!(resolve_task_queue(None), "runs");
         assert_eq!(resolve_task_queue(Some("any")), "runs");
@@ -5735,7 +5770,7 @@ mod tests {
                     200,
                     json!({
                         "devices": [{
-                            "id": "dgx",
+                            "id": "dev_123",
                             "hostname": "dgx",
                             "status": "online",
                             "busy": false,
@@ -5794,7 +5829,8 @@ mod tests {
         assert_eq!(dry["dry_run"], json!(true));
         assert_eq!(dry["would_dispatch"], json!(true));
         assert_eq!(dry["deduplicated"], json!(false));
-        assert_eq!(dry["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dry["taskQueue"], json!("gpu:dev_123"));
+        assert_eq!(dry["input"]["target_machine"], json!("dev_123"));
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -5969,9 +6005,7 @@ mod tests {
                             json!({"devices": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                        ("GET", p)
-                            if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") =>
-                        {
+                        ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => {
                             (200, json!({"activities": []}))
                         }
                         ("POST", "/v1/flow/namespaces/gpu-jobs/activities") => {
@@ -5988,9 +6022,7 @@ mod tests {
                                 }),
                             )
                         }
-                        ("GET", p)
-                            if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities/") =>
-                        {
+                        ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities/") => {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {
                                 (404, json!({"error": "not found"}))
