@@ -234,7 +234,9 @@ pub fn validate_direct_engine_target(engine_url: &str, model: &str) -> Result<St
 }
 
 fn direct_client(base: &str, timeout: Duration) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().timeout(timeout);
+    let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
     let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
     if local.iter().any(|p| base.starts_with(p)) {
         b = b.no_proxy();
@@ -363,6 +365,12 @@ async fn stream_chat_completion(
         req = req.bearer_auth(t);
     }
     let mut resp = req.send().await.context("sending streaming completion")?;
+    if resp.status().is_redirection() {
+        bail!(
+            "DirectEngineOnly: refusing HTTP {} redirect from {base}",
+            resp.status().as_u16()
+        );
+    }
     if !resp.status().is_success() {
         bail!("engine completion returned HTTP {}", resp.status().as_u16());
     }
@@ -401,11 +409,20 @@ async fn stream_chat_completion(
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     let tokens = usage.unwrap_or(toks);
     let exp = item.expected.trim();
+    if exp.is_empty() {
+        bail!("curve eval item `{}` has empty expected answer", item.id);
+    }
+    let Some(measured_ttft_ms) = ttft else {
+        bail!(
+            "curve eval item `{}` produced zero streamed tokens (refusing to fabricate TTFT)",
+            item.id
+        );
+    };
     Ok(SampleMeasurement {
         id: item.id.clone(),
-        passed: out.trim() == exp || (!exp.is_empty() && out.contains(exp)),
-        ttft_ms: ttft.unwrap_or(wall_ms),
-        throughput_tok_s: if wall_ms > 0.0 {
+        passed: !out.trim().is_empty() && (out.trim() == exp || out.contains(exp)),
+        ttft_ms: measured_ttft_ms,
+        throughput_tok_s: if wall_ms > 0.0 && tokens > 0 {
             tokens as f64 / (wall_ms / 1000.0)
         } else {
             0.0
@@ -476,6 +493,13 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
     {
         let item: EvalItem =
             serde_json::from_str(line.trim()).with_context(|| format!("line {}", i + 1))?;
+        if item.expected.trim().is_empty() {
+            bail!(
+                "line {}: curve eval item `{}` has empty expected answer",
+                i + 1,
+                item.id
+            );
+        }
         p_acc.extend_from_slice(item.id.as_bytes());
         p_acc.extend_from_slice(item.prompt.as_bytes());
         if let Some(t) = &item.tools {
