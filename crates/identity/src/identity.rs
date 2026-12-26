@@ -83,6 +83,26 @@ pub fn issuer(access_token: &str) -> Option<String> {
     (!claims.iss.trim().is_empty()).then_some(claims.iss)
 }
 
+/// Whether a token identifies an OAuth application (`client_credentials`, such
+/// as `hanzo/hanzo-grid`) rather than a human user. IAM stamps
+/// `type: "application"` and/or `sub: "app:..."` on application tokens.
+pub fn is_application(access_token: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Kind {
+        #[serde(default, rename = "type")]
+        kind: String,
+        #[serde(default)]
+        sub: String,
+    }
+    let Some(raw) = payload(access_token) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<Kind>(&raw) else {
+        return false;
+    };
+    claims.kind.eq_ignore_ascii_case("application") || claims.sub.starts_with("app:")
+}
+
 /// Organization slugs the token's `orgs` claim lists, validated and deduplicated.
 ///
 /// Same unverified decode as [`email`] and [`Identity::from_access_token`]: used
@@ -417,5 +437,23 @@ mod tests {
         assert_eq!(orgs(&tok), vec!["hanzo", "carbon-district", "lux"]);
         assert!(orgs(&jwt("hanzo", "james")).is_empty());
         assert!(orgs("hk-not-a-jwt").is_empty());
+    }
+
+    #[test]
+    fn application_tokens_are_distinguished_from_human_users() {
+        assert!(is_application(&claims_jwt(
+            r#"{"owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:admin/hanzo-grid"}"#
+        )));
+        assert!(is_application(&claims_jwt(
+            r#"{"owner":"hanzo","name":"hanzo-grid","type":"application"}"#
+        )));
+        assert!(is_application(&claims_jwt(
+            r#"{"owner":"hanzo","name":"hanzo-grid","sub":"app:admin/hanzo-grid"}"#
+        )));
+        assert!(!is_application(&jwt("hanzo", "z")));
+        assert!(!is_application(&claims_jwt(
+            r#"{"owner":"hanzo","name":"z","type":"normal-user","sub":"u-1"}"#
+        )));
+        assert!(!is_application("hk-not-a-jwt"));
     }
 }

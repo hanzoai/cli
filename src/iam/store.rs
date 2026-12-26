@@ -405,6 +405,23 @@ pub(crate) fn realm(cfg: &Config, brand: &str) -> Result<String> {
     Ok(want)
 }
 
+/// Refuse an OAuth application (`client_credentials`, e.g. `hanzo/hanzo-grid`)
+/// token in the human user credential vault. Machine credentials belong in
+/// `HANZO_TOKEN_COMMAND` / `HANZO_API_KEY`, never as a signed-in user slot.
+fn human(realm: &str, id: &Identity, access_token: &str) -> Result<()> {
+    if identity::is_application(access_token) {
+        bail!(
+            "{id} is an OAuth application (`client_credentials`), not a human user — refusing to \
+             store or use it in the user credential vault. Remove any existing slot with \
+             `hanzo auth logout {id}{}` and sign in as a user with `hanzo auth login{}` \
+             (pass machine credentials via `HANZO_TOKEN_COMMAND` or `HANZO_API_KEY`)",
+            brand_flag(realm),
+            brand_flag(realm)
+        );
+    }
+    Ok(())
+}
+
 /// Refuse a credential its realm's issuer did not sign, by the token's own
 /// `iss`: one filed in a realm is one sent to that realm's network, so a
 /// hanzo.ai credential is never filed where devnet would receive it, nor a
@@ -792,6 +809,7 @@ pub(crate) fn file_in(
     let brand: &str = &realm(cfg, brand)?;
     oauth::server_url(brand)?; // reject unknown brands before touching the keychain
     let id = Identity::from_access_token(&tokens.access_token)?;
+    human(brand, &id, &tokens.access_token)?;
     issued(brand, &tokens.access_token)?;
     token::store(v, brand, &id, tokens)?;
     cfg.update(|c| {
@@ -918,6 +936,7 @@ pub(crate) fn active_token_in(
             brand_flag(brand)
         );
     }
+    human(brand, &id, &tokens.access_token)?;
     issued(brand, &tokens.access_token)?;
     if let Some(org) = cfg.org.as_deref() {
         selection(&id, org, &identity::orgs(&tokens.access_token))?;
@@ -1342,6 +1361,27 @@ mod tests {
                 "{iss}: {err}"
             );
         }
+        let _ = std::fs::remove_file(c.effective_path());
+    }
+
+    #[test]
+    fn application_tokens_cannot_be_filed_as_human_identities() {
+        let (v, mut c) = (MemVault::new(), cfg());
+        let app_tok = claims_jwt(
+            r#"{"iss":"https://hanzo.id","owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:admin/hanzo-grid"}"#,
+        );
+        let err = add_in(&v, &mut c, "hanzo", &tokens(&app_tok))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("hanzo/hanzo-grid is an OAuth application"),
+            "{err}"
+        );
+        assert!(list(&c, "hanzo").is_empty());
+
+        let human_tok = issued_jwt("https://hanzo.id", "hanzo", "z");
+        let id = add_in(&v, &mut c, "hanzo", &tokens(&human_tok)).unwrap();
+        assert_eq!(id.to_string(), "hanzo/z");
         let _ = std::fs::remove_file(c.effective_path());
     }
 
