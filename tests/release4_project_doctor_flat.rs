@@ -54,7 +54,7 @@ async fn spawn_mock_api() -> String {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/flow/status") => (200, json!({"status": "ok"}).to_string()),
+                    ("GET", "/v1/flows/status") => (200, json!({"status": "ok"}).to_string()),
                     ("GET", "/v1/research/runs") => (200, json!({"data": []}).to_string()),
                     ("GET", "/v1/billing/balance") => {
                         (401, json!({"error": "unauthorized"}).to_string())
@@ -441,8 +441,8 @@ async fn hanzo_doctor_json_and_fix_covers_all_8_domains_and_repairs_safe_local_i
         "doctor --json failed:\nstdout={before_stdout}\nstderr={before_stderr}"
     );
     assert!(
-        !before_stdout.contains("/v1/workflow"),
-        "doctor must never reference /v1/workflow"
+        !before_stdout.contains("/v1/flow"),
+        "doctor must never reference /v1/flow"
     );
 
     let report_before: Value = serde_json::from_str(&before_stdout).expect("valid doctor JSON");

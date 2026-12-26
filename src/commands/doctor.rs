@@ -998,7 +998,7 @@ async fn check_endpoints(cfg: &Config, offline: bool) -> Vec<DiagnosticCheck> {
     let base = base.trim().trim_end_matches('/');
 
     let probes = [
-        ("endpoints.flow", "Flow", "/v1/flow/status"),
+        ("endpoints.flow", "Flow", "/v1/flows/status"),
         ("endpoints.machines", "Machines", "/v1/devices"),
         ("endpoints.research", "Research", "/v1/research/runs"),
     ];

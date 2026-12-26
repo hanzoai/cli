@@ -33,28 +33,28 @@ pub fn workflow_namespace(namespace: &str) -> &str {
     }
 }
 
-/// Build `/v1/workflow/namespaces/{ns}/activities` (defaulting to `gpu-jobs`).
+/// Build `/v1/flow/namespaces/{ns}/activities` (defaulting to `gpu-jobs`).
 pub fn workflow_activities_path(namespace: &str) -> String {
     format!(
-        "/v1/workflow/namespaces/{}/activities",
+        "/v1/flow/namespaces/{}/activities",
         enc(workflow_namespace(namespace))
     )
 }
 
-/// Build `/v1/workflow/namespaces/{ns}/activities/{id}/{run_id}`.
+/// Build `/v1/flow/namespaces/{ns}/activities/{id}/{run_id}`.
 pub fn workflow_activity_path(namespace: &str, id: &str, run_id: &str) -> String {
     format!(
-        "/v1/workflow/namespaces/{}/activities/{}/{}",
+        "/v1/flow/namespaces/{}/activities/{}/{}",
         enc(workflow_namespace(namespace)),
         enc(id),
         enc(run_id)
     )
 }
 
-/// Build `/v1/workflow/namespaces/{ns}/activities/{id}/{run_id}/cancel`.
+/// Build `/v1/flow/namespaces/{ns}/activities/{id}/{run_id}/cancel`.
 pub fn workflow_activity_cancel_path(namespace: &str, id: &str, run_id: &str) -> String {
     format!(
-        "/v1/workflow/namespaces/{}/activities/{}/{}/cancel",
+        "/v1/flow/namespaces/{}/activities/{}/{}/cancel",
         enc(workflow_namespace(namespace)),
         enc(id),
         enc(run_id)
@@ -536,7 +536,7 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
 }
 
 /// Resolve the latest/active `runId` for a workflow activity `id` in `namespace`
-/// by scanning `/v1/workflow/namespaces/{ns}/activities`. Prefers an active
+/// by scanning `/v1/flow/namespaces/{ns}/activities`. Prefers an active
 /// (non-terminal) execution over a terminal one, and the latest `startTime`
 /// among matches. Falls back to `id` when no matching entry is listed.
 pub async fn resolve_workflow_run_id(
@@ -890,27 +890,27 @@ mod tests {
 
         assert_eq!(
             workflow_activities_path(""),
-            "/v1/workflow/namespaces/gpu-jobs/activities"
+            "/v1/flow/namespaces/gpu-jobs/activities"
         );
         assert_eq!(
             workflow_activities_path("runs"),
-            "/v1/workflow/namespaces/gpu-jobs/activities"
+            "/v1/flow/namespaces/gpu-jobs/activities"
         );
         assert_eq!(
             workflow_activities_path("gpu-jobs"),
-            "/v1/workflow/namespaces/gpu-jobs/activities"
+            "/v1/flow/namespaces/gpu-jobs/activities"
         );
         assert_eq!(
             workflow_activities_path("custom-ns"),
-            "/v1/workflow/namespaces/custom-ns/activities"
+            "/v1/flow/namespaces/custom-ns/activities"
         );
         assert_eq!(
             workflow_activity_path("runs", "aa-wedges-35b-ckpt2-zen7-dgx-v3", "a166d93e"),
-            "/v1/workflow/namespaces/gpu-jobs/activities/aa-wedges-35b-ckpt2-zen7-dgx-v3/a166d93e"
+            "/v1/flow/namespaces/gpu-jobs/activities/aa-wedges-35b-ckpt2-zen7-dgx-v3/a166d93e"
         );
         assert_eq!(
             workflow_activity_cancel_path("gpu-jobs", "job-1", "run-1"),
-            "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-1/cancel"
+            "/v1/flow/namespaces/gpu-jobs/activities/job-1/run-1/cancel"
         );
     }
 

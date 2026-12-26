@@ -169,7 +169,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             }),
         ),
         ("GET", "/v1/agent/targets") => Resp::Json(200, json!({"targets": []})),
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => Resp::Json(
+        ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => Resp::Json(
             200,
             json!({
                 "activities": [
@@ -191,7 +191,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 ]
             }),
         ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+        ("POST", "/v1/flow/namespaces/gpu-jobs/activities") => {
             let id = req.body["activityId"]
                 .as_str()
                 .unwrap_or("run-live-1")
@@ -207,7 +207,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 }),
             )
         }
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+        ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities/") => {
             let seg = p.rsplit('/').next().unwrap_or("run-live-1");
             Resp::Json(
                 200,

@@ -5,7 +5,7 @@
 //!    zero duplicate IDs).
 //! 2. Every emitted MCP tool has valid JSON Schema `type: "object"`, non-empty
 //!    description, explicit `annotations.permissions`, and zero forbidden legacy
-//!    strings (`/v1/workflow`, `gpu-jobs`, `science.watch`, `factory.git`, `factory.ci`).
+//!    strings (`/v1/flow`, `gpu-jobs`, `science.watch`, `factory.git`, `factory.ci`).
 //! 3. Capability-driven flat top-level plugin surfacing: enabling `["kms", "s3"]`
 //!    surfaces flat `kms` & `s3` top-level ops without duplicating `cloud.kms`;
 //!    disabling hides them cleanly.
@@ -149,7 +149,7 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
     let openapi = emit::emit_openapi(&reg);
     let docs = emit::emit_docs_markdown(&reg);
     for bad in [
-        "/v1/workflow",
+        "/v1/flow",
         "gpu-jobs",
         "science.watch",
         "factory.git",

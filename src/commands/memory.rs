@@ -2335,12 +2335,12 @@ mod tests {
             ),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
             ("GET", p)
-                if p == "/v1/workflow/namespaces/gpu-jobs/activities"
-                    || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
+                if p == "/v1/flow/namespaces/gpu-jobs/activities"
+                    || p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") =>
             {
                 MockResp::Json(200, json!({"activities": []}))
             }
-            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(
+            ("POST", "/v1/flow/namespaces/gpu-jobs/activities") => MockResp::Json(
                 200,
                 json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"}),
             ),
@@ -2381,7 +2381,7 @@ mod tests {
         let log = reqs.lock().unwrap();
         let post = log
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
+            .find(|r| r.method == "POST" && r.path == "/v1/flow/namespaces/gpu-jobs/activities")
             .unwrap();
         let cmd = post.body["input"]["command"].as_str().unwrap();
         assert!(

@@ -282,7 +282,7 @@ pub enum ScienceCommand {
     Runs(RunListArgs),
     /// Discover linked compute machines (`/v1/devices`)
     Machines(MachinesArgs),
-    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
+    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/flow/namespaces/<ns>/activities`)
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
@@ -290,7 +290,7 @@ pub enum ScienceCommand {
     Ledger(LedgerArgs),
     /// Start, pre-register, or dispatch a science run (`hanzo science run <target>`)
     Run(Box<RunCreateArgs>),
-    /// Dispatch a managed Science job (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    /// Dispatch a managed Science job (`/v1/flow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
     Dispatch(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
@@ -707,7 +707,7 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 
 impl DispatchJobArgs {
     /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    /// (`/v1/flow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
     pub fn uses_gpu_queue(&self) -> bool {
         let has_queue_flags = self.target.is_some()
             || self.backend.is_some()
@@ -3198,7 +3198,7 @@ async fn wait_gpu_job(
     }
 }
 
-/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
+/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/flow/namespaces/<ns>/activities`.
 pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -5313,7 +5313,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => (
                     200,
                     json!({
                         "activities": [
@@ -5323,7 +5323,7 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
+                ("GET", "/v1/flow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
                     200,
                     json!({
                         "activityId": "job-1",
@@ -5332,7 +5332,7 @@ mod tests {
                         "taskQueue": "gpu:evo"
                     }),
                 ),
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
+                ("POST", "/v1/flow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
                     200,
                     json!({"activityId": "job-1", "runId": "run-sched-1", "canceled": true}),
                 ),
@@ -5642,10 +5642,10 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => {
                     (200, json!({"activities": []}))
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                ("POST", "/v1/flow/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
                         "activityId": req.body["activityId"],
@@ -5685,7 +5685,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
+        assert_eq!(posts[0].path, "/v1/flow/namespaces/gpu-jobs/activities");
         assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
         assert_eq!(
@@ -5745,13 +5745,13 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
                     (200, json!({"activities": vals}))
                 }
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities/") => {
                     let tail = p
-                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
+                        .strip_prefix("/v1/flow/namespaces/gpu-jobs/activities/")
                         .unwrap_or("");
                     let aid = tail.split('/').next().unwrap_or("");
                     if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
@@ -5760,7 +5760,7 @@ mod tests {
                         (404, json!({"error": "not found"}))
                     }
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                ("POST", "/v1/flow/namespaces/gpu-jobs/activities") => {
                     let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
                     let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
                     let saved = json!({
@@ -5970,11 +5970,11 @@ mod tests {
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                         ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
+                            if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") =>
                         {
                             (200, json!({"activities": []}))
                         }
-                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                        ("POST", "/v1/flow/namespaces/gpu-jobs/activities") => {
                             let jid = body["activityId"].as_str().unwrap_or("").to_string();
                             *saved_id.lock().unwrap() = jid.clone();
                             (
@@ -5989,7 +5989,7 @@ mod tests {
                             )
                         }
                         ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") =>
+                            if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities/") =>
                         {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {

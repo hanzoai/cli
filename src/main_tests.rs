@@ -202,8 +202,8 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
         let text = std::fs::read_to_string(&file).unwrap();
         let prod_text = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
         assert!(
-            !prod_text.contains("/v1/flow/namespaces"),
-            "dead 404 /v1/flow/namespaces route found in {} (use /v1/workflow/namespaces/{{ns}}/activities)",
+            !prod_text.contains("/v1/workflow/namespaces"),
+            "retired /v1/workflow/namespaces route found in {} (use /v1/flow/namespaces/{{ns}}/activities)",
             file.display()
         );
         assert!(
