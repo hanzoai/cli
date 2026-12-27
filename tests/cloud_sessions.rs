@@ -76,6 +76,8 @@ fn help_advertises_expanded_reasoning_effort_ladder() {
     let home = tempfile::tempdir().unwrap();
     Command::cargo_bin("hanzo")
         .unwrap()
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", home.path())
         .args(["compute", "sandbox", "explore"])
         .assert()

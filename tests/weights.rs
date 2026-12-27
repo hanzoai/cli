@@ -361,7 +361,9 @@ fn weights_corrections_are_scoped_metadata_and_revoke_only_an_exact_id() {
 
     let invoke = |args: &[&str]| {
         let mut cmd = hanzo(dir, args);
-        cmd.env("HOME", dir);
+        cmd.env_remove("HANZO_HOME")
+            .env_remove("HANZO_DATA_DIR")
+            .env("HOME", dir);
         run(&mut cmd)
     };
     let list = || ok(&invoke(&["weights", "corrections", "--json"]));

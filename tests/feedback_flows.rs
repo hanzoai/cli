@@ -56,7 +56,9 @@ impl Drop for IsolatedHome {
 
 fn hanzo_in(home: &IsolatedHome) -> Command {
     let mut cmd = Command::new(HANZO);
-    cmd.env("HOME", home.path())
+    cmd.env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
+        .env("HOME", home.path())
         .env("NO_COLOR", "1")
         .env("HANZO_NO_ANIMATION", "1")
         .env_remove("HANZO_API_KEY")
@@ -462,6 +464,8 @@ fn mcp_cold_cache_initialize_within_timeout() {
 
     let start = Instant::now();
     let mut child = std::process::Command::new(&mcp_bin)
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", home.path())
         .env("XDG_CACHE_HOME", home.path().join("cache"))
         .env("XDG_CONFIG_HOME", home.path().join("config"))

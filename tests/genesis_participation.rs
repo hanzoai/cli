@@ -19,7 +19,9 @@ fn isolated_hanzo(root: &Path) -> Command {
     cmd.env("HANZO_TELEMETRY", "0");
     cmd.env("NO_COLOR", "1");
     cmd.env("HANZO_NO_ANIMATION", "1");
-    cmd.env("HOME", &home);
+    cmd.env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
+        .env("HOME", &home);
     cmd.env("USERPROFILE", &home);
     cmd.env("XDG_DATA_HOME", xdg.join("data"));
     cmd.env("XDG_CONFIG_HOME", xdg.join("config"));

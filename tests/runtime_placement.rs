@@ -60,6 +60,8 @@ fn run_hanzo(args: &[&str], api_url: Option<&str>, api_key: Option<&str>) -> Out
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hanzo"));
     cmd.args(args)
         .current_dir(home.path())
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_DATA_HOME", home.path().join(".local/share"))

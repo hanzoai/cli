@@ -13,7 +13,9 @@ fn profile(home: &std::path::Path) -> std::path::PathBuf {
 
 fn command(home: &std::path::Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_hanzo"));
-    c.env("HOME", home)
+    c.env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
+        .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env_remove("ZDOTDIR")

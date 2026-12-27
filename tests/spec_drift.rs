@@ -199,6 +199,8 @@ fn the_live_server_contradicts_this_command_tree_in_neither_direction() {
     let home = tempfile::tempdir().expect("a home for the binary under test");
     let out = Command::new(maintainer(env!("CARGO_BIN_EXE_driftgate")))
         .args(["--hanzo", env!("CARGO_BIN_EXE_hanzo")])
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", home.path())
         .output()
         .expect("run driftgate");

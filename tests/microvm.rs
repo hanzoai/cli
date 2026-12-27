@@ -8,6 +8,8 @@ use std::path::Path;
 fn cli(home: &Path) -> Command {
     let mut c = Command::cargo_bin("hanzo").unwrap();
     c.current_dir(home)
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home)

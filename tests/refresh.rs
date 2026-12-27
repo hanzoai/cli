@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "support/isolated.rs"]
+mod isolated;
 mod support;
 
-const HANZO: &str = env!("CARGO_BIN_EXE_hanzo");
 const PROCESSES: usize = 8;
 
 fn now() -> u64 {
@@ -141,6 +142,10 @@ impl Home {
         let root =
             std::env::temp_dir().join(format!("hanzo-refresh-{}-{}", std::process::id(), now()));
         std::fs::create_dir_all(&root).unwrap();
+        // The product resolves HANZO_HOME before HOME. The parent process
+        // resolves the vault too, so isolate both sides of the test.
+        std::env::remove_var("HANZO_HOME");
+        std::env::remove_var("HANZO_DATA_DIR");
         std::env::set_var("HOME", &root);
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_DATA_HOME");
@@ -167,15 +172,8 @@ impl Home {
     }
 
     fn hanzo(&self) -> std::process::Command {
-        let mut cmd = std::process::Command::new(HANZO);
-        cmd.env("HOME", self.path())
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env("NO_COLOR", "1")
-            .env("HANZO_NO_ANIMATION", "1")
-            .env(support::LOOPBACK.0, support::LOOPBACK.1);
+        let mut cmd = isolated::cli(self.path());
+        cmd.env(support::LOOPBACK.0, support::LOOPBACK.1);
         cmd
     }
 }
@@ -276,6 +274,10 @@ impl Rig {
             signed.status.success(),
             "{}",
             String::from_utf8_lossy(&signed.stderr)
+        );
+        assert!(
+            self.home.path().join(".hanzo/config.toml").is_file(),
+            "network selection escaped the isolated home"
         );
         let credentials = self.home.credentials();
         let mut map: serde_json::Map<String, serde_json::Value> =

@@ -40,7 +40,9 @@ fn hanzo() -> Command {
     let mut cmd = Command::cargo_bin("hanzo").expect("hanzo binary builds");
     cmd.env("NO_COLOR", "1");
     cmd.env("HANZO_NO_ANIMATION", "1");
-    cmd.env("HOME", home.path());
+    cmd.env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
+        .env("HOME", home.path());
     cmd.env(support::LOOPBACK.0, support::LOOPBACK.1);
     for v in [
         "XDG_DATA_HOME",

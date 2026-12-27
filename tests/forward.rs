@@ -10,6 +10,8 @@ fn hanzo(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hanzo"))
         .args(args)
         .current_dir(home.path())
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", home.path())
         .env_remove("HANZO_ENGINE_URL")
         .output()

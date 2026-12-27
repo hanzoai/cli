@@ -42,7 +42,9 @@ impl Drop for Home {
 
 fn hanzo(home: &Home) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::new(HANZO);
-    cmd.env("HOME", home.path());
+    cmd.env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
+        .env("HOME", home.path());
     cmd.env_remove("XDG_CONFIG_HOME");
     cmd.env_remove("XDG_DATA_HOME");
     cmd.env("NO_COLOR", "1");

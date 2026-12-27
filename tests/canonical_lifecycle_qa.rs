@@ -70,7 +70,9 @@ fn isolated_hanzo(
     cmd.env("HANZO_TELEMETRY", "0");
     cmd.env("NO_COLOR", "1");
     cmd.env("HANZO_NO_ANIMATION", "1");
-    cmd.env("HOME", home);
+    cmd.env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
+        .env("HOME", home);
     cmd.env("USERPROFILE", home);
     cmd.env("HANZO_VM_HOME", root.join("vm"));
     cmd.env("HANZO_LIFECYCLE_DIR", lifecycle_dir);

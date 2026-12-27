@@ -28,6 +28,8 @@ impl Session {
     fn cmd(&self) -> Command {
         let mut c = Command::new(&self.binary);
         c.current_dir(self.root.path())
+            .env_remove("HANZO_HOME")
+            .env_remove("HANZO_DATA_DIR")
             .env("HOME", self.root.path())
             .env("NO_COLOR", "1")
             .env("HANZO_NO_ANIMATION", "1")
@@ -242,6 +244,8 @@ fn production_mcp_cold_cache_initialize() {
     let cold = tempfile::tempdir().unwrap();
     let start = Instant::now();
     let mut child = StdCommand::new(&mcp_bin)
+        .env_remove("HANZO_HOME")
+        .env_remove("HANZO_DATA_DIR")
         .env("HOME", cold.path())
         .env("XDG_CACHE_HOME", cold.path().join("cache"))
         .env("XDG_DATA_HOME", cold.path().join("data"))

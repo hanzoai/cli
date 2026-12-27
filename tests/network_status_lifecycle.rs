@@ -326,7 +326,9 @@ impl TestEnv {
         cmd.env("HANZO_TELEMETRY", "0");
         cmd.env("NO_COLOR", "1");
         cmd.env("HANZO_NO_ANIMATION", "1");
-        cmd.env("HOME", &self.home);
+        cmd.env_remove("HANZO_HOME")
+            .env_remove("HANZO_DATA_DIR")
+            .env("HOME", &self.home);
         cmd.env("USERPROFILE", &self.home);
         cmd.env("HANZO_DATA_DIR", &self.data_dir);
         cmd.env("XDG_DATA_HOME", self.home.join(".local/share"));
