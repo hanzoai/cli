@@ -309,23 +309,7 @@ fn extract_runs_array(val: &Value) -> Vec<Value> {
 }
 
 pub async fn fetch_research_runs(seam: &Seam, study: Option<&str>) -> Result<Vec<Value>> {
-    let mut q = Vec::new();
-    if let Some(s) = study.map(str::trim).filter(|s| !s.is_empty()) {
-        q.push(("study".to_string(), s.to_string()));
-    }
-    let val = send_with_fallback(
-        seam,
-        Method::GET,
-        "/v1/research/runs",
-        &q,
-        None,
-        "/v1/science/runs",
-        &q,
-        None,
-        "fetch research runs",
-    )
-    .await?;
-    Ok(extract_runs_array(&val))
+    crate::commands::science::ledger_runs::all_for_study(seam, study).await
 }
 
 // ── Evolve Validation ────────────────────────────────────────────────────────

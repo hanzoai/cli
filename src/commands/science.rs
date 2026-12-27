@@ -22,6 +22,9 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
+#[path = "science_runs.rs"]
+pub(crate) mod ledger_runs;
+
 pub const STUDY_MODES: &[&str] = &[
     "exploratory",
     "confirmatory",
@@ -157,6 +160,35 @@ pub struct HypothesisListArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunListArgs {
+    /// Restrict to the current IAM organization's project
+    #[arg(long)]
+    pub project: Option<String>,
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Measurement identity, as recorded on the run
+    #[arg(long)]
+    pub key: Option<String>,
+    /// System under test, distinct from the agent model
+    #[arg(long)]
+    pub system: Option<String>,
+    #[arg(long, value_parser = ["complete", "partial", "inconsistent", "unknown"])]
+    pub completion: Option<String>,
+    /// Inclusive RFC3339 lower bound on the run start
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Inclusive RFC3339 upper bound on the run start
+    #[arg(long)]
+    pub until: Option<String>,
+    #[arg(long)]
+    pub category: Option<String>,
+    #[arg(long)]
+    pub metric: Option<String>,
+    /// Attribution omits free text and raw payloads. Summary uses the server's compact view.
+    #[arg(long, value_parser = ["attribution", "summary"])]
+    pub view: Option<String>,
+    /// Resume with the previous page's next cursor and the same filters
+    #[arg(long)]
+    pub cursor: Option<String>,
     #[arg(long)]
     pub study: Option<String>,
     #[arg(long)]
@@ -171,8 +203,8 @@ pub struct RunListArgs {
     pub mcp_client: Option<String>,
     #[arg(long = "experiment-group")]
     pub experiment_group: Option<String>,
-    /// Maximum number of runs to return (must be > 0)
-    #[arg(long, value_parser = parse_positive_usize)]
+    /// Maximum runs to return (1–10000, default 100, up to 200 per HTTP request)
+    #[arg(long, value_parser = ledger_runs::parse_limit)]
     pub limit: Option<usize>,
     /// Emit raw JSON output
     #[arg(long)]
@@ -4182,44 +4214,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
         }
         Some(ScienceCommand::Runs(opts)) => {
-            let mut q = Vec::new();
-            if let Some(s) = opts.study {
-                q.push(("study".to_string(), s));
-            }
-            if let Some(b) = opts.benchmark {
-                q.push(("benchmark".to_string(), b));
-            }
-            if let Some(c) = opts.candidate {
-                q.push(("candidate".to_string(), c));
-            }
-            if let Some(v) = opts.agent_model {
-                q.push(("agent_model".to_string(), v));
-            }
-            if let Some(v) = opts.agent_harness {
-                q.push(("agent_harness".to_string(), v));
-            }
-            if let Some(v) = opts.mcp_client {
-                q.push(("mcp_client".to_string(), v));
-            }
-            if let Some(v) = opts.experiment_group {
-                q.push(("experiment_group".to_string(), v));
-            }
-            if let Some(limit) = opts.limit {
-                q.push(("limit".to_string(), limit.to_string()));
-            }
-            let val = send_with_fallback(
-                &seam,
-                Method::GET,
-                "/v1/science/runs",
-                &q,
-                None,
-                "/v1/research/runs",
-                &q,
-                None,
-                "list science runs",
-            )
-            .await?;
-            emit(&apply_limit(val, opts.limit), opts.json || default_json)
+            let val = ledger_runs::list(&seam, &opts).await?;
+            emit(&val, opts.json || default_json)
         }
         Some(ScienceCommand::Run(create_args)) => {
             let as_json = default_json;
