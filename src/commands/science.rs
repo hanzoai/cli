@@ -706,10 +706,13 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 }
 
 impl DispatchJobArgs {
-    /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/flow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    /// Only the research endpoint checks out a repository at a specific ref.
     pub fn uses_gpu_queue(&self) -> bool {
-        let has_queue_flags = self.target.is_some()
+        self.repo.is_none() && self.git_ref.is_none() && self.kind.is_none()
+    }
+
+    fn requires_queue(&self) -> bool {
+        self.target.is_some()
             || self.backend.is_some()
             || self.min_memory_gb.is_some()
             || self.fanout
@@ -719,11 +722,13 @@ impl DispatchJobArgs {
             || self.namespace.is_some()
             || self.force_new
             || self.wait
-            || self.exec.has_placement_override();
-        if has_queue_flags {
-            return true;
-        }
-        self.repo.is_none() && self.kind.is_none()
+            || self.exec.watch
+            || self.exec.gpu.is_some()
+            || self.exec.vram.is_some()
+            || matches!(
+                self.exec.effective_on(),
+                ExecTarget::Local | ExecTarget::Node(_)
+            )
     }
 
     pub fn into_gpu_queue_options(self) -> Result<GpuQueueDispatchOptions> {
@@ -782,6 +787,11 @@ impl DispatchJobArgs {
     }
 
     pub fn into_request(self) -> Result<ResearchDispatchRequest> {
+        if self.requires_queue() {
+            bail!(
+                "--kind, --repo and --ref require cloud dispatch without device or queue options"
+            );
+        }
         let kind = self
             .kind
             .as_deref()
@@ -2104,9 +2114,7 @@ async fn annotate_waiting_jobs(seam: &Seam, jobs: &mut [Value]) {
 fn device_id(id: &str) -> bool {
     id.strip_prefix("dev_")
         .or_else(|| id.strip_prefix("src_"))
-        .is_some_and(|s| {
-            s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 fn device_target<'a>(machines: &'a [Value], target: &'a str) -> Result<&'a str> {
@@ -3419,6 +3427,23 @@ async fn dispatch_science_command(
     default_json: bool,
 ) -> Result<()> {
     let as_json = args.exec.json || default_json;
+    if !args.uses_gpu_queue() {
+        let dry_run = args.exec.dry_run;
+        let req = args.into_request()?;
+        if dry_run {
+            return emit(
+                &json!({
+                    "operation": "science.dispatch",
+                    "mode": "cloud",
+                    "dry_run": true,
+                    "request": req,
+                }),
+                as_json,
+            );
+        }
+        let receipt = dispatch_research_job(seam, &req).await?;
+        return emit(&serde_json::to_value(receipt)?, as_json);
+    }
     if args.exec.dry_run && args.target.is_none() && args.command.is_none() {
         let req = args.exec.to_request("science.dispatch", None, false)?;
         let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
@@ -3435,15 +3460,9 @@ async fn dispatch_science_command(
         let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
         return runtime::emit_plan(&plan, as_json);
     }
-    if args.uses_gpu_queue() {
-        let opts = args.into_gpu_queue_options()?;
-        let val = dispatch_gpu_queue(seam, &opts).await?;
-        emit(&val, as_json)
-    } else {
-        let req = args.into_request()?;
-        let receipt = dispatch_research_job(seam, &req).await?;
-        emit(&serde_json::to_value(receipt)?, as_json)
-    }
+    let opts = args.into_gpu_queue_options()?;
+    let val = dispatch_gpu_queue(seam, &opts).await?;
+    emit(&val, as_json)
 }
 
 async fn lookup_item_with_research_fallback(
@@ -5448,6 +5467,45 @@ mod tests {
             err.to_string().contains("no run, study, or job found"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn cloud_dispatch_preserves_checkout_and_limits() {
+        let cli = TestCli::try_parse_from([
+            "hanzo",
+            "dispatch",
+            "--kind",
+            "test",
+            "--repo",
+            "hanzoai/cloud",
+            "--ref",
+            "dd48b758d0",
+            "--command",
+            "sh scripts/test-flow.sh",
+            "--on",
+            "cloud",
+            "--timeout",
+            "15m",
+            "--budget",
+            "2",
+        ])
+        .unwrap();
+        let Some(ScienceCommand::Dispatch(args)) = cli.science.command else {
+            panic!("expected dispatch");
+        };
+        assert!(!args.uses_gpu_queue());
+        let mut preview = (*args).clone();
+        preview.exec.dry_run = true;
+        assert!(!preview.uses_gpu_queue());
+        let mut targeted = preview.clone();
+        targeted.target = Some("dgx".into());
+        assert!(targeted.into_request().is_err());
+        let request = args.into_request().unwrap();
+        assert_eq!(request, preview.into_request().unwrap());
+        assert_eq!(request.repo.as_deref(), Some("hanzoai/cloud"));
+        assert_eq!(request.git_ref.as_deref(), Some("dd48b758d0"));
+        assert_eq!(request.timeout_seconds, Some(900));
+        assert_eq!(request.budget_micro_usd, Some(2_000_000));
     }
 
     #[test]

@@ -1443,8 +1443,9 @@ no aliases and no second spelling. `auth` has `login logout whoami list switch t
 `auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status
 ledger machines jobs start dispatch cancel compare correlate protocol replicate review publish`:
 plural nouns list, `start program|study|hypothesis|run` creates, `jobs cancel ID` and `cancel ID`
-are the only actions. `dispatch` is the managed Science job (`POST /v1/research/dispatch`) on every
-surface; `ledger` is the cloud evidence (`/v1/research/evidence`) on every surface; the local
+are the only actions. A typed `dispatch` uses `POST /v1/research/dispatch` and keeps the repository
+and ref with `--on cloud`. A dry run previews the same request. Queue-only flags conflict with a
+repository checkout. `ledger` reads the cloud evidence (`/v1/research/evidence`). The local
 write-ahead log is `hanzo-research sync`. A word that is no verb of its group is refused in one
 line by `commands::verb::refuse`
 (``hanzo auth: no verb `show`; use `whoami`. Verbs: login, logout, whoami, list, switch, token, link``),

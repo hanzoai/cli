@@ -1,0 +1,19 @@
+name: Science dispatch
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'src/commands/science.rs'
+      - 'src/runtime/target.rs'
+      - '.hanzo/workflows/science.yml'
+permissions:
+  contents: read
+jobs:
+  science:
+    runs-on: linux-any
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -j 2 --bin hanzo commands::science::tests::
