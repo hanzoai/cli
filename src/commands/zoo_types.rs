@@ -12,6 +12,13 @@ pub enum GenerationStage {
     Qat,
     Gating,
     Staged,
+    Evaluating,
+    Qualifying,
+    Blocked,
+    Failed,
+    Held,
+    Withdrawn,
+    Superseded,
     Public,
     Private,
 }
@@ -24,6 +31,13 @@ impl GenerationStage {
             Self::Qat => "qat",
             Self::Gating => "gating",
             Self::Staged => "staged",
+            Self::Evaluating => "evaluating",
+            Self::Qualifying => "qualifying",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::Held => "held",
+            Self::Withdrawn => "withdrawn",
+            Self::Superseded => "superseded",
             Self::Public => "public",
             Self::Private => "private",
         }
@@ -91,10 +105,12 @@ pub struct ZooArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ZooCommand {
+    #[command(flatten)]
+    Research(super::zoo_research::Research),
     /// Aggregated Global AI Zoo summary (`GET /v1/zoo/overview`)
     Overview,
 
-    /// List all 10 canonical AI species with generation readiness (`GET /v1/zoo/families`)
+    /// List registered families with generation readiness (`GET /v1/zoo/families`)
     Families {
         /// Filter by canonical species ID (e.g. `zen`, `kai`, `enso`, `sekai`, `jin`, `satori`, `zoo`, `search`, `guard`, `agents`)
         #[arg(long, value_name = "SPECIES")]
@@ -157,6 +173,7 @@ pub enum ZooCommand {
     },
 
     /// Inspect one Zoo model by ID (`GET /v1/zoo/models/{id}`)
+    #[command(name = "show", visible_alias = "model")]
     Model {
         /// Model identifier
         #[arg(value_name = "ID")]
@@ -224,7 +241,7 @@ pub enum ZooCommand {
     },
 
     /// List Shared Memory Banks, or inspect one bank by ID (`GET /v1/zoo/memory-banks[/{id}]`)
-    #[command(name = "memory-banks")]
+    #[command(name = "memory", visible_alias = "memory-banks")]
     MemoryBanks {
         /// Optional memory bank ID for detail view
         #[arg(value_name = "ID")]
@@ -250,6 +267,7 @@ pub enum ZooCommand {
     Health,
 
     /// Stream live SSE events (`snapshot`, `generation_updated`, `status_update`) from `GET /v1/zoo/stream` (zero polling)
+    #[command(name = "watch", visible_alias = "stream")]
     Stream {
         /// Optional species filter
         #[arg(long, value_name = "SPECIES")]
@@ -266,7 +284,7 @@ pub enum ZooCommand {
         open: bool,
     },
 
-    /// Persist authenticated updates to a generation's stage, 12/12 gates, owner, and blockers (`PUT /v1/zoo/families/{species}/generations/{gen}`)
+    /// Update private generation metadata, owner and blockers (`PUT /v1/zoo/families/{species}/generations/{gen}`)
     #[command(name = "gen-update", visible_alias = "update-gen")]
     UpdateGen {
         /// Canonical species ID (e.g. `zen`)

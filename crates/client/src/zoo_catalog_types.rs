@@ -119,6 +119,8 @@ pub struct MemoryBankRef {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ZooModel {
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -163,6 +165,8 @@ pub struct ZooModel {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelsOut {
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub visibility: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -175,6 +179,8 @@ pub struct ModelsOut {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelDetailOut {
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, serde_json::Value>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub visibility: String,
     #[serde(default)]

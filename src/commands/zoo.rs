@@ -1,7 +1,4 @@
-//! `hanzo zoo` — pure-Rust CLI for the Global AI Zoo (`/v1/zoo/*`) covering
-//! all 10 canonical AI species (`zen` 1–8, `kai`, `enso`, `sekai`, `jin`,
-//! `satori`, `zoo`, `search`, `guard`, `agents`), durable status management,
-//! and zero-polling event-driven SSE streaming.
+//! Hanzo Zoo catalog, private research records and live events.
 
 use std::io::Write;
 use std::time::Duration;
@@ -11,7 +8,7 @@ use hanzo_client::zoo_types::{
     ClaimLeaseRequest, CommonsQuery, ConfirmAuditRequest, DatasetsQuery, FamiliesQuery,
     MemoryBanksQuery, ModelsQuery, PostUpdateRequest, RecordAuditRequest, ReleaseIndexQuery,
     ReleaseLeaseRequest, RenewLeaseRequest, RunsQuery, ScopeQuery, UpdateGenerationRequest,
-    UpdatesQuery, ZooSseParser, ZooStreamQuery,
+    UpdatesQuery, ZooStreamQuery,
 };
 use hanzo_client::{Http, ZooClient};
 use serde::Serialize;
@@ -84,6 +81,9 @@ pub(crate) async fn execute(
 
     let cmd = args.command.unwrap_or(ZooCommand::Overview);
     match cmd {
+        ZooCommand::Research(command) => {
+            return super::zoo_research::run(client, &scope, command, as_json, out).await;
+        }
         ZooCommand::Overview => {
             let res = client.overview(&scope).await?;
             emit(&res, as_json, zoo_render::render_overview, out)?;
@@ -147,6 +147,9 @@ pub(crate) async fn execute(
                 })
                 .await?;
             emit(&res, as_json, zoo_render::render_models, out)?;
+        }
+        ZooCommand::Model { id } if super::zoo_research::is_generation(&id) => {
+            return super::zoo_research::show_generation(client, &scope, &id, as_json, out).await;
         }
         ZooCommand::Model { id } => {
             let res = client.model(&id, &scope).await?;
@@ -259,15 +262,18 @@ pub(crate) async fn execute(
             stream_to_writer(client, &query, as_json, out).await?;
         }
         ZooCommand::Dashboard { open } => {
-            let url = client.dashboard_url();
+            let url = if client.base_url().trim_end_matches('/') == "https://api.hanzo.ai" {
+                String::from("https://zen-zoo.hanzo.app")
+            } else {
+                client.dashboard_url()
+            };
+            if open {
+                webbrowser::open(&url).context("opening Zoo dashboard")?;
+            }
             if as_json {
                 writeln!(out, "{}", serde_json::json!({ "url": url, "opened": open }))?;
             } else {
                 writeln!(out, "{url}")?;
-            }
-            if open {
-                webbrowser::open(&url)
-                    .with_context(|| format!("opening Zoo dashboard URL {url}"))?;
             }
         }
         ZooCommand::UpdateGen {
@@ -479,44 +485,13 @@ pub(crate) async fn stream_to_writer(
     as_json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let mut resp = client.open_stream(query, STREAM_CONNECT_TIMEOUT).await?;
-    let mut parser = ZooSseParser::default();
-    let mut buf = String::new();
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                break;
-            }
-            chunk = resp.chunk() => {
-                match chunk.context("reading Zoo SSE chunk")? {
-                    Some(bytes) => {
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(nl) = buf.find('\n') {
-                            let line = buf[..nl].to_string();
-                            buf.drain(..=nl);
-                            if let Some(ev) = parser.feed_line(&line) {
-                                writeln!(out, "{}", zoo_render::render_sse_event(&ev, as_json))?;
-                                out.flush()?;
-                            }
-                        }
-                    }
-                    None => {
-                        if !buf.is_empty() {
-                            if let Some(ev) = parser.feed_line(&buf) {
-                                writeln!(out, "{}", zoo_render::render_sse_event(&ev, as_json))?;
-                                out.flush()?;
-                            }
-                        }
-                        if let Some(ev) = parser.flush() {
-                            writeln!(out, "{}", zoo_render::render_sse_event(&ev, as_json))?;
-                            out.flush()?;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+    let mut written = Ok(());
+    tokio::select! {
+        stopped = tokio::signal::ctrl_c() => stopped.context("listening for interrupt")?,
+        stream = client.stream_events(query, STREAM_CONNECT_TIMEOUT, |event| {
+            written = writeln!(out, "{}", zoo_render::render_sse_event(&event, as_json)).and_then(|_| out.flush());
+            written.is_ok()
+        }) => stream?,
     }
-    Ok(())
+    written.context("writing Zoo events")
 }

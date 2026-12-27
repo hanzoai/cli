@@ -542,6 +542,7 @@ pub struct GenerationDetailOut {
 /// Request payload for `PUT /v1/zoo/families/{family}/generations/{gen}`.
 /// Unset optional fields are omitted so partial updates preserve server state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateGenerationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
@@ -583,6 +584,7 @@ pub struct UpdateGenerationRequest {
 
 /// Request payload for `POST /v1/zoo/families/{family}/generations/{gen}/updates`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PostUpdateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
@@ -631,7 +633,7 @@ pub struct ZooSseEvent {
     pub raw_data: String,
 }
 
-/// Incremental RFC 8895 / WHATWG Server-Sent Events line parser for `/v1/zoo/stream`.
+/// Incremental WHATWG Server-Sent Events line parser for `/v1/zoo/stream`.
 #[derive(Debug, Default)]
 pub struct ZooSseParser {
     event: String,

@@ -612,7 +612,7 @@ fn parse_zoo(argv: &[&str]) -> crate::commands::zoo_types::ZooArgs {
 }
 
 #[test]
-fn parses_all_18_zoo_subcommands_and_global_flags() {
+fn parses_catalog_and_research_subcommands_and_global_flags() {
     let cases: &[&[&str]] = &[
         &["hanzo", "zoo"],
         &["hanzo", "zoo", "overview", "--org", "hanzo", "--include-private", "--json"],
@@ -698,6 +698,51 @@ fn parses_all_18_zoo_subcommands_and_global_flags() {
             "--revoke",
         ],
     ];
+    for name in [
+        "status",
+        "generations",
+        "benchmarks",
+        "evaluations",
+        "leaderboard",
+        "pareto",
+        "experiments",
+        "papers",
+        "releases",
+        "fleet",
+        "network",
+        "contributions",
+        "rewards",
+        "hypotheses",
+        "portfolio",
+        "claims",
+        "replications",
+        "optimizations",
+        "challenges",
+        "verifications",
+        "revisions",
+    ] {
+        assert!(
+            matches!(
+                parse_zoo(&["hanzo", "zoo", name]).command,
+                Some(ZooCommand::Research(_))
+            ),
+            "{name}"
+        );
+    }
+    for name in [
+        "show",
+        "lineage",
+        "artifacts",
+        "gates",
+        "verify",
+        "receipts",
+        "specimen",
+        "ancestors",
+        "descendants",
+    ] {
+        let _ = parse_zoo(&["hanzo", "zoo", name, "zen7"]);
+    }
+    let _ = parse_zoo(&["hanzo", "zoo", "compare", "zen6", "zen7", "--json"]);
     for argv in cases {
         let _ = parse_zoo(argv);
     }
@@ -755,13 +800,8 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
                 "--stage", "gating",
                 "--summary", "Updated summary",
                 "--owner", "zen-release",
-                "--bf16-gates", "12",
-                "--quant-gates", "12",
-                "--gate-total", "12",
-                "--gate-program", "hanzo-gate-dual-12",
-                "--sha256-verified", "true",
                 "--blocker", "Pending HF upload",
-                "--visibility", "public",
+                "--visibility", "private",
                 "--fencing-token", "7",
                 "--holder", "worker-dgx-1",
                 "--org", "hanzo",
@@ -777,7 +817,7 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
                 "--commit", "deadbeef",
                 "--receipt", "https://api.hanzo.ai/receipts/99",
                 "--metrics", r#"{"bf16":12}"#,
-                "--visibility", "public",
+                "--visibility", "private",
                 "--org", "hanzo",
             ],
             "Posted gate update upd-99",
@@ -880,10 +920,9 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
     assert_eq!(reqs[16].target, "/v1/zoo/families/zen/generations/zen7");
     let put_body: Value = serde_json::from_str(&reqs[16].body).unwrap();
     assert_eq!(put_body["stage"], json!("gating"));
-    assert_eq!(put_body["bf16_gates_passed"], json!(12));
-    assert_eq!(put_body["quant_gates_passed"], json!(12));
-    assert_eq!(put_body["gate_total"], json!(12));
-    assert_eq!(put_body["sha256_verified"], json!(true));
+    for key in ["bf16_gates_passed", "quant_gates_passed", "gate_total", "sha256_verified"] {
+        assert!(put_body.get(key).is_none());
+    }
     assert_eq!(put_body["blockers"], json!(["Pending HF upload"]));
     assert_eq!(put_body["fencing_token"], json!(7));
     assert_eq!(put_body["holder"], json!("worker-dgx-1"));

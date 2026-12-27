@@ -25,6 +25,9 @@ use crate::zoo_types::{
 };
 use crate::API;
 
+#[path = "zoo_research.rs"]
+pub mod research;
+
 /// Typed client for all `/v1/zoo/*` endpoints.
 pub struct ZooClient<T: Transport = Http> {
     wire: Arc<T>,
@@ -65,13 +68,18 @@ impl ZooClient<Http> {
         query: &ZooStreamQuery,
         connect_timeout: Duration,
     ) -> Result<reqwest::Response, Error> {
+        if query.include_private {
+            self.require_iam()?;
+        }
         let url = self.stream_url(query);
         let mut builder = if is_loopback_url(&self.base) {
             reqwest::Client::builder().no_proxy()
         } else {
             tls_builder()
         };
-        builder = builder.connect_timeout(connect_timeout);
+        builder = builder
+            .connect_timeout(connect_timeout)
+            .redirect(reqwest::redirect::Policy::none());
         let client = builder.build().map_err(|e| Error::Wire {
             url: url.clone(),
             cause: e.to_string(),
@@ -83,7 +91,7 @@ impl ZooClient<Http> {
         if let Some(tok) = self.token.as_deref().filter(|s| !s.is_empty()) {
             req = req.bearer_auth(tok);
         }
-        if let Some(org) = self.org.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(org) = self.effective_org(query.org.as_deref()) {
             req = req.header("X-Org-Id", org);
         }
         let resp = req.send().await.map_err(|e| Error::Wire {
@@ -100,6 +108,18 @@ impl ZooClient<Http> {
             };
             return Err(Error::Api { status, body });
         }
+        if !resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+        {
+            return Err(Error::Wire {
+                url,
+                cause: "Zoo did not return an event stream".into(),
+            });
+        }
         Ok(resp)
     }
 
@@ -113,32 +133,43 @@ impl ZooClient<Http> {
     ) -> Result<(), Error> {
         let mut resp = self.open_stream(query, connect_timeout).await?;
         let mut parser = ZooSseParser::default();
-        let mut buf = String::new();
+        // Chunk boundaries can split a Unicode codepoint. Decode complete lines only.
+        let mut pending = Vec::new();
+        let mut size = 0;
         while let Some(chunk) = resp.chunk().await.map_err(|e| Error::Wire {
-            url: self.stream_url(query),
-            cause: e.to_string(),
+            url: "/v1/zoo/stream".into(),
+            cause: e.without_url().to_string(),
         })? {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].to_string();
-                buf.drain(..=nl);
-                if let Some(ev) = parser.feed_line(&line) {
-                    if !on_event(ev) {
+            for bytes in chunk.split_inclusive(|b| *b == b'\n') {
+                size += bytes.len();
+                if size > 4 * 1024 * 1024 {
+                    return Err(Error::Wire {
+                        url: "/v1/zoo/stream".into(),
+                        cause: "SSE frame exceeds 4 MiB".into(),
+                    });
+                }
+                pending.extend_from_slice(bytes);
+                if bytes.last() != Some(&b'\n') {
+                    continue;
+                }
+                let line = std::str::from_utf8(&pending)
+                    .map_err(|_| Error::Wire {
+                        url: "/v1/zoo/stream".into(),
+                        cause: "Invalid UTF-8 in Zoo stream".into(),
+                    })?
+                    .trim_end_matches(['\r', '\n']);
+                if line.is_empty() {
+                    size = 0;
+                }
+                if let Some(event) = parser.feed_line(line) {
+                    if !on_event(event) {
                         return Ok(());
                     }
                 }
+                pending.clear();
             }
         }
-        if !buf.is_empty() {
-            if let Some(ev) = parser.feed_line(&buf) {
-                if !on_event(ev) {
-                    return Ok(());
-                }
-            }
-        }
-        if let Some(ev) = parser.flush() {
-            let _ = on_event(ev);
-        }
+        // Never publish a torn or unframed event at EOF.
         Ok(())
     }
 }
@@ -150,7 +181,7 @@ impl Default for ZooClient<Http> {
 }
 
 impl<T: Transport> ZooClient<T> {
-    /// Construct a `ZooClient` over a custom transport (e.g. a mock stub).
+    /// Construct a `ZooClient` over a configured transport.
     pub fn over(wire: T, base: impl Into<String>) -> Self {
         Self {
             wire: Arc::new(wire),
@@ -304,8 +335,11 @@ impl<T: Transport> ZooClient<T> {
     pub async fn runs(&self, query: &RunsQuery) -> Result<RunsOut, Error> {
         let mut pairs = Vec::new();
         push_opt(&mut pairs, "domain", query.domain.as_deref());
-        push_opt(&mut pairs, "model", query.model.as_deref());
-        push_opt(&mut pairs, "system", query.system.as_deref());
+        push_opt(
+            &mut pairs,
+            "model",
+            query.model.as_deref().or(query.system.as_deref()),
+        );
         push_opt(&mut pairs, "study", query.study.as_deref());
         push_opt(&mut pairs, "benchmark", query.benchmark.as_deref());
         push_opt(&mut pairs, "scientist", query.scientist.as_deref());
@@ -640,7 +674,14 @@ impl<T: Transport> ZooClient<T> {
         body: Option<Value>,
         org_override: Option<&str>,
     ) -> Result<R, Error> {
+        let include_private = query
+            .iter()
+            .any(|(key, value)| *key == "include_private" && value == "true");
+        if method != Method::GET || include_private {
+            self.require_iam()?;
+        }
         let url = self.build_url(path, query);
+        let body_is_read = method == Method::GET;
         let mut req = Request::new(method, url);
         if let Some(tok) = self.token.as_deref().filter(|s| !s.is_empty()) {
             req = req.token(tok);
@@ -654,6 +695,20 @@ impl<T: Transport> ZooClient<T> {
         let reply = self.wire.send(req).await?;
         let status = reply.status;
         let value = reply.ok()?;
+        if !value.is_object() || value.get("operations").is_some() && value.get("stage").is_some() {
+            return Err(Error::Wire {
+                url: "/v1/zoo".into(),
+                cause: "Invalid Zoo response".into(),
+            });
+        }
+        if let Some(visibility) = value.get("visibility").and_then(Value::as_str) {
+            if body_is_read && !include_private && visibility != "public" {
+                return Err(Error::Wire {
+                    url: "/v1/zoo".into(),
+                    cause: "Unexpected Zoo visibility".into(),
+                });
+            }
+        }
         serde_json::from_value(value).map_err(|source| Error::Decode { status, source })
     }
 }
@@ -671,10 +726,10 @@ impl<T: Transport> Clone for ZooClient<T> {
 
 /// Returns true for local loopback HTTP origins (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn is_loopback_url(base: &str) -> bool {
-    let lower = base.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    reqwest::Url::parse(base.trim()).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
 }
 
 fn push_opt(pairs: &mut Vec<(&'static str, String)>, key: &'static str, val: Option<&str>) {
