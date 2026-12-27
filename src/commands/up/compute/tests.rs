@@ -2151,3 +2151,43 @@ async fn nvidia_smi_single_flight_prevents_overlapping_probes_and_recovers_from_
         "guard must reset once the timed-out child is killed and reaped"
     );
 }
+#[test]
+fn sse_peer_states_extracts_optional_ram_and_loaded_models_safely() {
+    let without_metrics = serde_json::json!({
+        "peers": [
+            {"hostname": "dgx", "state": "healthy", "memory_bytes": 130_000_000_000u64}
+        ]
+    });
+    let (map, complete) = parse_sse_peer_states(&without_metrics);
+    assert!(map.is_empty());
+    assert!(!complete);
+
+    let with_metrics = serde_json::json!({
+        "peers": [
+            {
+                "hostname": "van",
+                "state": "healthy",
+                "ram_used_gib": 12.5,
+                "ram_total_gib": 62.0,
+                "loaded": [{"id": "zen7", "port": 36900}]
+            }
+        ]
+    });
+    let (map, complete) = parse_sse_peer_states(&with_metrics);
+    assert!(complete);
+    assert!(map["van"].reachable);
+    let peer = map["van"].last.as_ref().unwrap();
+    assert_eq!(peer.loaded[0].id, "zen-7");
+    assert_eq!(peer.loaded[0].port, Some(36900));
+}
+
+#[test]
+fn stream_control_tracks_visibility_and_peer_hosts_cleanly() {
+    let ctrl = StreamControl::default();
+    assert!(ctrl.is_active());
+    assert!(!ctrl.is_closed());
+    assert!(ctrl.set_peer_hosts(vec![("dgx".into(), "http://10.0.0.19:3690".into())]));
+    assert!(!ctrl.set_peer_hosts(vec![("dgx".into(), "http://10.0.0.19:3690".into())]));
+    assert_eq!(ctrl.peer_hosts().len(), 1);
+    assert_eq!(ctrl.generation(), 0);
+}

@@ -654,6 +654,21 @@ pub(crate) enum NetworkCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Show metered local or cluster compute cost (CPU/GPU/RAM/disk/kWh + HIP-0310 market rate)
+    ComputeCost {
+        /// Time window: all | 1h | 24h | 7d | 30d
+        #[arg(long, default_value = "all")]
+        window: String,
+        /// Maximum number of recent runs to include per node
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Aggregate across all discovered mesh peers in addition to this machine
+        #[arg(long)]
+        cluster: bool,
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

@@ -121,26 +121,45 @@ pub(crate) fn node_dir_path() -> PathBuf {
 }
 
 /// Resolve a file under `~/.hanzo/node/<name>`, falling back read-only to
-/// `~/.hanzo/<name>` (where some `hanzod` builds bind `hanzod.zap.sock`) and
-/// legacy `~/.local/share/hanzo/<name>` when absent and `HANZO_DATA_DIR` is not
-/// explicitly overridden.
+/// platform data directories (`~/Library/Application Support/hanzo/<name>`,
+/// `~/.local/share/hanzo/<name>`) first, then `~/.hanzo/<name>` when absent and
+/// `HANZO_DATA_DIR` is not explicitly overridden. Checking platform data dirs
+/// before `~/.hanzo/` avoids colliding with `local_zap`'s raw binary push UDS
+/// socket (`~/.hanzo/hanzod.zap.sock`) when `hanzod` runs in `data_local_dir`.
 pub(crate) fn resolve_existing_node_file(name: &str) -> PathBuf {
-    let primary = node_dir_path().join(name);
-    if primary.exists() || is_custom_data_dir() {
+    resolve_existing_node_file_in(
+        &node_dir_path(),
+        &hanzo_home(),
+        &legacy_data_dirs(),
+        is_custom_data_dir(),
+        is_custom_home(),
+        name,
+    )
+}
+
+pub(crate) fn resolve_existing_node_file_in(
+    node_dir: &Path,
+    hanzo_home_dir: &Path,
+    legacy_dirs: &[PathBuf],
+    custom_data_dir: bool,
+    custom_home: bool,
+    name: &str,
+) -> PathBuf {
+    let primary = node_dir.join(name);
+    if primary.exists() || custom_data_dir {
         return primary;
     }
-    let home_root = hanzo_home().join(name);
+    if !custom_home {
+        for dir in legacy_dirs {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    let home_root = hanzo_home_dir.join(name);
     if home_root.exists() {
         return home_root;
-    }
-    if is_custom_home() {
-        return primary;
-    }
-    for dir in legacy_data_dirs() {
-        let cand = dir.join(name);
-        if cand.exists() {
-            return cand;
-        }
     }
     primary
 }
@@ -326,5 +345,33 @@ mod tests {
         std::fs::write(&dest, b"updated").unwrap();
         assert!(!migrate_file_once(&dest, std::slice::from_ref(&legacy), true).unwrap());
         assert_eq!(std::fs::read(&dest).unwrap(), b"updated");
+    }
+
+    #[test]
+    fn resolve_existing_node_file_prefers_platform_data_dir_over_dot_hanzo_push_sock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node_dir = tmp.path().join("node");
+        let home_dir = tmp.path().join("dot_hanzo");
+        let app_support = tmp.path().join("app_support_hanzo");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&app_support).unwrap();
+
+        // Simulate `local_zap` creating `~/.hanzo/hanzod.zap.sock` while the
+        // daemon's ZAP-HTTP socket lives in `Application Support/hanzo/`.
+        let push_sock = home_dir.join("hanzod.zap.sock");
+        let zap_http_sock = app_support.join("hanzod.zap.sock");
+        std::fs::write(&push_sock, b"").unwrap();
+        std::fs::write(&zap_http_sock, b"").unwrap();
+
+        let got = resolve_existing_node_file_in(
+            &node_dir,
+            &home_dir,
+            std::slice::from_ref(&app_support),
+            false,
+            false,
+            "hanzod.zap.sock",
+        );
+        assert_eq!(got, zap_http_sock);
     }
 }

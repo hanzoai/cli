@@ -652,6 +652,25 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 revoke_key,
                 json,
             } => commands::participation::leave(config, network, !no_drain, revoke_key, json).await,
+            NetworkCommands::ComputeCost {
+                window,
+                limit,
+                cluster,
+                json,
+            } => {
+                commands::daemon::run(
+                    config,
+                    commands::daemon::DaemonArgs {
+                        command: Some(commands::daemon::DaemonCommand::ComputeCost {
+                            window,
+                            limit,
+                            cluster,
+                            json,
+                        }),
+                    },
+                )
+                .await
+            }
         },
         CloudCommands::Wallet { command } => match command {
             WalletCommands::Show => commands::wallet::show(config),

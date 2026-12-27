@@ -25,6 +25,8 @@ use std::io::{self, Stdout};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Top-level view modes in the dashboard.
@@ -176,6 +178,64 @@ pub struct CloudService {
 /// One fleet read: the registry's rows, or why there are none (the error's own text).
 pub type Fleet = std::result::Result<crate::commands::monitor::ClusterTelemetry, String>;
 
+struct TelemetryControl {
+    active: AtomicBool,
+    closed: AtomicBool,
+    refresh_gen: AtomicU64,
+    wake: tokio::sync::Notify,
+}
+
+impl TelemetryControl {
+    fn new(active: bool) -> Self {
+        Self {
+            active: AtomicBool::new(active),
+            closed: AtomicBool::new(false),
+            refresh_gen: AtomicU64::new(0),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn generation(&self) -> u64 {
+        self.refresh_gen.load(Ordering::Relaxed)
+    }
+
+    async fn wait_active(&self) -> bool {
+        loop {
+            if self.is_closed() {
+                return false;
+            }
+            if self.is_active() {
+                return true;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    async fn sleep_or_wake(&self, dur: Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => !self.is_closed(),
+            _ = self.wake.notified() => !self.is_closed(),
+        }
+    }
+}
+
+struct TelemetryGuard(Arc<TelemetryControl>);
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+        self.0.wake.notify_waiters();
+    }
+}
+
 pub struct App {
     pub current_view: DashboardView,
 
@@ -204,6 +264,7 @@ pub struct App {
 
     // Diagnostics & Meta
     pub router_online: bool,
+    pub iam_online: bool,
     /// The fleet machine models deploy to, by its registered name; empty until picked.
     pub target_node: String,
     pub status_message: Option<(String, Instant)>,
@@ -212,6 +273,8 @@ pub struct App {
     /// The last fleet read off `/v1/devices`, or the sentence it failed with.
     pub fleet: Option<Fleet>,
     pub fleet_rx: Option<std::sync::mpsc::Receiver<Fleet>>,
+    telemetry_ctrl: Option<Arc<TelemetryControl>>,
+    _telemetry_guard: Option<TelemetryGuard>,
     /// Where the sandbox list is kept (`~/.hanzo/sandboxes.json`), or nowhere:
     /// an App built to print from, or in a test, persists nothing.
     store: Option<PathBuf>,
@@ -232,22 +295,7 @@ impl App {
 
     pub fn new(store: Option<PathBuf>) -> Self {
         let router_live = Self::probe_router();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut cfg = crate::config::Config::load(None).unwrap_or_default();
-                loop {
-                    let fleet = crate::commands::monitor::collect_telemetry(&mut cfg)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    if tx.send(fleet).is_err() {
-                        break;
-                    }
-                    tokio::time::sleep(super::compute::FLEET).await;
-                }
-            });
-        }
+        let iam_live = Self::probe_iam();
 
         let mut app = Self {
             current_view: DashboardView::Compute,
@@ -270,12 +318,15 @@ impl App {
             selected_service_row: 0,
 
             router_online: router_live,
+            iam_online: iam_live,
             target_node: String::new(),
             status_message: None,
             should_quit: false,
             next_id: 1,
             fleet: None,
-            fleet_rx: Some(rx),
+            fleet_rx: None,
+            telemetry_ctrl: None,
+            _telemetry_guard: None,
             store,
         };
 
@@ -298,6 +349,77 @@ impl App {
         app
     }
 
+    /// Starts the background fleet telemetry reader for interactive views that
+    /// display fleet device models/usage (`Sandboxes`, `LocalModels`, `CloudServices`, `Usage`).
+    /// Stays paused while on `Compute` or `Savings` to avoid duplicating `compute`'s `/v1/devices` polls.
+    pub fn start_telemetry(&mut self) {
+        if self.telemetry_ctrl.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctrl = Arc::new(TelemetryControl::new(Self::needs_telemetry(
+            self.current_view,
+        )));
+        let task_ctrl = ctrl.clone();
+        handle.spawn(async move {
+            let mut cfg = crate::config::Config::load(None).unwrap_or_default();
+            let mut last_run: Option<Instant> = None;
+            let mut last_gen = task_ctrl.generation();
+            loop {
+                if !task_ctrl.wait_active().await {
+                    break;
+                }
+                let cur_gen = task_ctrl.generation();
+                if cur_gen == last_gen {
+                    if let Some(prev) = last_run {
+                        let cadence = super::compute::FLEET;
+                        if prev.elapsed() < cadence {
+                            if !task_ctrl.sleep_or_wake(cadence - prev.elapsed()).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let fleet = crate::commands::monitor::collect_telemetry(&mut cfg)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                last_run = Some(Instant::now());
+                last_gen = cur_gen;
+                if tx.send(fleet).is_err() {
+                    break;
+                }
+                if !task_ctrl.sleep_or_wake(super::compute::FLEET).await {
+                    break;
+                }
+            }
+        });
+        self.fleet_rx = Some(rx);
+        self._telemetry_guard = Some(TelemetryGuard(ctrl.clone()));
+        self.telemetry_ctrl = Some(ctrl);
+    }
+
+    fn needs_telemetry(view: DashboardView) -> bool {
+        !matches!(view, DashboardView::Compute | DashboardView::Savings)
+    }
+
+    fn sync_view_pollers(&self) {
+        self.compute
+            .set_active(self.current_view == DashboardView::Compute);
+        self.savings
+            .set_active(self.current_view == DashboardView::Savings);
+        if let Some(ctrl) = &self.telemetry_ctrl {
+            let want = Self::needs_telemetry(self.current_view);
+            let was = ctrl.active.swap(want, Ordering::Relaxed);
+            if want && !was {
+                ctrl.wake.notify_waiters();
+            }
+        }
+    }
+
     /// Fast non-blocking helper to probe socket address connectivity
     pub fn probe_addr(addr: &str) -> bool {
         if let Ok(mut addrs) = addr.to_socket_addrs() {
@@ -310,15 +432,34 @@ impl App {
 
     /// This host's `hanzo-router` service (`hanzo engine up` keeps it on :1235).
     fn probe_router() -> bool {
+        if crate::commands::host::hermetic_isolated() {
+            return false;
+        }
         Self::probe_addr("127.0.0.1:1235")
     }
 
-    pub fn poll_telemetry(&mut self) {
+    /// This host's `hanzod` daemon (ZAP socket on Unix, :3690 TCP fallback).
+    fn probe_iam() -> bool {
+        if crate::commands::host::hermetic_isolated() {
+            return false;
+        }
+        #[cfg(unix)]
+        if crate::commands::host::zap_socket()
+            .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok())
+        {
+            return true;
+        }
+        Self::probe_addr("127.0.0.1:3690")
+    }
+
+    pub fn poll_telemetry(&mut self) -> bool {
         if let Some(rx) = &self.fleet_rx {
             if let Some(fleet) = rx.try_iter().last() {
                 self.apply_telemetry(fleet);
+                return true;
             }
         }
+        false
     }
 
     /// Takes one fleet read: the models list is rebuilt from it, and a failed read
@@ -1000,6 +1141,7 @@ impl App {
 
     pub fn set_view(&mut self, view: DashboardView) {
         self.current_view = view;
+        self.sync_view_pollers();
         self.set_status(format!("→ Switched to {}", view.title()));
     }
 
@@ -1376,12 +1518,18 @@ impl App {
     }
 
     pub fn refresh_all(&mut self) {
+        self.compute.refresh();
         self.savings.refresh();
+        if let Some(ctrl) = &self.telemetry_ctrl {
+            ctrl.refresh_gen.fetch_add(1, Ordering::Relaxed);
+            ctrl.wake.notify_waiters();
+        }
         let live = Self::discover_host_agents();
         if !live.is_empty() {
             self.sandboxes = live;
         }
         self.router_online = Self::probe_router();
+        self.iam_online = Self::probe_iam();
         self.local_models = Self::build_local_models(self.telemetry());
         self.cloud_services = Self::seed_cloud_services(self.router_online);
         self.set_status("✓ Telemetry refreshed: discovered live host agents & fleet");
@@ -1537,40 +1685,60 @@ pub fn run_dashboard() -> Result<()> {
     // Only the interactive console reads the machine and beats; `sbx ls` and
     // friends build an App to print from and must not.
     app.compute = super::compute::Board::start();
-    app.savings = super::savings::Board::start();
+    app.savings = super::savings::Board::start_paused();
+    app.start_telemetry();
+    app.sync_view_pollers();
     run_app_loop(&mut terminal, &mut app)
 }
 
 fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
-    let tick_rate = Duration::from_millis(200);
-    let mut last_tick = Instant::now();
+    let poll_timeout = Duration::from_millis(500);
+    let idle_redraw = Duration::from_secs(5);
+    let mut last_draw = Instant::now();
+    let mut dirty = true;
 
     loop {
-        app.poll_telemetry();
-        app.compute.poll();
+        let mut changed = app.poll_telemetry();
+        changed |= app.compute.poll();
         if let Some(notice) = app.compute.notice.take() {
             app.set_status(notice);
+            changed = true;
         }
-        app.savings.poll();
-        terminal.draw(|f| ui(f, app))?;
+        if app.compute.models_state == super::compute::Reading::Ok || !app.compute.caps.is_empty() {
+            if !app.iam_online {
+                app.iam_online = true;
+                changed = true;
+            }
+        }
+        changed |= app.savings.poll();
+        if changed || dirty || last_draw.elapsed() >= idle_redraw {
+            terminal.draw(|f| ui(f, app))?;
+            last_draw = Instant::now();
+            dirty = false;
+        }
 
-        let timeout = tick_rate
-            .checked_sub(last_tick.elapsed())
-            .unwrap_or_else(|| Duration::from_millis(0));
-
-        if event::poll(timeout)? {
+        if event::poll(poll_timeout)? {
             match event::read()? {
-                Event::Key(key) => app.handle_key(key),
+                Event::Key(key) => {
+                    app.handle_key(key);
+                    dirty = true;
+                }
                 Event::Mouse(m) => {
                     let s = terminal.size()?;
                     app.handle_mouse(m, Rect::new(0, 0, s.width, s.height));
+                    dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    dirty = true;
                 }
                 _ => {}
             }
         }
 
-        if last_tick.elapsed() >= tick_rate {
-            last_tick = Instant::now();
+        // Clear status banner cleanly when its 4s window expires.
+        if app.status_message.is_some() && app.current_status().is_none() {
+            app.status_message = None;
+            dirty = true;
         }
 
         if app.should_quit {
@@ -1712,7 +1880,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     } else {
         ("○ router", Color::DarkGray)
     };
-    let iam_online = App::probe_addr("127.0.0.1:3690");
+    let iam_online = app.iam_online;
     let (iam_status, iam_color) = if iam_online {
         ("● iam:3690", Color::Cyan)
     } else {
@@ -3311,5 +3479,20 @@ mod tests {
             !text.contains("v§"),
             "Sandboxes TUI must not render broken v§ glyph"
         );
+    }
+
+    #[test]
+    fn non_interactive_app_spawns_no_pollers_and_visibility_gates_telemetry() {
+        let app = App::new(None);
+        assert!(
+            app.fleet_rx.is_none(),
+            "App::new must not spawn background fleet polling"
+        );
+        assert!(!App::needs_telemetry(DashboardView::Compute));
+        assert!(!App::needs_telemetry(DashboardView::Savings));
+        assert!(App::needs_telemetry(DashboardView::Sandboxes));
+        assert!(App::needs_telemetry(DashboardView::LocalModels));
+        assert!(App::needs_telemetry(DashboardView::CloudServices));
+        assert!(App::needs_telemetry(DashboardView::Usage));
     }
 }

@@ -17,10 +17,10 @@
 //!
 //! A source that did not answer is shown as unavailable, never as zero.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use ratatui::{
@@ -52,9 +52,10 @@ pub const GATEWAYS: [(u16, &str); 7] = [
     (8793, "kilo"),
 ];
 
-/// How often the local gateways are read, and the cloud.
-const LOCAL: Duration = Duration::from_secs(2);
-const CLOUD: Duration = Duration::from_secs(10);
+/// How often the local gateways / node compute-cost are read, and the cloud,
+/// while the Savings page is visible.
+const LOCAL: Duration = Duration::from_secs(30);
+const CLOUD: Duration = Duration::from_secs(60);
 
 // ---- what a gateway answers ---------------------------------------------------
 
@@ -120,12 +121,58 @@ pub struct Estimated {
 pub enum Update {
     Cloud(Result<Value, String>),
     Gateways(Vec<Gateway>),
+    ClusterCompute(Result<Value, String>),
 }
 
-/// Shared with the readers: the range the page shows, and a nudge to read now.
+/// Shared with the readers: the range, visibility gate, and wake signal.
 struct Live {
     range: AtomicUsize,
+    active: AtomicBool,
+    closed: AtomicBool,
+    refresh_gen: AtomicU64,
     wake: Notify,
+}
+
+impl Live {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn generation(&self) -> u64 {
+        self.refresh_gen.load(Ordering::Relaxed)
+    }
+
+    async fn wait_active(&self) -> bool {
+        loop {
+            if self.is_closed() {
+                return false;
+            }
+            if self.is_active() {
+                return true;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    async fn sleep_or_wake(&self, dur: Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => !self.is_closed(),
+            _ = self.wake.notified() => !self.is_closed(),
+        }
+    }
+}
+
+struct LiveGuard(Arc<Live>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+        self.0.wake.notify_waiters();
+    }
 }
 
 /// The page's state.
@@ -134,44 +181,70 @@ pub struct Board {
     pub range: usize,
     pub cloud: Option<Result<Value, String>>,
     pub gateways: Vec<Gateway>,
+    pub cluster_compute: Option<Result<Value, String>>,
     /// A scan of the gateway ports has finished at least once.
     pub scanned: bool,
     rx: Option<Receiver<Update>>,
     live: Option<Arc<Live>>,
+    _guard: Option<LiveGuard>,
 }
 
 impl Board {
-    /// A board fed by background readers on the current tokio runtime. Without a
-    /// runtime (a unit test) it is a board nobody feeds.
-    pub fn start() -> Board {
+    /// Starts background readers paused until [`Board::set_active(true)`] is called
+    /// (when the Savings view becomes visible). Without a runtime (a unit test) it
+    /// is a board nobody feeds.
+    pub fn start_paused() -> Board {
+        Self::start_with_active(false)
+    }
+
+    fn start_with_active(active: bool) -> Board {
         let (tx, rx) = channel();
         let live = Arc::new(Live {
             range: AtomicUsize::new(0),
+            active: AtomicBool::new(active),
+            closed: AtomicBool::new(false),
+            refresh_gen: AtomicU64::new(0),
             wake: Notify::new(),
         });
+        let mut spawned = false;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            spawned = true;
             let (tx_cloud, shared) = (tx.clone(), live.clone());
             handle.spawn(async move {
                 let mut cfg = Config::load(None).unwrap_or_default();
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = shared.generation();
                 loop {
-                    let range = RANGES[shared.range.load(Ordering::Relaxed) % RANGES.len()];
-                    let query = vec![format!("range={range}")];
-                    if tx_cloud
-                        .send(Update::Cloud(
-                            savings::summary(&mut cfg, crate::iam::paths::DEFAULT_BRAND, &query)
-                                .await,
-                        ))
-                        .is_err()
-                    {
+                    if !shared.wait_active().await {
                         break;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(CLOUD) => {}
-                        _ = shared.wake.notified() => {}
+                    let cur_gen = shared.generation();
+                    if cur_gen == last_gen {
+                        if let Some(prev) = last_run {
+                            if prev.elapsed() < CLOUD {
+                                if !shared.sleep_or_wake(CLOUD - prev.elapsed()).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let range = RANGES[shared.range.load(Ordering::Relaxed) % RANGES.len()];
+                    let query = vec![format!("range={range}")];
+                    let res =
+                        savings::summary(&mut cfg, crate::iam::paths::DEFAULT_BRAND, &query).await;
+                    last_run = Some(Instant::now());
+                    last_gen = cur_gen;
+                    if tx_cloud.send(Update::Cloud(res)).is_err() {
+                        break;
+                    }
+                    if !shared.sleep_or_wake(CLOUD).await {
+                        break;
                     }
                 }
             });
             let shared = live.clone();
+            let tx_gw = tx.clone();
             handle.spawn(async move {
                 let Ok(client) = reqwest::Client::builder()
                     .timeout(Duration::from_millis(800))
@@ -179,36 +252,112 @@ impl Board {
                 else {
                     return;
                 };
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = shared.generation();
                 loop {
-                    let range = RANGES[shared.range.load(Ordering::Relaxed) % RANGES.len()];
-                    if tx
-                        .send(Update::Gateways(
-                            scan(&client, since(range, Utc::now())).await,
-                        ))
-                        .is_err()
-                    {
+                    if !shared.wait_active().await {
                         break;
                     }
-                    tokio::time::sleep(LOCAL).await;
+                    let cur_gen = shared.generation();
+                    if cur_gen == last_gen {
+                        if let Some(prev) = last_run {
+                            if prev.elapsed() < LOCAL {
+                                if !shared.sleep_or_wake(LOCAL - prev.elapsed()).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let range = RANGES[shared.range.load(Ordering::Relaxed) % RANGES.len()];
+                    let gws = scan(&client, since(range, Utc::now())).await;
+                    last_run = Some(Instant::now());
+                    last_gen = cur_gen;
+                    if tx_gw.send(Update::Gateways(gws)).is_err() {
+                        break;
+                    }
+                    if !shared.sleep_or_wake(LOCAL).await {
+                        break;
+                    }
+                }
+            });
+            let tx_compute = tx;
+            let live_compute = live.clone();
+            handle.spawn(async move {
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = live_compute.generation();
+                loop {
+                    if !live_compute.wait_active().await {
+                        break;
+                    }
+                    let cur_gen = live_compute.generation();
+                    if cur_gen == last_gen {
+                        if let Some(prev) = last_run {
+                            if prev.elapsed() < LOCAL {
+                                if !live_compute.sleep_or_wake(LOCAL - prev.elapsed()).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let range = RANGES[live_compute.range.load(Ordering::Relaxed) % RANGES.len()];
+                    let route = format!(
+                        "{}?window={range}&limit=10",
+                        crate::commands::daemon::NODE_COMPUTE_COST
+                    );
+                    // Native ZAP socket primary (`hanzod.zap.sock`) via `daemon::node`.
+                    let res = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        crate::commands::daemon::node(hanzo_client::Method::GET, &route, None),
+                    )
+                    .await
+                    {
+                        Ok(r) => r.map_err(|e| e.to_string()),
+                        Err(_) => Err("hanzod ZAP request timed out".into()),
+                    };
+                    last_run = Some(Instant::now());
+                    last_gen = cur_gen;
+                    if tx_compute.send(Update::ClusterCompute(res)).is_err() {
+                        break;
+                    }
+                    if !live_compute.sleep_or_wake(LOCAL).await {
+                        break;
+                    }
                 }
             });
         }
+        let guard = spawned.then(|| LiveGuard(live.clone()));
         Board {
             rx: Some(rx),
-            live: Some(live),
+            live: spawned.then_some(live),
+            _guard: guard,
             ..Default::default()
         }
     }
 
-    /// Take everything the readers have sent since the last frame.
-    pub fn poll(&mut self) {
+    /// Pause or resume background polling when the Savings view is hidden or shown.
+    pub fn set_active(&self, active: bool) {
+        if let Some(live) = &self.live {
+            let was = live.active.swap(active, Ordering::Relaxed);
+            if active && !was {
+                live.wake.notify_waiters();
+            }
+        }
+    }
+
+    /// Take everything the readers have sent since the last frame, returning true
+    /// when at least one update was applied.
+    pub fn poll(&mut self) -> bool {
         let updates: Vec<Update> = match &self.rx {
             Some(rx) => rx.try_iter().collect(),
-            None => return,
+            None => return false,
         };
+        let changed = !updates.is_empty();
         for u in updates {
             self.apply(u);
         }
+        changed
     }
 
     pub fn apply(&mut self, update: Update) {
@@ -218,6 +367,7 @@ impl Board {
                 self.gateways = g;
                 self.scanned = true;
             }
+            Update::ClusterCompute(c) => self.cluster_compute = Some(c),
         }
     }
 
@@ -227,11 +377,12 @@ impl Board {
         self.refresh();
     }
 
-    /// Read the cloud now.
+    /// Read the cloud, local gateways, and node compute-cost now.
     pub fn refresh(&self) {
         if let Some(live) = &self.live {
             live.range.store(self.range, Ordering::Relaxed);
-            live.wake.notify_one();
+            live.refresh_gen.fetch_add(1, Ordering::Relaxed);
+            live.wake.notify_waiters();
         }
     }
 
@@ -255,22 +406,22 @@ pub fn since(range: &str, now: DateTime<Utc>) -> String {
     (now - back).to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Ask every default port; the ones that answer a savings summary are gateways.
+/// Ask every default port concurrently without spawning separate tasks;
+/// the ones that answer a savings summary are gateways.
 async fn scan(client: &reqwest::Client, from: String) -> Vec<Gateway> {
-    let tasks: Vec<_> = GATEWAYS
-        .iter()
-        .map(|&(port, name)| {
-            let (client, from) = (client.clone(), from.clone());
-            tokio::spawn(async move { probe(&client, port, name, &from).await })
-        })
-        .collect();
-    let mut out = Vec::new();
-    for t in tasks {
-        if let Ok(Some(g)) = t.await {
-            out.push(g);
-        }
-    }
-    out
+    let (g0, g1, g2, g3, g4, g5, g6) = tokio::join!(
+        probe(client, GATEWAYS[0].0, GATEWAYS[0].1, &from),
+        probe(client, GATEWAYS[1].0, GATEWAYS[1].1, &from),
+        probe(client, GATEWAYS[2].0, GATEWAYS[2].1, &from),
+        probe(client, GATEWAYS[3].0, GATEWAYS[3].1, &from),
+        probe(client, GATEWAYS[4].0, GATEWAYS[4].1, &from),
+        probe(client, GATEWAYS[5].0, GATEWAYS[5].1, &from),
+        probe(client, GATEWAYS[6].0, GATEWAYS[6].1, &from),
+    );
+    [g0, g1, g2, g3, g4, g5, g6]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 async fn probe(client: &reqwest::Client, port: u16, name: &str, from: &str) -> Option<Gateway> {
@@ -319,6 +470,7 @@ fn panel(title: String) -> Block<'static> {
 
 pub fn render(f: &mut Frame, area: Rect, b: &Board) {
     let plans = b.plans();
+    let compute_h = if b.cluster_compute.is_some() { 5 } else { 0 };
     let below = if plans.is_empty() {
         0
     } else {
@@ -326,7 +478,11 @@ pub fn render(f: &mut Frame, area: Rect, b: &Board) {
     };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(below)])
+        .constraints([
+            Constraint::Min(8),
+            Constraint::Length(compute_h),
+            Constraint::Length(below),
+        ])
         .split(area);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -334,9 +490,54 @@ pub fn render(f: &mut Frame, area: Rect, b: &Board) {
         .split(rows[0]);
     render_cloud(f, cols[0], b);
     render_local(f, cols[1], b);
-    if below > 0 {
-        render_plans(f, rows[1], &plans);
+    if compute_h > 0 {
+        render_cluster_compute(f, rows[1], b);
     }
+    if below > 0 {
+        render_plans(f, rows[2], &plans);
+    }
+}
+
+fn render_cluster_compute(f: &mut Frame, area: Rect, b: &Board) {
+    let range = RANGES[b.range % RANGES.len()];
+    let block = panel(format!(" local node compute · {range} (via ZAP · not added to cloud) "));
+    let mut lines: Vec<Line> = Vec::new();
+    match &b.cluster_compute {
+        None => {}
+        Some(Err(why)) => {
+            lines.push(Line::from(dim(format!("  {why}"))));
+        }
+        Some(Ok(doc)) => {
+            let totals = doc.get("totals");
+            let val_f = |k: &str| totals.and_then(|t| t.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
+            let val_u = |k: &str| totals.and_then(|t| t.get(k)).and_then(Value::as_u64).unwrap_or(0);
+            let rec = val_u("records");
+            let cpu_h = val_f("cpu_core_hours");
+            let gpu_h = val_f("gpu_vram_gb_hours");
+            let ram_h = val_f("ram_gb_hours");
+            let kwh = val_f("estimated_kwh");
+            let elec = val_f("electricity_usd");
+            let mkt = val_f("total_cost_usd");
+            lines.push(Line::from(vec![
+                bold("  hardware    ", Color::Cyan),
+                Span::raw(format!(
+                    "{rec} runs · {cpu_h:.3} CPU core-h · {gpu_h:.3} GPU VRAM-GB-h · {ram_h:.3} RAM GB-h"
+                )),
+            ]));
+            lines.push(Line::from(vec![
+                bold("  cost/power  ", Color::White),
+                Span::raw(format!(
+                    "{kwh:.4} kWh (est. ${elec:.4} electricity) · HIP-0310 market equiv ${mkt:.4}"
+                )),
+            ]));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn render_cloud(f: &mut Frame, area: Rect, b: &Board) {
@@ -753,5 +954,46 @@ mod tests {
         assert!(probe(&client, 1, "default", "2026-10-10T12:00:00Z")
             .await
             .is_none());
+    }
+
+    #[test]
+    fn cluster_compute_panel_renders_measured_cycles_energy_and_hip0310_market_usd() {
+        let mut b = Board::default();
+        b.apply(Update::ClusterCompute(Ok(json!({
+            "totals": {
+                "records": 4,
+                "cpu_core_hours": 1.250,
+                "gpu_vram_gb_hours": 8.500,
+                "ram_gb_hours": 3.000,
+                "estimated_kwh": 0.0950,
+                "electricity_usd": 0.0142,
+                "total_cost_usd": 0.2310
+            }
+        }))));
+        let text = screen(&b);
+        assert!(text.contains("via ZAP"), "{text}");
+        assert!(text.contains("4 runs"), "{text}");
+        assert!(text.contains("1.250 CPU core-h"), "{text}");
+        assert!(text.contains("8.500 GPU VRAM-GB-h"), "{text}");
+        assert!(text.contains("0.0950 kWh"), "{text}");
+        assert!(text.contains("HIP-0310 market equiv $0.2310"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn paused_savings_board_stays_idle_until_activated_and_drops_cleanly() {
+        let mut b = Board::start_paused();
+        assert!(!b.live.as_ref().unwrap().is_active());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !b.poll(),
+            "paused board must not scan or poll while Savings view is hidden"
+        );
+        b.set_active(true);
+        assert!(b.live.as_ref().unwrap().is_active());
+        b.set_active(false);
+        assert!(!b.live.as_ref().unwrap().is_active());
+        let live = b.live.clone().unwrap();
+        drop(b);
+        assert!(live.is_closed(), "dropping Board must close background tasks");
     }
 }

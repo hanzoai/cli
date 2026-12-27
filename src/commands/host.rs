@@ -202,7 +202,19 @@ pub(crate) async fn probe_daemon(addr: &str) -> DaemonProbe {
             http_addr: effective_addr,
         };
     };
-    probe_daemon_in(&dir, &effective_addr).await
+    let primary = probe_daemon_in(&dir, &effective_addr).await;
+    if !matches!(primary, DaemonProbe::NotRunning { .. }) || crate::paths::is_custom_data_dir() {
+        return primary;
+    }
+    if let Ok(sock) = zap_socket() {
+        if let Some(alt_dir) = sock.parent().filter(|p| *p != dir.as_path()) {
+            let alt = probe_daemon_in(alt_dir, &effective_addr).await;
+            if !matches!(alt, DaemonProbe::NotRunning { .. }) {
+                return alt;
+            }
+        }
+    }
+    primary
 }
 
 /// Probe a `hanzod` instance rooted in `dir` (read-only; never spawns or mutates).

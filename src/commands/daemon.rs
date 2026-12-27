@@ -118,6 +118,21 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_enable: bool,
     },
+    /// Show metered local or cluster compute cost (CPU/GPU/RAM/disk/kWh + HIP-0310 market rate)
+    ComputeCost {
+        /// Time window: all | 1h | 24h | 7d | 30d
+        #[arg(long, default_value = "all")]
+        window: String,
+        /// Maximum number of recent runs to include per node
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Aggregate across all discovered mesh peers in addition to this machine
+        #[arg(long)]
+        cluster: bool,
+        /// Emit raw JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -212,6 +227,12 @@ pub async fn run(cfg: &mut Config, args: DaemonArgs) -> Result<()> {
             print,
             no_enable,
         } => install_daemon(user, bin, print, no_enable),
+        DaemonCommand::ComputeCost {
+            window,
+            limit,
+            cluster,
+            json,
+        } => compute_cost(cfg, &window, limit, cluster, json).await,
     }
 }
 
@@ -796,6 +817,20 @@ async fn status(cfg: &mut Config, as_json: bool) -> Result<()> {
         let rack = mp.get("self_rack").and_then(Value::as_str).unwrap_or("-");
         println!("  discovery {dc} · {healthy} healthy peer(s) · rack {rack}");
     }
+    if let Some(tw) = info.get("tasks_worker").and_then(Value::as_object) {
+        let zap_up = tw
+            .get("zap_connected")
+            .or_else(|| tw.get("sse_connected"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let zap_tr = tw
+            .get("zap_transport")
+            .and_then(Value::as_str)
+            .unwrap_or(if zap_up { "zap" } else { "disconnected" });
+        let wid = tw.get("worker_id").and_then(Value::as_str).unwrap_or("-");
+        let linked = tw.get("linked").and_then(Value::as_bool).unwrap_or(false);
+        println!("  worker    {wid} · linked={linked} · zap_connected={zap_up} ({zap_tr})");
+    }
     println!(
         "  roles     node_operator=on · compute_provider={} · prover={} · consensus_validator={}",
         if roles["compute_provider"]["active"]
@@ -1167,6 +1202,371 @@ pub(crate) const NODE_SHARE_POLICY: &str = "/v1/node/share-policy";
 pub(crate) const NODE_NETWORK_WORKER: &str = "/v1/node/network-worker";
 /// The mining worker (`hanzo mine start|stop|status`).
 pub(crate) const NODE_MINE: &str = "/v1/node/mine";
+/// Local compute cost summary (`hanzo network compute-cost` / `hanzo daemon compute-cost`).
+pub(crate) const NODE_COMPUTE_COST: &str = "/v1/node/compute-cost";
+
+fn normalize_compute_window(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => Ok("all"),
+        "1h" => Ok("1h"),
+        "24h" => Ok("24h"),
+        "7d" => Ok("7d"),
+        "30d" => Ok("30d"),
+        other => bail!("invalid compute-cost window '{other}'; expected one of: all, 1h, 24h, 7d, 30d"),
+    }
+}
+
+fn peer_http_base(mesh_addr: &str) -> Option<String> {
+    let trimmed = mesh_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        sa.ip().to_string()
+    } else if let Some(stripped) = trimmed.strip_prefix('[') {
+        stripped.split(']').next()?.to_string()
+    } else {
+        trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h).to_string()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return None;
+        }
+    } else if host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let authority = if host.contains(':') {
+        format!("[{host}]:3690")
+    } else {
+        format!("{host}:3690")
+    };
+    Some(format!("http://{authority}"))
+}
+
+fn f64_field(v: &Value, path: &[&str]) -> f64 {
+    let mut cur = v;
+    for k in path {
+        let Some(next) = cur.get(*k) else {
+            return 0.0;
+        };
+        cur = next;
+    }
+    cur.as_f64().unwrap_or(0.0)
+}
+
+fn u64_field(v: &Value, path: &[&str]) -> u64 {
+    let mut cur = v;
+    for k in path {
+        let Some(next) = cur.get(*k) else {
+            return 0;
+        };
+        cur = next;
+    }
+    cur.as_u64().unwrap_or(0)
+}
+
+fn merge_compute_buckets(
+    dst: &mut serde_json::Map<String, Value>,
+    src: Option<&serde_json::Map<String, Value>>,
+) {
+    let Some(src) = src else { return };
+    for (k, v) in src {
+        let entry = dst.entry(k.clone()).or_insert_with(|| {
+            json!({
+                "records": 0u64,
+                "wall_hours": 0.0,
+                "cpu_core_hours": 0.0,
+                "gpu_vram_gb_hours": 0.0,
+                "ram_gb_hours": 0.0,
+                "disk_io_tb": 0.0,
+                "prompt_tokens": 0u64,
+                "completion_tokens": 0u64,
+                "cached_tokens": 0u64,
+                "estimated_kwh": 0.0,
+                "electricity_usd": 0.0,
+                "gpu_usd": 0.0,
+                "cpu_usd": 0.0,
+                "npu_usd": 0.0,
+                "ram_usd": 0.0,
+                "disk_io_usd": 0.0,
+                "bandwidth_usd": 0.0,
+                "total_cost_usd": 0.0,
+                "ai_micro_units": 0u64,
+            })
+        });
+        if let Some(o) = entry.as_object_mut() {
+            for ik in ["records", "prompt_tokens", "completion_tokens", "cached_tokens", "ai_micro_units"] {
+                let sum = o.get(ik).and_then(Value::as_u64).unwrap_or(0)
+                    + v.get(ik).and_then(Value::as_u64).unwrap_or(0);
+                o.insert(ik.into(), json!(sum));
+            }
+            for fk in [
+                "wall_hours",
+                "cpu_core_hours",
+                "gpu_vram_gb_hours",
+                "ram_gb_hours",
+                "disk_io_tb",
+                "estimated_kwh",
+                "electricity_usd",
+                "gpu_usd",
+                "cpu_usd",
+                "npu_usd",
+                "ram_usd",
+                "disk_io_usd",
+                "bandwidth_usd",
+                "total_cost_usd",
+            ] {
+                let sum = o.get(fk).and_then(Value::as_f64).unwrap_or(0.0)
+                    + v.get(fk).and_then(Value::as_f64).unwrap_or(0.0);
+                o.insert(fk.into(), json!(sum));
+            }
+        }
+    }
+}
+
+pub(crate) fn aggregate_cluster_compute(
+    window: &str,
+    node_reports: Vec<(String, String, Result<Value, String>)>,
+) -> Value {
+    let mut records = 0u64;
+    let mut wall_hours = 0.0f64;
+    let mut cpu_core_h = 0.0f64;
+    let mut gpu_vram_gb_h = 0.0f64;
+    let mut ram_gb_h = 0.0f64;
+    let mut disk_io_tb = 0.0f64;
+    let mut est_kwh = 0.0f64;
+    let mut elec_usd = 0.0f64;
+    let mut total_usd = 0.0f64;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut ai_micro_units = 0u64;
+    let mut by_source = serde_json::Map::new();
+    let mut by_backend = serde_json::Map::new();
+    let mut nodes_out = Vec::new();
+    let mut nodes_reporting = 0u64;
+    let mut nodes_unreachable = 0u64;
+
+    for (host, transport, res) in node_reports {
+        match res {
+            Ok(doc) => {
+                nodes_reporting += 1;
+                records += u64_field(&doc, &["totals", "records"]);
+                wall_hours += f64_field(&doc, &["totals", "wall_hours"]);
+                cpu_core_h += f64_field(&doc, &["totals", "cpu_core_hours"]);
+                gpu_vram_gb_h += f64_field(&doc, &["totals", "gpu_vram_gb_hours"]);
+                ram_gb_h += f64_field(&doc, &["totals", "ram_gb_hours"]);
+                disk_io_tb += f64_field(&doc, &["totals", "disk_io_tb"]);
+                est_kwh += f64_field(&doc, &["totals", "estimated_kwh"]);
+                elec_usd += f64_field(&doc, &["totals", "electricity_usd"]);
+                total_usd += f64_field(&doc, &["totals", "total_cost_usd"]);
+                prompt_tokens += u64_field(&doc, &["totals", "prompt_tokens"]);
+                completion_tokens += u64_field(&doc, &["totals", "completion_tokens"]);
+                cached_tokens += u64_field(&doc, &["totals", "cached_tokens"]);
+                ai_micro_units += u64_field(&doc, &["totals", "ai_micro_units"]);
+                merge_compute_buckets(&mut by_source, doc.get("by_source").and_then(Value::as_object));
+                merge_compute_buckets(&mut by_backend, doc.get("by_backend").and_then(Value::as_object));
+                nodes_out.push(json!({
+                    "node": host,
+                    "status": "ok",
+                    "transport": transport,
+                    "totals": doc.get("totals").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            Err(why) => {
+                nodes_unreachable += 1;
+                nodes_out.push(json!({
+                    "node": host,
+                    "status": "unreachable",
+                    "transport": transport,
+                    "error": why,
+                }));
+            }
+        }
+    }
+
+    json!({
+        "window": window,
+        "nodes_reporting": nodes_reporting,
+        "nodes_unreachable": nodes_unreachable,
+        "totals": {
+            "records": records,
+            "wall_hours": wall_hours,
+            "cpu_core_hours": cpu_core_h,
+            "gpu_vram_gb_hours": gpu_vram_gb_h,
+            "ram_gb_hours": ram_gb_h,
+            "disk_io_tb": disk_io_tb,
+            "estimated_kwh": est_kwh,
+            "electricity_usd": elec_usd,
+            "total_cost_usd": total_usd,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "ai_micro_units": ai_micro_units,
+        },
+        "by_source": Value::Object(by_source),
+        "by_backend": Value::Object(by_backend),
+        "nodes": nodes_out,
+    })
+}
+
+async fn compute_cost(
+    _cfg: &mut Config,
+    window: &str,
+    limit: usize,
+    cluster: bool,
+    as_json: bool,
+) -> Result<()> {
+    let win = normalize_compute_window(window)?;
+    let lim = limit.clamp(1, 500);
+    let route = format!("{NODE_COMPUTE_COST}?window={win}&limit={lim}");
+    let local_doc = node(Method::GET, &route, None).await?;
+
+    if !cluster {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&local_doc)?);
+            return Ok(());
+        }
+        print_compute_cost_report("local node (via ZAP)", &local_doc, false);
+        return Ok(());
+    }
+
+    let local_host = local_doc
+        .get("hostname")
+        .or_else(|| local_doc.get("host"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+
+    let mut reports: Vec<(String, String, Result<Value, String>)> = vec![(
+        local_host,
+        "zap_socket".to_string(),
+        Ok(local_doc.clone()),
+    )];
+
+    if let Ok(mesh) = node(Method::GET, "/v1/mesh", None).await {
+        let mut peer_targets: Vec<(String, String)> = Vec::new();
+        if let Some(peers) = mesh.get("peers").and_then(Value::as_array) {
+            for p in peers {
+                let name = p
+                    .get("hostname")
+                    .and_then(Value::as_str)
+                    .unwrap_or("peer")
+                    .trim()
+                    .to_string();
+                let addr = p.get("mesh_addr").and_then(Value::as_str).unwrap_or("");
+                if let Some(base) = peer_http_base(addr) {
+                    peer_targets.push((name, base));
+                }
+            }
+        }
+        if !peer_targets.is_empty() {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(1500))
+                .build()
+            {
+                let mut set = tokio::task::JoinSet::new();
+                for (name, base) in peer_targets {
+                    let c = client.clone();
+                    let path = route.clone();
+                    set.spawn(async move {
+                        let url = format!("{base}{path}");
+                        let res = match c.get(&url).send().await {
+                            Ok(r) if r.status().is_success() => r
+                                .json::<Value>()
+                                .await
+                                .map_err(|e| format!("invalid JSON from peer: {e}")),
+                            Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        (name, "mesh_http".to_string(), res)
+                    });
+                }
+                while let Some(Ok(item)) = set.join_next().await {
+                    reports.push(item);
+                }
+            }
+        }
+    }
+
+    let agg = aggregate_cluster_compute(win, reports);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&agg)?);
+        return Ok(());
+    }
+    print_compute_cost_report("cluster mesh", &agg, true);
+    Ok(())
+}
+
+fn print_compute_cost_report(scope: &str, doc: &Value, is_cluster: bool) {
+    let win = doc.get("window").and_then(Value::as_str).unwrap_or("all");
+    let rec = u64_field(doc, &["totals", "records"]);
+    let cpu_h = f64_field(doc, &["totals", "cpu_core_hours"]);
+    let gpu_h = f64_field(doc, &["totals", "gpu_vram_gb_hours"]);
+    let ram_h = f64_field(doc, &["totals", "ram_gb_hours"]);
+    let kwh = f64_field(doc, &["totals", "estimated_kwh"]);
+    let elec = f64_field(doc, &["totals", "electricity_usd"]);
+    let total = f64_field(doc, &["totals", "total_cost_usd"]);
+    let pt = u64_field(doc, &["totals", "prompt_tokens"]);
+    let ct = u64_field(doc, &["totals", "completion_tokens"]);
+
+    println!("{} compute cost · {} · window={}", "●".cyan(), scope, win);
+    println!(
+        "  records   {} · cpu {:.4} core-h · gpu {:.4} VRAM-GB-h · ram {:.4} GB-h",
+        rec, cpu_h, gpu_h, ram_h
+    );
+    println!(
+        "  energy    {:.5} kWh (est. ${:.5} electricity) · HIP-0310 market equiv ${:.5}",
+        kwh, elec, total
+    );
+    if pt > 0 || ct > 0 {
+        println!("  tokens    {} prompt + {} completion", pt, ct);
+    }
+    if let Some(by_src) = doc.get("by_source").and_then(Value::as_object) {
+        if !by_src.is_empty() {
+            println!("  by source");
+            for (src, b) in by_src {
+                println!(
+                    "    {:<16} {:>4} runs · gpu {:.4} VRAM-GB-h · {:.5} kWh · ${:.5}",
+                    src,
+                    u64_field(b, &["records"]),
+                    f64_field(b, &["gpu_vram_gb_hours"]),
+                    f64_field(b, &["estimated_kwh"]),
+                    f64_field(b, &["total_cost_usd"]),
+                );
+            }
+        }
+    }
+    if is_cluster {
+        if let Some(nodes) = doc.get("nodes").and_then(Value::as_array) {
+            println!("  nodes");
+            for n in nodes {
+                let name = n.get("node").and_then(Value::as_str).unwrap_or("-");
+                let status = n.get("status").and_then(Value::as_str).unwrap_or("-");
+                let tr = n.get("transport").and_then(Value::as_str).unwrap_or("-");
+                if status == "ok" {
+                    println!(
+                        "    {} {:<14} [{}] {} runs · gpu {:.4} VRAM-GB-h · {:.5} kWh · ${:.5}",
+                        "●".green(),
+                        name,
+                        tr,
+                        u64_field(n, &["totals", "records"]),
+                        f64_field(n, &["totals", "gpu_vram_gb_hours"]),
+                        f64_field(n, &["totals", "estimated_kwh"]),
+                        f64_field(n, &["totals", "total_cost_usd"]),
+                    );
+                } else {
+                    let err = n.get("error").and_then(Value::as_str).unwrap_or("unreachable");
+                    println!("    {} {:<14} [{}] {}", "○".yellow(), name, tr, err);
+                }
+            }
+        }
+    }
+}
 
 /// One request to hanzod; a non-2xx is an error carrying hanzod's own words.
 pub(crate) async fn node(method: Method, route: &str, body: Option<&Value>) -> Result<Value> {
@@ -2045,5 +2445,51 @@ mod tests {
         assert_eq!(DAEMON_SYSTEM_SHELL, "/usr/sbin/nologin");
         assert_eq!(DAEMON_STATE_DIR, "/var/lib/hanzo");
         assert_eq!(DAEMON_RUN_DIR, "/run/hanzo");
+    }
+
+    #[test]
+    fn cluster_compute_aggregation_preserves_unreachable_and_sums_without_double_counting() {
+        let agg = aggregate_cluster_compute(
+            "24h",
+            vec![
+                (
+                    "isis".into(),
+                    "zap_socket".into(),
+                    Ok(json!({
+                        "totals": {
+                            "records": 2,
+                            "wall_ms": 5000,
+                            "cpu_core_hours": 0.25,
+                            "gpu_vram_gb_hours": 1.5,
+                            "ram_gb_hours": 0.5,
+                            "disk_read_bytes": 1024,
+                            "disk_write_bytes": 2048,
+                            "estimated_kwh": 0.012,
+                            "electricity_usd": 0.002,
+                            "total_cost_usd": 0.055,
+                            "prompt_tokens": 120,
+                            "completion_tokens": 45
+                        },
+                        "by_source": {
+                            "cluster_job": { "records": 1, "gpu_vram_gb_hours": 1.0, "estimated_kwh": 0.008, "total_cost_usd": 0.040 },
+                            "local_inference": { "records": 1, "gpu_vram_gb_hours": 0.5, "estimated_kwh": 0.004, "total_cost_usd": 0.015 }
+                        }
+                    })),
+                ),
+                (
+                    "dgx".into(),
+                    "mesh_http".into(),
+                    Err("HTTP 404".into()),
+                ),
+            ],
+        );
+        assert_eq!(agg["nodes_reporting"], 1);
+        assert_eq!(agg["nodes_unreachable"], 1);
+        assert_eq!(agg["totals"]["records"], 2);
+        assert!((agg["totals"]["gpu_vram_gb_hours"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((agg["totals"]["total_cost_usd"].as_f64().unwrap() - 0.055).abs() < 1e-9);
+        assert_eq!(agg["nodes"][1]["status"], "unreachable");
+        assert_eq!(peer_http_base("192.168.1.50:3691").as_deref(), Some("http://192.168.1.50:3690"));
+        assert_eq!(peer_http_base("127.0.0.1:3691"), None);
     }
 }

@@ -14,10 +14,10 @@
 //! `—`, never 0.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -44,19 +44,21 @@ use hanzo_gen::context::{self, Gpu, Machine, Metrics, Spec};
 use hanzo_gen::sample::Sampler;
 use hanzo_gen::{target, Root};
 
-/// How often this machine's local CPU/GPU gauges sample in-memory.
-const TICK: Duration = Duration::from_secs(2);
+/// How often this machine's local CPU/GPU gauges sample in-memory after the initial baseline.
+const TICK: Duration = Duration::from_secs(30);
 /// Slow cloud reconcile interval (local state + mesh peers push via hanzod SSE).
-pub(crate) const FLEET: Duration = Duration::from_secs(30);
+pub(crate) const FLEET: Duration = Duration::from_secs(60);
 const NET_EVERY: u64 = 3;
 /// How often `nvidia-smi` is asked about each GPU.
-const GPU_EVERY: Duration = Duration::from_secs(3);
+const GPU_EVERY: Duration = Duration::from_secs(30);
 /// How long one cloud read may take before the page says so.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// Points kept per series: twenty minutes of this machine at one every two seconds.
-const POINTS: usize = 600;
+/// Points kept per series: one hour of this machine at one every thirty seconds.
+const POINTS: usize = 120;
 /// Points an inline sparkline draws.
 const TAIL: usize = 16;
+/// Maximum reconnect backoff (seconds) when local `hanzod` SSE is unavailable.
+const SSE_MAX_BACKOFF: u64 = 60;
 
 /// A run-target as `GET /v1/agent/targets` answers it.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -394,6 +396,97 @@ pub struct Board {
     pub at: Option<std::time::Instant>,
     rx: Option<Receiver<Update>>,
     tx: Option<Sender<Update>>,
+    ctrl: Option<Arc<StreamControl>>,
+    _guard: Option<StreamGuard>,
+}
+
+struct StreamControl {
+    active: AtomicBool,
+    closed: AtomicBool,
+    sse_healthy: AtomicBool,
+    sse_has_peer_metrics: AtomicBool,
+    refresh_gen: AtomicU64,
+    peer_hosts: Mutex<Vec<(String, String)>>,
+    wake: tokio::sync::Notify,
+    peer_wake: tokio::sync::Notify,
+}
+
+impl Default for StreamControl {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+            sse_healthy: AtomicBool::new(false),
+            sse_has_peer_metrics: AtomicBool::new(false),
+            refresh_gen: AtomicU64::new(0),
+            peer_hosts: Mutex::new(Vec::new()),
+            wake: tokio::sync::Notify::new(),
+            peer_wake: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl StreamControl {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn is_sse_healthy(&self) -> bool {
+        self.sse_healthy.load(Ordering::Relaxed)
+    }
+
+    fn generation(&self) -> u64 {
+        self.refresh_gen.load(Ordering::Relaxed)
+    }
+
+    async fn wait_active(&self) -> bool {
+        loop {
+            if self.is_closed() {
+                return false;
+            }
+            if self.is_active() {
+                return true;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    async fn sleep_or_wake(&self, dur: Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => !self.is_closed(),
+            _ = self.wake.notified() => !self.is_closed(),
+        }
+    }
+
+    fn set_peer_hosts(&self, hosts: Vec<(String, String)>) -> bool {
+        let Ok(mut guard) = self.peer_hosts.lock() else {
+            return false;
+        };
+        let became_nonempty = guard.is_empty() && !hosts.is_empty();
+        *guard = hosts;
+        became_nonempty
+    }
+
+    fn peer_hosts(&self) -> Vec<(String, String)> {
+        self.peer_hosts
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+struct StreamGuard(Arc<StreamControl>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+        self.0.wake.notify_waiters();
+        self.0.peer_wake.notify_waiters();
+    }
 }
 
 /// One running thing in the workloads panel under the machines.
@@ -574,7 +667,10 @@ impl Board {
         let (tx, rx) = channel();
         let answers = tx.clone();
         let device = Config::load(None).ok().and_then(|c| c.device.id);
+        let ctrl = Arc::new(StreamControl::default());
+        let mut spawned = false;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            spawned = true;
             if device.is_none() {
                 // An install linked before config kept `[device] id` learns it
                 // from a link, which prints nothing over the page.
@@ -587,53 +683,164 @@ impl Board {
                 });
             }
             let local = tx.clone();
+            let local_ctrl = ctrl.clone();
             handle.spawn(async move {
                 let mut sampler = Sampler::new();
-                while local
-                    .send(Update::Local(Box::new(sampler.machine().await)))
-                    .is_ok()
-                {
-                    tokio::time::sleep(TICK).await;
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = local_ctrl.generation();
+                let mut baseline_taken = false;
+                loop {
+                    if !local_ctrl.wait_active().await {
+                        break;
+                    }
+                    let cur_gen = local_ctrl.generation();
+                    let min_gap = if baseline_taken {
+                        TICK
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    if cur_gen == last_gen {
+                        if let Some(prev) = last_run {
+                            let elapsed = prev.elapsed();
+                            if elapsed < min_gap {
+                                if !local_ctrl.sleep_or_wake(min_gap - elapsed).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let machine = sampler.machine().await;
+                    if last_run.is_some() {
+                        baseline_taken = true;
+                    }
+                    last_run = Some(Instant::now());
+                    last_gen = cur_gen;
+                    if local.send(Update::Local(Box::new(machine))).is_err() {
+                        break;
+                    }
+                    let wait = if baseline_taken {
+                        TICK
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    if !local_ctrl.sleep_or_wake(wait).await {
+                        break;
+                    }
                 }
             });
             let local_probe = tx.clone();
+            let sse_ctrl = ctrl.clone();
             handle.spawn(async move {
                 // Subscribe to hanzod's coalesced SSE stream (`GET /v1/events`) for
                 // instant model + mesh peer updates with zero polling. Falls back to
-                // bounded probing only if an older hanzod does not expose /v1/events.
-                stream_hanzod_events(local_probe).await;
+                // native ZAP / bounded probing only when /v1/events is unavailable.
+                stream_hanzod_events(local_probe, sse_ctrl).await;
             });
             let peer_probe = tx.clone();
+            let peer_ctrl = ctrl.clone();
             handle.spawn(async move {
                 // Each sibling's own hanzod, for the machines the cloud has no reading of.
+                // Give SSE a brief head start so we reuse its peer list without calling /v1/mesh.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = peer_ctrl.peer_wake.notified() => {}
+                    _ = peer_ctrl.wake.notified() => {}
+                }
+                let Ok(client) = reqwest::Client::builder().timeout(PEER_PATIENCE).build() else {
+                    return;
+                };
                 let mut known = HashMap::new();
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = peer_ctrl.generation();
                 loop {
-                    let mesh = probe_mesh().await.unwrap_or_default();
-                    let hosts: Vec<(String, String)> = parse_mesh_caps(&mesh)
-                        .into_iter()
-                        .filter(|(_, c)| c.host != "127.0.0.1")
-                        .map(|(name, c)| {
-                            (name, format!("http://{}", authority(&c.host, HANZOD_PORT)))
-                        })
-                        .collect();
-                    known = probe_peers(&hosts, &known).await;
-                    if peer_probe.send(Update::Peers(known.clone())).is_err() {
+                    if !peer_ctrl.wait_active().await {
                         break;
                     }
-                    tokio::time::sleep(PEER_EVERY).await;
+                    let sse_up = peer_ctrl.is_sse_healthy();
+                    let interval = if sse_up { PEER_EVERY } else { PEER_FALLBACK };
+                    let cur_gen = peer_ctrl.generation();
+                    let hosts = if sse_up {
+                        peer_ctrl.peer_hosts()
+                    } else {
+                        let mesh = probe_mesh_with(&client).await.unwrap_or_default();
+                        parse_mesh_caps(&mesh)
+                            .into_iter()
+                            .filter(|(_, c)| c.host != "127.0.0.1")
+                            .map(|(name, c)| {
+                                (name, format!("http://{}", authority(&c.host, HANZOD_PORT)))
+                            })
+                            .collect()
+                    };
+                    let should_probe = !hosts.is_empty()
+                        && (!sse_up
+                            || !peer_ctrl.sse_has_peer_metrics.load(Ordering::Relaxed)
+                            || cur_gen != last_gen);
+                    if should_probe {
+                        if cur_gen == last_gen {
+                            if let Some(prev) = last_run {
+                                if prev.elapsed() < interval {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(interval - prev.elapsed()) => {}
+                                        _ = peer_ctrl.wake.notified() => {}
+                                        _ = peer_ctrl.peer_wake.notified() => {}
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        known = probe_peers_with(&client, &hosts, &known).await;
+                        last_run = Some(Instant::now());
+                        last_gen = cur_gen;
+                        if peer_probe.send(Update::Peers(known.clone())).is_err() {
+                            break;
+                        }
+                    } else if sse_up && hosts.is_empty() && known.values().any(|s| s.reachable) {
+                        known.clear();
+                        if peer_probe.send(Update::Peers(known.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = peer_ctrl.wake.notified() => {}
+                        _ = peer_ctrl.peer_wake.notified() => {}
+                    }
                 }
             });
             let gpu_probe = tx.clone();
+            let gpu_ctrl = ctrl.clone();
             handle.spawn(async move {
                 // Each GPU's own readings, where this machine has `nvidia-smi`.
                 // The driver and CUDA versions do not change while it runs.
+                if !gpu_ctrl.wait_active().await {
+                    return;
+                }
                 let versions = probe_versions().await;
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = gpu_ctrl.generation();
                 loop {
+                    if !gpu_ctrl.wait_active().await {
+                        break;
+                    }
+                    let cur_gen = gpu_ctrl.generation();
+                    if cur_gen == last_gen {
+                        if let Some(prev) = last_run {
+                            if prev.elapsed() < GPU_EVERY {
+                                if !gpu_ctrl.sleep_or_wake(GPU_EVERY - prev.elapsed()).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let rows = match probe_gpus().await {
                         GpuProbe::Live(rows) | GpuProbe::Cached(rows) => rows,
                         GpuProbe::Busy => Vec::new(),
                         GpuProbe::Unavailable => break,
                     };
+                    last_run = Some(Instant::now());
+                    last_gen = cur_gen;
                     let gpus = Gpus {
                         rows,
                         driver: versions.0.clone(),
@@ -642,9 +849,12 @@ impl Board {
                     if gpu_probe.send(Update::Gpus(Box::new(gpus))).is_err() {
                         break;
                     }
-                    tokio::time::sleep(GPU_EVERY).await;
+                    if !gpu_ctrl.sleep_or_wake(GPU_EVERY).await {
+                        break;
+                    }
                 }
             });
+            let cloud_ctrl = ctrl.clone();
             handle.spawn(async move {
                 let mut cfg = Config::load(None).unwrap_or_default();
                 let held = store::live(&cfg, paths::DEFAULT_BRAND);
@@ -670,42 +880,90 @@ impl Board {
                         &context::hostname(root),
                     )
                 });
+                let mut last_run: Option<Instant> = None;
+                let mut last_gen = cloud_ctrl.generation();
                 for tick in 0u64.. {
-                    if tick % NET_EVERY == 0
-                        && tx.send(Update::Networks(networks(&mut cfg).await)).is_err()
+                    if !cloud_ctrl.wait_active().await {
+                        break;
+                    }
+                    let cur_gen = cloud_ctrl.generation();
+                    if cur_gen == last_gen {
+                        if let Some(prev) = last_run {
+                            if prev.elapsed() < FLEET {
+                                if !cloud_ctrl.sleep_or_wake(FLEET - prev.elapsed()).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let include_networks = tick % NET_EVERY == 0;
+                    let (net_res, fleet_res, linked_res) =
+                        read_cloud_batch(&mut cfg, include_networks).await;
+                    last_run = Some(Instant::now());
+                    last_gen = cur_gen;
+                    if let Some(n) = net_res {
+                        if tx.send(Update::Networks(n)).is_err() {
+                            break;
+                        }
+                    }
+                    if tx.send(Update::Fleet(fleet_res)).is_err()
+                        || tx.send(Update::Linked(linked_res)).is_err()
                     {
                         break;
                     }
-                    if tx.send(Update::Fleet(fleet(&mut cfg).await)).is_err()
-                        || tx.send(Update::Linked(linked(&mut cfg).await)).is_err()
-                    {
+                    if !cloud_ctrl.sleep_or_wake(FLEET).await {
                         break;
                     }
-                    tokio::time::sleep(FLEET).await;
                 }
             });
         }
         let host = Root::user()
             .map(|r| context::hostname(&r))
             .unwrap_or_default();
+        let guard = spawned.then(|| StreamGuard(ctrl.clone()));
         Board {
             host,
             device,
             rx: Some(rx),
             tx: Some(answers),
+            ctrl: spawned.then_some(ctrl),
+            _guard: guard,
             ..Default::default()
         }
     }
 
-    /// Take everything the reader has sent since the last frame.
-    pub fn poll(&mut self) {
+    /// Pause or resume background sampling/polling when this board is hidden or shown.
+    pub fn set_active(&self, active: bool) {
+        if let Some(ctrl) = &self.ctrl {
+            let was = ctrl.active.swap(active, Ordering::Relaxed);
+            if active && !was {
+                ctrl.wake.notify_waiters();
+            }
+        }
+    }
+
+    /// Trigger an immediate refresh of the board's background sources.
+    pub fn refresh(&self) {
+        if let Some(ctrl) = &self.ctrl {
+            ctrl.refresh_gen.fetch_add(1, Ordering::Relaxed);
+            ctrl.wake.notify_waiters();
+            ctrl.peer_wake.notify_waiters();
+        }
+    }
+
+    /// Take everything the reader has sent since the last frame, returning true
+    /// when at least one update was applied.
+    pub fn poll(&mut self) -> bool {
         let updates: Vec<Update> = match &self.rx {
             Some(rx) => rx.try_iter().collect(),
-            None => return,
+            None => return false,
         };
+        let changed = !updates.is_empty();
         for u in updates {
             self.apply(u);
         }
+        changed
     }
 
     pub fn apply(&mut self, update: Update) {
@@ -1054,18 +1312,20 @@ impl Board {
                 "http://{}/v1/node/capacity",
                 authority(&caps.host, HANZOD_PORT)
             );
-            let result = flip_gpu(&url, &bearer)
-                .await
-                .map(|(effective, physical, on)| {
-                    (
-                        Caps {
-                            host: caps.host,
-                            effective,
-                            physical,
-                        },
-                        on,
-                    )
-                });
+            let res = match flip_gpu_zap(&bearer).await {
+                Some(r) => r,
+                None => flip_gpu(&url, &bearer).await,
+            };
+            let result = res.map(|(effective, physical, on)| {
+                (
+                    Caps {
+                        host: caps.host,
+                        effective,
+                        physical,
+                    },
+                    on,
+                )
+            });
             let _ = tx.send(Update::Gpu { key, label, result });
         });
         line
@@ -1570,28 +1830,74 @@ fn linked_at(l: &Linked) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    let rows = read(cfg, "/v1/devices", "devices").await?;
-    Ok(rows
+fn decode_linked(rows: Result<Vec<serde_json::Value>, String>) -> Result<Vec<Linked>, String> {
+    Ok(rows?
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect())
 }
 
-async fn fleet(cfg: &mut Config) -> Result<Vec<Target>, String> {
-    let rows = read(cfg, "/v1/agent/targets", "targets").await?;
-    Ok(rows
+fn decode_fleet(rows: Result<Vec<serde_json::Value>, String>) -> Result<Vec<Target>, String> {
+    Ok(rows?
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect())
 }
 
-async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
-    let rows = read(cfg, "/v1/network", "networks").await?;
-    Ok(rows
+fn decode_networks(rows: Result<Vec<serde_json::Value>, String>) -> Result<Vec<Network>, String> {
+    Ok(rows?
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect())
+}
+
+/// Reads `/v1/agent/targets`, `/v1/devices`, and optionally `/v1/network`
+/// concurrently over a single `Seam` (using native ZAP locally).
+async fn read_cloud_batch(
+    cfg: &mut Config,
+    include_networks: bool,
+) -> (
+    Option<Result<Vec<Network>, String>>,
+    Result<Vec<Target>, String>,
+    Result<Vec<Linked>, String>,
+) {
+    let seam = match Seam::open(cfg, paths::DEFAULT_BRAND).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = status::opened(&e);
+            return (
+                include_networks.then(|| Err(msg.clone())),
+                Err(msg.clone()),
+                Err(msg),
+            );
+        }
+    };
+    let read_one = |path: &'static str, key: &'static str| {
+        let seam = &seam;
+        async move {
+            tokio::time::timeout(PATIENCE, status::read(seam, path, key))
+                .await
+                .unwrap_or_else(|_| Err(format!("no answer in {}s", PATIENCE.as_secs())))
+        }
+    };
+    if include_networks {
+        let (net_r, fleet_r, linked_r) = tokio::join!(
+            read_one("/v1/network", "networks"),
+            read_one("/v1/agent/targets", "targets"),
+            read_one("/v1/devices", "devices"),
+        );
+        (
+            Some(decode_networks(net_r)),
+            decode_fleet(fleet_r),
+            decode_linked(linked_r),
+        )
+    } else {
+        let (fleet_r, linked_r) = tokio::join!(
+            read_one("/v1/agent/targets", "targets"),
+            read_one("/v1/devices", "devices"),
+        );
+        (None, decode_fleet(fleet_r), decode_linked(linked_r))
+    }
 }
 
 /// Normalizes model display IDs to the canonical hyphenated `family-version`
@@ -1667,103 +1973,111 @@ pub(super) fn parse_model_ids(source: &str, body: &serde_json::Value) -> Vec<Str
     ids
 }
 
-/// Probes local inference ports (`:36900` Zen7, `:8082` Kai, `:8080` Enso) for
-/// loaded models plus `hanzod` (`:3690/v1/ai/models`) for available models on disk.
-async fn probe_local_models() -> Vec<ModelRow> {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(450))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
+/// Probes local inference ports (`:36900` Zen7, `:8082` Kai, `:8080` Enso)
+/// concurrently plus `hanzod` (`/v1/ai/models` via native ZAP first, HTTP fallback).
+async fn probe_local_models_with(client: &reqwest::Client) -> Vec<ModelRow> {
     let mut rows: Vec<ModelRow> = Vec::new();
     let mut loaded_ids: HashSet<String> = HashSet::new();
 
-    for (port, src) in [(36900u16, "engine"), (8082u16, "kai"), (8080u16, "enso")] {
+    let probe_port = |port: u16, src: &'static str| async move {
         let url = format!("http://127.0.0.1:{port}/v1/models");
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    for id in parse_model_ids(src, &val) {
-                        if loaded_ids.insert(id.to_lowercase()) {
-                            rows.push(ModelRow {
-                                id,
-                                loaded: true,
-                                port: Some(port),
-                                size_gib: None,
-                            });
-                        }
-                    }
-                }
+        let resp = client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val = resp.json::<serde_json::Value>().await.ok()?;
+        Some((port, parse_model_ids(src, &val)))
+    };
+
+    let (r_engine, r_kai, r_enso) = tokio::join!(
+        probe_port(36900, "engine"),
+        probe_port(8082, "kai"),
+        probe_port(8080, "enso"),
+    );
+    for (port, ids) in [r_engine, r_kai, r_enso].into_iter().flatten() {
+        for id in ids {
+            if loaded_ids.insert(id.to_lowercase()) {
+                rows.push(ModelRow {
+                    id,
+                    loaded: true,
+                    port: Some(port),
+                    size_gib: None,
+                });
             }
         }
     }
 
-    // Available models on disk + any hanzod-managed loaded model.
-    if let Ok(resp) = client
-        .get("http://127.0.0.1:3690/v1/ai/models")
-        .send()
-        .await
+    // Available models on disk + any hanzod-managed loaded model (ZAP primary).
+    let catalog_val = match crate::commands::daemon::probe_no_spawn(
+        &hanzo_client::Method::GET,
+        "/v1/ai/models",
+    )
+    .await
     {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-                    let mut disk: Vec<ModelRow> = Vec::new();
-                    for item in arr {
-                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        if id.is_empty()
-                            || id.starts_with("adapters/")
-                            || item
-                                .get("is_drafter")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        let title = canonical_model_id(id);
-                        if is_catalog_noise(&title) {
-                            continue;
-                        }
-                        let canon_id = title.clone();
-                        if loaded_ids.contains(&id.to_lowercase())
-                            || loaded_ids.contains(&canon_id.to_lowercase())
-                        {
-                            continue;
-                        }
-                        let loaded = item
-                            .get("loaded")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let size_gib = item
-                            .get("size_bytes")
-                            .and_then(|v| v.as_u64())
-                            .filter(|&b| b > 0)
-                            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
-                        disk.push(ModelRow {
-                            id: title,
-                            loaded,
-                            port: if loaded { Some(3690) } else { None },
-                            size_gib,
-                        });
-                    }
-                    disk.sort_by(|a, b| {
-                        (!a.loaded)
-                            .cmp(&(!b.loaded))
-                            .then_with(|| {
-                                b.size_gib
-                                    .unwrap_or(0.0)
-                                    .partial_cmp(&a.size_gib.unwrap_or(0.0))
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .then_with(|| a.id.cmp(&b.id))
-                    });
-                    for m in disk {
-                        if loaded_ids.insert(m.id.to_lowercase()) {
-                            rows.push(m);
-                        }
-                    }
+        Some(r) if (200..300).contains(&r.status) => Some(r.body),
+        _ => match client
+            .get("http://127.0.0.1:3690/v1/ai/models")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.json::<serde_json::Value>().await.ok(),
+            _ => None,
+        },
+    };
+    if let Some(val) = catalog_val {
+        if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+            let mut disk: Vec<ModelRow> = Vec::new();
+            for item in arr {
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if id.is_empty()
+                    || id.starts_with("adapters/")
+                    || item
+                        .get("is_drafter")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let title = canonical_model_id(id);
+                if is_catalog_noise(&title) {
+                    continue;
+                }
+                let canon_id = title.clone();
+                if loaded_ids.contains(&id.to_lowercase())
+                    || loaded_ids.contains(&canon_id.to_lowercase())
+                {
+                    continue;
+                }
+                let loaded = item
+                    .get("loaded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let size_gib = item
+                    .get("size_bytes")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&b| b > 0)
+                    .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                disk.push(ModelRow {
+                    id: title,
+                    loaded,
+                    port: if loaded { Some(3690) } else { None },
+                    size_gib,
+                });
+            }
+            disk.sort_by(|a, b| {
+                (!a.loaded)
+                    .cmp(&(!b.loaded))
+                    .then_with(|| {
+                        b.size_gib
+                            .unwrap_or(0.0)
+                            .partial_cmp(&a.size_gib.unwrap_or(0.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for m in disk {
+                if loaded_ids.insert(m.id.to_lowercase()) {
+                    rows.push(m);
                 }
             }
         }
@@ -1842,13 +2156,16 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
     out
 }
 
-/// Reads local `hanzod`'s mesh (`/v1/mesh`, zero cloud auth required): its own
-/// card and its live LAN peers'.
-async fn probe_mesh() -> Option<serde_json::Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
-        .build()
-        .ok()?;
+/// Reads local `hanzod`'s mesh (`/v1/mesh`, zero cloud auth required) via native
+/// ZAP first, falling back to loopback HTTP when ZAP is unavailable.
+async fn probe_mesh_with(client: &reqwest::Client) -> Option<serde_json::Value> {
+    if let Some(reply) =
+        crate::commands::daemon::probe_no_spawn(&hanzo_client::Method::GET, "/v1/mesh").await
+    {
+        if (200..300).contains(&reply.status) {
+            return Some(reply.body);
+        }
+    }
     let resp = client
         .get("http://127.0.0.1:3690/v1/mesh")
         .send()
@@ -1946,6 +2263,94 @@ pub(super) fn parse_mesh_caps(val: &serde_json::Value) -> HashMap<String, Caps> 
     best.into_iter().map(|(k, (_, c))| (k, c)).collect()
 }
 
+fn next_capacity_policy(cur: &serde_json::Value) -> Result<(serde_json::Value, bool), String> {
+    if let Some(e) = cur.get("error").and_then(|v| v.as_str()) {
+        return Err(format!("its stored policy does not parse ({e})"));
+    }
+    let mut policy = cur
+        .get("policy")
+        .filter(|p| p.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let on = policy.get("gpu").and_then(|v| v.as_bool()) != Some(false);
+    policy["gpu"] = serde_json::json!(!on);
+    Ok((policy, on))
+}
+
+fn decode_capacity_reply(
+    status: u16,
+    reason: &str,
+    doc: &serde_json::Value,
+    was_on: bool,
+) -> Result<(Capacity, Capacity, bool), String> {
+    if status == 401 {
+        return Err("not signed in for it — `hanzo auth login`".into());
+    }
+    if !(200..300).contains(&status) {
+        let why = doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        return Err(format!("{status} {reason} {why}").trim().to_string());
+    }
+    let read = |k: &str| -> Capacity {
+        doc.get(k)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    };
+    Ok((read("effective"), read("physical"), !was_on))
+}
+
+/// Flips this machine's GPU over the native ZAP socket when available.
+#[cfg(unix)]
+async fn flip_gpu_zap(bearer: &str) -> Option<Result<(Capacity, Capacity, bool), String>> {
+    if crate::commands::host::hermetic_isolated() {
+        return None;
+    }
+    let sock = crate::commands::host::zap_socket().ok()?;
+    if std::fs::symlink_metadata(&sock).is_err() {
+        return None;
+    }
+    let cur = match tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::zap::send(
+            &sock,
+            &hanzo_client::Method::GET,
+            "/v1/node/capacity",
+            "",
+            None,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(r)) if (200..300).contains(&r.status) => r.body,
+        _ => return None,
+    };
+    let (policy, on) = match next_capacity_policy(&cur) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let reply = match tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::zap::send(
+            &sock,
+            &hanzo_client::Method::PUT,
+            "/v1/node/capacity",
+            bearer,
+            Some(&policy),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Some(Err(e.to_string())),
+        Err(_) => return Some(Err("hanzod ZAP request timed out".into())),
+    };
+    Some(decode_capacity_reply(reply.status, "", &reply.body, on))
+}
+
+#[cfg(not(unix))]
+async fn flip_gpu_zap(_bearer: &str) -> Option<Result<(Capacity, Capacity, bool), String>> {
+    None
+}
+
 /// Flips a machine's GPU between available and offline: reads its hanzod's
 /// capacity policy (`GET`), sets the policy's own `gpu`, and puts the whole
 /// policy back (`PUT`, which needs the person's bearer, attached only when `url`
@@ -1978,16 +2383,7 @@ pub(super) async fn flip_gpu(
         .json()
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(e) = cur.get("error").and_then(|v| v.as_str()) {
-        return Err(format!("its stored policy does not parse ({e})"));
-    }
-    let mut policy = cur
-        .get("policy")
-        .filter(|p| p.is_object())
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let on = policy.get("gpu").and_then(|v| v.as_bool()) != Some(false);
-    policy["gpu"] = serde_json::json!(!on);
+    let (policy, on) = next_capacity_policy(&cur)?;
     let mut put = client.put(url).json(&policy);
     let to_self = reqwest::Url::parse(url)
         .ok()
@@ -1999,19 +2395,12 @@ pub(super) async fn flip_gpu(
     let resp = put.send().await.map_err(unreachable)?;
     let status = resp.status();
     let doc: serde_json::Value = resp.json().await.unwrap_or_default();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("not signed in for it — `hanzo auth login`".into());
-    }
-    if !status.is_success() {
-        let why = doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        return Err(format!("{status} {why}").trim().to_string());
-    }
-    let read = |k: &str| -> Capacity {
-        doc.get(k)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default()
-    };
-    Ok((read("effective"), read("physical"), !on))
+    decode_capacity_reply(
+        status.as_u16(),
+        status.canonical_reason().unwrap_or(""),
+        &doc,
+        on,
+    )
 }
 
 /// Extracts `(models, peers)` from a `hanzod` `GET /v1/events` SSE snapshot payload.
@@ -2102,9 +2491,82 @@ pub(crate) fn drain_sse_frames(buf: &mut String) -> Vec<(Option<String>, String,
     frames
 }
 
+fn parse_sse_peer_states(val: &serde_json::Value) -> (HashMap<String, PeerState>, bool) {
+    let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
+        return (HashMap::new(), false);
+    };
+    let ts = now();
+    let mut out = HashMap::new();
+    let mut non_empty_peers = 0usize;
+    for p in peers {
+        let Some(name) = p
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        non_empty_peers += 1;
+        let has_metrics = p.get("ram_used_gib").is_some_and(|v| !v.is_null())
+            || p.get("loaded").is_some_and(|v| !v.is_null());
+        if !has_metrics {
+            continue;
+        }
+        let reachable = matches!(
+            p.get("state").and_then(|v| v.as_str()).unwrap_or(""),
+            "healthy" | "online" | "active"
+        );
+        out.insert(
+            name,
+            PeerState {
+                last: Some(parse_peer_snapshot(p, ts)),
+                reachable,
+            },
+        );
+    }
+    let complete = non_empty_peers > 0 && out.len() == non_empty_peers;
+    (out, complete)
+}
+
+fn push_snapshot_updates(
+    tx: &std::sync::mpsc::Sender<Update>,
+    ctrl: &StreamControl,
+    val: &serde_json::Value,
+    k3s_nodes: &[Linked],
+) -> bool {
+    let (models, peers) = parse_event_snapshot(val);
+    let caps = parse_mesh_caps(val);
+    let hosts: Vec<(String, String)> = caps
+        .iter()
+        .filter(|(_, c)| c.host != "127.0.0.1")
+        .map(|(name, c)| (name.clone(), format!("http://{}", authority(&c.host, HANZOD_PORT))))
+        .collect();
+    if ctrl.set_peer_hosts(hosts) {
+        ctrl.peer_wake.notify_one();
+    }
+    let (sse_peers, complete) = parse_sse_peer_states(val);
+    ctrl.sse_has_peer_metrics
+        .store(complete, Ordering::Relaxed);
+    if complete && tx.send(Update::Peers(sse_peers)).is_err() {
+        return false;
+    }
+    let seen_mesh: HashSet<String> = peers.iter().map(|n| n.name.to_lowercase()).collect();
+    let mut merged = peers;
+    for n in k3s_nodes {
+        if !seen_mesh.contains(&n.name.to_lowercase()) {
+            merged.push(n.clone());
+        }
+    }
+    tx.send(Update::Models(models)).is_ok()
+        && tx.send(Update::Caps(caps)).is_ok()
+        && tx.send(Update::ClusterNodes(merged)).is_ok()
+}
+
 /// Persistent SSE consumer for `http://127.0.0.1:3690/v1/events` with exponential
-/// backoff reconnect and fallback to bounded probing only on older `hanzod` builds.
-async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
+/// backoff reconnect and fallback to native ZAP `/v1/events/snapshot` or bounded
+/// probing only when `/v1/events` is unavailable.
+async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>, ctrl: Arc<StreamControl>) {
     let sse_client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .build()
@@ -2112,23 +2574,24 @@ async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
         Ok(c) => c,
         Err(_) => return,
     };
+    let fallback_client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => sse_client.clone(),
+    };
 
     // One-shot initial k3s node snapshot (never polled repeatedly when SSE is active).
     let k3s_nodes = probe_cluster_nodes().await;
-    let merge_k3s = |mut peers: Vec<Linked>, k3s: &[Linked]| -> Vec<Linked> {
-        let seen_mesh: HashSet<String> = peers.iter().map(|n| n.name.to_lowercase()).collect();
-        for n in k3s {
-            if !seen_mesh.contains(&n.name.to_lowercase()) {
-                peers.push(n.clone());
-            }
-        }
-        peers
-    };
 
     let mut last_event_id: Option<String> = None;
     let mut backoff_secs: u64 = 1;
 
     loop {
+        if !ctrl.wait_active().await {
+            return;
+        }
         let mut req = sse_client
             .get("http://127.0.0.1:3690/v1/events")
             .header("Accept", "text/event-stream");
@@ -2139,44 +2602,80 @@ async fn stream_hanzod_events(tx: std::sync::mpsc::Sender<Update>) {
         match req.send().await {
             Ok(mut resp) if resp.status().is_success() => {
                 backoff_secs = 1;
+                ctrl.sse_healthy.store(true, Ordering::Relaxed);
                 let mut buf = String::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                loop {
+                    let chunk = tokio::select! {
+                        res = resp.chunk() => res,
+                        _ = async {
+                            while !ctrl.is_closed() {
+                                ctrl.wake.notified().await;
+                            }
+                        } => return,
+                    };
+                    let Ok(Some(bytes)) = chunk else {
+                        break;
+                    };
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
                     for (id, event, data) in drain_sse_frames(&mut buf) {
                         if let Some(i) = id {
                             last_event_id = Some(i);
                         }
                         if event == "snapshot" || event == "message" {
                             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) {
-                                let (models, peers) = parse_event_snapshot(&val);
-                                let merged = merge_k3s(peers, &k3s_nodes);
-                                if tx.send(Update::Models(models)).is_err()
-                                    || tx.send(Update::Caps(parse_mesh_caps(&val))).is_err()
-                                    || tx.send(Update::ClusterNodes(merged)).is_err()
-                                {
+                                if !push_snapshot_updates(&tx, &ctrl, &val, &k3s_nodes) {
                                     return;
                                 }
                             }
                         }
                     }
                 }
+                ctrl.sse_healthy.store(false, Ordering::Relaxed);
             }
             _ => {
-                // Fallback for older hanzod daemons without /v1/events or temporary restarts.
-                let models = probe_local_models().await;
-                let mesh = probe_mesh().await.unwrap_or_default();
-                let peers = merge_k3s(parse_mesh_peers(&mesh), &k3s_nodes);
-                if tx.send(Update::Models(models)).is_err()
-                    || tx.send(Update::Caps(parse_mesh_caps(&mesh))).is_err()
-                    || tx.send(Update::ClusterNodes(peers)).is_err()
-                {
-                    return;
+                ctrl.sse_healthy.store(false, Ordering::Relaxed);
+                ctrl.sse_has_peer_metrics.store(false, Ordering::Relaxed);
+                if ctrl.is_active() {
+                    // Fallback for older hanzod daemons without /v1/events: prefer single-frame native ZAP.
+                    let zap_snap = crate::commands::daemon::probe_no_spawn(
+                        &hanzo_client::Method::GET,
+                        "/v1/events/snapshot",
+                    )
+                    .await
+                    .filter(|r| (200..300).contains(&r.status))
+                    .map(|r| r.body);
+                    if let Some(val) = zap_snap {
+                        if !push_snapshot_updates(&tx, &ctrl, &val, &k3s_nodes) {
+                            return;
+                        }
+                    } else {
+                        let models = probe_local_models_with(&fallback_client).await;
+                        let mesh = probe_mesh_with(&fallback_client).await.unwrap_or_default();
+                        let seen_mesh: HashSet<String> = parse_mesh_peers(&mesh)
+                            .iter()
+                            .map(|n| n.name.to_lowercase())
+                            .collect();
+                        let mut merged = parse_mesh_peers(&mesh);
+                        for n in &k3s_nodes {
+                            if !seen_mesh.contains(&n.name.to_lowercase()) {
+                                merged.push(n.clone());
+                            }
+                        }
+                        if tx.send(Update::Models(models)).is_err()
+                            || tx.send(Update::Caps(parse_mesh_caps(&mesh))).is_err()
+                            || tx.send(Update::ClusterNodes(merged)).is_err()
+                        {
+                            return;
+                        }
+                    }
                 }
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-        backoff_secs = (backoff_secs * 2).min(15);
+        if !ctrl.sleep_or_wake(Duration::from_secs(backoff_secs)).await {
+            return;
+        }
+        backoff_secs = (backoff_secs * 2).min(SSE_MAX_BACKOFF);
     }
 }
 
@@ -2248,19 +2747,6 @@ async fn probe_cluster_nodes() -> Vec<Linked> {
     serde_json::from_slice::<serde_json::Value>(&out.stdout)
         .map(|v| parse_k3s_nodes(&v))
         .unwrap_or_default()
-}
-
-/// One list off the cloud through the one authenticated seam `hanzo status` reads by.
-async fn read(cfg: &mut Config, path: &str, key: &str) -> Result<Vec<serde_json::Value>, String> {
-    let call = async {
-        let seam = Seam::open(cfg, paths::DEFAULT_BRAND)
-            .await
-            .map_err(|e| status::opened(&e))?;
-        status::read(&seam, path, key).await
-    };
-    tokio::time::timeout(PATIENCE, call)
-        .await
-        .unwrap_or_else(|_| Err(format!("no answer in {}s", PATIENCE.as_secs())))
 }
 
 // ---- values -----------------------------------------------------------------
@@ -2426,17 +2912,12 @@ pub fn parse_peer_snapshot(val: &serde_json::Value, at: i64) -> Peer {
 
 /// How long one sibling has to answer before the page goes on without it.
 const PEER_PATIENCE: Duration = Duration::from_millis(1500);
-/// How often the siblings are asked.
-const PEER_EVERY: Duration = Duration::from_secs(5);
+/// How often siblings are polled as a fallback when SSE is healthy.
+const PEER_EVERY: Duration = Duration::from_secs(60);
+/// Fallback peer poll interval when SSE is unavailable.
+const PEER_FALLBACK: Duration = Duration::from_secs(30);
 
-/// Asks one sibling's hanzod about itself (`GET /v1/events/snapshot`, which
-/// hanzod answers without a bearer). The address comes from a mesh card nobody
-/// signed, so no credential is sent.
-pub async fn probe_peer(base: &str) -> Option<Peer> {
-    let client = reqwest::Client::builder()
-        .timeout(PEER_PATIENCE)
-        .build()
-        .ok()?;
+async fn probe_peer_with(client: &reqwest::Client, base: &str) -> Option<Peer> {
     let resp = client
         .get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')))
         .send()
@@ -2448,15 +2929,18 @@ pub async fn probe_peer(base: &str) -> Option<Peer> {
     Some(parse_peer_snapshot(&val, now()))
 }
 
-/// Asks every sibling at once; each answers within `PEER_PATIENCE` or is left out.
-/// What a sibling said before stays, so a silent one shows its last values and age.
-pub async fn probe_peers(
+async fn probe_peers_with(
+    client: &reqwest::Client,
     hosts: &[(String, String)],
     known: &HashMap<String, PeerState>,
 ) -> HashMap<String, PeerState> {
+    if hosts.is_empty() {
+        return HashMap::new();
+    }
     let mut set = tokio::task::JoinSet::new();
     for (name, base) in hosts.iter().cloned() {
-        set.spawn(async move { (name, probe_peer(&base).await) });
+        let client = client.clone();
+        set.spawn(async move { (name, probe_peer_with(&client, &base).await) });
     }
     let mut out: HashMap<String, PeerState> = hosts
         .iter()
@@ -2479,6 +2963,20 @@ pub async fn probe_peers(
         }
     }
     out
+}
+
+/// Asks every sibling at once using a single shared HTTP client; each answers
+/// within `PEER_PATIENCE` or is left out. What a sibling said before stays, so
+/// a silent one shows its last values and age.
+#[cfg(test)]
+pub async fn probe_peers(
+    hosts: &[(String, String)],
+    known: &HashMap<String, PeerState>,
+) -> HashMap<String, PeerState> {
+    let Ok(client) = reqwest::Client::builder().timeout(PEER_PATIENCE).build() else {
+        return HashMap::new();
+    };
+    probe_peers_with(&client, hosts, known).await
 }
 
 /// One GPU as `nvidia-smi` reports it. A figure it answers `[N/A]` for is `None`.
