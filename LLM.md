@@ -4,6 +4,8 @@ Science resolves names to linked device IDs before dispatch. Agent telemetry
 can describe a host but cannot supply a queue address. Fanout submits only
 to matching routable devices. An untargeted single job uses `queue:any.p2`
 when none are idle. Use the device ID when hosts share a name.
+Hanzo Factory checks typed checkout requests, Flow activity URLs and retired routes
+together in the Science dispatch workflow.
 
 **What**: the `hanzo` CLI — one Rust binary (crate `hanzo-cli`, bin `hanzo`) that codes
 with an AI agent, signs in, and deploys/manages/interacts with the Hanzo Open AI Cloud,

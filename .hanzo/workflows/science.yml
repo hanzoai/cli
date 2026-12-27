@@ -4,7 +4,9 @@ on:
     branches-ignore: [main]
     paths:
       - 'src/commands/science.rs'
+      - 'src/runtime/jobs.rs'
       - 'src/runtime/target.rs'
+      - 'src/main_tests.rs'
       - '.hanzo/workflows/science.yml'
 permissions:
   contents: read
@@ -23,5 +25,10 @@ jobs:
           set -euo pipefail
           export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0
           export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
-          cargo test --locked -j 2 --bin hanzo commands::science::tests:: | tee "${RUNNER_TEMP:-/tmp}/science.log"
-          grep -F 'cloud_dispatch_preserves_checkout_and_limits ... ok' "${RUNNER_TEMP:-/tmp}/science.log"
+          log="${RUNNER_TEMP:-/tmp}/science.log"
+          activity=workflow_activity_url_builder_targets_gpu_jobs_by_default
+          routes=pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands
+          cargo test --locked -j 2 --bin hanzo -- commands::science::tests:: "$activity" "$routes" | tee "$log"
+          for check in cloud_dispatch_preserves_checkout_and_limits "$activity" "$routes"; do
+            grep -F "$check ... ok" "$log"
+          done
