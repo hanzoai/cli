@@ -8,7 +8,7 @@
 //! | surface        | route                              | rows       | the command it is |
 //! |----------------|------------------------------------|------------|-------------------|
 //! | clusters       | `GET /v1/compute/k8s/clusters`     | `clusters` | `hanzo compute k8s clusters list` |
-//! | applications   | `GET /v1/deploy/applications`      | `items` (argocd) | `hanzo deploy applications list` |
+//! | applications   | `GET /v1/cd/applications`          | `items` (argocd) | `hanzo cd applications list` |
 //! | compute nodes  | `GET /v1/fleet/workers`            | `workers`  | `hanzo compute fleet` |
 //!
 //! There is no fourth wire and no CLI-only side channel: everything here is a
@@ -61,7 +61,7 @@ type SurfaceReading = std::result::Result<Surface, String>;
 type Problem = (&'static str, String, String);
 
 pub(crate) const CLUSTERS_ROUTE: &str = "/v1/compute/k8s/clusters";
-pub(crate) const APPS_ROUTE: &str = "/v1/deploy/applications";
+pub(crate) const APPS_ROUTE: &str = "/v1/cd/applications";
 pub(crate) const WORKERS_ROUTE: &str = "/v1/devices";
 pub(crate) const SANDBOXES_ROUTE: &str = "/v1/sandbox";
 
