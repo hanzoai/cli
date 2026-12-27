@@ -16,4 +16,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo test --locked -j 2 --bin hanzo commands::science::tests::
+      - run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked -j 2 --bin hanzo commands::science::tests:: | tee "${RUNNER_TEMP:-/tmp}/science.log"
+          grep -F 'cloud_dispatch_preserves_checkout_and_limits ... ok' "${RUNNER_TEMP:-/tmp}/science.log"
