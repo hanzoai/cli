@@ -1818,8 +1818,8 @@ fn normalize_machines(
                 }
             }
             row.insert("backends".into(), json!(t_backends));
-            row.entry("task_queue".to_string())
-                .or_insert_with(|| json!(format!("gpu:{handle}")));
+            // A target reports telemetry. Only a linked device owns a Flow queue.
+            row.insert("routable".into(), json!(false));
             let key = handle.to_ascii_lowercase();
             ordered_keys.push(key.clone());
             by_key.insert(key.clone(), row);
@@ -2099,25 +2099,30 @@ async fn annotate_waiting_jobs(seam: &Seam, jobs: &mut [Value]) {
     }
 }
 
+// Same device tokens as Flow's host queues. Agent targets can have a
+// hostname for an ID and must never become queue addresses.
+fn device_id(id: &str) -> bool {
+    id.strip_prefix("dev_")
+        .or_else(|| id.strip_prefix("src_"))
+        .is_some_and(|s| {
+            s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 fn device_target<'a>(machines: &'a [Value], target: &'a str) -> Result<&'a str> {
     let name = target.strip_prefix("gpu:").unwrap_or(target);
-    if machines.iter().any(|m| m["id"].as_str() == Some(name)) {
+    if device_id(name) {
         return Ok(name);
     }
     let mut ids = machines.iter().filter_map(|m| {
         let host = m["hostname"].as_str()?;
         let short = host.strip_suffix("-hanzod").unwrap_or(host);
-        if host.eq_ignore_ascii_case(name) || short.eq_ignore_ascii_case(name) {
-            m["id"].as_str()
-        } else {
-            None
-        }
+        let id = m["id"].as_str()?;
+        (device_id(id) && (host.eq_ignore_ascii_case(name) || short.eq_ignore_ascii_case(name)))
+            .then_some(id)
     });
     let Some(id) = ids.next() else {
-        if name.starts_with("dev_") || name.starts_with("src_") {
-            return Ok(name);
-        }
-        bail!("unknown machine {name}, use a device ID from hanzo science machines");
+        bail!("no linked device for {name}, use a device ID from hanzo science machines");
     };
     if ids.any(|other| other != id) {
         bail!("multiple devices named {name}, use a device ID");
@@ -2323,19 +2328,17 @@ pub fn parse_targets(target: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Use MCP's shared priority for untargeted jobs. A namespace is not a worker queue.
-pub fn resolve_task_queue(target: Option<&str>) -> String {
-    let cleaned = target.map(str::trim).unwrap_or("");
-    if cleaned.is_empty()
-        || cleaned.eq_ignore_ascii_case("any")
-        || cleaned == DEFAULT_JOBS_NAMESPACE
-    {
-        return "queue:any.p2".to_string();
+/// Use MCP's shared priority when there is no target.
+fn resolve_task_queue(target: Option<&str>) -> Result<String> {
+    let target = target.unwrap_or_default().trim();
+    if target.is_empty() || target.eq_ignore_ascii_case("any") || target == DEFAULT_JOBS_NAMESPACE {
+        return Ok("queue:any.p2".into());
     }
-    if cleaned.starts_with("gpu:") {
-        return cleaned.to_string();
+    let id = target.strip_prefix("gpu:").unwrap_or(target);
+    if !device_id(id) {
+        bail!("expected a linked device ID for {target}");
     }
-    format!("gpu:{cleaned}")
+    Ok(format!("gpu:{id}"))
 }
 
 fn write_canonical_string(s: &str, out: &mut String) {
@@ -2719,7 +2722,7 @@ async fn dispatch_single_gpu_activity(
     } else {
         "any"
     };
-    let queue = resolve_task_queue(Some(raw_target));
+    let queue = resolve_task_queue(Some(raw_target))?;
     let sched_to_close = if is_targeted { "72h" } else { "24h" };
     let when_idle_only = !opts.allow_when_busy;
 
@@ -3301,6 +3304,9 @@ pub(crate) async fn dispatch_gpu_queue(
             Err(err) if is_science_unavailable_error(&err) => Vec::new(),
             Err(err) => return Err(err),
         };
+        machines.retain(|m| {
+            m["id"].as_str().is_some_and(device_id) && m["routable"].as_bool() != Some(false)
+        });
         if let Some(min_gb) = opts.min_memory_gb {
             machines.retain(|m| {
                 let mem = machine_memory_gb(m);
@@ -3321,22 +3327,9 @@ pub(crate) async fn dispatch_gpu_queue(
         machines.sort_by(|a, b| machine_sort_key(b).cmp(&machine_sort_key(a)));
 
         if opts.fanout {
-            let targets: Vec<String> = if machines.is_empty() {
-                vec!["any".to_string()]
-            } else {
-                machines
-                    .iter()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                    .collect()
-            };
-            for t in &targets {
-                let m_status = if t == "any" {
-                    "queued_until_online"
-                } else {
-                    "online"
-                };
+            for id in machines.iter().filter_map(|m| m["id"].as_str()) {
                 dispatched.push(
-                    dispatch_single_gpu_activity(seam, opts, ns, act_type, t, m_status).await?,
+                    dispatch_single_gpu_activity(seam, opts, ns, act_type, id, "online").await?,
                 );
             }
         } else {
@@ -5555,23 +5548,32 @@ mod tests {
 
     #[test]
     fn device_names_must_resolve_to_one_worker() {
+        let a = "dev_0123456789abcdef0123456789abcdef";
+        let b = "src_11111111111111111111111111111111";
         let machines = [
-            json!({"id":"dev_a","hostname":"dgx-hanzod"}),
-            json!({"id":"dev_b","hostname":"dgx"}),
+            json!({"id":"dgx","hostname":"dgx"}),
+            json!({"id":a,"hostname":"dgx-hanzod"}),
+            json!({"id":b,"hostname":"dgx"}),
         ];
         assert!(device_target(&machines, "dgx").is_err());
         assert!(device_target(&machines, "unknown").is_err());
-        assert_eq!(device_target(&machines, "gpu:dev_b").unwrap(), "dev_b");
-        assert_eq!(device_target(&machines[..1], "DGX").unwrap(), "dev_a");
+        assert!(device_target(&machines[..1], "dgx").is_err());
+        assert!(device_target(&machines, "gpu:dev_bad").is_err());
+        assert_eq!(device_target(&machines, &format!("gpu:{b}")).unwrap(), b);
+        assert_eq!(device_target(&machines[..2], "DGX").unwrap(), a);
     }
 
     #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
-        assert_eq!(resolve_task_queue(None), "queue:any.p2");
-        assert_eq!(resolve_task_queue(Some("any")), "queue:any.p2");
-        assert_eq!(resolve_task_queue(Some("runs")), "queue:any.p2");
-        assert_eq!(resolve_task_queue(Some("dgx")), "gpu:dgx");
-        assert_eq!(resolve_task_queue(Some("gpu:evo")), "gpu:evo");
+        for target in [None, Some("any"), Some("runs")] {
+            assert_eq!(resolve_task_queue(target).unwrap(), "queue:any.p2");
+        }
+        let id = "dev_0123456789abcdef0123456789abcdef";
+        let queue = format!("gpu:{id}");
+        assert_eq!(resolve_task_queue(Some(id)).unwrap(), queue);
+        assert_eq!(resolve_task_queue(Some(&queue)).unwrap(), queue);
+        assert!(resolve_task_queue(Some("dgx")).is_err());
+        assert!(resolve_task_queue(Some("gpu:evo")).is_err());
 
         // Deterministic canonical SHA-256 contract under `runs` namespace + volatile key stripping.
         let mut p1 = Map::new();
@@ -5618,6 +5620,8 @@ mod tests {
 
     #[tokio::test]
     async fn gpu_queue_selects_best_idle_cuda_machine_and_supports_fanout_and_shared_fallback() {
+        let dgx = "dev_0123456789abcdef0123456789abcdef";
+        let ra = "src_11111111111111111111111111111111";
         let all_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let all_busy_bg = std::sync::Arc::clone(&all_busy);
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
@@ -5628,7 +5632,7 @@ mod tests {
                     json!({
                         "devices": [
                             {
-                                "id": "van",
+                                "id": "dev_33333333333333333333333333333333",
                                 "hostname": "van",
                                 "status": "busy",
                                 "busy": true,
@@ -5638,7 +5642,7 @@ mod tests {
                                 "gpus": [{"name": "NVIDIA GB10", "memoryTotal": "128 GiB"}]
                             },
                             {
-                                "id": "mini-cuda",
+                                "id": "dev_44444444444444444444444444444444",
                                 "hostname": "mini-cuda",
                                 "status": "online",
                                 "busy": busy_now,
@@ -5647,7 +5651,7 @@ mod tests {
                                 "gpus": [{"name": "NVIDIA RTX 4090", "memoryTotal": "24 GiB"}]
                             },
                             {
-                                "id": "evo",
+                                "id": "dev_22222222222222222222222222222222",
                                 "hostname": "evo",
                                 "status": "online",
                                 "busy": busy_now,
@@ -5656,7 +5660,7 @@ mod tests {
                                 "gpus": [{"name": "AMD Strix Halo", "memoryTotal": "128 GiB"}]
                             },
                             {
-                                "id": "ra",
+                                "id": ra,
                                 "hostname": "ra",
                                 "status": "online",
                                 "busy": busy_now,
@@ -5665,7 +5669,7 @@ mod tests {
                                 "gpus": [{"name": "NVIDIA H100", "memoryTotal": "80 GiB"}]
                             },
                             {
-                                "id": "dgx",
+                                "id": dgx,
                                 "hostname": "dgx",
                                 "status": "online",
                                 "busy": busy_now,
@@ -5676,7 +5680,11 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", "/v1/agent/targets") => (
+                    200,
+                    json!({"targets": [{"id":"tgt_worker", "label":"unlinked", "status":"online",
+                        "memory":"256 GiB", "gpus":[{"name":"NVIDIA H100"}]}]}),
+                ),
                 ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => {
                     (200, json!({"activities": []}))
                 }
@@ -5706,8 +5714,8 @@ mod tests {
             ..Default::default()
         };
         let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
-        assert_eq!(dispatched["machine"], json!("dgx"));
-        assert_eq!(dispatched["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dispatched["machine"], json!(dgx));
+        assert_eq!(dispatched["taskQueue"], json!(format!("gpu:{dgx}")));
         assert_eq!(dispatched["deduplicated"], json!(false));
         assert_eq!(dispatched["existing"], json!(false));
         assert_eq!(dispatched["worker_budget_seconds"], json!(900));
@@ -5721,7 +5729,7 @@ mod tests {
             .collect();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].path, "/v1/flow/namespaces/gpu-jobs/activities");
-        assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(posts[0].body["taskQueue"], json!(format!("gpu:{dgx}")));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
         assert_eq!(
             posts[0].body["activityType"]["name"],
@@ -5730,7 +5738,7 @@ mod tests {
         assert_eq!(posts[0].body["startToCloseTimeout"], json!("900s"));
         assert_eq!(posts[0].body["input"]["required_backend"], json!("CUDA"));
         assert_eq!(posts[0].body["input"]["min_memory_gb"], json!(60.0));
-        assert_eq!(posts[0].body["input"]["target_machine"], json!("dgx"));
+        assert_eq!(posts[0].body["input"]["target_machine"], json!(dgx));
         assert_eq!(posts[0].body["input"]["when_idle_only"], json!(true));
         assert_eq!(posts[0].body["input"]["allow_when_busy"], json!(false));
 
@@ -5746,11 +5754,15 @@ mod tests {
             .iter()
             .filter_map(|r| r["taskQueue"].as_str())
             .collect();
-        assert_eq!(queues, vec!["gpu:dgx", "gpu:ra"]);
+        assert_eq!(queues, vec![format!("gpu:{dgx}"), format!("gpu:{ra}")]);
 
         // 3. A busy fleet sends the job to the shared worker queue.
         reqs.lock().unwrap().clear();
         all_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let empty = dispatch_gpu_queue(&seam, &fanout_opts).await.unwrap();
+        assert_eq!(empty["count"], json!(0));
+        assert!(!reqs.lock().unwrap().iter().any(|r| r.method == "POST"));
+
         let fallback = dispatch_gpu_queue(&seam, &opts).await.unwrap();
         assert_eq!(fallback["machine"], json!("any"));
         assert_eq!(fallback["taskQueue"], json!("queue:any.p2"));
@@ -5774,7 +5786,7 @@ mod tests {
                     200,
                     json!({
                         "devices": [{
-                            "id": "dev_123",
+                            "id": "dev_0123456789abcdef0123456789abcdef",
                             "hostname": "dgx",
                             "status": "online",
                             "busy": false,
@@ -5833,8 +5845,9 @@ mod tests {
         assert_eq!(dry["dry_run"], json!(true));
         assert_eq!(dry["would_dispatch"], json!(true));
         assert_eq!(dry["deduplicated"], json!(false));
-        assert_eq!(dry["taskQueue"], json!("gpu:dev_123"));
-        assert_eq!(dry["input"]["target_machine"], json!("dev_123"));
+        let dgx = "dev_0123456789abcdef0123456789abcdef";
+        assert_eq!(dry["taskQueue"], json!(format!("gpu:{dgx}")));
+        assert_eq!(dry["input"]["target_machine"], json!(dgx));
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -6006,7 +6019,8 @@ mod tests {
                     let (status, resp_body) = match (method, path) {
                         ("GET", "/v1/devices") => (
                             200,
-                            json!({"devices": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
+                            json!({"devices": [{"id": "dev_0123456789abcdef0123456789abcdef", "hostname": "dgx",
+                                "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                         ("GET", p) if p.starts_with("/v1/flow/namespaces/gpu-jobs/activities?") => {

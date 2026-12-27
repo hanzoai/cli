@@ -1,6 +1,9 @@
 # LLM.md — hanzoai/cli
 
-Science dispatch and job filters resolve machine names to device IDs before using Flow queues. Use the device ID when several devices share a name. Untargeted jobs use the shared `queue:any.p2` when no matching machine is idle.
+Science resolves names to linked device IDs before dispatch. Agent telemetry
+can describe a host but cannot supply a queue address. Fanout submits only
+to matching routable devices. An untargeted single job uses `queue:any.p2`
+when none are idle. Use the device ID when hosts share a name.
 
 **What**: the `hanzo` CLI — one Rust binary (crate `hanzo-cli`, bin `hanzo`) that codes
 with an AI agent, signs in, and deploys/manages/interacts with the Hanzo Open AI Cloud,
