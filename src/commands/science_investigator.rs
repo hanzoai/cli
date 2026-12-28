@@ -12,13 +12,72 @@ pub(super) struct Scientist {
     pub client: Option<String>,
 }
 
-fn identifier(s: &str) -> bool {
+/// An exact Tasks attempt. Never inferred from a Science or dispatch receipt.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    namespace: String,
+    workflow_id: String,
+    execution_id: String,
+    attempt: i32,
+}
+
+impl std::str::FromStr for Assignment {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        const INVALID: &str = "expected an exact Tasks reference with namespace (gpu or gpu-jobs), workflow_id, execution_id and a positive 32-bit attempt";
+        if !raw.trim_start().starts_with('{') {
+            return Err(INVALID);
+        }
+        let reference: Self = serde_json::from_str(raw).map_err(|_| INVALID)?;
+        if !matches!(reference.namespace.as_str(), "gpu" | "gpu-jobs")
+            || reference.attempt < 1
+            || [&reference.workflow_id, &reference.execution_id]
+                .iter()
+                .any(|s| label(s, "assignment").as_ref() != Some(*s))
+        {
+            return Err(INVALID);
+        }
+        Ok(reference)
+    }
+}
+
+impl Assignment {
+    pub(super) fn request(&self, scientist: &Scientist, run: &Value) -> Result<Value> {
+        let mut body = scientist.registration(run)?;
+        let row = &mut body["runs"][0];
+        if ["id", "study", "benchmark", "system"]
+            .iter()
+            .any(|name| !row[*name].as_str().is_some_and(|s| !s.trim().is_empty()))
+            || run["retry"] == true
+        {
+            bail!("Assignment registration requires --id, --study, --benchmark and a registered --model. Retry and dispatch are unsupported");
+        }
+        row["assignment"] = json!(self);
+        Ok(body)
+    }
+
+    /// A legacy server can register the run while ignoring its Tasks reference.
+    /// Even a confirmed reference is not proof of execution or a benchmark score.
+    pub(super) fn check_receipt(receipt: &Value) -> Result<()> {
+        let data = receipt
+            .get("data")
+            .filter(|v| v.is_object())
+            .unwrap_or(receipt);
+        if data["project"] != "default" || data["assignment_count"].as_u64() != Some(1) {
+            bail!("Research returned a receipt without confirming exactly one assignment in the default project. Verify the existing run before retrying");
+        }
+        Ok(())
+    }
+}
+
+fn identifier(s: &str, assignment: bool) -> bool {
     let lower = s.to_ascii_lowercase();
     !s.is_empty()
-        && s.len() <= 96
+        && s.len() <= if assignment { 128 } else { 96 }
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c) || assignment && c == b':')
         && !s.contains("..")
         && s.parse::<std::net::Ipv4Addr>().is_err()
         && ![".local", ".zt", ".internal", ".lan", ".svc", ".localhost"]
@@ -57,7 +116,7 @@ fn identifier(s: &str) -> bool {
         .any(|prefix| {
             lower.starts_with(prefix)
                 || lower
-                    .match_indices(|c| matches!(c, '.' | '_' | '-'))
+                    .match_indices(|c| matches!(c, '.' | '_' | '-' | ':'))
                     .any(|(i, _)| lower[i + 1..].starts_with(prefix))
         })
 }
@@ -79,22 +138,23 @@ fn label(raw: &str, kind: &str) -> Option<String> {
     {
         return None;
     }
+    let is_id = |v: &str| identifier(v, kind == "assignment");
     let valid = match kind {
         "model" if s.contains('/') => s
             .split_once('/')
-            .is_some_and(|(org, model)| !org.contains('.') && identifier(org) && identifier(model)),
+            .is_some_and(|(org, model)| !org.contains('.') && is_id(org) && is_id(model)),
         "client" if s.contains('@') => s.split_once('@').is_some_and(|(client, ver)| {
             let (number, suffix) = ver
                 .split_once('-')
                 .map_or((ver, None), |(n, s)| (n, Some(s)));
-            identifier(client)
+            is_id(client)
                 && (2..=4).contains(&number.split('.').count())
                 && number
                     .split('.')
                     .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                && suffix.is_none_or(identifier)
+                && suffix.is_none_or(is_id)
         }),
-        _ => identifier(s),
+        _ => is_id(s),
     };
     valid.then(|| s.to_owned())
 }
@@ -355,6 +415,134 @@ pub(super) fn verifies_pointer(record: &Value, sent: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assignment_requires_an_exact_tasks_reference() {
+        let item = json!({"namespace":"gpu-jobs","workflow_id":"job:segment.a","execution_id":"run_b","attempt":1});
+        let parse = |v: &Value| v.to_string().parse::<Assignment>();
+        let reference = parse(&item).unwrap();
+        assert_eq!(json!(reference), item);
+        for name in ["namespace", "workflow_id", "execution_id", "attempt"] {
+            let mut partial = item.clone();
+            partial.as_object_mut().unwrap().remove(name);
+            assert!(parse(&partial).is_err());
+        }
+        for (key, value) in [
+            ("namespace", json!("other")),
+            ("workflow_id", json!("unknown")),
+            ("execution_id", json!(" leading-space")),
+            ("execution_id", json!("secret-value")),
+            ("workflow_id", json!("x".repeat(129))),
+            ("job_id", json!("alias")),
+            ("worker", json!("declared")),
+            ("attempt", json!(0)),
+            ("attempt", json!(2_147_483_648_u64)),
+            ("attempt", json!(-1)),
+            ("attempt", json!("1")),
+            ("attempt", json!(1.1)),
+        ] {
+            let mut other = item.clone();
+            other[key] = value;
+            assert!(parse(&other).is_err(), "{key}");
+        }
+        let duplicate = item.to_string().replacen('{', r#"{"attempt":1,"#, 1);
+        assert!(duplicate.parse::<Assignment>().is_err());
+        assert!(json!(["gpu", "job", "run", 2])
+            .to_string()
+            .parse::<Assignment>()
+            .is_err());
+        let mut end = item;
+        end["namespace"] = json!("gpu");
+        end["attempt"] = json!(i32::MAX);
+        end["workflow_id"] = json!("a".repeat(128));
+        assert!(parse(&end).is_ok());
+    }
+
+    #[test]
+    fn assignment_is_opt_in_unscored_and_acknowledged_separately() {
+        use super::super::RunCreateArgs;
+        use clap::{Args, FromArgMatches};
+        let cmd = RunCreateArgs::augment_args(clap::Command::new("run"));
+        cmd.clone().debug_assert();
+        let item =
+            json!({"namespace":"gpu","workflow_id":"job","execution_id":"execution","attempt":3});
+        let text = item.to_string();
+        let argv = [
+            "run",
+            "--id",
+            "experiment",
+            "--study",
+            "study",
+            "--benchmark",
+            "benchmark",
+            "--model",
+            "series/target",
+            "--assignment",
+            &text,
+        ];
+        let parse = |args: &[&str]| {
+            cmd.clone()
+                .try_get_matches_from(args.iter().copied())
+                .and_then(|m| RunCreateArgs::from_arg_matches(&m))
+        };
+        let args = parse(&argv).unwrap();
+        let assignment = args.assignment.unwrap();
+        assert_eq!(json!(assignment), item);
+        assert!(parse(&argv[..9]).unwrap().assignment.is_none());
+        for extra in [
+            vec!["--dispatch"],
+            vec!["--retry"],
+            vec!["--agent-id", "person"],
+            vec!["--on", "local"],
+            vec!["--command", "unused"],
+        ] {
+            assert!(parse(&[argv.to_vec(), extra].concat()).is_err());
+        }
+        for index in [1, 3, 5, 7] {
+            let mut partial = argv.to_vec();
+            partial.drain(index..index + 2);
+            assert!(parse(&partial).is_err());
+        }
+        let scientist = Scientist {
+            model: Some("controller".into()),
+            ..Default::default()
+        };
+        let run = json!({"run_id":args.id,"study_id":args.study,"benchmark_id":args.benchmark,"target_model":args.exec.model});
+        assert!(scientist.registration(&run).unwrap()["runs"][0]
+            .get("assignment")
+            .is_none());
+        let body = assignment.request(&scientist, &run).unwrap();
+        let row = &body["runs"][0];
+        assert_eq!(row["id"], "experiment");
+        assert_eq!(row["system"], "series/target");
+        assert_eq!(row["agent_model"], "controller");
+        assert_eq!(row["assignment"], item);
+        assert!(row.get("by").is_none());
+        for (key, value) in [
+            ("target_model", json!("")),
+            ("retry", json!(true)),
+            ("answered", json!(1)),
+            ("dispatch", json!(true)),
+        ] {
+            let mut rejected = run.clone();
+            rejected[key] = value;
+            assert!(assignment.request(&scientist, &rejected).is_err());
+        }
+        assert!(Assignment::check_receipt(
+            &json!({"data":{"project":"default","assignment_count":1}})
+        )
+        .is_ok());
+        assert!(
+            Assignment::check_receipt(&json!({"project":"other","assignment_count":1})).is_err()
+        );
+        assert!(Assignment::check_receipt(&json!({"project":"default"})).is_err());
+        for count in [Value::Null, json!(0), json!(2), json!("1")] {
+            assert!(Assignment::check_receipt(
+                &json!({"project":"default","assignment_count":count})
+            )
+            .is_err());
+        }
+    }
+
     #[test]
     fn authoritative_run_disambiguation() {
         assert_eq!(

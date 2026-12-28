@@ -564,6 +564,19 @@ pub struct EvolveArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct RunCreateArgs {
+    /// Register an existing Tasks attempt in Research under the default IAM project.
+    /// Supply JSON with namespace (gpu or gpu-jobs), workflow_id (Tasks job_id),
+    /// execution_id (Tasks run_id), and a positive attempt. Never dispatches a job.
+    #[arg(
+        long, value_name = "JSON",
+        requires_all = ["id", "study", "benchmark", "model"],
+        conflicts_with_all = [
+            "run_target", "retry", "dispatch", "agent_id", "command", "pool", "kind", "repo",
+            "git_ref", "budget_micro_usd", "timeout_seconds", "idempotency_key", "on", "gpu",
+            "vram", "budget", "timeout", "detach", "watch"
+        ]
+    )]
+    pub assignment: Option<investigator::Assignment>,
     /// Target experiment, benchmark, or program to run (e.g. `satori`, `zen7`)
     #[arg(id = "run_target", value_name = "TARGET")]
     pub target: Option<String>,
@@ -3951,6 +3964,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Run(create_args)) => {
             let as_json = default_json;
             let RunCreateArgs {
+                assignment,
                 target,
                 id,
                 study,
@@ -3978,6 +3992,16 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 notes,
                 exec,
             } = *create_args;
+            if assignment.is_some()
+                && (id.as_deref().is_none_or(|s| s.trim().is_empty())
+                    || dispatch
+                    || retry
+                    || target.is_some()
+                    || agent_id.is_some()
+                    || exec.project.as_deref().is_some_and(|p| p != "default"))
+            {
+                bail!("Assignment registration requires the default IAM project and cannot dispatch, retry or set an agent ID");
+            }
             let j = exec.json;
             let target_opt = target
                 .as_deref()
@@ -4067,7 +4091,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 )
             })?;
             validate_run_identity(&study, &benchmark, &mode)?;
-            if exec.dry_run {
+            if exec.dry_run && assignment.is_none() {
                 let req = exec.to_request(
                     "science.run",
                     exec.model
@@ -4142,6 +4166,26 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     .context("invalid Science run policy")?,
                 target_model.as_deref(),
             );
+            if let Some(reference) = assignment {
+                let body = reference.request(&scientist, &science_body)?;
+                if exec.dry_run {
+                    return emit(&json!({"dry_run":true,"registration":body}), as_json || j);
+                }
+                let receipt = seam
+                    .send_json(
+                        Method::POST,
+                        "/v1/research/runs",
+                        &[],
+                        Some(body),
+                        "register an exact Tasks assignment in Research",
+                    )
+                    .await?;
+                if let Err(err) = investigator::Assignment::check_receipt(&receipt) {
+                    emit(&receipt, as_json || j)?;
+                    return Err(err);
+                }
+                return emit_science_result(&receipt, &run_id, as_json || j);
+            }
             if dispatch {
                 let live_token = seam.current_token()?;
                 if confined_science_route(&live_token, "/v1/research/dispatch") {
