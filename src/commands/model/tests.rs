@@ -6,7 +6,6 @@ use super::*;
 use crate::commands::native_tools::{plan_model_merge, DispatchPlan};
 use crate::{Cli, Commands};
 use clap::{CommandFactory, Parser};
-use serde_json::json;
 use std::path::Path;
 
 fn s(items: &[&str]) -> Vec<String> {
@@ -304,7 +303,7 @@ fn autotune_plans_wave7_discover_inspect_and_calibrate() {
 }
 
 #[test]
-fn eval_builds_hanzo_gate_argv_and_seals_eval_report_json() {
+fn eval_builds_a_cpu_plan_and_never_grants_live_execution_locally() {
     let cli = Cli::try_parse_from([
         "hanzo",
         "model",
@@ -330,18 +329,9 @@ fn eval_builds_hanzo_gate_argv_and_seals_eval_report_json() {
     assert!(argv.contains(&"coder".to_string()));
     assert!(argv.contains(&"all".to_string()));
 
-    let (passed, total, prop_ok, parsed) = eval::parse_gate_summary(
-        &json!({
-            "gates_passed": 12,
-            "gates_total": 12,
-            "propaganda_eval": { "passed": true, "prompt_count": 803 }
-        })
-        .to_string(),
-        true,
-        "all",
-    );
-    assert_eq!((passed, total, prop_ok), (12, 12, true));
-    assert!(parsed.is_some());
+    assert!(argv.iter().any(|arg| arg == "--dry-run"));
+    assert!(!argv.iter().any(|arg| arg == "--live-gpu"));
+    assert!(eval::build_remote_eval_command(&args, "zen7").is_err());
 }
 
 #[test]
