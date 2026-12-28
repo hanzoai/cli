@@ -393,6 +393,17 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
             &rows,
         ));
     }
+    if detail.visibility == "private_included" {
+        for audit in &detail.audits {
+            out.push_str(&format!(
+                "\n{}   {}\n  revision {}\n  weight_sha256 {}\n",
+                audit.artifact, audit.status, audit.hf_revision, audit.sha256
+            ));
+            if !audit.evidence_digest.is_empty() {
+                out.push_str(&format!("  evidence_digest {}\n", audit.evidence_digest));
+            }
+        }
+    }
     if !detail.recent_updates.is_empty() {
         out.push('\n');
         let rows: Vec<Vec<String>> = detail

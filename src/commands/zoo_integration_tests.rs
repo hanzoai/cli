@@ -4,8 +4,8 @@ use hanzo_client::ZooClient;
 
 #[tokio::test]
 async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
-    // 25 HTTP requests (dashboard makes 0 HTTP requests).
-    let (base, seen) = spawn_zoo_mock(25).await;
+    // 26 HTTP requests (dashboard makes 0 HTTP requests).
+    let (base, seen) = spawn_zoo_mock(26).await;
     let client = ZooClient::with_token("bearer-xyz").base(&base).org("hanzo");
 
     let invocations: Vec<(&[&str], &str)> = vec![
@@ -23,9 +23,12 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
             ],
             "Global AI Species",
         ),
-        (&["hanzo", "zoo", "family", "zen"], "worker-dgx-1#7"),
         (
-            &["hanzo", "zoo", "gen", "zen", "zen7"],
+            &["hanzo", "zoo", "family", "zen", "--include-private"],
+            "worker-dgx-1#7",
+        ),
+        (
+            &["hanzo", "zoo", "gen", "zen", "zen7", "--include-private"],
             "Active Lease: holder=worker-dgx-1",
         ),
         (
@@ -223,7 +226,9 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
                 "--artifact",
                 "ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF",
                 "--sha256",
-                "deadbeef1234567890",
+                TEST_SHA,
+                "--hf-revision",
+                TEST_REVISION,
                 "--gate-program",
                 "hanzo-gate-dual-12",
                 "--gates-passed",
@@ -237,7 +242,7 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
                 "--hf-match",
                 "true",
                 "--checks",
-                r#"{"identity":"PASS","propaganda":"PASS"}"#,
+                r#"{"identity":{"status":"pending"}}"#,
                 "--track",
                 "ptq1_0",
             ],
@@ -253,7 +258,9 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
                 "--artifact",
                 "ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF",
                 "--sha256",
-                "deadbeef1234567890",
+                TEST_SHA,
+                "--evidence-digest",
+                TEST_EVIDENCE,
                 "--note",
                 "Sign-off complete",
             ],
@@ -316,7 +323,7 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
 
     // Inspect captured requests for exact HTTP methods, query params, auth headers, and write bodies.
     let reqs = seen.lock().unwrap();
-    assert_eq!(reqs.len(), 25);
+    assert_eq!(reqs.len(), 26);
     for r in reqs.iter() {
         assert_eq!(
             r.headers.get("authorization").map(String::as_str),
@@ -412,35 +419,39 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
         "/v1/zoo/families/zen/generations/zen7/audits"
     );
     let audit_body: Value = serde_json::from_str(&reqs[22].body).unwrap();
-    assert_eq!(
-        audit_body["artifact"],
-        json!("ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF")
-    );
+    assert_eq!(audit_body["artifact_key"], TEST_ARTIFACT);
+    assert_eq!(audit_body["weight_sha256"], TEST_SHA);
+    assert_eq!(audit_body["hf_revision"], TEST_REVISION);
     assert_eq!(audit_body["gates_passed"], json!(12));
-    assert_eq!(audit_body["hf_match"], json!(true));
+    assert_eq!(audit_body["hf_sha256_match"], json!(true));
     assert_eq!(audit_body["track"], json!("ptq1_0"));
-    assert_eq!(audit_body["checks"]["identity"], json!("PASS"));
+    assert_eq!(audit_body["checks"]["identity"]["status"], json!("pending"));
 
-    assert_eq!(reqs[23].method, "POST");
+    assert_eq!(reqs[23].method, "GET");
     assert_eq!(
         reqs[23].target,
+        "/v1/zoo/families/zen/generations/zen7?org=hanzo&include_private=true"
+    );
+    assert_eq!(reqs[24].method, "POST");
+    assert_eq!(
+        reqs[24].target,
         "/v1/zoo/families/zen/generations/zen7/confirm"
     );
-    let confirm_body: Value = serde_json::from_str(&reqs[23].body).unwrap();
-    assert_eq!(
-        confirm_body["artifact"],
-        json!("ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF")
-    );
+    let confirm_body: Value = serde_json::from_str(&reqs[24].body).unwrap();
+    assert_eq!(confirm_body["artifact_key"], TEST_ARTIFACT);
+    assert_eq!(confirm_body["weight_sha256"], TEST_SHA);
+    assert_eq!(confirm_body["evidence_digest"], TEST_EVIDENCE);
+    assert_eq!(confirm_body["confirmed"], true);
     assert_eq!(confirm_body["note"], json!("Sign-off complete"));
 
     // Verify SSE stream request headers & query.
-    assert_eq!(reqs[24].method, "GET");
+    assert_eq!(reqs[25].method, "GET");
     assert_eq!(
-        reqs[24].target,
+        reqs[25].target,
         "/v1/zoo/stream?org=hanzo&include_private=true"
     );
     assert_eq!(
-        reqs[24].headers.get("accept").map(String::as_str),
+        reqs[25].headers.get("accept").map(String::as_str),
         Some("text/event-stream")
     );
 }

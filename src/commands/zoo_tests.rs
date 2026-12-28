@@ -92,6 +92,24 @@ async fn spawn_zoo_mock(expected_requests: usize) -> (String, Arc<Mutex<Vec<Capt
     (format!("http://127.0.0.1:{}", addr.port()), seen)
 }
 
+const TEST_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const TEST_EVIDENCE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const TEST_REVISION: &str = "ba7816bf8f01cfea414140de5dae2223b00361a3";
+const TEST_ARTIFACT: &str = "ptq1_0:zenlm/zen7-mini-35b-a3b-gguf";
+
+fn audit_document(confirmed: bool) -> Value {
+    json!({
+        "artifact_key":TEST_ARTIFACT, "family":"zen", "species":"zen", "generation":"zen7",
+        "visibility":"private", "weight_sha256":TEST_SHA, "hf_revision":TEST_REVISION,
+        "hf_repo":"zenlm/zen7-mini-35b-a3b-GGUF","format":"ptq1_0",
+        "evidence_digest":TEST_EVIDENCE, "confirmed":confirmed,
+        "confirmed_sha256":if confirmed { TEST_SHA } else { "" },
+        "status":if confirmed { "confirmed" } else { "ready" },
+        "confirmed_by":if confirmed { "reviewer" } else { "" },
+        "hf_sha256_match":true,"decode_tok_s":148.5,"peak_vram_gib":11.4
+    })
+}
+
 fn sample_generation() -> Value {
     json!({
         "id": "zen7",
@@ -199,7 +217,7 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
         ("GET", "/v1/zoo/families/zen") => (
             "application/json",
             json!({
-                "visibility": "public",
+                "visibility": "private_included",
                 "family": {
                     "id": "zen",
                     "species": "zen",
@@ -227,6 +245,7 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
                 "family": "zen",
                 "species": "zen",
                 "generation": sample_generation(),
+                "audits":[audit_document(false)],
                 "benchmarks": {"mmlu": {"score": 88.5, "unit": "%", "metric": "acc", "run_id": "run-1", "completion": "complete", "verified": true}},
                 "recent_runs": [],
                 "recent_updates": []
@@ -511,29 +530,9 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
         ("GET", "/v1/zoo/release-index") => (
             "application/json",
             json!({
-                "visibility": "public",
-                "total": 1,
-                "summary": {"total": 1, "confirmed": 1, "unconfirmed": 0, "hf_matched": 1},
-                "data": [{
-                    "id": "aud-1",
-                    "family": "zen",
-                    "species": "zen",
-                    "generation": "zen7",
-                    "artifact": "ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF",
-                    "format": "PTQ1_0 GGUF",
-                    "hf_repo": "zenlm/zen7-mini-35b-a3b-GGUF",
-                    "sha256": "deadbeef1234567890",
-                    "hf_sha256": "deadbeef1234567890",
-                    "hf_match": true,
-                    "gate_program": "hanzo-gate-dual-12",
-                    "gates_passed": 12,
-                    "gates_total": 12,
-                    "decode_tok_s": 148.5,
-                    "peak_vram_gib": 11.4,
-                    "checks": {"identity": "PASS", "propaganda": "PASS", "privacy": "PASS", "safety": "PASS", "bench": "12/12"},
-                    "confirmed": true,
-                    "confirmed_by": "z"
-                }]
+                "visibility":"private_included","total":1,
+                "summary":{"total_artifacts":1,"confirmed_artifacts":1},
+                "data":[{"family":"zen","generation":"zen7","species":"zen","audit":audit_document(true)}]
             })
             .to_string(),
         ),
@@ -541,24 +540,7 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
         | ("POST", "/v1/zoo/families/zen/generations/zen7/confirm") => (
             "application/json",
             json!({
-                "visibility": "private_included",
-                "audit": {
-                    "id": "aud-1",
-                    "family": "zen",
-                    "species": "zen",
-                    "generation": "zen7",
-                    "artifact": "ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF",
-                    "format": "PTQ1_0 GGUF",
-                    "hf_repo": "zenlm/zen7-mini-35b-a3b-GGUF",
-                    "sha256": "deadbeef1234567890",
-                    "hf_match": true,
-                    "gates_passed": 12,
-                    "gates_total": 12,
-                    "decode_tok_s": 148.5,
-                    "peak_vram_gib": 11.4,
-                    "confirmed": true,
-                    "confirmed_by": "z"
-                }
+                "visibility":"private_included","audit":audit_document(path.ends_with("/confirm"))
             })
             .to_string(),
         ),
@@ -799,7 +781,9 @@ fn parses_catalog_and_research_subcommands_and_global_flags() {
             "--artifact",
             "ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF",
             "--sha256",
-            "deadbeef1234",
+            TEST_SHA,
+            "--hf-revision",
+            TEST_REVISION,
             "--gate-program",
             "hanzo-gate-dual-12",
             "--gates-passed",
@@ -813,7 +797,7 @@ fn parses_catalog_and_research_subcommands_and_global_flags() {
             "--hf-match",
             "true",
             "--checks",
-            r#"{"identity":"PASS","propaganda":"PASS"}"#,
+            r#"{"identity":{"status":"pending"}}"#,
             "--track",
             "ptq1_0",
         ],
@@ -826,7 +810,9 @@ fn parses_catalog_and_research_subcommands_and_global_flags() {
             "--artifact",
             "ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF",
             "--sha256",
-            "deadbeef1234",
+            TEST_SHA,
+            "--evidence-digest",
+            TEST_EVIDENCE,
             "--note",
             "Verified on Blackwell",
             "--revoke",

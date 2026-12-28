@@ -118,8 +118,14 @@ pub(crate) async fn execute(
             let res = client.family(&species, &scope).await?;
             emit(&res, as_json, zoo_render::render_family_detail, out)?;
         }
-        ZooCommand::Gen { species, gen } => {
-            let res = client.generation(&species, &gen, &scope).await?;
+        ZooCommand::Gen {
+            species,
+            gen,
+            track,
+        } => {
+            let res = client
+                .generation_track(&species, &gen, track.as_deref(), &scope)
+                .await?;
             emit(&res, as_json, zoo_render::render_generation_detail, out)?;
         }
         ZooCommand::Updates {
@@ -303,6 +309,7 @@ pub(crate) async fn execute(
             blocker,
             receipt_ref,
             visibility,
+            track,
             fencing_token,
             holder,
         } => {
@@ -323,6 +330,7 @@ pub(crate) async fn execute(
                 receipt_refs: receipt_ref,
                 formats: None,
                 blockers: blocker,
+                track,
                 fencing_token,
                 holder,
             };
@@ -438,6 +446,7 @@ pub(crate) async fn execute(
             species,
             gen,
             artifact,
+            hf_revision,
             sha256,
             gate_program,
             gates_passed,
@@ -448,9 +457,10 @@ pub(crate) async fn execute(
             checks,
             track,
         } => {
-            let parsed_checks = parse_json_object(checks.as_deref(), "--checks")?;
+            let parsed_checks = parse_json_object(Some(&checks), "--checks")?;
             let req = RecordAuditRequest {
                 org,
+                hf_revision,
                 artifact,
                 sha256,
                 gate_program,
@@ -469,12 +479,14 @@ pub(crate) async fn execute(
             species,
             gen,
             artifact,
+            evidence_digest,
             sha256,
             note,
             revoke,
         } => {
             let req = ConfirmAuditRequest {
                 org,
+                evidence_digest,
                 artifact,
                 sha256,
                 note,

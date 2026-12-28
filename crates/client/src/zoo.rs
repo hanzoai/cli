@@ -25,6 +25,10 @@ use crate::zoo_types::{
 };
 use crate::API;
 
+#[path = "zoo_audit.rs"]
+mod audit;
+#[path = "zoo_lease.rs"]
+mod lease;
 #[path = "zoo_research.rs"]
 pub mod research;
 
@@ -39,6 +43,7 @@ fn private_note(visibility: Option<&str>) -> Result<(), Error> {
 
 fn private_generation(req: &UpdateGenerationRequest) -> Result<(), Error> {
     private_note(req.visibility.as_deref())?;
+    lease::fence(req)?;
     if req.stage.as_deref().is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
@@ -451,13 +456,47 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         scope: &ScopeQuery,
     ) -> Result<GenerationDetailOut, Error> {
+        self.generation_track(family, gen, None, scope).await
+    }
+
+    pub async fn generation_track(
+        &self,
+        family: &str,
+        gen: &str,
+        track: Option<&str>,
+        scope: &ScopeQuery,
+    ) -> Result<GenerationDetailOut, Error> {
         let path = format!(
             "/v1/zoo/families/{}/generations/{}",
-            encode_segment(family),
-            encode_segment(gen)
+            research::segment(family)?,
+            research::segment(gen)?
         );
-        let pairs = self.scope_pairs(scope);
-        self.get_json(&path, &pairs, scope.org.as_deref()).await
+        let mut pairs = self.scope_pairs(scope);
+        if let Some(track) = track {
+            if !scope.include_private || track.trim().is_empty() {
+                return Err(research::invalid(
+                    "a named generation track requires an authorized private read",
+                ));
+            }
+            pairs.push(("track", track.trim().to_owned()));
+        }
+        let result: GenerationDetailOut =
+            self.get_json(&path, &pairs, scope.org.as_deref()).await?;
+        if !scope.include_private
+            && (!result.audits.is_empty()
+                || result.lease.is_some()
+                || !result.leases.is_empty()
+                || result.generation.lease.is_some()
+                || !result.generation.leases.is_empty())
+        {
+            return Err(research::invalid(
+                "private generation metadata on a public read",
+            ));
+        }
+        if scope.include_private && result.visibility != "private_included" {
+            return Err(research::invalid("private generation unavailable"));
+        }
+        Ok(result)
     }
 
     /// `GET /v1/zoo/updates`
@@ -616,8 +655,31 @@ impl<T: Transport> ZooClient<T> {
         if query.include_private {
             pairs.push(("include_private", "true".to_string()));
         }
-        self.get_json("/v1/zoo/release-index", &pairs, query.org.as_deref())
-            .await
+        let mut index: ReleaseIndexOut = self
+            .get_json("/v1/zoo/release-index", &pairs, query.org.as_deref())
+            .await?;
+        let expected = if query.include_private {
+            "private_included"
+        } else {
+            "public"
+        };
+        if index.visibility != expected
+            || index.total != index.data.len()
+            || (!query.include_private
+                && index
+                    .data
+                    .iter()
+                    .any(|r| r.visibility == "private" || !r.evidence_digest.is_empty()))
+        {
+            return Err(research::invalid("invalid release index scope or count"));
+        }
+        index.summary.unconfirmed = index.total.saturating_sub(index.summary.confirmed);
+        index.summary.hf_matched = index
+            .data
+            .iter()
+            .filter(|a| a.hf_match == Some(true))
+            .count();
+        Ok(index)
     }
 
     // ── Write / Management Endpoints (Bearer Auth) ───────────────────────────
@@ -677,8 +739,8 @@ impl<T: Transport> ZooClient<T> {
     ) -> Result<LeaseOut, Error> {
         let path = format!(
             "/v1/zoo/families/{}/generations/{}/claim",
-            encode_segment(family),
-            encode_segment(gen)
+            research::segment(family)?,
+            research::segment(gen)?
         );
         let mut payload = req.clone();
         if payload.org.is_none() {
@@ -686,7 +748,7 @@ impl<T: Transport> ZooClient<T> {
         }
         let body =
             serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
-        self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
+        self.lease_change(&path, family, gen, body, "claim", payload.org.as_deref())
             .await
     }
 
@@ -699,8 +761,8 @@ impl<T: Transport> ZooClient<T> {
     ) -> Result<LeaseOut, Error> {
         let path = format!(
             "/v1/zoo/families/{}/generations/{}/renew",
-            encode_segment(family),
-            encode_segment(gen)
+            research::segment(family)?,
+            research::segment(gen)?
         );
         let mut payload = req.clone();
         if payload.org.is_none() {
@@ -708,7 +770,7 @@ impl<T: Transport> ZooClient<T> {
         }
         let body =
             serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
-        self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
+        self.lease_change(&path, family, gen, body, "renew", payload.org.as_deref())
             .await
     }
 
@@ -721,8 +783,8 @@ impl<T: Transport> ZooClient<T> {
     ) -> Result<LeaseOut, Error> {
         let path = format!(
             "/v1/zoo/families/{}/generations/{}/release",
-            encode_segment(family),
-            encode_segment(gen)
+            research::segment(family)?,
+            research::segment(gen)?
         );
         let mut payload = req.clone();
         if payload.org.is_none() {
@@ -730,52 +792,35 @@ impl<T: Transport> ZooClient<T> {
         }
         let body =
             serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
-        self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
+        self.lease_change(&path, family, gen, body, "release", payload.org.as_deref())
             .await
     }
 
-    /// `POST /v1/zoo/families/{family}/generations/{gen}/audits`
-    pub async fn record_audit(
+    async fn lease_change(
         &self,
+        path: &str,
         family: &str,
         gen: &str,
-        req: &RecordAuditRequest,
-    ) -> Result<AuditOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/audits",
-            encode_segment(family),
-            encode_segment(gen)
-        );
-        let mut payload = req.clone();
-        if payload.org.is_none() {
-            payload.org = self.org.clone();
+        body: Value,
+        action: &str,
+        org: Option<&str>,
+    ) -> Result<LeaseOut, Error> {
+        lease::request(&body, action)?;
+        let result: Value = self
+            .send_json(Method::POST, path, &[], Some(body.clone()), org)
+            .await?;
+        if result
+            .get("lease")
+            .is_some_and(|l| !l.is_null() && !l["active"].is_boolean())
+            || result.get("ok").is_some_and(|flag| flag != true)
+        {
+            return Err(research::invalid(
+                "incomplete lease result. Read the private generation before retrying",
+            ));
         }
-        let body =
-            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
-        self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
-            .await
-    }
-
-    /// `POST /v1/zoo/families/{family}/generations/{gen}/confirm`
-    pub async fn confirm_audit(
-        &self,
-        family: &str,
-        gen: &str,
-        req: &ConfirmAuditRequest,
-    ) -> Result<AuditOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/confirm",
-            encode_segment(family),
-            encode_segment(gen)
-        );
-        let mut payload = req.clone();
-        if payload.org.is_none() {
-            payload.org = self.org.clone();
-        }
-        let body =
-            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
-        self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
-            .await
+        let out =
+            serde_json::from_value(result).map_err(|source| Error::Decode { status: 0, source })?;
+        lease::reconcile(out, family, gen, &body, action)
     }
 
     // ── Internal Wire Helpers ────────────────────────────────────────────────

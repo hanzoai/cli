@@ -138,6 +138,9 @@ pub enum ZooCommand {
         /// Generation ID (e.g. `zen7`, `zen6`)
         #[arg(value_name = "GEN")]
         gen: String,
+        /// Read a private branch with --include-private
+        #[arg(long, value_name = "TRACK", requires = "include_private")]
+        track: Option<String>,
     },
 
     /// Filterable status update timeline across species & generations (`GET /v1/zoo/updates`)
@@ -335,6 +338,9 @@ pub enum ZooCommand {
         /// Save private metadata. Public export requires independent review.
         #[arg(long, value_enum, ignore_case = true)]
         visibility: Option<Visibility>,
+        /// Update this branch using its holder and live fencing token
+        #[arg(long,value_name="TRACK",requires_all=["holder","fencing_token"])]
+        track: Option<String>,
         /// Monotonic lease fencing token for fenced writes
         #[arg(long = "fencing-token", value_name = "N")]
         fencing_token: Option<u64>,
@@ -481,6 +487,9 @@ pub enum ZooCommand {
         /// Artifact coordinate in `format:repo` form (e.g. `ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF`)
         #[arg(long, value_name = "FORMAT:REPO")]
         artifact: String,
+        /// Immutable repository revision (40 or 64 hex digits)
+        #[arg(long = "hf-revision", value_name = "REVISION")]
+        hf_revision: String,
         /// Verified SHA-256 hex digest of the audited weight artifact
         #[arg(long, value_name = "HEX")]
         sha256: String,
@@ -502,9 +511,9 @@ pub enum ZooCommand {
         /// Whether Hugging Face remote checksum matches (`true` or `false`)
         #[arg(long = "hf-match", value_name = "BOOL")]
         hf_match: Option<bool>,
-        /// Optional JSON object of per-gate check statuses (e.g. `'{"identity":"pass","propaganda":"pass"}'`)
+        /// JSON object of measured checks, each with status, measured_sha256 and a Science receipt digest
         #[arg(long, value_name = "JSON")]
-        checks: Option<String>,
+        checks: String,
         /// Optional parallel racing branch track
         #[arg(long, value_name = "TRACK")]
         track: Option<String>,
@@ -524,6 +533,9 @@ pub enum ZooCommand {
         /// Audited artifact SHA-256 hex digest
         #[arg(long, value_name = "HEX")]
         sha256: String,
+        /// Exact evidence_digest reviewed in `hanzo zoo gen --include-private`
+        #[arg(long = "evidence-digest", value_name = "HEX")]
+        evidence_digest: String,
         /// Optional sign-off note
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,

@@ -599,6 +599,20 @@ pub struct FamilyDetailOut {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GenerationDetailOut {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<GenerationLease>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub leases: Vec<GenerationLease>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub audits: Vec<ReleaseAuditRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub visibility: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -620,6 +634,8 @@ pub struct GenerationDetailOut {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateGenerationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

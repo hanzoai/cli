@@ -331,7 +331,7 @@ pub(super) fn invalid(cause: &str) -> Error {
     }
 }
 
-fn segment(raw: &str) -> Result<String, Error> {
+pub(super) fn segment(raw: &str) -> Result<String, Error> {
     let id = raw.trim();
     if id.is_empty()
         || id.len() > 256
