@@ -110,6 +110,37 @@ pub(super) fn verify(row: &Value, opts: &GpuQueueDispatchOptions, digest: &str) 
     super::investigator::check_subject(row, target)
 }
 
+// Inventory reports device capacity as a unit-bearing string. Do not round
+// up as the display registry does, or use host RAM for missing GPU data.
+fn accelerator_gib(raw: &str) -> Option<u64> {
+    let mut fields = raw.split_ascii_whitespace();
+    let amount = fields.next()?;
+    if !amount.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let scale = match fields.next()? {
+        "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        "kB" | "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        _ => return None,
+    };
+    let whole = amount.parse::<u64>().ok()?.checked_mul(scale)? >> 30;
+    (fields.next().is_none() && whole > 0).then_some(whole)
+}
+
+fn worker_capacity(gpus: &Value) -> Option<u64> {
+    let [gpu] = gpus.as_array()?.as_slice() else {
+        return None;
+    };
+    accelerator_gib(gpu["memoryTotal"].as_str()?)
+}
+
 // Join worker capabilities to a single authorized live registry entry.
 // The worker rechecks load, ownership and reservation at the instant of claim.
 fn eligible(worker: &Value, lease: &EvalLease) -> bool {
@@ -131,6 +162,7 @@ fn eligible(worker: &Value, lease: &EvalLease) -> bool {
         && worker["memory"]
             .as_u64()
             .is_some_and(|n| n >> 30 >= lease.peak_gib)
+        && worker_capacity(&worker["gpus"]).is_some_and(|n| n >= lease.peak_gib)
         && has(super::DEFAULT_ACTIVITY_TYPE)
 }
 
@@ -142,10 +174,9 @@ fn select(
 ) -> Result<String> {
     lease.validate()?;
     let mut choices = Vec::new();
-    for d in devices
-        .iter()
-        .filter(|d| d.online && d.authorized && !d.busy && d.gpu_count == 1)
-    {
+    for d in devices.iter().filter(|d| {
+        d.online && d.authorized && !d.busy && d.gpu_count == 1 && d.vram_gib >= lease.peak_gib
+    }) {
         let Some(id) = d.internal_id.as_deref().filter(|id| device_id(id)) else {
             continue;
         };
@@ -233,6 +264,41 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerator_capacity_floors_bytes_and_preserves_units() {
+        assert_eq!(accelerator_gib("122880 MiB"), Some(120));
+        assert_eq!(accelerator_gib("122879 MiB"), Some(119));
+        assert_eq!(accelerator_gib("128 GB"), Some(119));
+        assert_eq!(accelerator_gib("128 GiB"), Some(128));
+        assert_eq!(accelerator_gib("1073741824 B"), Some(1));
+        for value in [
+            "",
+            "0 B",
+            "1 GB",
+            "128",
+            "128 GiB GiB",
+            "1.2 TiB",
+            "N/A",
+            "18446744073709551615 MiB",
+        ] {
+            assert_eq!(accelerator_gib(value), None);
+        }
+    }
+
+    #[test]
+    fn no_authority_from_host_memory_or_an_absent_device() {
+        for gpus in [
+            Value::Null,
+            json!([]),
+            json!([{}]),
+            json!([{"unified":true}]),
+            json!([{}, {}]),
+            json!([{"memoryTotal":0}]),
+        ] {
+            assert_eq!(worker_capacity(&gpus), None);
+        }
+    }
 
     #[test]
     fn no_lease_for_an_unbounded_byte_count_or_unlinked_target() {
