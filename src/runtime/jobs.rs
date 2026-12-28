@@ -1,33 +1,34 @@
-//! The last run a command started, and cloud's event stream (`/v1/flow/events`)
-//! read with a resumable cursor. Runs themselves are read and cancelled through
-//! `commands::science_runs`.
+//! The last run a command started, and cloud's event stream, which lives in
+//! `runtime::flow_stream` (binary ZAP v2). Runs themselves are read and
+//! cancelled through `commands::science_runs`.
 //!
-//! The run is kept in `~/.hanzo/state/last-run.json` and the SSE resume cursor in
-//! `~/.hanzo/state/sse-cursor` for `Last-Event-ID` resumption.
+//! The run is kept in `~/.hanzo/state/last-run.json`.
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
-use crate::commands::product::{enc, Seam};
+#[cfg(test)]
+pub use crate::runtime::flow_stream::{load_sse_cursor, save_sse_cursor, SseEventParser};
+pub use crate::runtime::flow_stream::{
+    stream_flow_events_resumable, stream_flow_events_zap, FlowEvent, FlowStreamOptions,
+};
 use crate::runtime::flows;
 use crate::runtime::target::sanitize_human_name;
 
-pub const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
+pub const DEFAULT_FLOW_NAMESPACE: &str = "runs";
+const DEFAULT_WORKFLOW_NAMESPACE: &str = "gpu-jobs";
 
-pub const TERMINAL_FLOW_SSE_EVENTS: &[&str] = &[
-    "activity.completed",
-    "activity.failed",
-    "activity.canceled",
-    "activity.timedout",
-    "flow.completed",
-    "flow.failed",
-    "flow.canceled",
-];
+/// The namespace the loopback dev daemon's event stream is filtered by.
+pub fn workflow_namespace(namespace: &str) -> &str {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_FLOW_NAMESPACE {
+        DEFAULT_WORKFLOW_NAMESPACE
+    } else {
+        trimmed
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastRunRecord {
@@ -41,103 +42,7 @@ pub struct LastRunRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlowSseEvent {
-    pub event: String,
-    pub id: Option<String>,
-    pub data: String,
-    pub kind: String,
-    pub namespace: String,
-    pub workflow_id: String,
-    pub run_id: String,
-    pub message: Option<String>,
-}
-
-impl FlowSseEvent {
-    pub fn is_terminal(&self) -> bool {
-        TERMINAL_FLOW_SSE_EVENTS.contains(&self.kind.as_str())
-    }
-
-    pub fn matches_target(&self, tracked: &HashSet<String>) -> bool {
-        if tracked.is_empty() {
-            return true;
-        }
-        tracked.contains(&self.workflow_id) || tracked.contains(&self.run_id)
-    }
-}
-
-fn jstr<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
-    keys.iter()
-        .find_map(|k| v.get(*k).and_then(Value::as_str))
-        .unwrap_or("")
-}
-
-#[derive(Default)]
-pub struct SseEventParser {
-    event: String,
-    id: Option<String>,
-    data_lines: Vec<String>,
-}
-
-impl SseEventParser {
-    pub fn feed_line(&mut self, line: &str) -> Option<FlowSseEvent> {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with(':') {
-            return None;
-        }
-        if line.is_empty() {
-            return self.flush();
-        }
-        if let Some(v) = line.strip_prefix("event:") {
-            self.event = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("id:") {
-            self.id = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("data:") {
-            self.data_lines
-                .push(v.strip_prefix(' ').unwrap_or(v).to_string());
-        }
-        None
-    }
-
-    pub fn flush(&mut self) -> Option<FlowSseEvent> {
-        if self.data_lines.is_empty() {
-            self.event.clear();
-            self.id = None;
-            return None;
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
-        let event = std::mem::take(&mut self.event);
-        let id = self.id.take();
-        let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-        let k = jstr(&v, &["kind", "type"]);
-        let msg = jstr(&v, &["line", "message", "log", "text", "output"]);
-        let wf = jstr(&v, &["workflow_id", "flow_id", "activityId", "id"]).to_string();
-        let rid = {
-            let r = jstr(&v, &["run_id", "runId"]);
-            if r.is_empty() {
-                wf.clone()
-            } else {
-                r.to_string()
-            }
-        };
-        Some(FlowSseEvent {
-            kind: if k.is_empty() {
-                event.clone()
-            } else {
-                k.to_string()
-            },
-            event,
-            id,
-            data,
-            namespace: jstr(&v, &["namespace"]).to_string(),
-            workflow_id: wf,
-            run_id: rid,
-            message: (!msg.is_empty()).then(|| msg.to_string()),
-        })
-    }
-}
-
-// ── Persistent Local State (`~/.hanzo/state/last-run.json` & `sse-cursor`) ───
+// ── Persistent Local State (`~/.hanzo/state/last-run.json`) ───
 
 pub fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("HANZO_STATE_DIR") {
@@ -154,10 +59,6 @@ pub fn state_dir() -> PathBuf {
 
 pub fn last_run_path() -> PathBuf {
     state_dir().join("last-run.json")
-}
-
-pub fn sse_cursor_path() -> PathBuf {
-    state_dir().join("sse-cursor")
 }
 
 fn write_atomic_text(path: &Path, content: &str) -> Result<()> {
@@ -250,116 +151,13 @@ pub fn resolve_run_target(
     Ok((id, flows::named(namespace.as_deref()).map(str::to_string)))
 }
 
-pub fn load_sse_cursor() -> Option<String> {
-    let path = sse_cursor_path();
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-pub fn save_sse_cursor(event_id: &str) -> Result<()> {
-    let trimmed = event_id.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    write_atomic_text(&sse_cursor_path(), trimmed)
-}
-
-/// Pure event-driven resumable SSE stream over `GET /v1/flow/events`.
-/// Sends `Last-Event-ID` from `~/.hanzo/state/sse-cursor` (when `persist_cursor`
-/// is true), persists every received event `id:` back to disk, and exits cleanly
-/// as soon as all tracked runs emit a terminal event (or on EOF/timeout).
-///
-/// Strictly ZERO polling loops and ZERO sleep calls.
-pub async fn stream_flow_events_resumable(
-    seam: &Seam,
-    tracked: &HashSet<String>,
-    timeout: Duration,
-    persist_cursor: bool,
-    mut on_event: impl FnMut(&FlowSseEvent),
-) -> Result<Vec<FlowSseEvent>> {
-    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-    let query: Vec<String> = tracked
-        .iter()
-        .filter(|_| tracked.len() == 1)
-        .map(|only| format!("run_id={}", enc(only)))
-        .collect();
-    let resume_id = if persist_cursor {
-        load_sse_cursor()
-    } else {
-        None
-    };
-    let mut resp = seam
-        .open_sse_resumable(
-            FLOW_EVENTS_PATH,
-            &query,
-            timeout.min(Duration::from_secs(30)),
-            resume_id.as_deref(),
-        )
-        .await?;
-
-    let (mut parser, mut buf, mut seen, mut rem_jobs) = (
-        SseEventParser::default(),
-        String::new(),
-        Vec::new(),
-        tracked.clone(),
-    );
-
-    let mut handle = |ev: FlowSseEvent| -> bool {
-        if persist_cursor {
-            if let Some(ref eid) = ev.id {
-                let _ = save_sse_cursor(eid);
-            }
-        }
-        if !ev.matches_target(tracked) {
-            return false;
-        }
-        on_event(&ev);
-        if ev.is_terminal() {
-            rem_jobs.remove(&ev.workflow_id);
-            rem_jobs.remove(&ev.run_id);
-        }
-        seen.push(ev);
-        !tracked.is_empty() && rem_jobs.is_empty()
-    };
-
-    'sse: loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, resp.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].to_string();
-                    buf.drain(..=nl);
-                    if parser.feed_line(&line).is_some_and(&mut handle) {
-                        break 'sse;
-                    }
-                }
-            }
-            Ok(Ok(None)) => {
-                if let Some(ev) = (!buf.is_empty()).then(|| parser.feed_line(&buf)).flatten() {
-                    handle(ev);
-                }
-                if let Some(ev) = parser.flush() {
-                    handle(ev);
-                }
-                break;
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => break,
-        }
-    }
-    Ok(seen)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::product::Seam;
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -409,10 +207,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("GET /v1/ws ") {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    continue;
+                }
                 let hdr = head.lines().find_map(|l| {
                     l.split_once(':')
                         .filter(|(k, _)| k.eq_ignore_ascii_case("last-event-id"))
@@ -433,6 +241,7 @@ mod tests {
                     "data: {\"kind\":\"activity.completed\",\"namespace\":\"runs\",\"workflow_id\":\"run-7\",\"run_id\":\"run-7\"}\n\n"
                 );
                 let _ = stream.write_all(sse.as_bytes()).await;
+                break;
             }
         });
 

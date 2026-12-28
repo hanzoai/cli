@@ -9,16 +9,18 @@ use anyhow::{anyhow, bail, Result};
 use hanzo_client::Method;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::commands::product::{enc, HttpStatusError, Seam};
-use crate::runtime::jobs::SseEventParser;
+use crate::runtime::flow_stream::FLOW_EVENTS_PATH;
+use crate::runtime::jobs::{
+    stream_flow_events_zap, FlowEvent, FlowStreamOptions, DEFAULT_FLOW_NAMESPACE,
+};
 use crate::runtime::ReproducibilityPin;
 
 pub const RUNS_PATH: &str = "/v1/science/runs";
 pub const MACHINES_PATH: &str = "/v1/science/machines";
-/// Cloud's event stream. It says that something ended; the run is then re-read.
-const EVENTS_PATH: &str = "/v1/flow/events";
 const DEFAULT_WAIT_SECS: u64 = 600;
 
 pub const KINDS: &[&str] = &["build", "test", "bench", "eval", "train", "serve"];
@@ -283,35 +285,25 @@ pub async fn wait(seam: &Seam, id: &str, timeout: Duration) -> Result<Value> {
                 state_of(&run)
             );
         }
-        let mut stream = seam
-            .open_sse(EVENTS_PATH, &[], left.min(Duration::from_secs(30)))
-            .await
-            .map_err(|err| match err.downcast_ref::<HttpStatusError>() {
-                Some(e) if matches!(e.status, 404 | 405 | 501) => {
-                    unanswered("GET", EVENTS_PATH, e.status)
-                }
-                _ => err,
-            })?;
-        let (mut parser, mut buf) = (SseEventParser::default(), String::new());
-        'stream: loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(Ok(Some(bytes))) = tokio::time::timeout(left, stream.chunk()).await else {
-                break;
-            };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line: String = buf.drain(..=nl).collect();
-                let ended = parser
-                    .feed_line(line.trim_end_matches('\n'))
-                    .is_some_and(|ev| ev.is_terminal());
-                if ended {
-                    let run = get(seam, id).await?;
-                    if is_terminal(&run) {
-                        return Ok(run);
-                    }
-                    continue 'stream;
-                }
+        // The event stream says that something ended; the run is then re-read.
+        let tracked = HashSet::from([event_id(&run, id)]);
+        let seen = stream_flow_events_zap(
+            seam,
+            DEFAULT_FLOW_NAMESPACE,
+            &tracked,
+            left.min(Duration::from_secs(30)),
+            FlowStreamOptions::default(),
+            |_| {},
+        )
+        .await
+        .map_err(|err| match err.downcast_ref::<HttpStatusError>() {
+            Some(e) if matches!(e.status, 404 | 405 | 501) => {
+                unanswered("GET", FLOW_EVENTS_PATH, e.status)
             }
+            _ => err,
+        })?;
+        if seen.iter().any(FlowEvent::is_terminal) {
+            continue;
         }
         // The stream closed early: back off before asking for another.
         attempt = attempt.saturating_add(1);

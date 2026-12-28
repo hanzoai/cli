@@ -316,7 +316,7 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and pure SSE orchestration
+    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and Science runs
     Curve(crate::commands::science_curve::CurveArgs),
     /// Emit a live agent heartbeat (`POST /v1/zoo/agents/heartbeat`, `--done` -> `DELETE /v1/zoo/agents/<id>`)
     Heartbeat(Box<crate::commands::science_fleet::HeartbeatArgs>),

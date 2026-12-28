@@ -76,6 +76,7 @@ pub mod genesis;
 pub mod init;
 pub mod k8s;
 pub mod network;
+pub mod network_reconcile;
 pub mod participation;
 pub mod share;
 pub mod shell;

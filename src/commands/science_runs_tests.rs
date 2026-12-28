@@ -229,11 +229,15 @@ async fn wait_re_reads_the_run_when_the_stream_says_something_ended() {
     let reads = Arc::new(Mutex::new(0));
     let count = Arc::clone(&reads);
     let (seam, _) = serve(move |_, path| {
-        if path == EVENTS_PATH {
+        // A loopback daemon without `/v1/ws` is read over its event stream.
+        if path.starts_with("/v1/ws") {
+            return (404, "application/json", "{}".into());
+        }
+        if path.starts_with("/v1/flow/events") {
             return (
                 200,
                 "text/event-stream",
-                "event: activity.completed\ndata: {}\n\n".into(),
+                "event: activity.completed\ndata: {\"workflow_id\":\"r1\"}\n\n".into(),
             );
         }
         let mut n = count.lock().unwrap();

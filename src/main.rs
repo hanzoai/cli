@@ -181,16 +181,22 @@ enum Commands {
         json: bool,
     },
 
-    /// View or follow logs for a local application or a run
+    /// View or follow logs for a local application or a run (`--follow` streams native binary ZAP v2)
     Logs {
         /// Application name or run ID
         target: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Follow until it ends, showing live lines from `/v1/flow/events`
+        /// Follow until it ends, showing live lines over binary ZAP v2 (`/v1/ws`, zero polling)
         #[arg(short = 'f', long = "follow")]
         follow: bool,
+        /// Durable ZAP v2 bus sequence cursor to resume/replay from (`0` = live tail)
+        #[arg(long, value_name = "SEQ")]
+        cursor: Option<u64>,
+        /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
+        #[arg(long = "replay-once")]
+        replay_once: bool,
         /// Flow namespace, for a flow run
         #[arg(long)]
         namespace: Option<String>,
@@ -199,7 +205,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Stream live `/v1/flow/events` SSE notifications for runs (zero polling)
+    /// Stream live binary ZAP v2 event notifications over `/v1/ws` or replay via `POST /v1/zap` (zero polling)
     Watch(commands::watch::WatchArgs),
 
     /// Cancel a run, or gracefully drain and stop the local runtime

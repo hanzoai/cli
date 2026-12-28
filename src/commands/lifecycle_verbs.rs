@@ -1,6 +1,7 @@
 //! Universal top-level lifecycle verbs (`ps`, `logs`, `stop`, `resume`,
 //! `retry`, `inspect`) over local runtime workloads, Science runs
-//! (`/v1/science/runs`) and flow runs (`runtime::flows`).
+//! (`/v1/science/runs`) and flow runs (`runtime::flows`), with live events over
+//! native binary ZAP v2 (`/v1/ws` + `POST /v1/zap`).
 
 use anyhow::{bail, Result};
 use colored::*;
@@ -88,22 +89,26 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo logs [ID] [--last] [-f|--follow] [--namespace NS] [--json]`
+/// `hanzo logs [ID] [--last] [-f|--follow] [--cursor SEQ] [--replay-once] [--namespace NS] [--json]`
 ///
-/// For a run, prints the output cloud keeps. `--follow` then shows live lines
-/// until the run ends: `/v1/science/runs` has no live output yet, so they are
-/// read from cloud's event stream (`/v1/flow/events`). It is a read, not a
-/// second road to the queue.
+/// For a run, prints the output cloud keeps. `--follow` then streams live events
+/// over binary ZAP v2 until the run ends, and `--replay-once` replays them from
+/// `--cursor` and exits. These are reads, not a second road to the queue.
+#[allow(clippy::too_many_arguments)]
 pub async fn logs(
     cfg: &mut Config,
     target: Option<String>,
     last: bool,
     follow: bool,
+    cursor: Option<u64>,
+    replay_once: bool,
     namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     let wants_run = last
         || namespace.is_some()
+        || cursor.is_some()
+        || replay_once
         || as_json
         || target
             .as_deref()
@@ -115,17 +120,21 @@ pub async fn logs(
     let (id, flow) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
 
+    let namespace = flow
+        .clone()
+        .or(namespace)
+        .unwrap_or_else(|| jobs::DEFAULT_FLOW_NAMESPACE.to_string());
     let (tracked, over) = if let Some(ns) = flow {
         let run = match flows::get(&seam, &ns, &id).await {
             Ok(run) => run,
-            Err(err) if follow => {
+            Err(err) if follow || replay_once => {
                 eprintln!("{err:#}");
                 serde_json::Value::Null
             }
             Err(err) => return Err(err),
         };
         let lines = flows::lines(&run);
-        if as_json || (lines.is_empty() && !follow) {
+        if as_json || (lines.is_empty() && !follow && !replay_once) {
             println!("{}", serde_json::to_string_pretty(&run)?);
         } else {
             lines.iter().for_each(|line| println!("{line}"));
@@ -136,7 +145,7 @@ pub async fn logs(
         let over = science_runs::is_terminal(&run);
         if as_json {
             println!("{}", serde_json::to_string_pretty(&run)?);
-        } else if follow && !over {
+        } else if replay_once || (follow && !over) {
             let tail = science_runs::output_of(&run).trim_end();
             if !tail.is_empty() {
                 println!("{tail}");
@@ -147,16 +156,24 @@ pub async fn logs(
         (science_runs::event_id(&run, &id), over)
     };
 
-    if !follow || over {
+    if !replay_once && (!follow || over) {
         return Ok(());
     }
     let tracked = HashSet::from([tracked]);
     let timeout = Duration::from_secs(3600);
-    jobs::stream_flow_events_resumable(&seam, &tracked, timeout, true, |ev| {
+    let opts = jobs::FlowStreamOptions {
+        topic: None,
+        cursor,
+        replay_once,
+        persist_cursor: true,
+    };
+    jobs::stream_flow_events_zap(&seam, &namespace, &tracked, timeout, opts, |ev| {
         if as_json {
             println!(
                 "{}",
                 json!({
+                    "seq": ev.seq,
+                    "topic": ev.topic,
                     "event": ev.event,
                     "id": ev.id,
                     "kind": ev.kind,
