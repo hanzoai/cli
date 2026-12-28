@@ -88,6 +88,21 @@ fn attribution(run: &mut Value) {
     }
 }
 
+// Older Ledger builds serialize a nil slice on an empty first page.
+// Missing data or a null page in a cursor chain is still incomplete.
+fn run_rows(page: &mut Value, first: bool) -> Result<&mut Vec<Value>> {
+    if first
+        && page["total"].as_u64() == Some(0)
+        && !partial(page, true)
+        && page.get("data") == Some(&Value::Null)
+    {
+        page["data"] = Value::Array(Vec::new());
+    }
+    page["data"]
+        .as_array_mut()
+        .context("Science response missing run data")
+}
+
 pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
     let limit = opts.limit.unwrap_or(100);
     ensure!((1..=MAX_ROWS).contains(&limit), "invalid run limit");
@@ -138,9 +153,7 @@ pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
                     .context("invalid or repeated Science cursor")
             })
             .transpose()?;
-        let data = page["data"]
-            .as_array_mut()
-            .context("Science response missing run data")?;
+        let data = run_rows(&mut page, cursors.is_empty())?;
         ensure!(
             data.len() <= size && !(data.is_empty() && cursor.is_some()),
             "invalid Science page size"
@@ -213,6 +226,12 @@ pub(crate) fn ensure_complete(page: &Value) -> Result<()> {
         ensure_complete(upstream)?;
     }
     for key in ["data", "runs", "items"] {
+        if page.get(key) == Some(&Value::Null) {
+            ensure!(
+                page["total"].as_u64() == Some(0),
+                "Partial Science data. Null rows require an explicit zero count."
+            );
+        }
         if let (Some(rows), Some(total)) = (page[key].as_array(), page.get("total")) {
             ensure!(
                 total.as_u64() == Some(rows.len() as u64),
@@ -263,6 +282,25 @@ mod tests {
         attribution(&mut run);
         assert_eq!(run["reader"], "subject");
         assert!(run.get("agent_model").is_none());
+    }
+
+    #[test]
+    fn nil_run_slice_only_describes_an_empty_first_page() {
+        let observed = json!({"data":null,"total":0});
+        assert!(run_rows(&mut observed.clone(), true).unwrap().is_empty());
+        assert!(run_rows(&mut observed.clone(), false).is_err());
+        for mut invalid in [
+            json!({"total":0}),
+            json!({"data":null}),
+            json!({"data":null,"total":1}),
+            json!({"data":null,"total":0,"next":"cursor"}),
+            json!({"data":null,"total":0,"truncated":true}),
+            json!({"data":false,"total":0}),
+        ] {
+            assert!(run_rows(&mut invalid, true).is_err());
+        }
+        assert!(ensure_complete(&json!({"data":null,"total":1})).is_err());
+        assert!(ensure_complete(&observed).is_ok());
     }
 
     #[test]
