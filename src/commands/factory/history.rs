@@ -298,6 +298,79 @@ mod tests {
     }
 
     #[test]
+    fn label_sets_share_runners_but_their_queue_rows_are_disjoint() {
+        // Mirror apps/git/actions.go: one two-label runner matches both named
+        // pools and the empty set, even if the caller sees no named runners.
+        let body = json!({"data":[],"pools":[
+            {"pool":"", "labels":[], "runners":1, "online":1, "busy":1, "queued":4},
+            {"pool":"linux", "labels":["linux"], "runners":1, "online":1, "busy":1, "queued":3},
+            {"pool":"amd64+linux", "labels":["amd64","linux"], "runners":1, "online":1, "busy":1, "queued":2},
+            {"pool":"arm64", "labels":["arm64"], "runners":0, "online":0, "busy":0, "queued":1}
+        ]});
+        let doc = compose(pools(&body), report(&empty(), None, 20));
+        assert!(status_complete(&doc));
+        let r = &doc["runners"];
+        assert_eq!(r["queued"], 10);
+        assert_eq!(r["labelled"], 6);
+        assert_eq!(r["unlabelled"], 4);
+        assert_eq!(r["pools"].as_array().unwrap().len(), 3);
+        assert!(r.get("online").is_none() && r.get("busy").is_none());
+        let text = render(&doc).join("\n");
+        assert!(text.contains("0/0 matching runners online"));
+        assert!(text.contains("can match several pools"));
+        assert!(text.contains("waiting parent workflows"));
+        assert!(text.contains("On-demand runners"));
+        assert!(!text.contains("dead") && !text.contains("runnable"));
+    }
+
+    #[test]
+    fn older_empty_name_never_counts_as_a_machine_pool_or_implies_demand() {
+        let row = json!({"pool":"", "runners":42, "online":21, "busy":5, "queued":3});
+        let body = json!({"status":"ok","data":{"pools":[row]}});
+        let doc = compose(pools(&body), report(&empty(), None, 20));
+        assert!(status_complete(&doc));
+        let r = &doc["runners"];
+        assert_eq!(r["pools"], json!([]));
+        assert_eq!(r["queued"], 3);
+        assert_eq!(r["labelled"], 0);
+        assert_eq!(r["unlabelled"], 3);
+        let text = render(&doc).join("\n");
+        assert!(text.contains("0 labelled · 3 unlabelled"));
+        assert!(!text.contains("21/42") && !text.contains("On-demand"));
+        let fault = json!({"fault":"sensitive", "data":{"pools":[row]}});
+        let broken = compose(pools(&fault), report(&empty(), None, 20));
+        assert!(!status_complete(&broken));
+        assert!(current(&broken));
+        for key in ["queued", "labelled", "unlabelled"] {
+            assert!(broken["runners"][key].is_null());
+        }
+        assert!(!broken.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn repeated_or_ambiguous_pool_rows_cannot_inflate_totals() {
+        let row = json!({"pool":"linux", "runners":1, "online":1, "busy":0, "queued":1});
+        let blank = json!({"pool":"", "runners":0, "online":0, "busy":0, "queued":1});
+        for duplicate in [&row, &blank] {
+            assert!(pools(&json!({"pools":[duplicate, duplicate]})).is_err());
+        }
+        let mut alias = row.clone();
+        alias["pool"] = json!("linux-alias");
+        alias["labels"] = json!(["linux"]);
+        assert!(pools(&json!({"pools":[row,alias]})).is_err());
+        for mut broken in [row.clone(), blank.clone()] {
+            broken["labels"] = if broken["pool"] == "" {
+                json!(["linux"])
+            } else {
+                json!([])
+            };
+            assert!(pools(&json!({"pools":[broken]})).is_err());
+        }
+        assert!(pools(&json!({"pools":[{"pool":""}]})).is_err());
+        assert!(pools(&json!({"pools":[{"queued":2}]})).is_err());
+    }
+
+    #[test]
     fn partial_invalid_or_overflowed_pool_counts_never_imply_zero() {
         let row = json!({"pool":"linux","runners":1,"online":1,"busy":0,"queued":0});
         for key in ["runners", "online", "busy", "queued"] {
@@ -309,6 +382,10 @@ mod tests {
         }
         let mut max = row;
         max["queued"] = json!(i64::MAX);
-        assert!(pools(&json!({"pools":[max,max]})).is_err());
+        for name in ["arm64", ""] {
+            let mut another = max.clone();
+            another["pool"] = json!(name);
+            assert!(pools(&json!({"pools":[max,another]})).is_err());
+        }
     }
 }
