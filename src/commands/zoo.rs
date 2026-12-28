@@ -25,7 +25,11 @@ mod tests;
 #[path = "zoo_watch.rs"]
 mod watch;
 
-fn build_client(seam: &Seam, explicit_org: Option<&str>, cfg_org: Option<&str>) -> Result<ZooClient<Http>> {
+fn build_client(
+    seam: &Seam,
+    explicit_org: Option<&str>,
+    cfg_org: Option<&str>,
+) -> Result<ZooClient<Http>> {
     let base = seam.http_base_url();
     let token = seam.current_token()?;
     let mut client = ZooClient::new().base(base);

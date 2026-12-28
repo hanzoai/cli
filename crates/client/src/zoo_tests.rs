@@ -31,6 +31,27 @@ async fn spawn_mock_http(
     (format!("http://127.0.0.1:{}", addr.port()), seen)
 }
 
+#[test]
+fn generation_updates_cannot_assert_release_evidence() {
+    let mut update = UpdateGenerationRequest {
+        visibility: Some("private".into()),
+        stage: Some("training".into()),
+        holder: Some("holder".into()),
+        fencing_token: Some(7),
+        ..Default::default()
+    };
+    assert!(private_generation(&update).is_ok());
+    update.bf16_gates_passed = Some(12);
+    assert!(private_generation(&update).is_err());
+    update.bf16_gates_passed = None;
+    update.stage = Some("certified".into());
+    assert!(private_generation(&update).is_err());
+    update.stage = None;
+    update.visibility = Some("public".into());
+    assert!(private_generation(&update).is_err());
+    assert!(serde_json::from_str::<UpdateGenerationRequest>(r#"{"certified":true}"#).is_err());
+}
+
 fn snapshot(visibility: &str) -> String {
     let data = serde_json::json!({
         "visibility": visibility, "timestamp": "2026-12-27T22:00:00Z",
@@ -145,10 +166,11 @@ fn missing_snapshot_and_torn_frames_are_never_emitted() {
 
 #[test]
 fn url_helpers_and_sse_parser() {
-    let client = ZooClient::new()
-        .base("https://api.hanzo.ai/")
-        .org("hanzo");
-    assert_eq!(client.dashboard_url(), "https://api.hanzo.ai/v1/zoo/dashboard");
+    let client = ZooClient::new().base("https://api.hanzo.ai/").org("hanzo");
+    assert_eq!(
+        client.dashboard_url(),
+        "https://api.hanzo.ai/v1/zoo/dashboard"
+    );
     let stream_url = client.stream_url(&ZooStreamQuery {
         species: Some("zen".to_string()),
         include_private: true,
@@ -237,9 +259,7 @@ async fn sdk_covers_read_write_and_sse_over_loopback() {
     ])
     .await;
 
-    let client = ZooClient::with_token("secret-tok")
-        .base(base)
-        .org("hanzo");
+    let client = ZooClient::with_token("secret-tok").base(base).org("hanzo");
 
     let ov = client
         .overview(&ScopeQuery::public().include_private(true))
@@ -254,10 +274,7 @@ async fn sdk_covers_read_write_and_sse_over_loopback() {
             "zen7",
             &UpdateGenerationRequest {
                 stage: Some("gating".to_string()),
-                bf16_gates_passed: Some(12),
-                quant_gates_passed: Some(12),
-                gate_total: Some(12),
-                sha256_verified: Some(true),
+                visibility: Some("private".into()),
                 ..Default::default()
             },
         )
@@ -284,7 +301,9 @@ async fn sdk_covers_read_write_and_sse_over_loopback() {
     let reqs = seen.lock().unwrap();
     assert_eq!(reqs.len(), 3);
     assert!(reqs[0].starts_with("GET /v1/zoo/overview?org=hanzo&include_private=true "));
-    assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer secret-tok"));
+    assert!(reqs[0]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer secret-tok"));
     assert!(reqs[0].to_ascii_lowercase().contains("x-org-id: hanzo"));
     assert!(reqs[1].starts_with("PUT /v1/zoo/families/zen/generations/zen7 "));
     assert!(reqs[2].starts_with("POST /v1/zoo/families/zen/generations/zen7/updates "));
@@ -292,14 +311,7 @@ async fn sdk_covers_read_write_and_sse_over_loopback() {
 
 #[tokio::test]
 async fn sdk_streams_sse_frames_without_polling() {
-    let sse = concat!(
-        "event: snapshot\n",
-        "data: {\"visibility\":\"public\",\"families\":[]}\n\n",
-        "id: 42\n",
-        "event: status_update\n",
-        "data: {\"id\":\"u1\",\"family\":\"zen\",\"generation\":\"zen7\",\"kind\":\"gate\",\"title\":\"12/12 PASS\"}\n\n"
-    )
-    .to_string();
+    let sse = snapshot("private_included") + "id: 1\nevent: status_update\ndata: {}\n\n";
     let (base, seen) = spawn_mock_http(vec![("text/event-stream", sse)]).await;
     let client = ZooClient::with_token("tok-sse").base(base).org("hanzo");
 
@@ -313,7 +325,7 @@ async fn sdk_streams_sse_frames_without_polling() {
             Duration::from_secs(5),
             |ev| {
                 received.push(ev);
-                true
+                received.len() < 2
             },
         )
         .await
@@ -322,9 +334,13 @@ async fn sdk_streams_sse_frames_without_polling() {
     assert_eq!(received.len(), 2);
     assert_eq!(received[0].event, "snapshot");
     assert_eq!(received[1].event, "status_update");
-    assert_eq!(received[1].id.as_deref(), Some("42"));
+    assert_eq!(received[1].id.as_deref(), Some("1"));
     let reqs = seen.lock().unwrap();
     assert!(reqs[0].starts_with("GET /v1/zoo/stream?org=hanzo&include_private=true "));
-    assert!(reqs[0].to_ascii_lowercase().contains("accept: text/event-stream"));
-    assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer tok-sse"));
+    assert!(reqs[0]
+        .to_ascii_lowercase()
+        .contains("accept: text/event-stream"));
+    assert!(reqs[0]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer tok-sse"));
 }

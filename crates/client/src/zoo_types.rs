@@ -159,7 +159,11 @@ pub struct ZooStreamQuery {
 pub struct UpstreamStatus {
     #[serde(default, deserialize_with = "null_as_default")]
     pub status: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub detail: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub latency_ms: i64,
@@ -261,7 +265,11 @@ pub struct ChainOverview {
     pub qchain_height: u64,
     #[serde(default)]
     pub quasar_has_quorum: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub state_root: String,
 }
 
@@ -301,19 +309,39 @@ pub struct FormatVariant {
     pub name: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub format: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub precision: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub size: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub hf_repo: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub hf_url: String,
     #[serde(default)]
     pub sha256_ready: bool,
     #[serde(default, deserialize_with = "null_as_default")]
     pub status: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub notes: String,
 }
 
@@ -369,9 +397,17 @@ pub struct GenerationRecord {
     pub summary: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub docs_markdown: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub hf_org: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub hf_url: String,
     #[serde(default)]
     pub sha256_verified: bool,
@@ -383,17 +419,37 @@ pub struct GenerationRecord {
     pub gate: GateStatus,
     #[serde(default, deserialize_with = "null_as_default")]
     pub blockers: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub next_milestone: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub updated_at: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub updated_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<GenerationLease>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub leases: Vec<GenerationLease>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub audits: Vec<ReleaseAuditRecord>,
 }
 
@@ -439,7 +495,11 @@ pub struct FamilySummary {
     pub description: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub organization: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub homepage_url: String,
     #[serde(default)]
     pub readiness: FamilyReadiness,
@@ -491,13 +551,29 @@ pub struct StatusUpdate {
     pub kind: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub title: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub body: String,
-    #[serde(default, skip_serializing_if = "Map::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Map::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub metrics: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub commit_sha: String,
-    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub receipt_url: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub visibility: String,
@@ -683,7 +759,8 @@ impl ZooSseParser {
             }
         };
         let id = self.id.take();
-        let data = serde_json::from_str(&raw_data).unwrap_or_else(|_| Value::String(raw_data.clone()));
+        let data =
+            serde_json::from_str(&raw_data).unwrap_or_else(|_| Value::String(raw_data.clone()));
         Some(ZooSseEvent {
             event,
             id,

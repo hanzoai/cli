@@ -28,6 +28,40 @@ use crate::API;
 #[path = "zoo_research.rs"]
 pub mod research;
 
+fn private_note(visibility: Option<&str>) -> Result<(), Error> {
+    if visibility.is_some_and(|v| v != "private") {
+        return Err(research::invalid(
+            "publication requires independent review. Save a private Zoo update instead",
+        ));
+    }
+    Ok(())
+}
+
+fn private_generation(req: &UpdateGenerationRequest) -> Result<(), Error> {
+    private_note(req.visibility.as_deref())?;
+    if req.stage.as_deref().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "certified" | "published" | "public"
+        )
+    }) {
+        return Err(research::invalid(
+            "certification and publication require verified evidence and independent review",
+        ));
+    }
+    if req.sha256_verified.is_some()
+        || req.bf16_gates_passed.is_some()
+        || req.quant_gates_passed.is_some()
+        || req.gate_total.is_some()
+        || req.gate_program.is_some()
+        || req.receipt_refs.is_some()
+        || req.formats.is_some()
+    {
+        return Err(research::invalid("generation edits cannot assert qualification. Attach evidence through the model gates or artifact audit"));
+    }
+    Ok(())
+}
+
 /// Typed client for all `/v1/zoo/*` endpoints.
 pub struct ZooClient<T: Transport = Http> {
     wire: Arc<T>,
@@ -595,6 +629,7 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &UpdateGenerationRequest,
     ) -> Result<GenerationDetailOut, Error> {
+        private_generation(req)?;
         let path = format!(
             "/v1/zoo/families/{}/generations/{}",
             encode_segment(family),
@@ -604,10 +639,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::PUT, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -619,6 +652,7 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &PostUpdateRequest,
     ) -> Result<PostUpdateOut, Error> {
+        private_note(req.visibility.as_deref())?;
         let path = format!(
             "/v1/zoo/families/{}/generations/{}/updates",
             encode_segment(family),
@@ -628,10 +662,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -652,10 +684,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -676,10 +706,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -700,10 +728,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -724,10 +750,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -748,10 +772,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }

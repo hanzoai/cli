@@ -324,7 +324,7 @@ pub enum Resource {
     Generation,
 }
 
-fn invalid(cause: &str) -> Error {
+pub(super) fn invalid(cause: &str) -> Error {
     Error::Wire {
         url: "/v1/zoo".into(),
         cause: cause.into(),

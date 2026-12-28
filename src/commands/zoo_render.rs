@@ -137,7 +137,10 @@ pub fn render_overview(ov: &OverviewOut) -> String {
                 ]
             })
             .collect();
-        out.push_str(&render_table(&["SATORI", "STATUS", "RUNS", "MILESTONE"], &rows));
+        out.push_str(&render_table(
+            &["SATORI", "STATUS", "RUNS", "MILESTONE"],
+            &rows,
+        ));
     }
     out
 }
@@ -264,12 +267,7 @@ fn format_lease_line(l: &GenerationLease) -> String {
 pub fn render_family_detail(detail: &FamilyDetailOut) -> String {
     let f = &detail.family;
     let mut out = String::new();
-    out.push_str(&format!(
-        "{} [{}] — {}\n",
-        f.name.bold(),
-        f.id,
-        f.tagline
-    ));
+    out.push_str(&format!("{} [{}] — {}\n", f.name.bold(), f.id, f.tagline));
     if !f.description.is_empty() {
         out.push_str(&format!("{}\n", f.description));
     }
@@ -332,7 +330,11 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
         g.id,
         g.stage,
         g.visibility,
-        if g.sha256_verified { "verified" } else { "pending" }
+        if g.sha256_verified {
+            "verified"
+        } else {
+            "pending"
+        }
     ));
     out.push_str(&format!(
         "  Architecture: {}  |  Params: {}  |  Owner: {}  |  License: {}\n",
@@ -351,10 +353,9 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
         out.push_str(&format!("  Active Lease: {}\n", format_lease_line(l)));
     }
     for l in &g.leases {
-        if g.lease
-            .as_ref()
-            .is_some_and(|primary| primary.fencing_token == l.fencing_token && primary.track == l.track)
-        {
+        if g.lease.as_ref().is_some_and(|primary| {
+            primary.fencing_token == l.fencing_token && primary.track == l.track
+        }) {
             continue;
         }
         out.push_str(&format!("  Track Lease:  {}\n", format_lease_line(l)));
@@ -386,7 +387,9 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
             })
             .collect();
         out.push_str(&render_table(
-            &["VARIANT", "FORMAT", "PREC", "SIZE", "STATUS", "SHA256", "HF REPO"],
+            &[
+                "VARIANT", "FORMAT", "PREC", "SIZE", "STATUS", "SHA256", "HF REPO",
+            ],
             &rows,
         ));
     }
@@ -556,7 +559,10 @@ pub fn render_datasets(ds: &DatasetsOut) -> String {
 
 pub fn render_commons(commons: &CommonsOut) -> String {
     if commons.data.is_empty() {
-        return format!("No commons artifacts found (visibility={}).\n", commons.visibility);
+        return format!(
+            "No commons artifacts found (visibility={}).\n",
+            commons.visibility
+        );
     }
     let rows: Vec<Vec<String>> = commons
         .data

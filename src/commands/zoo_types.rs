@@ -312,27 +312,27 @@ pub enum ZooCommand {
         #[arg(long = "next-milestone", value_name = "TEXT")]
         next_milestone: Option<String>,
         /// Count of BF16 hanzo-gate checks passed
-        #[arg(long = "bf16-gates", value_name = "N")]
+        #[arg(long = "bf16-gates", hide = true, value_name = "N")]
         bf16_gates: Option<i64>,
         /// Count of quantized hanzo-gate checks passed
-        #[arg(long = "quant-gates", value_name = "N")]
+        #[arg(long = "quant-gates", hide = true, value_name = "N")]
         quant_gates: Option<i64>,
         /// Total gate count in the certification program (e.g. 12)
-        #[arg(long = "gate-total", value_name = "N")]
+        #[arg(long = "gate-total", hide = true, value_name = "N")]
         gate_total: Option<i64>,
         /// Gate certification program name (e.g. `hanzo-gate-dual-12`)
-        #[arg(long = "gate-program", value_name = "PROGRAM")]
+        #[arg(long = "gate-program", hide = true, value_name = "PROGRAM")]
         gate_program: Option<String>,
         /// Whether published SHA256SUMS have been verified (`true` or `false`)
-        #[arg(long = "sha256-verified", value_name = "BOOL")]
+        #[arg(long = "sha256-verified", hide = true, value_name = "BOOL")]
         sha256_verified: Option<bool>,
         /// Blocker description (repeat `--blocker` for multiple blockers)
         #[arg(long = "blocker", value_name = "TEXT")]
         blocker: Option<Vec<String>>,
         /// Gate receipt reference (repeat `--receipt-ref` for multiple refs)
-        #[arg(long = "receipt-ref", value_name = "REF")]
+        #[arg(long = "receipt-ref", hide = true, value_name = "REF")]
         receipt_ref: Option<Vec<String>>,
-        /// Visibility (`public` or `private`)
+        /// Save private metadata. Public export requires independent review.
         #[arg(long, value_enum, ignore_case = true)]
         visibility: Option<Visibility>,
         /// Monotonic lease fencing token for fenced writes
@@ -370,7 +370,7 @@ pub enum ZooCommand {
         /// Optional JSON object of structured metrics (e.g. `'{"bf16_pass":12}'`)
         #[arg(long = "metrics", value_name = "JSON")]
         metrics: Option<String>,
-        /// Visibility (`public` or `private`)
+        /// Save private metadata. Public export requires independent review.
         #[arg(long, value_enum, ignore_case = true)]
         visibility: Option<Visibility>,
     },
