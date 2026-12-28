@@ -650,6 +650,7 @@ pub(crate) fn list_query(
     query
 }
 
+#[cfg(test)]
 pub(crate) fn queue_query(
     gpu: Option<&str>,
     device: Option<&str>,
@@ -712,6 +713,7 @@ pub(crate) fn cancel_path(job_id: &str) -> Result<String> {
     Ok(format!("/v1/gpus/queue/{}", enc(id)))
 }
 
+#[cfg(test)]
 pub(crate) fn build_run_body(
     gpu: Option<&str>,
     backend: Option<GpuBackend>,
@@ -940,6 +942,7 @@ pub(crate) async fn fetch_gpu(seam: &Seam, gpu_id: &str) -> Result<(Value, Gpu)>
     Ok((val, gpu))
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_queue(
     seam: &Seam,
     gpu: Option<&str>,
@@ -964,6 +967,7 @@ pub(crate) async fn fetch_queue_with_lineage(
     Ok((val, jobs))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_run(
     seam: &Seam,
