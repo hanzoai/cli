@@ -278,7 +278,15 @@ pub(super) fn resolved_run<'a>(response: &'a Value, requested: &'a str) -> Resul
     }
     let id = match listed.or(direct) {
         Some(v) => v.as_str().unwrap_or_default(),
-        None => requested,
+        None if receipt["recorded"].as_u64().is_some_and(|n| n <= 1)
+            && receipt["canonical"].as_u64().is_some_and(|n| n > 0)
+            && receipt
+                .get("resolved_ids")
+                .is_none_or(|v| v.as_object().is_some_and(Map::is_empty)) =>
+        {
+            requested
+        }
+        None => bail!("missing Science run receipt. Check the ledger before retrying"),
     };
     if id.trim().is_empty() || id.chars().any(char::is_control) {
         bail!("missing Science run identity. Inspect the returned receipt");
@@ -371,6 +379,15 @@ mod tests {
         )
         .is_err());
         assert!(resolved_run(&json!({"resolved_ids":{"requested":null}}), "requested").is_err());
+        for malformed in [
+            Value::Null,
+            json!({}),
+            json!({"recorded":1,"canonical":0}),
+            json!({"recorded":2,"canonical":3}),
+            json!({"recorded":1,"canonical":2,"resolved_ids":{"other":"run"}}),
+        ] {
+            assert!(resolved_run(&malformed, "requested").is_err());
+        }
     }
 
     #[test]
