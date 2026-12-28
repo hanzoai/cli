@@ -43,7 +43,7 @@ impl fmt::Display for ExecTarget {
 }
 
 /// Sanitize a human machine name, returning `None` for raw internal identifiers
-/// (`dev_*`, `queue:*`, `gpu-jobs`, `hanzod.run`).
+/// (`dev_*`, `src_*`, `queue:*`, `gpu-jobs`, `hanzod.run`).
 pub(crate) fn sanitize_human_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -53,6 +53,8 @@ pub(crate) fn sanitize_human_name(raw: &str) -> Option<String> {
     let lower = clean.to_ascii_lowercase();
     if clean.is_empty()
         || lower.starts_with("dev_")
+        || lower.starts_with("src_")
+        || lower.starts_with("gpu:")
         || lower.starts_with("queue:")
         || lower.contains("hanzod.run")
         || lower == "gpu-jobs"
@@ -75,7 +77,7 @@ pub fn parse_exec_target(raw: &str) -> Result<ExecTarget> {
         "cloud" => return Ok(ExecTarget::Cloud),
         _ => {}
     }
-    if lower.starts_with("dev_") {
+    if lower.starts_with("dev_") || lower.starts_with("src_") {
         bail!("use the human machine name (e.g. dgx, evo) instead of an internal device ID");
     }
     if lower.starts_with("queue:") || lower.contains("hanzod.run") || lower == "gpu-jobs" {
@@ -1494,6 +1496,7 @@ mod tests {
             "",
             "   ",
             "dev_dgx01",
+            "src_lane01",
             "DEV_123",
             "queue:any.hanzod.run",
             "gpu-jobs",

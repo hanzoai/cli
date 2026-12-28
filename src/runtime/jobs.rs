@@ -320,10 +320,28 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                if matches!(k.as_str(), "leaseToken" | "lease_token") {
+                if matches!(
+                    k.as_str(),
+                    "leaseToken" | "lease_token" | "placement_device" | "placementDevice"
+                ) {
                     continue;
                 }
-                if k == "taskQueue" || k == "device_id" || k == "deviceId" {
+                if matches!(
+                    k.as_str(),
+                    "target_machine"
+                        | "requested_machine"
+                        | "machine"
+                        | "target"
+                        | "worker_id"
+                        | "workerId"
+                ) && v.as_str().is_some_and(|s| sanitize_human_name(s).is_none())
+                {
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "taskQueue" | "task_queue" | "device_id" | "deviceId"
+                ) {
                     if let Some(s) = v.as_str() {
                         if let Some(clean) = pages::queue_target(s).and_then(sanitize_human_name) {
                             out.insert("target".to_string(), json!(clean));
@@ -638,17 +656,26 @@ mod tests {
         let raw = json!({
             "activityId": "run-7",
             "device_id": "dev_dgx_999",
+            "task_queue": "gpu:src_private",
+            "requested_machine": "src_private",
+            "machine": "dev_dgx_999",
+            "input": {
+                "target_machine": "dev_dgx_999",
+                "placement_device": "src_private",
+                "target_model": "zen7"
+            },
             "taskQueue": "queue:dgx.hanzod.run",
             "namespace": "gpu-jobs",
             "status": "ACTIVITY_TASK_STATE_RUNNING"
         });
         let clean = sanitize_flow_value(&raw);
         let text = clean.to_string();
-        for forbidden in ["dev_", "queue:", "hanzod.run", "gpu-jobs"] {
+        for forbidden in ["dev_", "src_", "gpu:", "queue:", "hanzod.run", "gpu-jobs"] {
             assert!(!text.contains(forbidden), "leaked {forbidden} in {text}");
         }
         assert_eq!(clean["target"], json!("dgx"));
         assert_eq!(clean["namespace"], json!("runs"));
+        assert_eq!(clean["input"]["target_model"], "zen7");
     }
 
     #[tokio::test]
