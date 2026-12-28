@@ -15,8 +15,7 @@ use std::time::Instant;
 
 use crate::commands::launch;
 use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
+use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -358,7 +357,9 @@ pub fn build_remote_bench_command(
 
 async fn try_record_cloud_receipt(cfg: &mut Config, receipt: &ModelBenchReceipt) -> Option<String> {
     let study_id = receipt.study_id.as_deref()?;
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await.ok()?;
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND)
+        .await
+        .ok()?;
     let path = format!("/v1/research/studies/{study_id}/artifacts");
     let body = json!({
         "kind": "benchmark_receipt",
@@ -435,28 +436,25 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
                 Some(s) => s,
                 None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
             };
-            let out = dispatch_gpu_queue(
+            let out = science_runs::start(
                 &seam,
-                &GpuQueueDispatchOptions {
+                &RunSpec {
+                    kind: "bench".into(),
                     command: cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    allow_when_busy: false,
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.bench".to_string()),
-                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
+                    required_backend: plan.required_backend(),
+                    memory_gb: plan.vram_gib,
+                    timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
+                plan.watch && !plan.detach,
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
             let _ = runtime::jobs::record_last_run(
                 &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
                 Some(&plan.display_target),
                 "model.bench",
             );
@@ -465,14 +463,22 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
     }
 
     let mem = detect_unified_memory(args.unified_memory_gb);
-    let pa_guard = guard_pa_context_len(args.pa_context_len, &mem, args.no_pa_guard, &args.passthrough);
+    let pa_guard = guard_pa_context_len(
+        args.pa_context_len,
+        &mem,
+        args.no_pa_guard,
+        &args.passthrough,
+    );
     if let Some(ref note) = pa_guard.note {
         if !args.exec.json {
             eprintln!("[model bench] {note}");
         }
     }
 
-    let receipt_path = args.receipt_out.clone().unwrap_or_else(default_receipt_path);
+    let receipt_path = args
+        .receipt_out
+        .clone()
+        .unwrap_or_else(default_receipt_path);
     let raw_out_path = args
         .out
         .clone()

@@ -22,8 +22,8 @@ pub mod engine;
 pub mod eval;
 pub mod factory;
 pub mod forward;
-pub mod gpu;
 pub mod git_ssh;
+pub mod gpu;
 pub mod graph;
 pub mod kms;
 pub mod learn;
@@ -67,6 +67,7 @@ pub mod science;
 pub mod science_curve;
 pub mod science_fleet;
 pub mod science_highlevel;
+pub mod science_runs;
 pub mod science_who;
 
 // Kept resources reachable in the additive model (money, network, provider

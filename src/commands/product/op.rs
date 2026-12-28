@@ -557,7 +557,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
     let run_target_props = json!({
         "target": { "type": "string", "description": "Run ID or target name" },
         "last": { "type": "boolean", "description": "Target the most recent recorded run" },
-        "namespace": { "type": "string", "description": "Flow namespace (defaults to runs)" },
         "json": { "type": "boolean", "description": "Emit structured JSON" }
     });
 
@@ -605,7 +604,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
                     "target": { "type": "string" },
                     "last": { "type": "boolean" },
                     "follow": { "type": "boolean" },
-                    "namespace": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
                 &[],
@@ -621,7 +619,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
                 json!({
                     "id": { "type": "string" },
                     "last": { "type": "boolean" },
-                    "namespace": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
                 &[],
@@ -633,22 +630,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
         builtin(
             &["stop"],
             "Stop a running flow run or gracefully drain the local runtime",
-            obj_schema(run_target_props.clone(), &[]),
-            &["runs:write"],
-            true,
-            true,
-        ),
-        builtin(
-            &["resume"],
-            "Resume a paused flow run or workload",
-            obj_schema(run_target_props.clone(), &[]),
-            &["runs:write"],
-            true,
-            true,
-        ),
-        builtin(
-            &["retry"],
-            "Retry a failed flow run with a fresh idempotency key",
             obj_schema(run_target_props.clone(), &[]),
             &["runs:write"],
             true,
@@ -1030,15 +1011,18 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["science", "run"],
-            "Submit a pre-registered reproducible science run",
+            "Run a build, test, bench, eval, train or serve command on a machine",
             obj_schema(
                 json!({
-                    "study": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["build", "test", "bench", "eval", "train", "serve"] },
                     "command": { "type": "string" },
-                    "target": { "type": "string" },
+                    "target": { "type": "string", "description": "Machine name or device id" },
+                    "memory_gb": { "type": "integer" },
+                    "study": { "type": "string" },
+                    "benchmark": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
-                &[],
+                &["kind", "command"],
             ),
             &["science:write"],
             true,

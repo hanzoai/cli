@@ -23,9 +23,8 @@ use crate::commands::data::{
     workspace_manifest_path, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE,
 };
 use crate::commands::product::{enc, HttpStatusError, Seam};
-use crate::commands::science::{
-    dispatch_gpu_queue, is_science_unavailable_error, GpuQueueDispatchOptions,
-};
+use crate::commands::science::is_science_unavailable_error;
+use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -37,7 +36,6 @@ pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:36900";
 pub const MEMORY_BANKS_PATH: &str = "/v1/memory/banks";
 pub const RESEARCH_ARTIFACTS_PATH: &str = "/v1/research/artifacts";
 pub const HANZO_CHAIN_RPC_PATH: &str = "/v1/chain/hanzo/rpc";
-pub const DEFAULT_RUNS_NAMESPACE: &str = "runs";
 const DECONTAM_POLICY: &str = "dual-13gram-embedding:gpqa-exclusion-manifest-v1";
 
 /// Canonical `Market.sol` ABI selectors (`hanzoai/contracts` `src/Market.sol`).
@@ -1127,7 +1125,8 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     };
     let timeout_secs = args.exec.timeout_secs()?;
     let out_str = out_path.display().to_string();
-    let opts = GpuQueueDispatchOptions {
+    let spec = RunSpec {
+        kind: "build".into(),
         command: build_remote_compile_command(
             &from,
             &domain,
@@ -1137,21 +1136,17 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
             manifest,
         ),
         target,
-        min_memory_gb: args.exec.vram_gib()?.map(|v| v as f64),
-        max_compute_seconds: timeout_secs,
-        namespace: Some(DEFAULT_RUNS_NAMESPACE.to_string()),
+        memory_gb: args.exec.vram_gib()?,
+        timeout_seconds: timeout_secs,
         study_id: non_empty_opt(args.study.as_deref()),
-        wait: args.exec.watch && !args.exec.detach,
-        wait_timeout_seconds: timeout_secs,
         ..Default::default()
     };
-    let mut queued = dispatch_gpu_queue(seam, &opts).await?;
+    let mut queued = science_runs::start(seam, &spec, args.exec.watch && !args.exec.detach).await?;
     let compilation = json!({
         "from": from, "domain": domain, "base_model_sha256": base_model_sha256,
         "dataset_sha256": local_dataset_sha256, "decontam_policy": DECONTAM_POLICY,
         "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
-        "out": out_str, "quant": args.quant.as_str(), "study_id": opts.study_id,
-        "namespace": DEFAULT_RUNS_NAMESPACE,
+        "out": out_str, "quant": args.quant.as_str(), "study_id": spec.study_id,
     });
     if let Some(obj) = queued.as_object_mut() {
         obj.insert("compilation".into(), compilation);
@@ -2000,9 +1995,9 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
             format!("Memory bank earnings: {total}")
         }),
-        MemoryCommands::Inspect(_)
-        | MemoryCommands::Verify(_)
-        | MemoryCommands::PleBank { .. } => unreachable!(),
+        MemoryCommands::Inspect(_) | MemoryCommands::Verify(_) | MemoryCommands::PleBank { .. } => {
+            unreachable!()
+        }
     }
 }
 
@@ -2334,15 +2329,9 @@ mod tests {
                 json!({"devices": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
             ),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
-            ("GET", p)
-                if p == "/v1/workflow/namespaces/gpu-jobs/activities"
-                    || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
-            {
-                MockResp::Json(200, json!({"activities": []}))
-            }
-            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(
+            ("POST", "/v1/science/runs") => MockResp::Json(
                 200,
-                json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"}),
+                json!({"run_id": "job-hmem-1", "dispatched": true}),
             ),
             _ => MockResp::Json(404, json!({"error": "not found"})),
         })
@@ -2370,20 +2359,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            (
-                &out["compilation"]["base_model_sha256"],
-                &out["compilation"]["namespace"]
-            ),
-            (&json!(MODEL_SHA), &json!("runs"))
-        );
+        assert_eq!(out["compilation"]["base_model_sha256"], json!(MODEL_SHA));
 
         let log = reqs.lock().unwrap();
         let post = log
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
+            .find(|r| r.method == "POST" && r.path == "/v1/science/runs")
             .unwrap();
-        let cmd = post.body["input"]["command"].as_str().unwrap();
+        assert_eq!(post.body["kind"], json!("build"));
+        assert_eq!(post.body["target"], json!("dgx"));
+        let cmd = post.body["command"].as_str().unwrap();
         assert!(
             !cmd.contains("python"),
             "must not shell out to python: {cmd}"

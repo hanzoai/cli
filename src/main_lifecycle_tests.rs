@@ -1,7 +1,7 @@
 //! Canonical CLI Lifecycle Specification conformance tests under the
 //! consolidated 22-command grammar (`hanzo cloud up|down|start|restart|reset`,
 //! `hanzo model ...`, `hanzo compute ...`, and top-level lifecycle verbs
-//! `run`, `ps`, `logs`, `watch`, `stop`, `resume`, `retry`, `inspect`).
+//! `run`, `ps`, `logs`, `watch`, `stop`, `inspect`).
 
 use crate::*;
 use clap::{CommandFactory, Parser};
@@ -130,13 +130,19 @@ fn canonical_resource_vocabulary_parses_cleanly() {
         Cli::try_parse_from(["hanzo", "ps", "--json"])
             .unwrap()
             .command,
-        Some(Commands::Ps { json: true, all: false })
+        Some(Commands::Ps {
+            json: true,
+            all: false
+        })
     ));
     assert!(matches!(
         Cli::try_parse_from(["hanzo", "ps", "--all", "--json"])
             .unwrap()
             .command,
-        Some(Commands::Ps { json: true, all: true })
+        Some(Commands::Ps {
+            json: true,
+            all: true
+        })
     ));
 }
 

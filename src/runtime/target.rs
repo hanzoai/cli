@@ -11,7 +11,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::commands::product::{HttpStatusError, Seam};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::project::{discover_cwd_project, LoadedProject, ReproducibilityPin};
@@ -303,7 +302,7 @@ pub struct ExecFlags {
     #[arg(long = "detach", conflicts_with = "watch")]
     pub detach: bool,
 
-    /// Stream live `/v1/flow/events` notifications until terminal completion
+    /// Hold until the run ends
     #[arg(long = "watch", conflicts_with = "detach")]
     pub watch: bool,
 
@@ -572,9 +571,7 @@ pub enum InternalRoute {
         queue: Option<String>,
         worker_id: Option<String>,
     },
-    CloudQueue {
-        namespace: String,
-    },
+    CloudQueue,
 }
 
 #[derive(Debug, Clone)]
@@ -623,11 +620,16 @@ pub struct PlacementPlan {
 }
 
 impl PlacementPlan {
-    /// Human target name passed into `/v1/flow` dispatch (None for cloud/auto pool).
+    /// The backend placement chose; none when cloud has yet to place the run.
+    pub fn required_backend(&self) -> Option<String> {
+        (self.backend != "AUTO").then(|| self.backend.clone())
+    }
+
+    /// Human target name sent to `/v1/science/runs` (None for cloud/auto pool).
     pub fn dispatch_target(&self) -> Option<String> {
         match &self.internal_route {
             InternalRoute::NodeQueue { node, .. } => Some(node.clone()),
-            InternalRoute::CloudQueue { .. } | InternalRoute::Local => None,
+            InternalRoute::CloudQueue | InternalRoute::Local => None,
         }
     }
 }
@@ -654,35 +656,27 @@ pub struct RunReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     pub detached: bool,
-    pub namespace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityPin>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
 }
 
-/// Build a sanitized `RunReceipt` from a `/v1/flow` dispatch response without
+/// Build a sanitized `RunReceipt` from a `/v1/science/runs` reply without
 /// leaking internal queue names or device IDs.
 pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> RunReceipt {
     let run_id = raw
-        .get("id")
-        .or_else(|| raw.get("activityId"))
-        .or_else(|| raw.get("runId"))
+        .get("run_id")
+        .or_else(|| raw.get("id"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("queued")
         .to_string();
     let status = raw
-        .get("status")
+        .get("state")
+        .or_else(|| raw.get("status"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("queued")
         .to_string();
-    let deduplicated = raw
-        .get("deduplicated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let details = deduplicated.then(|| serde_json::json!({ "deduplicated": true }));
     RunReceipt {
         run_id,
         operation: plan.operation.clone(),
@@ -697,9 +691,7 @@ pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> RunReceipt {
         budget_usd: plan.budget_usd,
         timeout_secs: plan.timeout_secs,
         detached: plan.detach || !plan.watch,
-        namespace: DEFAULT_FLOW_NAMESPACE.to_string(),
         reproducibility: plan.reproducibility.clone(),
-        details,
     }
 }
 
@@ -1098,6 +1090,32 @@ fn plan_for_node(req: &PlacementRequest, worker: &WorkerNode) -> PlacementPlan {
     }
 }
 
+/// A machine named with `--on` goes to cloud as typed. Cloud resolves the name
+/// and says why a run waits; the CLI checks neither.
+fn plan_for_machine(req: &PlacementRequest, name: &str) -> PlacementPlan {
+    PlacementPlan {
+        operation: req.operation.clone(),
+        model: req.model.clone(),
+        project: req.project.clone(),
+        mode: PlacementMode::Node,
+        display_target: name.to_string(),
+        backend: "AUTO".to_string(),
+        vram_gib: req.vram_gib,
+        gpu_count: req.gpu,
+        budget_usd: req.budget_usd,
+        timeout_secs: req.timeout_secs,
+        detach: req.detach,
+        watch: req.watch,
+        dry_run: req.dry_run,
+        reproducibility: req.reproducibility.clone(),
+        internal_route: InternalRoute::NodeQueue {
+            node: name.to_string(),
+            queue: None,
+            worker_id: None,
+        },
+    }
+}
+
 fn plan_for_cloud(req: &PlacementRequest) -> PlacementPlan {
     PlacementPlan {
         operation: req.operation.clone(),
@@ -1118,9 +1136,7 @@ fn plan_for_cloud(req: &PlacementRequest) -> PlacementPlan {
         watch: req.watch,
         dry_run: req.dry_run,
         reproducibility: req.reproducibility.clone(),
-        internal_route: InternalRoute::CloudQueue {
-            namespace: DEFAULT_FLOW_NAMESPACE.to_string(),
-        },
+        internal_route: InternalRoute::CloudQueue,
     }
 }
 
@@ -1184,50 +1200,7 @@ pub fn resolve_placement(
             if !authorized {
                 bail!("placement on machine `{name}` requires authentication — run `hanzo login`");
             }
-            let Some(worker) = workers.iter().find(|w| w.name.eq_ignore_ascii_case(name)) else {
-                let online_names: Vec<&str> = workers
-                    .iter()
-                    .filter(|w| w.online && w.authorized)
-                    .map(|w| w.name.as_str())
-                    .collect();
-                if online_names.is_empty() {
-                    bail!(
-                        "machine `{name}` not found in linked fleet (no online machines available)"
-                    );
-                }
-                bail!(
-                    "machine `{name}` not found in linked fleet (online: {})",
-                    online_names.join(", ")
-                );
-            };
-            if !worker.authorized {
-                bail!(
-                    "not authorized to run workloads on machine `{}`",
-                    worker.name
-                );
-            }
-            if !worker.online {
-                bail!("machine `{}` is offline", worker.name);
-            }
-            if let Some(need) = req.gpu {
-                if worker.gpu_count < need {
-                    bail!(
-                        "machine `{}` has {} GPU(s), but {need} requested",
-                        worker.name,
-                        worker.gpu_count
-                    );
-                }
-            }
-            if let Some(need) = req.vram_gib {
-                if worker.vram_gib < need {
-                    bail!(
-                        "machine `{}` has {} GiB VRAM, but {need} GiB requested",
-                        worker.name,
-                        worker.vram_gib
-                    );
-                }
-            }
-            Ok(plan_for_node(req, worker))
+            Ok(plan_for_machine(req, name))
         }
 
         ExecTarget::Auto => {
@@ -1339,8 +1312,7 @@ pub async fn resolve_placement_live(
     };
 
     let workers = match &req.target {
-        ExecTarget::Cloud => Vec::new(),
-        ExecTarget::Auto | ExecTarget::Node(_) => match fetch_fleet_workers(&seam).await {
+        ExecTarget::Auto => match fetch_fleet_workers(&seam).await {
             Ok(w) => w,
             Err(err) => {
                 if let Some(http) = err.downcast_ref::<HttpStatusError>() {
@@ -1348,13 +1320,10 @@ pub async fn resolve_placement_live(
                         bail!("unauthorized to query linked fleet — run `hanzo login`");
                     }
                 }
-                if matches!(req.target, ExecTarget::Node(_)) {
-                    return Err(err);
-                }
                 Vec::new()
             }
         },
-        ExecTarget::Local => Vec::new(),
+        ExecTarget::Cloud | ExecTarget::Node(_) | ExecTarget::Local => Vec::new(),
     };
 
     let plan = resolve_placement(req, &workers, &local, true)?;
@@ -1695,30 +1664,21 @@ mod tests {
         let dgx_json = serde_json::to_string_pretty(&dgx_plan).unwrap();
         assert_no_internal_leaks(&dgx_json);
 
-        // Offline node refusal.
-        let offline_err = resolve_placement(
-            &base_req(ExecTarget::Node("ra".into())),
-            &workers,
-            &local_none,
-            true,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(offline_err.contains("offline"), "{offline_err}");
-        assert_no_internal_leaks(&offline_err);
+        // A named machine goes to cloud as typed: the CLI does not judge whether
+        // it is online, permitted or large enough.
+        for name in ["ra", "locked", "unheard-of"] {
+            let plan = resolve_placement(
+                &base_req(ExecTarget::Node(name.into())),
+                &workers,
+                &local_none,
+                true,
+            )
+            .unwrap();
+            assert_eq!(plan.dispatch_target().as_deref(), Some(name));
+            assert_eq!(plan.required_backend(), None);
+        }
 
-        // Unauthorized node refusal (both worker-level and session-level).
-        let unauth_worker = resolve_placement(
-            &base_req(ExecTarget::Node("locked".into())),
-            &workers,
-            &local_none,
-            true,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(unauth_worker.contains("not authorized"), "{unauth_worker}");
-        assert_no_internal_leaks(&unauth_worker);
-
+        // Unauthenticated session refusal.
         let unauth_session = resolve_placement(
             &base_req(ExecTarget::Node("dgx".into())),
             &workers,
@@ -1740,18 +1700,6 @@ mod tests {
                 .to_string();
         assert!(unauth_cloud.contains("authentication"), "{unauth_cloud}");
         assert_no_internal_leaks(&unauth_cloud);
-
-        // Insufficient VRAM on named node refusal.
-        let mut dgx_vram = base_req(ExecTarget::Node("dgx".into()));
-        dgx_vram.vram_gib = Some(256);
-        let vram_err = resolve_placement(&dgx_vram, &workers, &local_none, true)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            vram_err.contains("128 GiB VRAM") && vram_err.contains("256 GiB"),
-            "{vram_err}"
-        );
-        assert_no_internal_leaks(&vram_err);
     }
 
     #[test]

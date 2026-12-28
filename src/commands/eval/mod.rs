@@ -26,8 +26,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 
 use crate::commands::network;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
+use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;
 use crate::runtime::{self, PlacementMode};
 
@@ -707,27 +706,25 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             if args.submit {
                 cmd.push_str(" --submit");
             }
-            let out = dispatch_gpu_queue(
+            let out = science_runs::start(
                 &seam,
-                &GpuQueueDispatchOptions {
+                &RunSpec {
+                    kind: "eval".into(),
                     command: cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.bench".to_string()),
-                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
+                    required_backend: plan.required_backend(),
+                    memory_gb: plan.vram_gib,
+                    timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
+                plan.watch && !plan.detach,
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
             let _ = runtime::jobs::record_last_run(
                 &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
                 Some(&plan.display_target),
                 "science.eval",
             );

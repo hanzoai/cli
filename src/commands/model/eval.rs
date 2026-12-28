@@ -18,8 +18,7 @@ use std::time::Instant;
 
 use crate::commands::launch;
 use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
+use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -249,7 +248,9 @@ pub fn parse_gate_summary(
     let raw = if trimmed.is_empty() {
         None
     } else {
-        Some(json!({ "stdout_tail": trimmed.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>() }))
+        Some(
+            json!({ "stdout_tail": trimmed.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>() }),
+        )
     };
     (passed, default_total, exit_success, raw)
 }
@@ -348,28 +349,25 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                 Some(s) => s,
                 None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
             };
-            let out = dispatch_gpu_queue(
+            let out = science_runs::start(
                 &seam,
-                &GpuQueueDispatchOptions {
+                &RunSpec {
+                    kind: "eval".into(),
                     command: cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    allow_when_busy: false, // strict idle-only managed lease
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.bench".to_string()),
-                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
+                    required_backend: plan.required_backend(),
+                    memory_gb: plan.vram_gib,
+                    timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
+                plan.watch && !plan.detach,
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
             let _ = runtime::jobs::record_last_run(
                 &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
                 Some(&plan.display_target),
                 "model.eval",
             );
@@ -428,14 +426,20 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
     let success = output.status.success();
     let (gates_passed, gates_total, prop_ok, raw_gate_output) =
         parse_gate_summary(&stdout_str, success, &args.gates);
-    let includes_propaganda = args.gates.eq_ignore_ascii_case("all")
-        || args.gates.split(',').any(|g| g.trim() == "2");
-    let all_passed = success && gates_total > 0 && gates_passed == gates_total && (!includes_propaganda || prop_ok);
+    let includes_propaganda =
+        args.gates.eq_ignore_ascii_case("all") || args.gates.split(',').any(|g| g.trim() == "2");
+    let all_passed = success
+        && gates_total > 0
+        && gates_passed == gates_total
+        && (!includes_propaganda || prop_ok);
 
     let report = seal_report(ModelEvalReport {
         schema: EVAL_REPORT_SCHEMA.to_string(),
         target: target_label,
-        checkpoint_dir: args.checkpoint_dir.as_ref().map(|p| p.display().to_string()),
+        checkpoint_dir: args
+            .checkpoint_dir
+            .as_ref()
+            .map(|p| p.display().to_string()),
         format: args.format,
         variant: args.variant,
         gates_requested: args.gates,

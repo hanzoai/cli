@@ -1,16 +1,16 @@
-//! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, pure SSE orchestration.
+//! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, Science runs.
 //! One verb per operation (zero aliases): `status`, `eval`, `resume-rung1`.
 //! Live event streaming lives exclusively on top-level `hanzo watch`.
 
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
-use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use crate::commands::product::{enc, Seam};
+use crate::commands::science_runs::{self, RunSpec};
 
 #[path = "science_curve_eval.rs"]
 mod eval;
@@ -20,22 +20,7 @@ use eval::{eval_curve, fetch_promotion_gate, jrows, jstr};
 pub const CURVE_SUITES: &[&str] = &["aime_2025", "ifbench", "gpqa_diamond", "oss_40_replication"];
 pub const MAX_CANARY_DRIFT_PP: f64 = 1.0;
 pub const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
-pub const DEFAULT_JOBS_NAMESPACE: &str = "runs";
-const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const QWEN4_REF: &str = "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8";
-const TERMINAL_STATES: &[&str] = &[
-    "ACTIVITY_TASK_STATE_COMPLETED",
-    "ACTIVITY_TASK_STATE_FAILED",
-    "ACTIVITY_TASK_STATE_CANCELED",
-    "ACTIVITY_TASK_STATE_TIMED_OUT",
-];
-const TERMINAL_SSE: &[&str] = &[
-    "activity.completed",
-    "activity.failed",
-    "activity.canceled",
-    "activity.timedout",
-];
-
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct CurveCheckpoint {
     pub id: &'static str,
@@ -170,7 +155,7 @@ pub enum CurveCommand {
     Status(CurveStatusArgs),
     /// Run a fail-closed matched 4-suite benchmark directly against a serving engine
     Eval(Box<CurveEvalArgs>),
-    /// Skip active/completed Rung-1 10K jobs, dispatch missing ones, and stream SSE until done
+    /// Skip running/completed Rung-1 10K runs, start missing ones, and wait until they end
     ResumeRung1(Box<ResumeRung1Args>),
     #[command(external_subcommand)]
     Other(Vec<String>),
@@ -180,16 +165,12 @@ pub enum CurveCommand {
 pub struct CurveStatusArgs {
     #[arg(long, default_value = "zen-sota-curve")]
     pub study: String,
-    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
-    pub namespace: String,
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct ResumeRung1Args {
-    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
-    pub namespace: String,
     #[arg(long, default_value = "zen-sota-curve")]
     pub study: String,
     #[arg(long)]
@@ -204,289 +185,94 @@ pub struct ResumeRung1Args {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowSseEvent {
-    pub event: String,
-    pub id: Option<String>,
-    pub data: String,
-    pub kind: String,
-    pub namespace: String,
-    pub workflow_id: String,
-    pub run_id: String,
-}
-
-impl WorkflowSseEvent {
-    pub fn is_terminal(&self) -> bool {
-        TERMINAL_SSE.contains(&self.kind.as_str())
-    }
-}
-
-#[derive(Default)]
-pub struct SseEventParser {
-    event: String,
-    id: Option<String>,
-    data_lines: Vec<String>,
-}
-
-impl SseEventParser {
-    pub fn feed_line(&mut self, line: &str) -> Option<WorkflowSseEvent> {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with(':') {
-            return None;
-        }
-        if line.is_empty() {
-            return self.flush();
-        }
-        if let Some(v) = line.strip_prefix("event:") {
-            self.event = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("id:") {
-            self.id = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("data:") {
-            self.data_lines
-                .push(v.strip_prefix(' ').unwrap_or(v).to_string());
-        }
-        None
-    }
-
-    pub fn flush(&mut self) -> Option<WorkflowSseEvent> {
-        if self.data_lines.is_empty() {
-            self.event.clear();
-            self.id = None;
-            return None;
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
-        let event = std::mem::take(&mut self.event);
-        let id = self.id.take();
-        let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-        let k = jstr(&v, &["kind", "type"]);
-        Some(WorkflowSseEvent {
-            kind: if k.is_empty() {
-                event.clone()
-            } else {
-                k.to_string()
-            },
-            event,
-            id,
-            data,
-            namespace: jstr(&v, &["namespace"]).to_string(),
-            workflow_id: jstr(&v, &["workflow_id", "activityId", "id"]).to_string(),
-            run_id: jstr(&v, &["run_id", "runId"]).to_string(),
-        })
-    }
+/// The study's runs, as cloud lists them.
+async fn study_runs(seam: &Seam, study: &str) -> Result<Vec<Value>> {
+    science_runs::list(seam, &[format!("study={}", enc(study))]).await
 }
 
 async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     let gate = fetch_promotion_gate(seam, &args.study, None).await?;
-    let path = crate::runtime::jobs::workflow_activities_path(&args.namespace);
-    let acts = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".into()],
-            None,
-            "list activities",
-        )
-        .await
-        .unwrap_or_default();
-    let active = jrows(&acts, &["activities", "data"])
+    let active = study_runs(seam, &args.study)
+        .await?
         .iter()
-        .filter(|r| !TERMINAL_STATES.contains(&jstr(r, &["status", "state"])))
+        .filter(|r| !science_runs::is_terminal(r))
         .count();
     let gate_err = gate.check("zen7_100k").err().map(|e| e.to_string());
     Ok(json!({
         "study": args.study,
-        "namespace": args.namespace,
         "suites": CURVE_SUITES,
         "checkpoints": CURVE_CHECKPOINTS,
-        "active_activities": active,
+        "active_runs": active,
         "promotion_gate_100k": { "passed": gate_err.is_none(), "reason": gate_err, "gate": gate },
     }))
 }
 
-/// Pure event-driven SSE stream (`GET /v1/flow/events`) — zero polling, zero sleep.
-pub(crate) async fn watch_sse_events(
-    seam: &Seam,
-    namespace: &str,
-    tracked: &HashSet<String>,
-    timeout: Duration,
-    mut on_event: impl FnMut(&WorkflowSseEvent),
-) -> Result<Vec<WorkflowSseEvent>> {
-    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-    let q = [format!("namespace={}", enc(namespace))];
-    let mut resp = seam
-        .open_sse(
-            FLOW_EVENTS_PATH,
-            &q,
-            timeout.min(Duration::from_secs(30)),
-        )
-        .await?;
-    let (mut parser, mut buf, mut seen, mut rem_jobs) = (
-        SseEventParser::default(),
-        String::new(),
-        Vec::new(),
-        tracked.clone(),
-    );
-    let mut handle = |ev: WorkflowSseEvent| -> bool {
-        if !tracked.is_empty() && !tracked.contains(&ev.workflow_id) {
-            return false;
-        }
-        on_event(&ev);
-        if ev.is_terminal() {
-            rem_jobs.remove(&ev.workflow_id);
-        }
-        seen.push(ev);
-        !tracked.is_empty() && rem_jobs.is_empty()
-    };
-    'sse: loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, resp.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].to_string();
-                    buf.drain(..=nl);
-                    if parser.feed_line(&line).is_some_and(&mut handle) {
-                        break 'sse;
-                    }
-                }
-            }
-            Ok(Ok(None)) => {
-                if let Some(ev) = (!buf.is_empty()).then(|| parser.feed_line(&buf)).flatten() {
-                    handle(ev);
-                }
-                if let Some(ev) = parser.flush() {
-                    handle(ev);
-                }
-                break;
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => break,
-        }
-    }
-    Ok(seen)
-}
-
 pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<Value> {
-    let ns = args.namespace.trim();
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let existing = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".into()],
-            None,
-            "query rung1",
-        )
-        .await?;
-    let mut states = BTreeMap::new();
-    for raw in jrows(&existing, &["activities", "data"]) {
-        let mut id = jstr(raw, &["activityId", "id"]);
-        if id.is_empty() {
-            id = raw
-                .pointer("/execution/workflowId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-        }
-        if !id.is_empty() {
-            states.insert(id.to_string(), jstr(raw, &["status", "state"]).to_string());
-        }
-    }
-    let queue = match args
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any"))
-    {
-        Some(t) if t.starts_with("gpu:") => t.to_string(),
-        Some(t) => format!("gpu:{t}"),
-        None => DEFAULT_JOBS_NAMESPACE.to_string(),
-    };
-    let mut specs = vec![(
-        format!("{}-rung1-10k-train", args.study),
-        format!(
+    let existing: BTreeMap<String, Value> = study_runs(seam, &args.study)
+        .await?
+        .into_iter()
+        .map(|r| (science_runs::id_of(&r).to_string(), r))
+        .collect();
+    let mut specs = vec![RunSpec {
+        kind: "train".into(),
+        command: format!(
             "hanzo model train --checkpoint zen7_10k --steps 10000 --exclusion-manifest {EXCLUSION_MANIFEST}"
         ),
-        true,
-    )];
+        run_id: Some(format!("{}-rung1-10k-train", args.study)),
+        benchmark_id: Some("rung1-10k-train".into()),
+        ..Default::default()
+    }];
     for s in CURVE_SUITES {
-        specs.push((
-            format!("{}-rung1-10k-eval-{s}", args.study),
-            format!(
+        specs.push(RunSpec {
+            kind: "eval".into(),
+            command: format!(
                 "hanzo science curve eval --study {} --checkpoint zen7_10k --suite {s}",
                 args.study
             ),
-            false,
-        ));
+            run_id: Some(format!("{}-rung1-10k-eval-{s}", args.study)),
+            benchmark_id: Some((*s).to_string()),
+            ..Default::default()
+        });
     }
     let (mut skipped_completed, mut skipped_active, mut dispatched, mut tracked) =
-        (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
-    for (job_id, cmd, is_train) in specs {
-        if let Some(st) = states.get(&job_id) {
-            if st == "ACTIVITY_TASK_STATE_COMPLETED" {
-                skipped_completed.push(job_id);
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for mut spec in specs {
+        let id = spec.run_id.clone().unwrap_or_default();
+        if let Some(run) = existing.get(&id) {
+            if science_runs::succeeded(run) {
+                skipped_completed.push(id);
                 continue;
             }
-            if !TERMINAL_STATES.contains(&st.as_str()) {
-                skipped_active.push(job_id.clone());
-                tracked.insert(job_id);
+            if !science_runs::is_terminal(run) {
+                skipped_active.push(id.clone());
+                tracked.push(id);
                 continue;
             }
         }
         if !args.dry_run {
-            let kind = if is_train {
-                "research.train"
-            } else {
-                "research.bench"
-            };
-            let body = json!({
-                "id": job_id,
-                "activityId": job_id,
-                "runId": job_id,
-                "type": kind,
-                "activityType": { "name": kind },
-                "taskQueue": queue,
-                "input": {
-                    "command": cmd,
-                    "study_id": args.study,
-                    "checkpoint": "zen7_10k",
-                    "exclusion_manifest": EXCLUSION_MANIFEST,
-                    "sealed_benchmarks_excluded": CURVE_SUITES,
-                    "trainable": is_train,
-                },
-            });
-            seam.send_json(Method::POST, &path, &[], Some(body), "dispatch rung1 job")
-                .await?;
-            tracked.insert(job_id.clone());
+            spec.study_id = Some(args.study.clone());
+            spec.candidate_id = Some("zen7_10k".into());
+            spec.target = args.target.clone();
+            let run = science_runs::submit(seam, &spec).await?;
+            tracked.push(science_runs::id_of(&run).to_string());
         }
-        dispatched.push(job_id);
+        dispatched.push(id);
     }
-    let terminal_events: Vec<Value> = if !args.dry_run && !args.no_wait && !tracked.is_empty() {
-        watch_sse_events(
-            seam,
-            ns,
-            &tracked,
-            Duration::from_secs(args.timeout_secs.max(1)),
-            |_| {},
-        )
-        .await?
-        .into_iter()
-        .filter(WorkflowSseEvent::is_terminal)
-        .map(|e| json!({ "workflow_id": e.workflow_id, "kind": e.kind }))
-        .collect()
-    } else {
-        Vec::new()
-    };
+    let mut ended = Vec::new();
+    if !args.dry_run && !args.no_wait {
+        let timeout = Duration::from_secs(args.timeout_secs.max(1));
+        for id in &tracked {
+            let run = science_runs::wait(seam, id, timeout).await?;
+            ended.push(json!({ "run_id": id, "state": science_runs::state_of(&run) }));
+        }
+    }
     Ok(json!({
         "study": args.study,
-        "namespace": ns,
         "exclusion_manifest": EXCLUSION_MANIFEST,
         "skipped_completed": skipped_completed,
         "skipped_active": skipped_active,
         "dispatched": dispatched,
-        "terminal_events": terminal_events,
+        "ended": ended,
     }))
 }
 
@@ -505,7 +291,6 @@ pub async fn run(seam: &Seam, args: CurveArgs, default_json: bool) -> Result<()>
         .command
         .unwrap_or(CurveCommand::Status(CurveStatusArgs {
             study: "zen-sota-curve".into(),
-            namespace: DEFAULT_JOBS_NAMESPACE.into(),
             json: as_json,
         }));
     match cmd {
@@ -552,12 +337,10 @@ fn format_status(val: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("ready");
     format!(
-        "Curve {} ({} checkpoints, active_activities={}, gate_100k={}: {reason})",
+        "Curve {} ({} checkpoints, active_runs={}, gate_100k={}: {reason})",
         jstr(val, &["study"]),
         CURVE_CHECKPOINTS.len(),
-        val.get("active_activities")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        val.get("active_runs").and_then(Value::as_u64).unwrap_or(0),
         if gate_ok { "PASS" } else { "BLOCKED" }
     )
 }

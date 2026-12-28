@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::launch;
 use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
+use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -328,21 +327,19 @@ pub async fn run(cfg: &mut Config, args: AutotuneArgs) -> Result<()> {
                     Some(s) => s,
                     None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
                 };
-                let out = dispatch_gpu_queue(
+                let out = science_runs::start(
                     &seam,
-                    &GpuQueueDispatchOptions {
+                    &RunSpec {
+                        kind: "bench".into(),
                         command: cmd,
                         target: plan.dispatch_target(),
-                        min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                        allow_when_busy: false,
-                        max_compute_seconds: plan.timeout_secs,
-                        activity_type: Some("research.bench".to_string()),
-                        namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
-                        wait: plan.watch && !plan.detach,
-                        wait_timeout_seconds: plan.timeout_secs,
+                        required_backend: plan.required_backend(),
+                        memory_gb: plan.vram_gib,
+                        timeout_seconds: plan.timeout_secs,
                         reproducibility: plan.reproducibility.clone(),
                         ..Default::default()
                     },
+                    plan.watch && !plan.detach,
                 )
                 .await?;
                 let receipt = runtime::receipt_from_dispatch(&plan, &out);

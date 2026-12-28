@@ -1,8 +1,6 @@
-//! `hanzo gpu` — org GPU inventory, availability, queue inspection, and workload execution.
+//! `hanzo gpu` — org GPU inventory and availability. Work is run with `hanzo science run`.
 //!
-//! Targets the canonical `/v1/gpus` API (`GET /v1/gpus`, `GET /v1/gpus/:id`,
-//! `GET /v1/gpus/queue`, `POST /v1/gpus/run`, `POST /v1/gpus/:id/run`,
-//! `DELETE /v1/gpus/queue/:id`) through [`Seam`] using the active Hanzo IAM
+//! Reads `GET /v1/gpus` and `GET /v1/gpus/:id` through [`Seam`] using the active Hanzo IAM
 //! session (`store::active_token`, `HANZO_API_KEY`, or `HANZO_API_TOKEN`) and
 //! `--as <ORG>` org context. Composes cleanly with `hanzo machines` (`/v1/devices`).
 
@@ -11,7 +9,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use colored::*;
 use hanzo_client::Method;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
 use crate::commands::machines;
 use crate::commands::product::{enc, Seam};
@@ -36,32 +34,6 @@ impl GpuBackend {
             Self::Cuda => "cuda",
             Self::Metal => "metal",
             Self::Rocm => "rocm",
-        }
-    }
-
-    /// Canonical uppercase backend identifier expected by `hanzod`'s `tasks_worker`
-    /// (`hardware.rs` / `claim.rs`) in `input.required_backend`.
-    pub fn as_worker_str(self) -> &'static str {
-        match self {
-            Self::Cuda => "CUDA",
-            Self::Metal => "METAL",
-            Self::Rocm => "ROCM",
-        }
-    }
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GpuQueueStatus {
-    Queued,
-    Running,
-}
-
-impl GpuQueueStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
         }
     }
 }
@@ -138,85 +110,6 @@ pub enum GpuCommand {
         /// GPU ID (e.g. `dgx:0` or `gpu_...`)
         #[arg(value_name = "GPU_ID")]
         gpu_id: String,
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect queued and running GPU workloads (`GET /v1/gpus/queue`)
-    Queue {
-        /// Filter queue entries by target GPU ID
-        #[arg(long, value_name = "ID")]
-        gpu: Option<String>,
-        /// Filter queue entries by linked device ID
-        #[arg(long, value_name = "ID")]
-        device: Option<String>,
-        /// Filter queue entries by status (`queued` or `running`)
-        #[arg(long, value_enum, ignore_case = true)]
-        status: Option<GpuQueueStatus>,
-        /// Filter queue entries by canonical Zoo model family (e.g. `zen6`, `zen7`, `kai`)
-        #[arg(long = "zoo-family", value_name = "FAMILY")]
-        zoo_family: Option<String>,
-        /// Filter queue entries by Hanzo Research study ID
-        #[arg(long = "study-id", value_name = "ID")]
-        study_id: Option<String>,
-        /// Filter queue entries by Hanzo Research experiment ID
-        #[arg(long = "experiment-id", value_name = "ID")]
-        experiment_id: Option<String>,
-        /// Filter queue entries by Zoo model lineage ID
-        #[arg(long = "lineage-id", value_name = "ID")]
-        lineage_id: Option<String>,
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Submit a workload to a GPU or the org GPU pool (`POST /v1/gpus/run` or `POST /v1/gpus/<id>/run`)
-    Run {
-        /// Target a specific GPU ID (routes to `POST /v1/gpus/<id>/run`)
-        #[arg(long, value_name = "ID")]
-        gpu: Option<String>,
-        /// Required compute backend (`cuda`, `metal`, `rocm`)
-        #[arg(long, value_enum, ignore_case = true)]
-        backend: Option<GpuBackend>,
-        /// Required GPU memory in GiB
-        #[arg(long = "memory-gb", value_name = "GB", value_parser = parse_positive_f64)]
-        memory_gb: Option<f64>,
-        /// Schedule execution only when a matching GPU is idle
-        #[arg(long = "when-idle")]
-        when_idle: bool,
-        /// Optional activity/workload type (defaults to `hanzod.run`; e.g. `research.bench`, `fn.run`)
-        #[arg(long = "type", value_name = "TYPE")]
-        act_type: Option<String>,
-        /// Canonical Zoo model family (e.g. `zen6`, `zen7`, `kai`, `satori`)
-        #[arg(long = "zoo-family", value_name = "FAMILY")]
-        zoo_family: Option<String>,
-        /// Canonical Zoo top-level AI species (e.g. `zen`, `kai`, `satori`)
-        #[arg(long, value_name = "SPECIES")]
-        species: Option<String>,
-        /// Hanzo Research study ID
-        #[arg(long = "study-id", value_name = "ID")]
-        study_id: Option<String>,
-        /// Hanzo Research experiment ID
-        #[arg(long = "experiment-id", value_name = "ID")]
-        experiment_id: Option<String>,
-        /// Preregistered Science hypothesis ID
-        #[arg(long = "hypothesis-id", value_name = "ID")]
-        hypothesis_id: Option<String>,
-        /// Zoo model lineage or specimen ancestry ID
-        #[arg(long = "lineage-id", value_name = "ID")]
-        lineage_id: Option<String>,
-        /// Emit raw JSON
-        #[arg(long)]
-        json: bool,
-        /// Command and arguments to execute after `--`
-        #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true, value_name = "CMD")]
-        command: Vec<String>,
-    },
-    /// Cancel a queued or running GPU workload (`DELETE /v1/gpus/queue/<id>`)
-    #[command(visible_alias = "rm")]
-    Cancel {
-        /// Queued or running job ID
-        #[arg(value_name = "JOB_ID")]
-        job_id: String,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -300,16 +193,6 @@ impl Gpu {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct GpuLineage {
-    pub zoo_family: Option<String>,
-    pub species: Option<String>,
-    pub study_id: Option<String>,
-    pub experiment_id: Option<String>,
-    pub hypothesis_id: Option<String>,
-    pub lineage_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GpuProgress {
     #[serde(
         default,
@@ -327,11 +210,7 @@ pub struct GpuProgress {
         skip_serializing_if = "Option::is_none"
     )]
     pub total_steps: Option<u64>,
-    #[serde(
-        default,
-        alias = "stage",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "stage", deserialize_with = "null_as_default")]
     pub phase: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub message: String,
@@ -410,43 +289,19 @@ pub struct GpuJob {
         deserialize_with = "null_as_default"
     )]
     pub created_at: String,
-    #[serde(
-        default,
-        alias = "zooFamily",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "zooFamily", deserialize_with = "null_as_default")]
     pub zoo_family: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub species: String,
-    #[serde(
-        default,
-        alias = "studyId",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "studyId", deserialize_with = "null_as_default")]
     pub study_id: String,
-    #[serde(
-        default,
-        alias = "experimentId",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "experimentId", deserialize_with = "null_as_default")]
     pub experiment_id: String,
-    #[serde(
-        default,
-        alias = "hypothesisId",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "hypothesisId", deserialize_with = "null_as_default")]
     pub hypothesis_id: String,
-    #[serde(
-        default,
-        alias = "lineageId",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "lineageId", deserialize_with = "null_as_default")]
     pub lineage_id: String,
-    #[serde(
-        default,
-        alias = "scienceRunId",
-        deserialize_with = "null_as_default"
-    )]
+    #[serde(default, alias = "scienceRunId", deserialize_with = "null_as_default")]
     pub science_run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<GpuProgress>,
@@ -517,62 +372,6 @@ pub async fn run(cfg: &mut Config, args: GpuArgs) -> Result<()> {
             .await
         }
         Some(GpuCommand::Show { gpu_id, json }) => show(cfg, &gpu_id, json).await,
-        Some(GpuCommand::Queue {
-            gpu,
-            device,
-            status,
-            zoo_family,
-            study_id,
-            experiment_id,
-            lineage_id,
-            json,
-        }) => {
-            let lineage = GpuLineage {
-                zoo_family,
-                study_id,
-                experiment_id,
-                lineage_id,
-                ..Default::default()
-            };
-            queue(cfg, gpu.as_deref(), device.as_deref(), status, &lineage, json).await
-        }
-        Some(GpuCommand::Run {
-            gpu,
-            backend,
-            memory_gb,
-            when_idle,
-            act_type,
-            zoo_family,
-            species,
-            study_id,
-            experiment_id,
-            hypothesis_id,
-            lineage_id,
-            json,
-            command,
-        }) => {
-            let lineage = GpuLineage {
-                zoo_family,
-                species,
-                study_id,
-                experiment_id,
-                hypothesis_id,
-                lineage_id,
-            };
-            run_job(
-                cfg,
-                gpu.as_deref(),
-                backend,
-                memory_gb,
-                when_idle,
-                act_type.as_deref(),
-                &lineage,
-                &command,
-                json,
-            )
-            .await
-        }
-        Some(GpuCommand::Cancel { job_id, json }) => cancel(cfg, &job_id, json).await,
     }
 }
 
@@ -585,48 +384,6 @@ fn format_number(n: f64) -> String {
         format!("{n:.0}")
     } else {
         format!("{n}")
-    }
-}
-
-pub(crate) const DEFAULT_RUN_TYPE: &str = "hanzod.run";
-
-/// Formats CLI command tokens into the single shell command string read by `hanzod`'s
-/// `tasks_worker` (`claim.rs`: `input.get("command").and_then(Value::as_str)`), which
-/// executes via `/bin/sh -lc`.
-///
-/// - A single argument (`hanzo gpu run -- nvidia-smi` or
-///   `hanzo gpu run -- "python3 eval.py && echo done"`) is preserved verbatim after trimming.
-/// - Multiple arguments (`hanzo gpu run -- python3 train.py --msg "hello world"`) are
-///   POSIX single-quoted as needed and space-joined so argv boundaries survive `/bin/sh -lc`.
-pub(crate) fn format_shell_command(command: &[String]) -> Result<String> {
-    if command.is_empty() {
-        bail!("a command is required after `--` (e.g. `hanzo gpu run -- nvidia-smi`)");
-    }
-    if command.len() == 1 {
-        let trimmed = command[0].trim();
-        if trimmed.is_empty() {
-            bail!("a non-empty command is required after `--`");
-        }
-        return Ok(trimmed.to_string());
-    }
-    if command[0].trim().is_empty() {
-        bail!("a non-empty command is required after `--`");
-    }
-    Ok(command
-        .iter()
-        .map(|arg| shell_quote_arg(arg))
-        .collect::<Vec<_>>()
-        .join(" "))
-}
-
-fn shell_quote_arg(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:=,@%".contains(&b))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -652,154 +409,12 @@ pub(crate) fn list_query(
     query
 }
 
-#[cfg(test)]
-pub(crate) fn queue_query(
-    gpu: Option<&str>,
-    device: Option<&str>,
-    status: Option<GpuQueueStatus>,
-) -> Vec<String> {
-    queue_query_with_lineage(gpu, device, status, &GpuLineage::default())
-}
-
-pub(crate) fn queue_query_with_lineage(
-    gpu: Option<&str>,
-    device: Option<&str>,
-    status: Option<GpuQueueStatus>,
-    lineage: &GpuLineage,
-) -> Vec<String> {
-    let mut query = Vec::new();
-    if let Some(g) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("gpu={g}"));
-    }
-    if let Some(d) = device.map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("device={d}"));
-    }
-    if let Some(s) = status {
-        query.push(format!("status={}", s.as_str()));
-    }
-    if let Some(f) = lineage.zoo_family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("zoo_family={}", f.to_ascii_lowercase()));
-    }
-    if let Some(st) = lineage.study_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("study_id={st}"));
-    }
-    if let Some(exp) = lineage.experiment_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("experiment_id={exp}"));
-    }
-    if let Some(lin) = lineage.lineage_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("lineage_id={lin}"));
-    }
-    query
-}
-
 pub(crate) fn gpu_path(gpu_id: &str) -> Result<String> {
     let id = gpu_id.trim();
     if id.is_empty() {
         bail!("GPU ID cannot be empty");
     }
     Ok(format!("/v1/gpus/{}", enc(id)))
-}
-
-pub(crate) fn run_path(gpu: Option<&str>) -> String {
-    match gpu.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => format!("/v1/gpus/{}/run", enc(id)),
-        None => "/v1/gpus/run".to_string(),
-    }
-}
-
-pub(crate) fn cancel_path(job_id: &str) -> Result<String> {
-    let id = job_id.trim();
-    if id.is_empty() {
-        bail!("job ID cannot be empty");
-    }
-    Ok(format!("/v1/gpus/queue/{}", enc(id)))
-}
-
-#[cfg(test)]
-pub(crate) fn build_run_body(
-    gpu: Option<&str>,
-    backend: Option<GpuBackend>,
-    memory_gb: Option<f64>,
-    when_idle: bool,
-    act_type: Option<&str>,
-    command: &[String],
-) -> Result<Value> {
-    build_run_body_with_lineage(
-        gpu,
-        backend,
-        memory_gb,
-        when_idle,
-        act_type,
-        &GpuLineage::default(),
-        command,
-    )
-}
-
-pub(crate) fn build_run_body_with_lineage(
-    gpu: Option<&str>,
-    backend: Option<GpuBackend>,
-    memory_gb: Option<f64>,
-    when_idle: bool,
-    act_type: Option<&str>,
-    lineage: &GpuLineage,
-    command: &[String],
-) -> Result<Value> {
-    let cmd = format_shell_command(command)?;
-
-    let mut input = Map::new();
-    input.insert("command".to_string(), Value::String(cmd));
-    if let Some(b) = backend {
-        input.insert(
-            "required_backend".to_string(),
-            Value::String(b.as_worker_str().to_string()),
-        );
-    }
-    if let Some(gb) = memory_gb {
-        if !gb.is_finite() || gb <= 0.0 {
-            bail!("--memory-gb must be positive");
-        }
-        // `hanzod` decodes `input.memory_gb` via `Value::as_u64()` (whole GiB).
-        // Round fractional requests UP so memory admission never under-reserves.
-        let whole_gb = gb.ceil() as u64;
-        input.insert("memory_gb".to_string(), json!(whole_gb));
-    }
-    if when_idle {
-        input.insert("when_idle_only".to_string(), Value::Bool(true));
-    }
-
-    let job_type = act_type
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_RUN_TYPE);
-
-    let mut body = Map::new();
-    body.insert("type".to_string(), Value::String(job_type.to_string()));
-    if let Some(g) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("gpu".to_string(), Value::String(g.to_string()));
-    }
-    if when_idle {
-        body.insert("when_idle_only".to_string(), Value::Bool(true));
-    }
-    for (key, raw, lowercase) in [
-        ("zoo_family", lineage.zoo_family.as_deref(), true),
-        ("species", lineage.species.as_deref(), true),
-        ("study_id", lineage.study_id.as_deref(), false),
-        ("experiment_id", lineage.experiment_id.as_deref(), false),
-        ("hypothesis_id", lineage.hypothesis_id.as_deref(), false),
-        ("lineage_id", lineage.lineage_id.as_deref(), false),
-    ] {
-        if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-            let val = if lowercase {
-                v.to_ascii_lowercase()
-            } else {
-                v.to_string()
-            };
-            body.insert(key.to_string(), Value::String(val.clone()));
-            input.insert(key.to_string(), Value::String(val));
-        }
-    }
-    body.insert("input".to_string(), Value::Object(input));
-    Ok(Value::Object(body))
 }
 
 pub(crate) fn format_json(val: &Value) -> Result<String> {
@@ -894,32 +509,6 @@ pub(crate) fn decode_gpu(val: &Value) -> Result<Gpu> {
     serde_json::from_value::<Gpu>(normalized_one(val.clone())).context("decoding GPU record")
 }
 
-pub(crate) fn decode_queue(val: &Value) -> Result<Vec<GpuJob>> {
-    for key in ["queue", "jobs", "items"] {
-        if let Some(arr) = val.get(key) {
-            return serde_json::from_value::<Vec<GpuJob>>(arr.clone())
-                .context("decoding GPU queue from response");
-        }
-    }
-    if let Some(data) = val.get("data") {
-        for key in ["queue", "jobs", "items"] {
-            if let Some(arr) = data.get(key) {
-                return serde_json::from_value::<Vec<GpuJob>>(arr.clone())
-                    .context("decoding GPU queue from data envelope");
-            }
-        }
-        if data.is_array() {
-            return serde_json::from_value::<Vec<GpuJob>>(data.clone())
-                .context("decoding GPU queue array from data envelope");
-        }
-    }
-    if val.is_array() {
-        return serde_json::from_value::<Vec<GpuJob>>(val.clone())
-            .context("decoding GPU queue array");
-    }
-    Ok(Vec::new())
-}
-
 pub(crate) async fn fetch_gpus(
     seam: &Seam,
     device: Option<&str>,
@@ -944,86 +533,6 @@ pub(crate) async fn fetch_gpu(seam: &Seam, gpu_id: &str) -> Result<(Value, Gpu)>
     Ok((val, gpu))
 }
 
-#[cfg(test)]
-pub(crate) async fn fetch_queue(
-    seam: &Seam,
-    gpu: Option<&str>,
-    device: Option<&str>,
-    status: Option<GpuQueueStatus>,
-) -> Result<(Value, Vec<GpuJob>)> {
-    fetch_queue_with_lineage(seam, gpu, device, status, &GpuLineage::default()).await
-}
-
-pub(crate) async fn fetch_queue_with_lineage(
-    seam: &Seam,
-    gpu: Option<&str>,
-    device: Option<&str>,
-    status: Option<GpuQueueStatus>,
-    lineage: &GpuLineage,
-) -> Result<(Value, Vec<GpuJob>)> {
-    let query = queue_query_with_lineage(gpu, device, status, lineage);
-    let val = seam
-        .send_json(Method::GET, "/v1/gpus/queue", &query, None, "list GPU queue")
-        .await?;
-    let jobs = decode_queue(&val)?;
-    Ok((val, jobs))
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn submit_run(
-    seam: &Seam,
-    gpu: Option<&str>,
-    backend: Option<GpuBackend>,
-    memory_gb: Option<f64>,
-    when_idle: bool,
-    act_type: Option<&str>,
-    command: &[String],
-) -> Result<Value> {
-    submit_run_with_lineage(
-        seam,
-        gpu,
-        backend,
-        memory_gb,
-        when_idle,
-        act_type,
-        &GpuLineage::default(),
-        command,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn submit_run_with_lineage(
-    seam: &Seam,
-    gpu: Option<&str>,
-    backend: Option<GpuBackend>,
-    memory_gb: Option<f64>,
-    when_idle: bool,
-    act_type: Option<&str>,
-    lineage: &GpuLineage,
-    command: &[String],
-) -> Result<Value> {
-    let path = run_path(gpu);
-    let body = build_run_body_with_lineage(
-        gpu,
-        backend,
-        memory_gb,
-        when_idle,
-        act_type,
-        lineage,
-        command,
-    )?;
-    seam.send_json(Method::POST, &path, &[], Some(body), "run GPU workload")
-        .await
-}
-
-pub(crate) async fn cancel_job(seam: &Seam, job_id: &str) -> Result<Value> {
-    let path = cancel_path(job_id)?;
-    seam.send_json(Method::DELETE, &path, &[], None, "cancel GPU workload")
-        .await
-}
-
 async fn list(
     cfg: &mut Config,
     device: Option<&str>,
@@ -1044,7 +553,14 @@ async fn list(
         None => {
             let seam = open(cfg).await?;
             cache::fetch_gpus_cached(
-                &seam, &dx, &key, device, backend, idle, min_memory_gb, false,
+                &seam,
+                &dx,
+                &key,
+                device,
+                backend,
+                idle,
+                min_memory_gb,
+                false,
             )
             .await?
         }
@@ -1082,60 +598,6 @@ async fn show(cfg: &mut Config, gpu_id: &str, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn queue(
-    cfg: &mut Config,
-    gpu: Option<&str>,
-    device: Option<&str>,
-    status: Option<GpuQueueStatus>,
-    lineage: &GpuLineage,
-    as_json: bool,
-) -> Result<()> {
-    let seam = open(cfg).await?;
-    let (val, jobs) = fetch_queue_with_lineage(&seam, gpu, device, status, lineage).await?;
-    if as_json {
-        println!("{}", format_json(&val)?);
-        return Ok(());
-    }
-    print!("{}", render_queue_table(&jobs));
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_job(
-    cfg: &mut Config,
-    gpu: Option<&str>,
-    backend: Option<GpuBackend>,
-    memory_gb: Option<f64>,
-    when_idle: bool,
-    act_type: Option<&str>,
-    lineage: &GpuLineage,
-    command: &[String],
-    as_json: bool,
-) -> Result<()> {
-    let seam = open(cfg).await?;
-    let val = submit_run_with_lineage(
-        &seam, gpu, backend, memory_gb, when_idle, act_type, lineage, command,
-    )
-    .await?;
-    if as_json {
-        println!("{}", format_json(&val)?);
-        return Ok(());
-    }
-    print!("{}", render_run_result(&val));
-    Ok(())
-}
-
-async fn cancel(cfg: &mut Config, job_id: &str, as_json: bool) -> Result<()> {
-    let seam = open(cfg).await?;
-    let val = cancel_job(&seam, job_id).await?;
-    if as_json {
-        println!("{}", format_json(&val)?);
-        return Ok(());
-    }
-    print!("{}", render_cancel_result(job_id, &val));
-    Ok(())
-}
-
 pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
     if gpus.is_empty() {
         return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo machines`\n"
@@ -1161,7 +623,11 @@ pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
         } else {
             g.backend.as_str()
         };
-        let name = if g.name.is_empty() { "-" } else { g.name.as_str() };
+        let name = if g.name.is_empty() {
+            "-"
+        } else {
+            g.name.as_str()
+        };
         let mem = g
             .effective_memory_gb()
             .map(machines::memory)
@@ -1246,115 +712,6 @@ pub(crate) fn render_gpu_detail(g: &Gpu) -> String {
         out.push_str(&format!("Last seen:   {}\n", g.last_seen));
     }
     out
-}
-
-pub(crate) fn render_queue_table(jobs: &[GpuJob]) -> String {
-    if jobs.is_empty() {
-        return "GPU queue is empty\n".to_string();
-    }
-    let mut out = String::new();
-    for j in jobs {
-        let status = if j.status.is_empty() {
-            "queued"
-        } else {
-            j.status.as_str()
-        };
-        let dot = match status {
-            "running" => "●".green().to_string(),
-            "queued" | "pending" => "◐".yellow().to_string(),
-            _ => "○".dimmed().to_string(),
-        };
-        let target = if !j.gpu.is_empty() {
-            j.gpu.as_str()
-        } else if !j.device.is_empty() {
-            j.device.as_str()
-        } else {
-            "any"
-        };
-        let kind = if j.job_type.is_empty() {
-            "-"
-        } else {
-            j.job_type.as_str()
-        };
-        let cmd = if !j.command.is_empty() {
-            j.command.join(" ")
-        } else if !j.label.trim().is_empty() {
-            j.label.trim().to_string()
-        } else {
-            "-".to_string()
-        };
-        let mut meta = Vec::new();
-        if !j.zoo_family.trim().is_empty() {
-            meta.push(format!("family={}", j.zoo_family.trim()));
-        }
-        if !j.lineage_id.trim().is_empty() {
-            meta.push(format!("lineage={}", j.lineage_id.trim()));
-        }
-        if !j.experiment_id.trim().is_empty() {
-            meta.push(format!("exp={}", j.experiment_id.trim()));
-        }
-        if !j.worker.trim().is_empty() {
-            meta.push(format!("worker={}", j.worker.trim()));
-        }
-        if let Some(prog) = j.effective_progress() {
-            let summary = prog.summary();
-            if !summary.is_empty() {
-                meta.push(format!("progress={summary}"));
-            }
-        }
-        let suffix = if meta.is_empty() {
-            String::new()
-        } else {
-            format!("  [{}]", meta.join(" "))
-        };
-        out.push_str(&format!(
-            "{dot} {:<18}  {:<9}  {:<14}  {:<14}  {}{suffix}\n",
-            j.id, status, target, kind, cmd
-        ));
-    }
-    out
-}
-
-pub(crate) fn render_run_result(val: &Value) -> String {
-    let data = val.get("data").filter(|d| d.is_object()).unwrap_or(val);
-    let id = data
-        .get("id")
-        .or_else(|| data.get("job_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("submitted");
-    let status = data
-        .get("status")
-        .or_else(|| data.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("queued");
-    let gpu = data
-        .get("gpu")
-        .or_else(|| data.get("gpu_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let mut out = format!("{} GPU job {} ({})", "✓".green(), id.bold(), status);
-    if let Some(g) = gpu {
-        out.push_str(&format!(" on {g}"));
-    }
-    out.push('\n');
-    out
-}
-
-pub(crate) fn render_cancel_result(job_id: &str, val: &Value) -> String {
-    let data = val.get("data").filter(|d| d.is_object()).unwrap_or(val);
-    let status = data
-        .get("status")
-        .or_else(|| data.get("state"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    match status {
-        Some(st) => format!(
-            "{} cancelled GPU job {} ({st})\n",
-            "✓".green(),
-            job_id.trim().bold()
-        ),
-        None => format!("{} cancelled GPU job {}\n", "✓".green(), job_id.trim().bold()),
-    }
 }
 
 #[cfg(test)]

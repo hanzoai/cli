@@ -14,8 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::launch;
 use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
+use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -160,33 +159,9 @@ pub struct Bf16PolicyReport {
 }
 
 const QUANTIZED_MARKERS: &[&str] = &[
-    "nvfp4",
-    "mlx-4bit",
-    "mlx_4bit",
-    "mlx-2bit",
-    "mlx_2bit",
-    "mlx-3bit",
-    "mlx-6bit",
-    "mlx-8bit",
-    "4bit",
-    "4-bit",
-    "2bit",
-    "2-bit",
-    "3bit",
-    "int4",
-    "fp4",
-    "awq",
-    "gptq",
-    "bnb",
-    "gguf",
-    "uqff",
-    "q4_k",
-    "q4_0",
-    "q2_k",
-    "q2_0",
-    "pq2_0",
-    "ptq1_0",
-    "ternary",
+    "nvfp4", "mlx-4bit", "mlx_4bit", "mlx-2bit", "mlx_2bit", "mlx-3bit", "mlx-6bit", "mlx-8bit",
+    "4bit", "4-bit", "2bit", "2-bit", "3bit", "int4", "fp4", "awq", "gptq", "bnb", "gguf", "uqff",
+    "q4_k", "q4_0", "q2_k", "q2_0", "pq2_0", "ptq1_0", "ternary",
 ];
 
 fn detect_quantized_reasons(model: &str) -> Vec<String> {
@@ -194,7 +169,9 @@ fn detect_quantized_reasons(model: &str) -> Vec<String> {
     let lower = model.trim().to_ascii_lowercase();
     for marker in QUANTIZED_MARKERS {
         if lower.contains(marker) {
-            reasons.push(format!("model identifier matches quantized marker `{marker}`"));
+            reasons.push(format!(
+                "model identifier matches quantized marker `{marker}`"
+            ));
             break;
         }
     }
@@ -204,7 +181,9 @@ fn detect_quantized_reasons(model: &str) -> Vec<String> {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_l = ext.to_ascii_lowercase();
             if matches!(ext_l.as_str(), "gguf" | "uqff" | "ggml") {
-                reasons.push(format!("checkpoint file has quantized extension `.{ext_l}`"));
+                reasons.push(format!(
+                    "checkpoint file has quantized extension `.{ext_l}`"
+                ));
             }
         }
     } else if path.is_dir() {
@@ -212,7 +191,9 @@ fn detect_quantized_reasons(model: &str) -> Vec<String> {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 if name.ends_with(".gguf") || name.ends_with(".uqff") || name.ends_with(".ggml") {
-                    reasons.push(format!("checkpoint directory contains quantized file `{name}`"));
+                    reasons.push(format!(
+                        "checkpoint directory contains quantized file `{name}`"
+                    ));
                     break;
                 }
             }
@@ -229,8 +210,13 @@ fn detect_quantized_reasons(model: &str) -> Vec<String> {
                 for key in ["torch_dtype", "dtype"] {
                     if let Some(dt) = cfg.get(key).and_then(Value::as_str) {
                         let dt_l = dt.to_ascii_lowercase();
-                        if dt_l.contains("4") || dt_l.contains("2") || dt_l.contains("int") || dt_l.contains("fp8") {
-                            reasons.push(format!("config.json `{key}` is `{dt}` (not 16-bit BF16)"));
+                        if dt_l.contains("4")
+                            || dt_l.contains("2")
+                            || dt_l.contains("int")
+                            || dt_l.contains("fp8")
+                        {
+                            reasons
+                                .push(format!("config.json `{key}` is `{dt}` (not 16-bit BF16)"));
                         }
                     }
                 }
@@ -410,28 +396,25 @@ pub async fn run(cfg: &mut Config, args: FinetuneArgs) -> Result<()> {
                 Some(s) => s,
                 None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
             };
-            let out = dispatch_gpu_queue(
+            let out = science_runs::start(
                 &seam,
-                &GpuQueueDispatchOptions {
+                &RunSpec {
+                    kind: "train".into(),
                     command: remote_cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    allow_when_busy: false, // strict idle-only managed lease
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.train".to_string()),
-                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
+                    required_backend: plan.required_backend(),
+                    memory_gb: plan.vram_gib,
+                    timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
+                plan.watch && !plan.detach,
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
             let _ = runtime::jobs::record_last_run(
                 &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
                 Some(&plan.display_target),
                 "model.finetune",
             );

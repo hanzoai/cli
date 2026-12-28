@@ -246,6 +246,54 @@ async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
     }
 }
 
+/// What the local hanzod says about its own link (`GET /v1/node/worker`). Its
+/// `reason` is in its own words and names the key it uses, which is not the
+/// caller's when hanzod runs as another user.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HanzodWorker {
+    pub linked: bool,
+    pub reason: Option<String>,
+}
+
+impl HanzodWorker {
+    pub fn line(&self) -> String {
+        match (self.linked, &self.reason) {
+            (true, _) => "hanzod on this machine is linked".to_string(),
+            (false, Some(why)) => format!("hanzod on this machine is not linked: {why}"),
+            (false, None) => "hanzod on this machine is not linked".to_string(),
+        }
+    }
+}
+
+/// The local hanzod's link status; `None` when no hanzod answers with one.
+pub async fn hanzod_worker() -> Option<HanzodWorker> {
+    if crate::commands::lifecycle::client::hermetic_test_mode() {
+        return None;
+    }
+    read_hanzod_worker(HANZOD_WORKER_URL).await
+}
+
+async fn read_hanzod_worker(url: &str) -> Option<HanzodWorker> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(HANZOD_WORKER_TIMEOUT)
+        .build()
+        .ok()?;
+    let reply = client.get(url).send().await.ok()?;
+    if !reply.status().is_success() {
+        return None;
+    }
+    let status: Value = reply.json().await.ok()?;
+    Some(HanzodWorker {
+        linked: status.get("linked")?.as_bool()?,
+        reason: status
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
+}
+
 /// Best-effort sync of local `hanzod`'s SSE worker so it connects immediately
 /// using the registered `device_id`. Non-fatal when `hanzod` is not running.
 async fn sync_hanzod_worker(url: &str, device_id: &str) -> bool {
@@ -545,11 +593,17 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
     )
     .await?;
 
+    let hanzod = hanzod_worker().await;
+    let unlinked = hanzod.as_ref().filter(|h| !h.linked);
+    let key_path = machine_key_path()?;
+
     if opts.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "machine": linked,
+                "key": key_path,
+                "hanzod": hanzod,
                 "heartbeat": beat_reply,
                 "zap": effective_zap,
                 "providers": providers,
@@ -563,13 +617,27 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
         if rotated {
             println!("{} rotated revoked Ed25519 device key", "↻".cyan());
         }
-        println!(
-            "{} linked {} ({}) — online with {} provider(s)",
-            "✓".green(),
-            host_name.bold(),
-            id.cyan(),
-            providers.len()
-        );
+        if let Some(hanzod) = unlinked {
+            println!(
+                "{} registered {} ({}) with your key {} — this machine is not linked",
+                "!".yellow(),
+                host_name.bold(),
+                id.cyan(),
+                key_path.display()
+            );
+            println!("  {}", hanzod.line());
+            println!(
+                "  `hanzo link` replaces your key, not another user's: hanzod uses the key it names."
+            );
+        } else {
+            println!(
+                "{} linked {} ({}) — online with {} provider(s)",
+                "✓".green(),
+                host_name.bold(),
+                id.cyan(),
+                providers.len()
+            );
+        }
         println!("  zap       {effective_zap}");
         println!("  scope     {share_scope}");
         if worker_synced {
@@ -1130,5 +1198,33 @@ fn canonical_arch() -> &'static str {
         "aarch64" => "arm64",
         "x86_64" => "amd64",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod hanzod_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hanzod_says_why_it_is_not_linked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/node/worker", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 2048]).await;
+            let body = r#"{"linked":false,"reason":"revoked; replace /srv/key.ed25519"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        });
+        let got = read_hanzod_worker(&url).await.unwrap();
+        assert!(!got.linked);
+        assert_eq!(
+            got.line(),
+            "hanzod on this machine is not linked: revoked; replace /srv/key.ed25519"
+        );
     }
 }

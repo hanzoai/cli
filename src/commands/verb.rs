@@ -23,8 +23,10 @@ const MEANT: &[(&str, &str, &str)] = &[
     ("science", "ls", "runs"),
     ("science", "get", "status"),
     ("science", "show", "status"),
-    ("science", "queue", "jobs"),
-    ("science", "job", "jobs"),
+    ("science", "queue", "runs"),
+    ("science", "job", "runs"),
+    ("science", "jobs", "runs"),
+    ("science", "dispatch", "run"),
     ("science", "machine", "machines"),
     ("science", "workers", "machines"),
     ("science", "create", "run"),
@@ -57,7 +59,10 @@ pub fn refuse(group: &str, words: &[String]) -> anyhow::Error {
         .find(|(g, w, _)| *g == group && *w == word)
         .map(|(_, _, v)| format!("; use `{v}`"))
         .unwrap_or_default();
-    anyhow!("hanzo {group}: no verb `{word}`{meant}. Verbs: {}", verbs.join(", "))
+    anyhow!(
+        "hanzo {group}: no verb `{word}`{meant}. Verbs: {}",
+        verbs.join(", ")
+    )
 }
 
 /// The path of a command that lives under a canonical noun.

@@ -160,7 +160,7 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
     assert_eq!(plan["model"], json!("zen7"));
     assert_eq!(plan["mode"], json!("node"));
     assert_eq!(plan["display_target"], json!("dgx"));
-    assert_eq!(plan["backend"], json!("CUDA"));
+    assert_eq!(plan["backend"], json!("AUTO"));
     assert_eq!(plan["gpu_count"], json!(1));
     assert_eq!(plan["vram_gib"], json!(64));
     assert_eq!(plan["budget_usd"], json!(10.0));
@@ -339,44 +339,6 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
             ],
         ),
         (
-            "science run",
-            vec![
-                "science",
-                "run",
-                "--study",
-                "st-1",
-                "--benchmark",
-                "gpqa",
-                "--on",
-                "dgx",
-                "--gpu",
-                "1",
-                "--vram",
-                "64GB",
-                "--dry-run",
-                "--json",
-            ],
-        ),
-        (
-            "science dispatch",
-            vec![
-                "science",
-                "dispatch",
-                "--on",
-                "dgx",
-                "--gpu",
-                "1",
-                "--vram",
-                "65536MB",
-                "--budget",
-                "10.50",
-                "--timeout",
-                "90s",
-                "--dry-run",
-                "--json",
-            ],
-        ),
-        (
             "memory build",
             vec![
                 "memory",
@@ -443,67 +405,31 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
 async fn placement_refusals_fail_closed_without_leaking_internal_identifiers() {
     let (api_url, _reqs) = spawn_mock_fleet(sample_fleet_payload()).await;
 
-    // Insufficient VRAM on dgx (has 128 GiB, requested 256 GiB)
-    let vram = run_hanzo(
-        &[
-            "model",
-            "train",
-            "zen7",
-            "--on",
-            "dgx",
-            "--vram",
-            "256GB",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-test"),
-    );
-    assert!(!vram.status.success());
-    let vram_err = String::from_utf8_lossy(&vram.stderr);
-    assert!(
-        vram_err.contains("128 GiB VRAM") && vram_err.contains("256 GiB"),
-        "{vram_err}"
-    );
-    assert_no_internal_leaks(&vram_err);
-
-    // Offline node refusal (`ra`)
-    let offline = run_hanzo(
-        &[
-            "model",
-            "train",
-            "zen7",
-            "--on",
-            "ra",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-test"),
-    );
-    assert!(!offline.status.success());
-    let offline_err = String::from_utf8_lossy(&offline.stderr);
-    assert!(offline_err.contains("offline"), "{offline_err}");
-    assert_no_internal_leaks(&offline_err);
-
-    // Unauthorized worker refusal (`locked`)
-    let unauth_w = run_hanzo(
-        &[
-            "model",
-            "train",
-            "zen7",
-            "--on",
-            "locked",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-test"),
-    );
-    assert!(!unauth_w.status.success());
-    let unauth_w_err = String::from_utf8_lossy(&unauth_w.stderr);
-    assert!(unauth_w_err.contains("not authorized"), "{unauth_w_err}");
-    assert_no_internal_leaks(&unauth_w_err);
+    // A named machine goes to cloud as typed; cloud, not the CLI, refuses it.
+    for name in ["dgx", "ra", "locked"] {
+        let out = run_hanzo(
+            &[
+                "model",
+                "train",
+                "zen7",
+                "--on",
+                name,
+                "--vram",
+                "256GB",
+                "--dry-run",
+                "--json",
+            ],
+            Some(&api_url),
+            Some("tok-test"),
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["display_target"], json!(name));
+    }
 
     // Unauthenticated session refusal (`--on dgx` with no API key)
     let unauth_s = run_hanzo(

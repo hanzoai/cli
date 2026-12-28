@@ -1,10 +1,9 @@
 //! `hanzo science who` — live fleet GPU workers, active scientist agents across
-//! computers, GPU queue & schedules, attribution health %, and newest runs.
+//! computers, active runs, attribution health %, and newest runs.
 //!
 //! Works with zero environment variables out of the box:
-//! - Queries Cloud concurrently (`/v1/fleet/workers`, `/v1/workflow/namespaces/runs/activities`,
-//!   `/v1/workflow/namespaces/runs/schedules`, `/v1/research/scientists/live`,
-//!   `/v1/science/correlate`, `/v1/science/runs`).
+//! - Queries Cloud concurrently (`/v1/fleet/workers`, `/v1/science/runs`,
+//!   `/v1/research/scientists/live`, `/v1/science/correlate`).
 //! - Gracefully handles 404 on `/v1/research/scientists/live` and offline/signed-out
 //!   states by falling back to local host process + `:36900` engine detection.
 
@@ -21,6 +20,7 @@ use std::time::Duration;
 
 use crate::commands::product::{HttpStatusError, Seam};
 use crate::commands::science::{is_science_unavailable_error, send_with_fallback};
+use crate::commands::science_runs;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
@@ -83,27 +83,14 @@ pub struct LiveScientistView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct QueueJobView {
-    pub id: String,
-    pub status: String,
-    pub queue: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub age: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ScheduleView {
+pub struct RunView {
     pub id: String,
     pub state: String,
-    pub queue: String,
+    pub machine: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub spec: Option<String>,
+    pub asked_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -140,9 +127,7 @@ pub struct ScienceWhoReport {
     pub cloud_connected: bool,
     pub fleet: Vec<FleetWorkerView>,
     pub online_workers: usize,
-    pub active_jobs: Vec<QueueJobView>,
-    pub recent_jobs: Vec<QueueJobView>,
-    pub schedules: Vec<ScheduleView>,
+    pub active_runs: Vec<RunView>,
     pub scientists_source: String,
     pub scientists: Vec<LiveScientistView>,
     pub attribution: AttributionHealth,
@@ -403,14 +388,11 @@ fn fallback_model_from_local_config(harness: &str, home_dir: Option<&Path>) -> O
             for rel in [".hanzo/dev.toml", ".hanzo/config.toml"] {
                 if let Ok(text) = std::fs::read_to_string(home.join(rel)) {
                     if let Ok(val) = toml::from_str::<toml::Value>(&text) {
-                        let m = val
-                            .get("model")
-                            .and_then(toml::Value::as_str)
-                            .or_else(|| {
-                                val.get("dev")
-                                    .and_then(|d| d.get("model"))
-                                    .and_then(toml::Value::as_str)
-                            });
+                        let m = val.get("model").and_then(toml::Value::as_str).or_else(|| {
+                            val.get("dev")
+                                .and_then(|d| d.get("model"))
+                                .and_then(toml::Value::as_str)
+                        });
                         if let Some(c) = m.and_then(canonicalize_model) {
                             return Some(c);
                         }
@@ -847,139 +829,17 @@ pub fn parse_fleet_workers(
     workers
 }
 
-pub fn parse_queue_jobs(
-    raw: &Value,
-    limit: usize,
-    now: DateTime<Utc>,
-) -> (Vec<QueueJobView>, Vec<QueueJobView>) {
-    let mut rows = raw
-        .get("activities")
-        .or_else(|| raw.get("data"))
-        .and_then(Value::as_array)
-        .or_else(|| raw.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    rows.sort_by(|a, b| {
-        let ta = a.get("startTime").and_then(Value::as_str).unwrap_or("");
-        let tb = b.get("startTime").and_then(Value::as_str).unwrap_or("");
-        tb.cmp(ta)
-    });
-
-    let mut active = Vec::new();
-    let mut recent = Vec::new();
-    for r in rows {
-        let id = r
-            .pointer("/execution/workflowId")
-            .or_else(|| r.get("activityId"))
-            .or_else(|| r.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_string();
-        let st_raw = r
-            .get("status")
-            .or_else(|| r.get("state"))
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
-        let status = st_raw
-            .strip_prefix("ACTIVITY_TASK_STATE_")
-            .unwrap_or(st_raw)
-            .to_string();
-        let queue = r
-            .get("taskQueue")
-            .or_else(|| r.get("task_queue"))
-            .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_string();
-        let worker = r
-            .get("identity")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let harness = r
-            .pointer("/input/agent_harness")
-            .or_else(|| r.pointer("/input/scientist/harness"))
-            .and_then(Value::as_str)
-            .filter(|s| !is_sentinel(s))
-            .map(String::from);
-        let model = r
-            .pointer("/input/agent_model")
-            .or_else(|| r.pointer("/input/scientist/model"))
-            .and_then(Value::as_str)
-            .filter(|s| !is_sentinel(s))
-            .map(String::from);
-        let age = r
-            .get("startTime")
-            .and_then(Value::as_str)
-            .and_then(|ts| format_rfc3339_age(ts, now));
-
-        let view = QueueJobView {
-            id,
-            status: status.clone(),
-            queue,
-            worker,
-            harness,
-            model,
-            age,
-        };
-        if matches!(
-            status.as_str(),
-            "SCHEDULED" | "STARTED" | "RUNNING" | "QUEUED" | "PENDING"
-        ) {
-            active.push(view.clone());
-        }
-        if recent.len() < limit {
-            recent.push(view);
-        }
-    }
-    (active, recent)
-}
-
-fn parse_schedules(raw: &Value) -> Vec<ScheduleView> {
-    let rows = raw
-        .get("schedules")
-        .or_else(|| raw.get("data"))
-        .and_then(Value::as_array)
-        .or_else(|| raw.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    rows.into_iter()
-        .map(|s| {
-            let id = s
-                .get("scheduleId")
-                .or_else(|| s.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("-")
-                .to_string();
-            let paused = s
-                .pointer("/state/paused")
-                .or_else(|| s.get("paused"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let queue = s
-                .get("taskQueue")
-                .or_else(|| s.pointer("/action/taskQueue"))
-                .and_then(Value::as_str)
-                .unwrap_or("-")
-                .to_string();
-            let spec = s
-                .pointer("/spec/cronExpressions/0")
-                .or_else(|| s.get("cron"))
-                .or_else(|| s.pointer("/spec/intervals/0/every"))
-                .and_then(Value::as_str)
-                .map(String::from);
-            ScheduleView {
-                id,
-                state: if paused {
-                    "paused".to_string()
-                } else {
-                    "active".to_string()
-                },
-                queue,
-                spec,
-            }
+/// The runs that have not ended, as cloud lists them.
+pub fn active_runs(runs: &[Value]) -> Vec<RunView> {
+    let text = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    runs.iter()
+        .filter(|r| !science_runs::is_terminal(r))
+        .map(|r| RunView {
+            id: text(science_runs::id_of(r)).unwrap_or_else(|| "-".to_string()),
+            state: text(science_runs::state_of(r)).unwrap_or_else(|| "-".to_string()),
+            machine: text(science_runs::machine_of(r)).unwrap_or_else(|| "-".to_string()),
+            asked_by: text(science_runs::asker_of(r)),
+            why: text(science_runs::why_of(r)),
         })
         .collect()
 }
@@ -1315,142 +1175,90 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
         .filter(|s| !s.token.trim().is_empty());
 
     let mut degraded: Vec<String> = Vec::new();
-    let (
-        cloud_connected,
-        fleet_raw,
-        jobs_raw,
-        schedules_raw,
-        live_raw,
-        correlate_raw,
-        runs_raw,
-        local_agents,
-        local_models,
-    ) = if let Some(ref s) = seam {
-        let jobs_q = vec![format!("pageSize={}", (limit * 4).clamp(20, 100))];
-        let runs_q = vec![("limit".to_string(), limit.to_string())];
-        let (f, j, sc, lv, co, ru, la, lm) = tokio::join!(
-            fetch_fleet_raw(s),
-            s.send_json(
-                Method::GET,
-                "/v1/workflow/namespaces/runs/activities",
-                &jobs_q,
+    let (cloud_connected, fleet_raw, live_raw, correlate_raw, runs, local_agents, local_models) =
+        if let Some(ref s) = seam {
+            let runs_q = vec![format!("limit={}", (limit * 4).clamp(20, 100))];
+            let (f, lv, co, ru, la, lm) = tokio::join!(
+                fetch_fleet_raw(s),
+                s.send_json(
+                    Method::GET,
+                    "/v1/research/scientists/live",
+                    &[],
+                    None,
+                    "list live scientists",
+                ),
+                send_with_fallback(
+                    s,
+                    Method::GET,
+                    "/v1/science/correlate",
+                    &[],
+                    None,
+                    "/v1/research/correlate",
+                    &[],
+                    None,
+                    "correlate scientist attribution",
+                ),
+                science_runs::list(s, &runs_q),
+                local_agents_fut,
+                local_models_fut,
+            );
+            let fleet_val = match f {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    degraded.push(format!("fleet: {e}"));
+                    None
+                }
+            };
+            let live_val = match lv {
+                Ok(v) => Some(v),
+                Err(e) if is_not_found(&e) => None,
+                Err(e) => {
+                    degraded.push(format!("scientists/live: {e}"));
+                    None
+                }
+            };
+            let corr_val = match co {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    degraded.push(format!("correlate: {e}"));
+                    None
+                }
+            };
+            let runs_val = match ru {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    degraded.push(format!("runs: {e:#}"));
+                    None
+                }
+            };
+            let connected = fleet_val.is_some()
+                || live_val.is_some()
+                || corr_val.is_some()
+                || runs_val.is_some();
+            (
+                connected,
+                fleet_val,
+                live_val,
+                corr_val,
+                runs_val,
+                la.unwrap_or_default(),
+                lm,
+            )
+        } else {
+            degraded.push("cloud: not signed in (showing local host only)".to_string());
+            let (la, lm) = tokio::join!(local_agents_fut, local_models_fut);
+            (
+                false,
                 None,
-                "list gpu queue jobs",
-            ),
-            s.send_json(
-                Method::GET,
-                "/v1/workflow/namespaces/runs/schedules",
-                &[],
                 None,
-                "list gpu schedules",
-            ),
-            s.send_json(
-                Method::GET,
-                "/v1/research/scientists/live",
-                &[],
                 None,
-                "list live scientists",
-            ),
-            send_with_fallback(
-                s,
-                Method::GET,
-                "/v1/science/correlate",
-                &[],
                 None,
-                "/v1/research/correlate",
-                &[],
                 None,
-                "correlate scientist attribution",
-            ),
-            send_with_fallback(
-                s,
-                Method::GET,
-                "/v1/science/runs",
-                &runs_q,
                 None,
-                "/v1/research/runs",
-                &runs_q,
-                None,
-                "list newest science runs",
-            ),
-            local_agents_fut,
-            local_models_fut,
-        );
-        let fleet_val = match f {
-            Ok(v) => Some(v),
-            Err(e) => {
-                degraded.push(format!("fleet: {e}"));
-                None
-            }
+                la.unwrap_or_default(),
+                lm,
+            )
         };
-        let jobs_val = match j {
-            Ok(v) => Some(v),
-            Err(e) => {
-                degraded.push(format!("queue: {e}"));
-                None
-            }
-        };
-        let sched_val = match sc {
-            Ok(v) => Some(v),
-            Err(e) if is_not_found(&e) => None,
-            Err(e) => {
-                degraded.push(format!("schedules: {e}"));
-                None
-            }
-        };
-        let live_val = match lv {
-            Ok(v) => Some(v),
-            Err(e) if is_not_found(&e) => None,
-            Err(e) => {
-                degraded.push(format!("scientists/live: {e}"));
-                None
-            }
-        };
-        let corr_val = match co {
-            Ok(v) => Some(v),
-            Err(e) => {
-                degraded.push(format!("correlate: {e}"));
-                None
-            }
-        };
-        let runs_val = match ru {
-            Ok(v) => Some(v),
-            Err(e) => {
-                degraded.push(format!("runs: {e}"));
-                None
-            }
-        };
-        let connected = fleet_val.is_some()
-            || jobs_val.is_some()
-            || live_val.is_some()
-            || corr_val.is_some()
-            || runs_val.is_some();
-        (
-            connected,
-            fleet_val,
-            jobs_val,
-            sched_val,
-            live_val,
-            corr_val,
-            runs_val,
-            la.unwrap_or_default(),
-            lm,
-        )
-    } else {
-        degraded.push("cloud: not signed in (showing local host only)".to_string());
-        let (la, lm) = tokio::join!(local_agents_fut, local_models_fut);
-        (
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            la.unwrap_or_default(),
-            lm,
-        )
-    };
 
     let fleet = parse_fleet_workers(
         fleet_raw.as_ref().unwrap_or(&Value::Null),
@@ -1460,9 +1268,8 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
         now,
     );
     let online_workers = fleet.iter().filter(|w| is_online_status(&w.status)).count();
-    let (active_jobs, recent_jobs) =
-        parse_queue_jobs(jobs_raw.as_ref().unwrap_or(&Value::Null), limit, now);
-    let schedules = parse_schedules(schedules_raw.as_ref().unwrap_or(&Value::Null));
+    let runs = runs.unwrap_or_default();
+    let active_runs = active_runs(&runs);
 
     let (scientists_source, cloud_scientists) = match live_raw.as_ref() {
         Some(v) => ("live+local".to_string(), parse_cloud_scientists(v, now)),
@@ -1470,7 +1277,7 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
     };
     let scientists = merge_scientists(cloud_scientists, local_agents);
     let attribution = compute_attribution_health(correlate_raw.as_ref().unwrap_or(&Value::Null));
-    let newest_runs = parse_newest_runs(runs_raw.as_ref().unwrap_or(&Value::Null), limit.min(10));
+    let newest_runs = parse_newest_runs(&Value::Array(runs), limit.min(10));
 
     let report = ScienceWhoReport {
         generated_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1478,9 +1285,7 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
         cloud_connected,
         fleet,
         online_workers,
-        active_jobs,
-        recent_jobs,
-        schedules,
+        active_runs,
         scientists_source,
         scientists,
         attribution,
@@ -1508,11 +1313,11 @@ fn clip(s: &str, max: usize) -> String {
 pub fn render_report(r: &ScienceWhoReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{}  ({} online / {} workers · {} active jobs · {} scientists · host={})\n",
+        "{}  ({} online / {} workers · {} active runs · {} scientists · host={})\n",
         "Hanzo Science — Live Fleet & Scientists".bold(),
         r.online_workers,
         r.fleet.len(),
-        r.active_jobs.len(),
+        r.active_runs.len(),
         r.scientists.len(),
         r.local_host,
     ));
@@ -1603,44 +1408,23 @@ pub fn render_report(r: &ScienceWhoReport) -> String {
         }
     }
 
-    // 3. GPU Queue & Schedules
-    out.push_str(&format!("\n{}\n", "GPU Queue & Schedules".bold().underline()));
-    if r.active_jobs.is_empty() {
-        out.push_str(&format!(
-            "  Active jobs: 0  (recent: {}, schedules: {})\n",
-            r.recent_jobs.len(),
-            r.schedules.len()
-        ));
+    // 3. Active runs
+    out.push_str(&format!("\n{}\n", "Active Runs".bold().underline()));
+    if r.active_runs.is_empty() {
+        out.push_str("  none\n");
     } else {
         out.push_str(&format!(
-            "  {:<24} {:<11} {:<22} {:<20} {}\n",
-            "JOB ID", "STATUS", "QUEUE", "SCIENTIST", "AGE"
+            "  {:<24} {:<11} {:<16} {:<20} {}\n",
+            "RUN", "STATE", "MACHINE", "ASKED BY", "WHY"
         ));
-        for j in &r.active_jobs {
-            let sci = match (&j.harness, &j.model) {
-                (Some(h), Some(m)) => format!("{h}/{m}"),
-                (Some(h), None) => h.clone(),
-                (None, Some(m)) => m.clone(),
-                (None, None) => "unattributed".to_string(),
-            };
+        for run in &r.active_runs {
             out.push_str(&format!(
-                "  {:<24} {:<11} {:<22} {:<20} {}\n",
-                clip(&j.id, 24),
-                clip(&j.status, 11),
-                clip(&j.queue, 22),
-                clip(&sci, 20),
-                j.age.as_deref().unwrap_or("—"),
-            ));
-        }
-    }
-    if !r.schedules.is_empty() {
-        for s in r.schedules.iter().take(5) {
-            out.push_str(&format!(
-                "  schedule {:<22} [{:<6}] {:<20} {}\n",
-                clip(&s.id, 22),
-                s.state,
-                clip(&s.queue, 20),
-                s.spec.as_deref().unwrap_or("—"),
+                "  {:<24} {:<11} {:<16} {:<20} {}\n",
+                clip(&run.id, 24),
+                clip(&run.state, 11),
+                clip(&run.machine, 16),
+                clip(run.asked_by.as_deref().unwrap_or("—"), 20),
+                run.why.as_deref().unwrap_or("—"),
             ));
         }
     }
@@ -1694,7 +1478,11 @@ pub fn render_report(r: &ScienceWhoReport) -> String {
     }
 
     if !r.degraded.is_empty() {
-        out.push_str(&format!("\n  {} {}\n", "note:".dimmed(), r.degraded.join(" | ").dimmed()));
+        out.push_str(&format!(
+            "\n  {} {}\n",
+            "note:".dimmed(),
+            r.degraded.join(" | ").dimmed()
+        ));
     }
     out
 }

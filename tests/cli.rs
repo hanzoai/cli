@@ -332,7 +332,7 @@ fn dev_tool_flag_and_bare_run_validation() {
     }
 }
 
-/// `--help` lists the exact 26 consolidated top-level commands:
+/// `--help` lists the exact 24 consolidated top-level commands:
 /// 14 canonical nouns, 8 universal lifecycle verbs, and 4 onboarding/connection verbs.
 #[test]
 fn help_lists_the_resource_nouns() {
@@ -340,8 +340,8 @@ fn help_lists_the_resource_nouns() {
     let help = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     for surface in [
         "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
-        "compute", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "resume",
-        "retry", "inspect", "login", "init", "link", "doctor",
+        "compute", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "inspect",
+        "login", "init", "link", "doctor",
     ] {
         assert!(
             help.contains(surface),

@@ -63,7 +63,7 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 17 canonical nouns + 10 universal lifecycle verbs + 5 onboarding/connection verbs (32 total).
+/// 17 canonical nouns + 8 universal lifecycle verbs + 5 onboarding/connection verbs (30 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
@@ -131,7 +131,7 @@ enum Commands {
         command: ComputeCommands,
     },
 
-    /// Manage org GPUs, inspect availability, view the GPU queue, and run GPU workloads (`/v1/gpus`)
+    /// List and inspect org GPUs (`/v1/gpus`)
     #[command(visible_alias = "gpus")]
     Gpu(commands::gpu::GpuArgs),
 
@@ -153,7 +153,7 @@ enum Commands {
         command: ConfigCommands,
     },
 
-    // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────────
+    // ── 8 Universal Lifecycle Verbs ─────────────────────────────────────────
     /// Native polyglot build (Rust, Go, C++, TypeScript, or BuildKit container via `--image`)
     Build(commands::native_build_test::BuildArgs),
 
@@ -173,7 +173,7 @@ enum Commands {
 
     /// Show status of local runtime, services, applications, and active runs
     Ps {
-        /// Include completed/failed runs from `/v1/flow`
+        /// Include finished runs
         #[arg(short = 'a', long)]
         all: bool,
         /// Emit structured JSON
@@ -181,19 +181,16 @@ enum Commands {
         json: bool,
     },
 
-    /// View or follow logs for a local application or flow run (`--follow` streams live SSE)
+    /// View or follow logs for a local application or a run
     Logs {
         /// Application name or run ID
         target: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Follow live log output over `/v1/flow/events` SSE (zero polling)
+        /// Follow until it ends
         #[arg(short = 'f', long = "follow")]
         follow: bool,
-        /// Flow namespace when inspecting a remote run (defaults to `runs`)
-        #[arg(long)]
-        namespace: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
@@ -202,61 +199,25 @@ enum Commands {
     /// Stream live `/v1/flow/events` SSE notifications for runs (zero polling)
     Watch(commands::watch::WatchArgs),
 
-    /// Stop a running flow run or gracefully drain and stop the local runtime
+    /// Cancel a run, or gracefully drain and stop the local runtime
     Stop {
-        /// Optional run / dispatch ID (omitted without `--last` stops local runtime)
+        /// Optional run ID (omitted without `--last` stops local runtime)
         target: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Flow namespace when stopping a remote run (defaults to `runs`)
-        #[arg(long)]
-        namespace: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Resume a paused flow run or workload
-    Resume {
-        /// Run or session ID to resume (omit when passing `--last`)
-        id: Option<String>,
-        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
-        #[arg(long)]
-        last: bool,
-        /// Flow namespace (defaults to `runs`)
-        #[arg(long)]
-        namespace: Option<String>,
-        /// Emit structured JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Retry a failed flow run with a fresh idempotency key
-    Retry {
-        /// Run ID to retry (omit when passing `--last`)
-        id: Option<String>,
-        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
-        #[arg(long)]
-        last: bool,
-        /// Flow namespace (defaults to `runs`)
-        #[arg(long)]
-        namespace: Option<String>,
-        /// Emit structured JSON
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Inspect a science run, study, flow run, or local `.hmem` artifact
+    /// Inspect a run or a local `.hmem` artifact
     Inspect {
-        /// Run ID, study ID, or `.hmem` file path (omit when passing `--last`)
+        /// Run ID or `.hmem` file path (omit when passing `--last`)
         id: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Flow namespace (defaults to `runs`)
-        #[arg(long)]
-        namespace: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
@@ -557,7 +518,9 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
             return match command {
                 ConfigCommands::List => commands::config::list(&config),
                 ConfigCommands::Get { key } => commands::config::get(&config, &key),
-                ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value),
+                ConfigCommands::Set { key, value } => {
+                    commands::config::set(&mut config, &key, &value)
+                }
                 ConfigCommands::Schema {
                     format,
                     capabilities,

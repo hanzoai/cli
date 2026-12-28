@@ -169,65 +169,24 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             }),
         ),
         ("GET", "/v1/agent/targets") => Resp::Json(200, json!({"targets": []})),
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => Resp::Json(
+        ("GET", "/v1/science/runs") => Resp::Json(
             200,
-            json!({
-                "activities": [
-                    {
-                        "activityId": "run-live-1",
-                        "runId": "run-live-1",
-                        "status": "ACTIVITY_TASK_STATE_RUNNING",
-                        "taskQueue": "queue:dgx.hanzod.run",
-                        "device_id": "dev_dgx_999",
-                        "activityType": {"name": "research.bench"}
-                    },
-                    {
-                        "activityId": "run-done-0",
-                        "runId": "run-done-0",
-                        "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                        "taskQueue": "queue:evo.hanzod.run",
-                        "activityType": {"name": "research.train"}
-                    }
-                ]
-            }),
+            json!({"runs": [
+                {"run_id": "run-live-1", "kind": "serve", "state": "running", "machine_name": "dgx"},
+                {"run_id": "run-done-0", "kind": "train", "state": "completed", "machine_name": "evo"}
+            ]}),
         ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            let id = req.body["activityId"]
-                .as_str()
-                .unwrap_or("run-live-1")
-                .to_string();
-            Resp::Json(
-                200,
-                json!({
-                    "id": id,
-                    "activityId": id,
-                    "runId": id,
-                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                    "taskQueue": "queue:dgx.hanzod.run"
-                }),
-            )
-        }
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-            let seg = p.rsplit('/').next().unwrap_or("run-live-1");
-            Resp::Json(
-                200,
-                json!({
-                    "id": seg,
-                    "activityId": seg,
-                    "runId": seg,
-                    "status": "ACTIVITY_TASK_STATE_RUNNING",
-                    "taskQueue": "queue:dgx.hanzod.run",
-                    "logs": "booting worker...\n"
-                }),
-            )
-        }
-        ("POST", p) if p.ends_with("/cancel") => Resp::Json(
+        ("POST", "/v1/science/runs") => Resp::Json(
             200,
-            json!({
-                "canceled": true,
-                "status": "ACTIVITY_TASK_STATE_CANCELED"
-            }),
+            json!({"run_id": "run-live-1", "dispatched": true}),
         ),
+        ("GET", "/v1/science/runs/run-live-1") => Resp::Json(
+            200,
+            json!({"run_id": "run-live-1", "state": "completed", "output_tail": "epoch 1 loss=0.42\n"}),
+        ),
+        ("POST", "/v1/science/runs/run-live-1/cancel") => {
+            Resp::Json(200, json!({"run_id": "run-live-1", "job_id": "science-1"}))
+        }
         ("GET", p) if p.starts_with("/v1/flow/events") => {
             // Determine tracked run_id from query
             let run_id = p
@@ -244,9 +203,6 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 "event: activity.log\nid: {next_id}-log\ndata: {{\"kind\":\"activity.log\",\"namespace\":\"runs\",\"workflow_id\":\"{run_id}\",\"run_id\":\"{run_id}\",\"line\":\"epoch 1 loss=0.42\"}}\n\nevent: activity.completed\nid: {next_id}\ndata: {{\"kind\":\"activity.completed\",\"namespace\":\"runs\",\"workflow_id\":\"{run_id}\",\"run_id\":\"{run_id}\"}}\n\n"
             );
             Resp::Sse(sse)
-        }
-        ("GET", p) if p.starts_with("/v1/science/runs") || p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/studies") || p.starts_with("/v1/research/studies") => {
-            Resp::Json(200, json!({"data": []}))
         }
         _ => Resp::Json(404, json!({"error": "not found"})),
     })
@@ -287,7 +243,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     assert_no_internal_leaks(&ps_active_out);
     let ps_active_json: Value = serde_json::from_str(&ps_active_out).unwrap();
     assert_eq!(ps_active_json["runs"].as_array().unwrap().len(), 1);
-    assert_eq!(ps_active_json["runs"][0]["target"], json!("dgx"));
+    assert_eq!(ps_active_json["runs"][0]["machine_name"], json!("dgx"));
 
     let ps_all = run_in(
         home.path(),
@@ -326,7 +282,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         "evt-100"
     );
 
-    // 4. `hanzo logs --last --follow --json` sends `Last-Event-ID: evt-100` and advances cursor to `evt-101`!
+    // 4. `hanzo logs --last --follow --json` returns the run once it has ended.
     let logs_out = run_in(
         home.path(),
         home.path(),
@@ -341,26 +297,9 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         String::from_utf8_lossy(&logs_out.stderr)
     );
     assert!(logs_stdout.contains("epoch 1 loss=0.42"), "{logs_stdout}");
-    assert_eq!(
-        std::fs::read_to_string(&cursor_file).unwrap().trim(),
-        "evt-101"
-    );
-    {
-        let log = reqs.lock().unwrap();
-        let sse_reqs: Vec<&ReqLog> = log
-            .iter()
-            .filter(|r| r.method == "GET" && r.path.starts_with("/v1/flow/events"))
-            .collect();
-        assert_eq!(
-            sse_reqs.len(),
-            2,
-            "expected 1 SSE for watch + 1 SSE for logs --follow"
-        );
-        assert_eq!(sse_reqs[1].last_event_id.as_deref(), Some("evt-100"));
-    }
 
-    // 5. `hanzo stop --last --json`, `hanzo resume --last --json`, `hanzo retry --last --json`, `hanzo inspect --last --json`
-    for verb in ["stop", "resume", "retry", "inspect"] {
+    // 5. `stop` and `inspect` act on the last run; `resume` and `retry` are gone.
+    for verb in ["stop", "inspect"] {
         let res = run_in(
             home.path(),
             home.path(),
@@ -375,17 +314,25 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             "`hanzo {verb} --last` failed:\nstdout={out}\nstderr={err}"
         );
         assert_no_internal_leaks(&out);
-        if verb == "retry" {
-            let v: Value = serde_json::from_str(&out).unwrap();
-            assert!(
-                v["idempotency_key"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with("retry-"),
-                "retry must attach fresh idempotency key: {v}"
-            );
-        }
     }
+    for verb in ["resume", "retry"] {
+        let res = run_in(
+            home.path(),
+            home.path(),
+            &[verb, "--last"],
+            Some(&api_url),
+            Some("tok-r3"),
+        );
+        assert!(!res.status.success(), "`hanzo {verb}` must be gone");
+    }
+    let log = reqs.lock().unwrap();
+    assert!(
+        log.iter().any(|r| r.method == "POST"
+            && r.path == "/v1/science/runs"
+            && r.body["kind"] == json!("serve")
+            && r.body["target"] == json!("dgx")),
+        "{log:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -665,30 +612,15 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert_eq!(rep_j["retracted_excluded"], json!(1));
     assert!(rep_j["runs"][0]["wilson_ci_95"].is_object());
 
-    // 5. `science run satori` works; `science start` and `science watch` are REJECTED!
+    // 5. `science run` takes a kind and a command; `science start` and `science watch` are REJECTED.
     let srun = run_in(
         home.path(),
         home.path(),
-        &[
-            "science",
-            "run",
-            "satori",
-            "--on",
-            "dgx",
-            "--dry-run",
-            "--json",
-        ],
+        &["science", "run", "satori", "--on", "dgx", "--dry-run"],
         Some(&api_url),
         Some("tok-sci"),
     );
-    assert!(
-        srun.status.success(),
-        "{}",
-        String::from_utf8_lossy(&srun.stderr)
-    );
-    let srun_j: Value = serde_json::from_slice(&srun.stdout).unwrap();
-    assert_eq!(srun_j["operation"], json!("science.run"));
-    assert_eq!(srun_j["model"], json!("satori"));
+    assert!(!srun.status.success(), "a run names a kind and a command");
 
     let sw = run_in(
         home.path(),

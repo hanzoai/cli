@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::commands::lifecycle::resources;
 use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::commands::science_runs::{self, RunSpec};
 use crate::{commands, config, iam, runtime};
 
 #[derive(Subcommand)]
@@ -239,21 +239,20 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
             if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cmd.push_str(&format!(" --from {src}"));
             }
-            let out = dispatch_gpu_queue(
+            let out = science_runs::start(
                 &seam,
-                &GpuQueueDispatchOptions {
+                &RunSpec {
+                    kind: "train".into(),
                     command: cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.train".to_string()),
-                    namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                    required_backend: plan.required_backend(),
+                    memory_gb: plan.vram_gib,
+                    timeout_seconds: plan.timeout_secs,
                     study_id: study,
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
+                plan.watch && !plan.detach,
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
@@ -304,20 +303,19 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
             if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cmd.push_str(&format!(" --from {src}"));
             }
-            let out = dispatch_gpu_queue(
+            let out = science_runs::start(
                 &seam,
-                &GpuQueueDispatchOptions {
+                &RunSpec {
+                    kind: "train".into(),
                     command: cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.train".to_string()),
-                    namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
+                    required_backend: plan.required_backend(),
+                    memory_gb: plan.vram_gib,
+                    timeout_seconds: plan.timeout_secs,
                     study_id: study,
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
                     ..Default::default()
                 },
+                plan.watch && !plan.detach,
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
@@ -346,20 +344,19 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                     } else {
                         format!("hanzo model edit {}", rest.join(" "))
                     };
-                    let out = dispatch_gpu_queue(
+                    let out = science_runs::start(
                         &seam,
-                        &GpuQueueDispatchOptions {
+                        &RunSpec {
+                            kind: "train".into(),
                             command: cmd,
                             target: plan.dispatch_target(),
-                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                            max_compute_seconds: plan.timeout_secs,
-                            activity_type: Some("research.train".to_string()),
-                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                            wait: plan.watch && !plan.detach,
-                            wait_timeout_seconds: plan.timeout_secs,
+                            required_backend: plan.required_backend(),
+                            memory_gb: plan.vram_gib,
+                            timeout_seconds: plan.timeout_secs,
                             reproducibility: plan.reproducibility.clone(),
                             ..Default::default()
                         },
+                        plan.watch && !plan.detach,
                     )
                     .await?;
                     let receipt = runtime::receipt_from_dispatch(&plan, &out);
@@ -402,20 +399,19 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                     if let Some(ov) = overlay.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         cmd.push_str(&format!(" --overlay {ov}"));
                     }
-                    let out = dispatch_gpu_queue(
+                    let out = science_runs::start(
                         &seam,
-                        &GpuQueueDispatchOptions {
+                        &RunSpec {
+                            kind: "serve".into(),
                             command: cmd,
                             target: plan.dispatch_target(),
-                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                            max_compute_seconds: plan.timeout_secs,
-                            activity_type: Some("research.bench".to_string()),
-                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                            wait: plan.watch && !plan.detach,
-                            wait_timeout_seconds: plan.timeout_secs,
+                            required_backend: plan.required_backend(),
+                            memory_gb: plan.vram_gib,
+                            timeout_seconds: plan.timeout_secs,
                             reproducibility: plan.reproducibility.clone(),
                             ..Default::default()
                         },
+                        plan.watch && !plan.detach,
                     )
                     .await?;
                     let receipt = runtime::receipt_from_dispatch(&plan, &out);

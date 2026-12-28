@@ -2,7 +2,7 @@
 //!
 //! Pure event-driven Server-Sent Events (SSE) stream over `/v1/flow/events`
 //! with `Last-Event-ID` cursor persistence in `~/.hanzo/state/sse-cursor`
-//! (zero polling, zero sleep). Watches flow runs until terminal completion or timeout.
+//! (zero polling, zero sleep). Watches runs until terminal completion or timeout.
 
 use anyhow::Result;
 use clap::Args;
@@ -13,11 +13,9 @@ use std::time::Duration;
 use crate::commands::product::Seam;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
-pub use crate::runtime::jobs::{
-    stream_flow_events_resumable, FlowSseEvent, DEFAULT_FLOW_NAMESPACE,
-};
 #[cfg(test)]
 use crate::runtime::jobs::SseEventParser;
+pub use crate::runtime::jobs::{stream_flow_events_resumable, FlowSseEvent};
 
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -26,9 +24,6 @@ pub struct WatchArgs {
     /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
     #[arg(long)]
     pub last: bool,
-    /// Flow namespace to watch (defaults to `runs`)
-    #[arg(long, default_value = DEFAULT_FLOW_NAMESPACE)]
-    pub namespace: String,
     /// Maximum watch duration in seconds
     #[arg(long = "timeout-secs", default_value_t = 3600)]
     pub timeout_secs: u64,
@@ -37,44 +32,26 @@ pub struct WatchArgs {
     pub json: bool,
 }
 
-/// Pure event-driven SSE stream (`GET /v1/flow/events`) — zero polling, zero sleep.
-#[allow(dead_code)]
-pub(crate) async fn stream_flow_events(
-    seam: &Seam,
-    namespace: &str,
-    tracked: &HashSet<String>,
-    timeout: Duration,
-    on_event: impl FnMut(&FlowSseEvent),
-) -> Result<Vec<FlowSseEvent>> {
-    stream_flow_events_resumable(seam, namespace, tracked, timeout, true, on_event).await
-}
-
 pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
     let mut tracked = HashSet::new();
-    let namespace = if args.last {
-        let (id, ns) = crate::runtime::jobs::resolve_run_target(
+    if args.last {
+        tracked.insert(crate::runtime::jobs::resolve_run_target(
             args.target.as_deref(),
             true,
-            (args.namespace != DEFAULT_FLOW_NAMESPACE).then_some(args.namespace.as_str()),
-        )?;
-        tracked.insert(id);
-        ns
-    } else {
-        if let Some(t) = args
-            .target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tracked.insert(t.to_string());
-        }
-        args.namespace
-    };
+        )?);
+    } else if let Some(t) = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tracked.insert(t.to_string());
+    }
 
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let emit_json = args.json;
     let timeout = Duration::from_secs(args.timeout_secs.max(1));
-    stream_flow_events_resumable(&seam, &namespace, &tracked, timeout, true, |ev| {
+    stream_flow_events_resumable(&seam, &tracked, timeout, true, |ev| {
         if emit_json {
             println!(
                 "{}",
@@ -84,21 +61,15 @@ pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
                     "kind": ev.kind,
                     "workflow_id": ev.workflow_id,
                     "run_id": ev.run_id,
-                    "namespace": ev.namespace,
                     "message": ev.message,
                     "data": ev.data,
                 })
             );
         } else {
-            let ns = if ev.namespace.is_empty() {
-                namespace.as_str()
-            } else {
-                ev.namespace.as_str()
-            };
             if let Some(ref msg) = ev.message {
-                println!("[{}] {} ({}) — {}", ev.kind, ev.run_id, ns, msg);
+                println!("[{}] {} — {}", ev.kind, ev.run_id, msg);
             } else {
-                println!("[{}] {} ({})", ev.kind, ev.run_id, ns);
+                println!("[{}] {}", ev.kind, ev.run_id);
             }
         }
     })

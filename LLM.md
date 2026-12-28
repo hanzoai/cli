@@ -176,8 +176,11 @@ interface to cloud; no `hanzo api` verb, no raw-path escape). Bare `hanzo [flags
 is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when signed in).
 Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
 
-**The fleet job queue is `hanzo science jobs|machines|dispatch`** (and `science cancel`): the engine's
-`/v1/workflow/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
+**Work runs through one door, `/v1/science`** (`commands/science_runs.rs`): `hanzo science run --kind
+build|test|bench|eval|train|serve [--target NAME] [--memory-gb N] -- CMD`, then `science runs|status ID|cancel ID|
+machines`, and the top-level `ps|logs|stop|inspect` over the same runs. Cloud places a run and resolves machine
+names; the CLI sends them as typed. A route cloud does not answer is reported, with no other road. `hanzo gpu`
+only lists and shows. `hanzo research
 artifacts get <sha256>` (`commands/research.rs`) writes a recorded artifact's bytes exactly, checked against the
 hash that named them; the collision law mounts every generated `/v1/research` operation beside it.
 
@@ -1435,17 +1438,13 @@ same acting identity (`store::acting`), not the default.
 (`auth list|whoami --json`, `science <verb> --json`, every generated product command). There are
 no aliases and no second spelling. `auth` has `login logout whoami list switch token` (a bare
 `hanzo login|logout|whoami|switch` is refused with the path, `commands::verb::moved`; `auth show`,
-`auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status
-ledger machines jobs start dispatch cancel compare correlate protocol replicate review publish`:
-plural nouns list, `start program|study|hypothesis|run` creates, `jobs cancel ID` and `cancel ID`
-are the only actions. `dispatch` is the managed Science job (`POST /v1/research/dispatch`) on every
-surface; `ledger` is the cloud evidence (`/v1/research/evidence`) on every surface; the local
+`auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status run cancel machines ledger compare correlate
+protocol replicate review publish`; `run` starts work and `cancel ID` ends it. `ledger` is the cloud evidence (`/v1/research/evidence`) on every surface; the local
 write-ahead log is `hanzo-research sync`. A word that is no verb of its group is refused in one
 line by `commands::verb::refuse`
 (``hanzo auth: no verb `show`; use `whoami`. Verbs: login, logout, whoami, list, switch, token, link``),
 which reads the verbs from the clap tree, so the list cannot drift from the commands; `MEANT` there
-maps a retired word to its verb. `science status ID` resolves a run, then a study, then a job and
-answers `{kind, id, data}`; `--limit N` takes the first N items of a list. Release coupling:
+maps a retired word to its verb. `science status ID` reads one run; `--limit N` takes the first N items of a list. Release coupling:
 hanzo-mcp and python-sdk `hanzo-login` call `auth list --json`, so they ship with this CLI, not
 before it.
 

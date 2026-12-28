@@ -224,17 +224,7 @@ fn wilson_ci_and_exact_mcnemar_math() {
 }
 
 #[tokio::test]
-async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
-    let mut p = SseEventParser::default();
-    assert!(p.feed_line(": keepalive").is_none());
-    assert!(p.feed_line("event: activity.completed").is_none());
-    assert!(p.feed_line("id: 7").is_none());
-    assert!(p
-        .feed_line(r#"data: {"namespace":"runs","workflow_id":"job-1","run_id":"r1"}"#)
-        .is_none());
-    let ev = p.feed_line("").unwrap();
-    assert!(ev.is_terminal() && ev.id.as_deref() == Some("7") && ev.workflow_id == "job-1");
-
+async fn resume_rung1_starts_missing_runs_and_eval_spools_its_wal() {
     let (url, reqs) = spawn_http(|m, path, _| match (m, path) {
         ("GET", "/v1/learning/identity") => (
             200,
@@ -248,27 +238,20 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             "data: {\"id\":\"req-1\",\"choices\":[{\"delta\":{\"content\":\"42\"}}]}\n\ndata: {\"usage\":{\"completion_tokens\":2},\"choices\":[]}\n\ndata: [DONE]\n\n"
                 .to_string(),
         ),
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities") => (
+        ("GET", p) if p.starts_with("/v1/science/runs?") => (
             200,
             "application/json",
-            json!({"activities": [
-                {"activityId": "s1-rung1-10k-train", "status": "ACTIVITY_TASK_STATE_COMPLETED"},
-                {"activityId": "s1-rung1-10k-eval-aime_2025", "status": "ACTIVITY_TASK_STATE_RUNNING"}
+            json!({"runs": [
+                {"run_id": "s1-rung1-10k-train", "state": "completed"},
+                {"run_id": "s1-rung1-10k-eval-aime_2025", "state": "running"}
             ]})
             .to_string(),
         ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            (200, "application/json", json!({"ok": true}).to_string())
-        }
-        ("GET", p) if p.starts_with("/v1/flow/events") => (
+        ("POST", "/v1/science/runs") => (
             200,
-            "text/event-stream",
-            CURVE_SUITES
-                .iter()
-                .map(|s| format!("event: activity.completed\ndata: {{\"namespace\":\"runs\",\"workflow_id\":\"s1-rung1-10k-eval-{s}\"}}\n\n"))
-                .collect(),
+            "application/json",
+            json!({"run_id": "queued-1", "dispatched": true}).to_string(),
         ),
-        ("POST", "/v1/science/runs") => (503, "application/json", json!({"error": "transient"}).to_string()),
         _ => (404, "application/json", "{}".into()),
     })
     .await;
@@ -277,12 +260,11 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
     let out = resume_rung1(
         &seam,
         &ResumeRung1Args {
-            namespace: DEFAULT_JOBS_NAMESPACE.into(),
             study: "s1".into(),
             target: Some("dgx".into()),
             timeout_secs: 5,
             dry_run: false,
-            no_wait: false,
+            no_wait: true,
             json: true,
         },
     )
@@ -294,13 +276,20 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
         json!(["s1-rung1-10k-eval-aime_2025"])
     );
     assert_eq!(out["dispatched"].as_array().unwrap().len(), 3);
-    assert_eq!(out["terminal_events"].as_array().unwrap().len(), 4);
-    assert!(reqs
+    let posted: Vec<Value> = reqs
         .lock()
         .unwrap()
         .iter()
-        .filter(|(m, p, _)| m == "POST" && p.ends_with("/activities"))
-        .all(|(_, _, b)| b["input"]["exclusion_manifest"] == json!(EXCLUSION_MANIFEST)));
+        .filter(|(m, p, _)| m == "POST" && p == "/v1/science/runs")
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(posted.len(), 3);
+    for body in &posted {
+        assert_eq!(body["kind"], json!("eval"));
+        assert_eq!(body["target"], json!("dgx"));
+        assert_eq!(body["study_id"], json!("s1"));
+        assert!(body["benchmark_id"].is_string() && body["run_id"].is_string());
+    }
 
     // Streaming SSE eval + WAL spool fallback (never touches $HOME).
     let tmp = tempfile::tempdir().unwrap();

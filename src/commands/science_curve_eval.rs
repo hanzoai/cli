@@ -163,7 +163,7 @@ pub(crate) async fn fetch_promotion_gate(
         .await
         .unwrap_or_default();
     let (mut suites, mut measured) = (HashSet::new(), drift);
-    for r in jrows(&resp, &["data", "runs"]) {
+    for r in &crate::commands::science_highlevel::extract_runs_array(&resp) {
         if jstr(r, &["candidate_id", "candidate"]) == "zen7_10k" {
             let b = jstr(r, &["benchmark_id", "benchmark"]);
             if CURVE_SUITES.contains(&b) {

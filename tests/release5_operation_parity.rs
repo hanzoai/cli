@@ -27,11 +27,11 @@ use serde_json::{json, Value};
 mod op;
 #[allow(unused_imports)]
 use op::{Field, Op, Operation, OperationContext, OperationRegistry, OperationSpec, Ty};
+#[path = "../src/commands/product/emit.rs"]
+mod emit;
 #[path = "../src/commands/product/generated.rs"]
 #[allow(dead_code)]
 mod generated;
-#[path = "../src/commands/product/emit.rs"]
-mod emit;
 
 fn run_hanzo(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hanzo"))
@@ -46,11 +46,12 @@ fn run_hanzo(home: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desktop_and_zero_legacy_tokens() {
+fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desktop_and_zero_legacy_tokens(
+) {
     let reg = OperationRegistry::canonical();
     assert!(!reg.is_empty(), "canonical registry must not be empty");
 
-    // Verify all 26 canonical top-level commands are represented in the unified registry.
+    // Verify all 24 canonical top-level commands are represented in the unified registry.
     let top_commands: BTreeSet<&str> = reg
         .operations()
         .iter()
@@ -58,8 +59,8 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
         .collect();
     for canonical in [
         "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
-        "compute", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "resume",
-        "retry", "inspect", "login", "init", "link", "doctor",
+        "compute", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "inspect",
+        "login", "init", "link", "doctor",
     ] {
         assert!(
             top_commands.contains(canonical),
@@ -95,7 +96,10 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
     let mut mcp_ids = BTreeSet::new();
     for tool in mcp_tools {
         let name = tool["name"].as_str().expect("tool name");
-        assert!(mcp_ids.insert(name.to_string()), "duplicate MCP tool {name}");
+        assert!(
+            mcp_ids.insert(name.to_string()),
+            "duplicate MCP tool {name}"
+        );
         assert!(
             !tool["description"].as_str().unwrap_or("").trim().is_empty(),
             "MCP tool `{name}` must have non-empty description"
@@ -313,9 +317,7 @@ impl Operation for MockPortLinkOperation {
         }
         if let Some(name) = &input.name {
             if name.trim().is_empty()
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             {
                 anyhow::bail!("invalid share name: {name:?}");
             }
@@ -331,9 +333,7 @@ impl Operation for MockPortLinkOperation {
         Box::pin(async move {
             self.validate(&input)?;
             let org = ctx.org.clone().unwrap_or_else(|| "hanzo".into());
-            let slug = input
-                .name
-                .unwrap_or_else(|| format!("port-{}", input.port));
+            let slug = input.name.unwrap_or_else(|| format!("port-{}", input.port));
             Ok(PortLinkOutput {
                 url: format!("https://{slug}.share.hanzo.ai"),
                 local_port: input.port,
@@ -376,7 +376,13 @@ async fn typed_operation_trait_validates_fail_closed_and_executes_cleanly() {
     );
     assert!(
         link_op
-            .execute(&ctx, PortLinkInput { port: 0, name: None })
+            .execute(
+                &ctx,
+                PortLinkInput {
+                    port: 0,
+                    name: None
+                }
+            )
             .await
             .is_err(),
         "port 0 must fail closed"
@@ -439,8 +445,7 @@ fn cli_config_schema_emits_all_six_formats_and_flat_link_ux_is_clean() {
         "config schema --format mcp failed: {}",
         String::from_utf8_lossy(&mcp_out.stderr)
     );
-    let mcp_json: Value =
-        serde_json::from_slice(&mcp_out.stdout).expect("valid MCP JSON array");
+    let mcp_json: Value = serde_json::from_slice(&mcp_out.stdout).expect("valid MCP JSON array");
     let mcp_count = mcp_json.as_array().expect("MCP array").len();
 
     let js_out = run_hanzo(
@@ -451,10 +456,7 @@ fn cli_config_schema_emits_all_six_formats_and_flat_link_ux_is_clean() {
     let js_json: Value = serde_json::from_slice(&js_out.stdout).expect("valid JSON Schema");
     assert_eq!(js_json["$defs"].as_object().unwrap().len(), mcp_count);
 
-    let py_out = run_hanzo(
-        home.path(),
-        &["config", "schema", "--format", "python-sdk"],
-    );
+    let py_out = run_hanzo(home.path(), &["config", "schema", "--format", "python-sdk"]);
     assert!(py_out.status.success());
     let py_json: Value = serde_json::from_slice(&py_out.stdout).expect("valid Python SDK JSON");
     assert_eq!(py_json["operations"].as_array().unwrap().len(), mcp_count);

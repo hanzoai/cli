@@ -778,6 +778,24 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
     checks
 }
 
+/// The local hanzod's own word on its link; no check when none runs here.
+async fn check_hanzod_link() -> Option<DiagnosticCheck> {
+    let hanzod = crate::commands::machines::host::hanzod_worker().await?;
+    Some(DiagnosticCheck {
+        id: "devices.hanzod".into(),
+        category: "devices".into(),
+        status: if hanzod.linked {
+            DiagnosticStatus::Pass
+        } else {
+            DiagnosticStatus::Warn
+        },
+        summary: hanzod.line(),
+        fixable: false,
+        fixed: false,
+        detail: "GET http://127.0.0.1:3690/v1/node/worker".into(),
+    })
+}
+
 async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
     if offline {
         return DiagnosticCheck {
@@ -1268,6 +1286,9 @@ pub async fn run(
     checks.extend(check_auth(cfg, offline, fix).await);
     // 2. devices
     checks.push(check_devices(cfg, offline).await);
+    if !offline {
+        checks.extend(check_hanzod_link().await);
+    }
     // 3. gpu
     checks.push(check_gpu());
     // 4. models

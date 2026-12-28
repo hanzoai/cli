@@ -13,20 +13,46 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_17_nouns_8_lifecycle_verbs_5_onboarding_verbs() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
         // 17 canonical nouns
-        "dev", "console", "factory", "git", "ci", "cd", "science", "zoo", "model", "data",
-        "memory", "agent", "compute", "gpu", "cloud", "auth", "config",
-        // 10 universal lifecycle verbs (including native `build` and `test`)
-        "build", "test", "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
+        "dev",
+        "console",
+        "factory",
+        "git",
+        "ci",
+        "cd",
+        "science",
+        "zoo",
+        "model",
+        "data",
+        "memory",
+        "agent",
+        "compute",
+        "gpu",
+        "cloud",
+        "auth",
+        "config",
+        // 8 universal lifecycle verbs (including native `build` and `test`)
+        "build",
+        "test",
+        "run",
+        "ps",
+        "logs",
+        "watch",
+        "stop",
+        "inspect",
         // 5 onboarding & connection verbs
-        "login", "init", "link", "contribute", "doctor",
+        "login",
+        "init",
+        "link",
+        "contribute",
+        "doctor",
     ];
-    assert_eq!(expected.len(), 32);
+    assert_eq!(expected.len(), 30);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -39,13 +65,13 @@ fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 32"
+        "hand-written top-level commands must match exact 30"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 32 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 30 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 32);
+    assert_eq!(merged.get_subcommands().count(), 30);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -203,8 +229,10 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
         let text = std::fs::read_to_string(&file).unwrap();
         let prod_text = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
         assert!(
-            !prod_text.contains("/v1/flow/namespaces"),
-            "dead 404 /v1/flow/namespaces route found in {} (use /v1/workflow/namespaces/{{ns}}/activities)",
+            !prod_text.contains("/v1/flow/namespaces")
+                && !prod_text.contains("/v1/workflow/")
+                && !prod_text.contains("/v1/research/dispatch"),
+            "a run route other than /v1/science/runs is named in {}",
             file.display()
         );
         assert!(
@@ -267,20 +295,22 @@ fn agent_desktop_and_canonical_nouns_parse() {
 
     // Universal lifecycle verbs parse cleanly (including native `build` and `test`).
     assert!(Cli::try_parse_from(["hanzo", "build", "--release", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "build", "--arch", "amd64,arm64", "--target", "go"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "build", "--image", "-t", "ghcr.io/hanzoai/app:v1"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "build", "--arch", "amd64,arm64", "--target", "go"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from(["hanzo", "build", "--image", "-t", "ghcr.io/hanzoai/app:v1"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["hanzo", "test", "--strict-native", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "test", ".", "--filter", "zooLineage", "--no-cache"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "test", ".", "--filter", "zooLineage", "--no-cache"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());
-    assert!(
-        Cli::try_parse_from(["hanzo", "watch", "run-1", "--namespace", "runs", "--json"]).is_ok()
-    );
+    assert!(Cli::try_parse_from(["hanzo", "logs", "run-1"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "watch", "run-1", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "stop"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "stop", "run-1", "--namespace", "runs"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "resume", "job-1"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "retry", "job-1"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "stop", "run-1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "inspect", "run-1", "--json"]).is_ok());
 
     // All 3 onboarding verbs parse cleanly.
@@ -508,7 +538,10 @@ fn a_lone_word_that_is_one_nested_command_names_its_path() {
     // `create` matches multiple nested commands: never fall through silently to `hanzo dev`.
     let e = misspelled(&merged, &line(&["create"]))
         .expect("multiple nested matches must suggest commands rather than launch coding agent");
-    assert!(e.contains("no command `create`: did you mean `hanzo "), "{e}");
+    assert!(
+        e.contains("no command `create`: did you mean `hanzo "),
+        "{e}"
+    );
     assert!(e.contains("`hanzo dev \"create\"`"), "{e}");
     assert!(misspelled(&merged, &line(&["dev", "balance"])).is_none());
     assert!(misspelled(&merged, &line(&["nowhere-in-the-tree"])).is_none());

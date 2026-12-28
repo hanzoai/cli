@@ -1,17 +1,17 @@
 //! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
 
-use anyhow::Result;
-use clap::CommandFactory;
 use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::commands::science_runs::{self, RunSpec};
 use crate::{commands, config, iam, runtime};
 use crate::{
     AgentCommands, AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
     CloudCommands, Commands, ComputeCommands, ConfigCommands, HostCommands, LinkCommands,
-    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
-    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
+    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
+    UpCommands, ValidateCommands, WalletCommands,
 };
+use anyhow::Result;
+use clap::CommandFactory;
 
 fn print_subcommand_help(name: &str) -> Result<()> {
     let merged = if name == "cloud" {
@@ -60,10 +60,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
-        // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────
-        Commands::Build(args) => {
-            commands::native_build_test::run_build(&mut config, args).await?
-        }
+        // ── 8 Universal Lifecycle Verbs ─────────────────────────────────────
+        Commands::Build(args) => commands::native_build_test::run_build(&mut config, args).await?,
         Commands::Test(args) => commands::native_build_test::run_test(args).await?,
         Commands::Run { target, exec, args } => {
             if exec.has_placement_override() {
@@ -84,26 +82,24 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                         cmd.push(' ');
                         cmd.push_str(&args.join(" "));
                     }
-                    let out = dispatch_gpu_queue(
+                    let out = science_runs::start(
                         &seam,
-                        &GpuQueueDispatchOptions {
+                        &RunSpec {
+                            kind: "serve".into(),
                             command: cmd,
                             target: plan.dispatch_target(),
-                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                            max_compute_seconds: plan.timeout_secs,
-                            activity_type: Some("research.bench".to_string()),
-                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                            wait: plan.watch && !plan.detach,
-                            wait_timeout_seconds: plan.timeout_secs,
+                            required_backend: plan.required_backend(),
+                            memory_gb: plan.vram_gib,
+                            timeout_seconds: plan.timeout_secs,
                             reproducibility: plan.reproducibility.clone(),
                             ..Default::default()
                         },
+                        plan.watch && !plan.detach,
                     )
                     .await?;
                     let receipt = runtime::receipt_from_dispatch(&plan, &out);
                     let _ = runtime::jobs::record_last_run(
                         &receipt.run_id,
-                        commands::watch::DEFAULT_FLOW_NAMESPACE,
                         Some(&plan.display_target),
                         "run",
                     );
@@ -126,12 +122,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 slug.trim_matches('-'),
                 chrono::Utc::now().timestamp_millis()
             );
-            let _ = runtime::jobs::record_last_run(
-                &local_run_id,
-                commands::watch::DEFAULT_FLOW_NAMESPACE,
-                Some("local"),
-                "run",
-            );
+            let _ = runtime::jobs::record_last_run(&local_run_id, Some("local"), "run");
             resources::run_target(&mut config, target, args).await?
         }
         Commands::Ps { all, json } => commands::lifecycle_verbs::ps(&mut config, all, json).await?,
@@ -139,37 +130,15 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             target,
             last,
             follow,
-            namespace,
             json,
-        } => {
-            commands::lifecycle_verbs::logs(&mut config, target, last, follow, namespace, json)
-                .await?
-        }
+        } => commands::lifecycle_verbs::logs(&mut config, target, last, follow, json).await?,
         Commands::Watch(args) => commands::watch::run(&mut config, args).await?,
-        Commands::Stop {
-            target,
-            last,
-            namespace,
-            json,
-        } => commands::lifecycle_verbs::stop(&mut config, target, last, namespace, json).await?,
-        Commands::Resume {
-            id,
-            last,
-            namespace,
-            json,
-        } => commands::lifecycle_verbs::resume(&mut config, id, last, namespace, json).await?,
-        Commands::Retry {
-            id,
-            last,
-            namespace,
-            json,
-        } => commands::lifecycle_verbs::retry(&mut config, id, last, namespace, json).await?,
-        Commands::Inspect {
-            id,
-            last,
-            namespace,
-            json,
-        } => commands::lifecycle_verbs::inspect(&mut config, id, last, namespace, json).await?,
+        Commands::Stop { target, last, json } => {
+            commands::lifecycle_verbs::stop(&mut config, target, last, json).await?
+        }
+        Commands::Inspect { id, last, json } => {
+            commands::lifecycle_verbs::inspect(&mut config, id, last, json).await?
+        }
 
         // ── 3 Onboarding Verbs ───────────────────────────────────────────────
         Commands::Login {
@@ -937,4 +906,3 @@ async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
     let target = model.unwrap_or("zen7");
     commands::engine::pull(target, node).await
 }
-
