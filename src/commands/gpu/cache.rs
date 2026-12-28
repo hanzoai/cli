@@ -3,12 +3,11 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::commands::product::Seam;
 use crate::config::Config;
 use crate::dx_cache::{self, DxCache, DEFAULT_FRESH_TTL, DEFAULT_STALE_TTL};
 use crate::iam::paths::DEFAULT_BRAND;
 
-use super::{decode_gpus, fetch_gpus, Gpu, GpuBackend};
+use super::{decode_gpus, Gpu};
 
 pub(crate) struct GpuListResult {
     pub raw: Value,
@@ -38,23 +37,17 @@ pub(crate) fn read_cached_gpus(cache: &DxCache, cache_key: &str) -> Option<GpuLi
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn fetch_gpus_cached(
-    seam: &Seam,
+pub(super) fn resolve_inventory(
     cache: &DxCache,
     cache_key: &str,
-    device: Option<&str>,
-    backend: Option<GpuBackend>,
-    idle: bool,
-    min_memory_gb: Option<f64>,
     prefer_cached: bool,
+    as_json: bool,
+    live: Result<(Value, Vec<Gpu>)>,
 ) -> Result<GpuListResult> {
-    if prefer_cached {
-        if let Some(hit) = read_cached_gpus(cache, cache_key) {
-            return Ok(hit);
-        }
-    }
-    match fetch_gpus(seam, device, backend, idle, min_memory_gb).await {
+    // Raw JSON carries no freshness metadata. Only an explicit --cached may
+    // substitute a disk snapshot for a failed request in machine-readable output.
+    let allow_fallback = prefer_cached || !as_json;
+    match live {
         Ok((raw, gpus)) => {
             let _ = cache.put(cache_key, &raw, DEFAULT_FRESH_TTL, DEFAULT_STALE_TTL);
             Ok(GpuListResult {
@@ -64,7 +57,7 @@ pub(crate) async fn fetch_gpus_cached(
                 fallback_reason: None,
             })
         }
-        Err(err) if dx_cache::is_transient_error(&err) => {
+        Err(err) if allow_fallback && dx_cache::is_transient_error(&err) => {
             if let Some(mut hit) = read_cached_gpus(cache, cache_key) {
                 hit.fallback_reason = Some(dx_cache::transient_status_label(&err));
                 return Ok(hit);

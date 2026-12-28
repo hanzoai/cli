@@ -708,8 +708,74 @@ fn gpu_help_has_zero_legacy_queue_strings_and_owns_top_level_name() {
     }
 }
 
+#[test]
+fn gpu_list_default_json_requires_live_inventory() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = crate::dx_cache::DxCache::at(tmp.path().join("dx"));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let raw = json!({"data":{"gpus":[]}});
+    cache
+        .put_at(
+            "fleet",
+            &raw,
+            crate::dx_cache::DEFAULT_FRESH_TTL,
+            crate::dx_cache::DEFAULT_STALE_TTL,
+            now - 3600,
+        )
+        .unwrap();
+    let timeout = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    let err = cache::resolve_inventory(&cache, "fleet", false, true, timeout())
+        .err()
+        .expect("default JSON must preserve an outage even when cached data is available");
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    for (cached, json) in [(true, true), (true, false), (false, false)] {
+        let hit = cache::resolve_inventory(&cache, "fleet", cached, json, timeout()).unwrap();
+        assert_eq!(hit.raw, raw);
+        assert!(hit.cached_age_secs.unwrap() >= 3600);
+        assert!(hit.fallback_reason.is_some());
+    }
+}
+
+#[test]
+fn gpu_list_does_not_hide_http_status_in_json_or_auth_errors_in_tables() {
+    use crate::commands::product::HttpStatusError;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = crate::dx_cache::DxCache::at(tmp.path().join("dx"));
+    let raw = json!({"gpus":[]});
+    let response = Ok((raw.clone(), decode_gpus(&raw).unwrap()));
+    let live = cache::resolve_inventory(&cache, "fleet", false, true, response).unwrap();
+    assert_eq!(live.raw, raw);
+    for status in [401, 403, 502, 503, 504] {
+        let refusal = || {
+            Err(HttpStatusError {
+                path: "/v1/gpus".into(),
+                status,
+                detail: String::new(),
+                hint: None,
+            }
+            .into())
+        };
+        let err = cache::resolve_inventory(&cache, "fleet", false, true, refusal())
+            .err()
+            .expect("raw JSON must preserve the HTTP failure");
+        assert_eq!(
+            err.downcast_ref::<HttpStatusError>().unwrap().status,
+            status
+        );
+        let human = cache::resolve_inventory(&cache, "fleet", false, false, refusal());
+        assert_eq!(human.is_ok(), status >= 500);
+    }
+}
+
 #[tokio::test]
-async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502() {
+async fn gpu_list_cache_preserves_raw_json_and_fails_closed_on_502() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = crate::dx_cache::DxCache::at(tmp.path().join("dx"));
     let cache_key = crate::dx_cache::DxCache::scope_key("gpu_list", "mainnet:hanzo", "");
@@ -718,36 +784,23 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     let gpus_body = r#"{"gpus":[{"id":"dgx:0","name":"NVIDIA GB10","device_id":"dev_dgx01","backend":"cuda","status":"idle","memory_gb":128}]}"#;
     let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let live = fetch_gpus_cached(&seam, &cache, &cache_key, None, None, false, None, false)
-        .await
-        .unwrap();
+    let response = fetch_gpus(&seam, None, None, false, None).await;
+    let live = cache::resolve_inventory(&cache, &cache_key, false, true, response).unwrap();
+    assert_eq!(live.raw, serde_json::from_str::<Value>(gpus_body).unwrap());
     assert_eq!(live.gpus.len(), 1);
     assert!(live.cached_age_secs.is_none());
     assert!(live.fallback_reason.is_none());
     srv.await.unwrap();
 
     // 2. `--cached` returns immediately without touching any network socket.
-    let closed_seam = Seam::for_http_test("http://127.0.0.1:9", "test-gpu-jwt", Some("hanzo".into()));
-    let t0 = std::time::Instant::now();
-    let hit = fetch_gpus_cached(
-        &closed_seam,
-        &cache,
-        &cache_key,
-        None,
-        None,
-        false,
-        None,
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+    let hit = cache::read_cached_gpus(&cache, &cache_key).unwrap();
+    assert_eq!(hit.raw, live.raw);
     assert_eq!(hit.gpus.len(), 1);
     assert_eq!(hit.gpus[0].id, "dgx:0");
     assert!(hit.cached_age_secs.is_some());
     assert!(hit.fallback_reason.is_none());
 
-    // 3. Transient 502 on live fetch falls back gracefully to cached GPUs with reason + age.
+    // 3. The same outage must fail for JSON but warn and show cached data for humans.
     // Loop-accepting mock because `hanzo_client` retries 502 internally before returning status 502.
     let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bad_base = format!("http://{}", bad_listener.local_addr().unwrap());
@@ -767,18 +820,13 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
         }
     });
     let bad_seam = Seam::for_http_test(&bad_base, "test-gpu-jwt", Some("hanzo".into()));
-    let fallback = fetch_gpus_cached(
-        &bad_seam,
-        &cache,
-        &cache_key,
-        None,
-        None,
-        false,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let response = fetch_gpus(&bad_seam, None, None, false, None).await;
+    let err = cache::resolve_inventory(&cache, &cache_key, false, true, response)
+        .err()
+        .expect("raw JSON must surface the live request failure");
+    assert_eq!(crate::dx_cache::transient_status_label(&err), "502");
+    let response = fetch_gpus(&bad_seam, None, None, false, None).await;
+    let fallback = cache::resolve_inventory(&cache, &cache_key, false, false, response).unwrap();
     assert_eq!(fallback.gpus.len(), 1);
     assert_eq!(fallback.fallback_reason.as_deref(), Some("502"));
     assert!(fallback.cached_age_secs.is_some());
@@ -793,18 +841,8 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     )
     .await;
     let auth_seam = Seam::for_http_test(&auth_base, "test-gpu-jwt", Some("hanzo".into()));
-    assert!(fetch_gpus_cached(
-        &auth_seam,
-        &cache,
-        &cache_key,
-        None,
-        None,
-        false,
-        None,
-        false,
-    )
-    .await
-    .is_err());
+    let response = fetch_gpus(&auth_seam, None, None, false, None).await;
+    assert!(cache::resolve_inventory(&cache, &cache_key, false, false, response).is_err());
     auth_srv.await.unwrap();
 }
 

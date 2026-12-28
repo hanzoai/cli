@@ -19,8 +19,6 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
 mod cache;
-#[cfg(test)]
-pub(crate) use cache::fetch_gpus_cached;
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,7 +101,7 @@ pub struct GpuArgs {
     #[arg(long)]
     pub cached: bool,
 
-    /// Emit raw JSON
+    /// Emit raw JSON. Requires a live response unless --cached is set.
     #[arg(long)]
     pub json: bool,
 }
@@ -128,7 +126,7 @@ pub enum GpuCommand {
         /// Return cached GPU inventory immediately when available (falls back to live API on miss)
         #[arg(long)]
         cached: bool,
-        /// Emit raw JSON
+        /// Emit raw JSON. Requires a live response unless --cached is set.
         #[arg(long)]
         json: bool,
     },
@@ -1039,10 +1037,8 @@ async fn list(
         Some(hit) => hit,
         None => {
             let seam = open(cfg).await?;
-            cache::fetch_gpus_cached(
-                &seam, &dx, &key, device, backend, idle, min_memory_gb, false,
-            )
-            .await?
+            let live = fetch_gpus(&seam, device, backend, idle, min_memory_gb).await;
+            cache::resolve_inventory(&dx, &key, prefer_cached, as_json, live)?
         }
     };
     if let (Some(reason), Some(age)) = (&res.fallback_reason, res.cached_age_secs) {
