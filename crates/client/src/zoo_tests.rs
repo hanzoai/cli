@@ -1,4 +1,5 @@
 use super::*;
+use crate::zoo_zap;
 use serde_json::json;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -317,7 +318,7 @@ async fn sdk_streams_sse_frames_without_polling() {
 
     let mut received = Vec::new();
     client
-        .stream_events(
+        .watch_events(
             &ZooStreamQuery {
                 include_private: true,
                 ..Default::default()
@@ -343,4 +344,126 @@ async fn sdk_streams_sse_frames_without_polling() {
     assert!(reqs[0]
         .to_ascii_lowercase()
         .contains("authorization: bearer tok-sse"));
+}
+
+#[test]
+fn url_helpers_and_zoo_subjects() {
+    let client = ZooClient::new().base("https://api.hanzo.ai/").org("hanzo");
+    assert_eq!(
+        client.dashboard_url(),
+        "https://api.hanzo.ai/v1/zoo/dashboard"
+    );
+    assert_eq!(client.zap_url(), "https://api.hanzo.ai/v1/zap");
+    assert_eq!(client.ws_url(), "wss://api.hanzo.ai/v1/ws");
+    assert_eq!(
+        ZooClient::<Http>::zoo_subject(Some("hanzo"), false),
+        "t-hanzo-zoo.public"
+    );
+    assert_eq!(
+        ZooClient::<Http>::zoo_subject(Some("hanzo"), true),
+        "t-hanzo-zoo.private"
+    );
+    assert_eq!(ZooClient::<Http>::zoo_subject(None, false), "zoo.public");
+}
+
+#[tokio::test]
+async fn sdk_streams_binary_zap_ws_frames_without_polling() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        let Message::Binary(sub_raw) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected binary Subscribe");
+        };
+        let (method, promise, cap, payload) = crate::zap::router_request_parts(&sub_raw).unwrap();
+        assert_eq!(method, zoo_zap::METHOD_SUBSCRIBE);
+        assert_eq!(cap, b"tok-zap");
+        let sub_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+        let mut ack = [0u8; 13];
+        ack[0] = 1;
+        ack[1..5].copy_from_slice(&sub_id.to_le_bytes());
+        ack[5..13].copy_from_slice(&40u64.to_le_bytes());
+        ws.send(Message::Binary(
+            zoo_zap::encode_zap_response(200, promise, &ack).into(),
+        ))
+        .await
+        .unwrap();
+
+        let p1 = zoo_zap::encode_event_push(
+                41,
+                sub_id,
+                "t-hanzo-zoo.private",
+                br#"{"event":"publication_changed","org":"hanzo","visibility":"public","timestamp":"2026-12-28T01:00:00Z","data":{}}"#,
+            );
+        ws.send(Message::Binary(
+            zoo_zap::encode_zap_response(200, promise, &p1).into(),
+        ))
+        .await
+        .unwrap();
+
+        let p2 = zoo_zap::encode_event_push(
+                42,
+                sub_id,
+                "t-hanzo-zoo.private",
+                br#"{"event":"publication_changed","org":"hanzo","visibility":"public","timestamp":"2026-12-28T01:00:01Z","data":{}}"#,
+            );
+        ws.send(Message::Binary(
+            zoo_zap::encode_zap_response(200, promise, &p2).into(),
+        ))
+        .await
+        .unwrap();
+
+        // Drain 2 Ack frames then close cleanly.
+        for expected_seq in [41u64, 42u64] {
+            let Message::Binary(ack_raw) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected binary Ack");
+            };
+            let (m, p, _, pay) = crate::zap::router_request_parts(&ack_raw).unwrap();
+            assert_eq!(m, zoo_zap::METHOD_ACK);
+            assert_eq!(
+                u64::from_le_bytes(pay[1..9].try_into().unwrap()),
+                expected_seq
+            );
+            ws.send(Message::Binary(
+                zoo_zap::encode_zap_response(200, p, &[1, 1]).into(),
+            ))
+            .await
+            .unwrap();
+        }
+        let _ = ws.close(None).await;
+    });
+
+    let client = ZooClient::with_token("tok-zap")
+        .base(format!("http://{addr}"))
+        .org("hanzo");
+
+    let mut received = Vec::new();
+    let last_seq = client
+        .stream_events(
+            &ZooStreamQuery {
+                include_private: true,
+                cursor: 40,
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            |ev| {
+                received.push(ev);
+                true
+            },
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(last_seq, 42);
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0].event, "publication_changed");
+    assert_eq!(received[0].seq, 41);
+    assert_eq!(received[1].event, "publication_changed");
+    assert_eq!(received[1].seq, 42);
 }

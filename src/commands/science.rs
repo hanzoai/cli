@@ -664,6 +664,18 @@ pub struct DispatchJobArgs {
     /// Experiment ID to associate with this dispatch
     #[arg(long = "experiment")]
     pub experiment_id: Option<String>,
+    /// Canonical Zoo model family (e.g. `zen6`, `zen7`, `kai`, `satori`)
+    #[arg(long = "zoo-family")]
+    pub zoo_family: Option<String>,
+    /// Canonical Zoo top-level AI species (e.g. `zen`, `kai`, `satori`)
+    #[arg(long)]
+    pub species: Option<String>,
+    /// Zoo model lineage or specimen ancestry ID
+    #[arg(long = "lineage-id")]
+    pub lineage_id: Option<String>,
+    /// Preregistered Science hypothesis ID
+    #[arg(long = "hypothesis-id")]
+    pub hypothesis_id: Option<String>,
     /// Maximum budget in micro-USD (must be > 0)
     #[arg(long = "budget-micro-usd", value_parser = clap::value_parser!(u64).range(1..))]
     pub budget_micro_usd: Option<u64>,
@@ -727,6 +739,10 @@ pub struct GpuQueueDispatchOptions {
     pub namespace: Option<String>,
     pub study_id: Option<String>,
     pub experiment_id: Option<String>,
+    pub zoo_family: Option<String>,
+    pub species: Option<String>,
+    pub lineage_id: Option<String>,
+    pub hypothesis_id: Option<String>,
     pub idempotency_key: Option<String>,
     pub force_new: bool,
     pub dry_run: bool,
@@ -747,6 +763,14 @@ pub struct ResearchDispatchRequest {
     pub study_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experiment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoo_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub species: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_micro_usd: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,6 +804,16 @@ pub struct ResearchDispatchReceipt {
     pub timeout_seconds: Option<u64>,
     #[serde(default)]
     pub deduplicated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoo_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub species: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Value>,
 }
 
 fn non_empty_opt(v: Option<String>) -> Option<String> {
@@ -859,6 +893,10 @@ impl DispatchJobArgs {
             namespace: non_empty_opt(self.namespace),
             study_id: non_empty_opt(self.study_id),
             experiment_id: non_empty_opt(self.experiment_id),
+            zoo_family: non_empty_opt(self.zoo_family).map(|s| s.to_ascii_lowercase()),
+            species: non_empty_opt(self.species).map(|s| s.to_ascii_lowercase()),
+            lineage_id: non_empty_opt(self.lineage_id),
+            hypothesis_id: non_empty_opt(self.hypothesis_id),
             idempotency_key: non_empty_opt(self.idempotency_key),
             force_new: self.force_new,
             dry_run: self.exec.dry_run,
@@ -901,6 +939,10 @@ impl DispatchJobArgs {
             command,
             study_id: non_empty_opt(self.study_id),
             experiment_id: non_empty_opt(self.experiment_id),
+            zoo_family: non_empty_opt(self.zoo_family).map(|s| s.to_ascii_lowercase()),
+            species: non_empty_opt(self.species).map(|s| s.to_ascii_lowercase()),
+            lineage_id: non_empty_opt(self.lineage_id),
+            hypothesis_id: non_empty_opt(self.hypothesis_id),
             budget_micro_usd: self.budget_micro_usd.or(self.exec.budget_micro_usd()?),
             timeout_seconds: self.timeout_seconds.or(self.exec.timeout_secs()?),
             idempotency_key: non_empty_opt(self.idempotency_key),
@@ -2697,6 +2739,26 @@ async fn dispatch_single_gpu_activity(
             enriched_input.insert("experiment_id".into(), json!(exp.trim()));
         }
     }
+    if let Some(ref fam) = opts.zoo_family {
+        if !fam.trim().is_empty() {
+            enriched_input.insert("zoo_family".into(), json!(fam.trim().to_ascii_lowercase()));
+        }
+    }
+    if let Some(ref sp) = opts.species {
+        if !sp.trim().is_empty() {
+            enriched_input.insert("species".into(), json!(sp.trim().to_ascii_lowercase()));
+        }
+    }
+    if let Some(ref lin) = opts.lineage_id {
+        if !lin.trim().is_empty() {
+            enriched_input.insert("lineage_id".into(), json!(lin.trim()));
+        }
+    }
+    if let Some(ref hyp) = opts.hypothesis_id {
+        if !hyp.trim().is_empty() {
+            enriched_input.insert("hypothesis_id".into(), json!(hyp.trim()));
+        }
+    }
     if let Some(ref pin) = opts.reproducibility {
         enriched_input.insert("reproducibility".into(), json!(pin));
     }
@@ -4103,6 +4165,10 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         command: cmd,
                         study_id: Some(study.clone()),
                         experiment_id: Some(run_id.clone()),
+                        zoo_family: None,
+                        species: None,
+                        lineage_id: None,
+                        hypothesis_id: None,
                         budget_micro_usd,
                         timeout_seconds,
                         idempotency_key: non_empty_opt(idempotency_key),

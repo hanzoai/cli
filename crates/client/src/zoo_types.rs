@@ -1,6 +1,6 @@
-//! Typed request, query, response, and SSE event models for the `/v1/zoo/*`
-//! Global AI Zoo API (all 10 canonical species: `zen` 1–8, `kai`, `enso`,
-//! `sekai`, `jin`, `satori`, `zoo`, `search`, `guard`, `agents`).
+//! Typed request, query, response, and native ZAP and SSE event models for the
+//! `/v1/zoo/*` Global AI Zoo API (all 10 canonical species: `zen` 1–8, `kai`,
+//! `enso`, `sekai`, `jin`, `satori`, `zoo`, `search`, `guard`, `agents`).
 
 use std::collections::BTreeMap;
 
@@ -144,13 +144,17 @@ pub struct MemoryBanksQuery {
     pub include_private: bool,
 }
 
-/// Query filters for `GET /v1/zoo/stream`.
+/// Filters for an SSE watch or a native subscription. Only native ZAP uses the durable cursor
+/// over `/v1/ws` (full-duplex) or `POST /v1/zap` (one-shot cursor replay).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZooStreamQuery {
     pub species: Option<String>,
     pub family: Option<String>,
     pub org: Option<String>,
     pub include_private: bool,
+    /// Optional durable bus sequence cursor (`0` = live tail; `> 0` = replay `seq > cursor`).
+    #[serde(default)]
+    pub cursor: u64,
 }
 
 // ── Health ───────────────────────────────────────────────────────────────────
@@ -273,6 +277,28 @@ pub struct ChainOverview {
     pub state_root: String,
 }
 
+/// Canonical `sdk/bus` and ZAP pubsub subjects advertised by `/v1/zoo` and `/v1/zoo/overview`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZooRealtimeSubjects {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub public: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub private: String,
+}
+
+/// Realtime binary ZAP transport discovery metadata (`protocol: "zap"`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZooRealtimeInfo {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub protocol: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub endpoint: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ws_endpoint: String,
+    #[serde(default)]
+    pub subjects: ZooRealtimeSubjects,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OverviewOut {
     #[serde(default, deserialize_with = "null_as_default")]
@@ -299,6 +325,35 @@ pub struct OverviewOut {
     pub memory_banks: MemoryBankOverview,
     #[serde(default)]
     pub chain: ChainOverview,
+    #[serde(default)]
+    pub realtime: ZooRealtimeInfo,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub families_endpoint: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub specimens_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<GovernanceLinks>,
+}
+
+/// Discovery response returned by `GET /v1/zoo`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ZooHomeOut {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub visibility: String,
+    #[serde(default)]
+    pub realtime: ZooRealtimeInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<OverviewOut>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 // ── Species, Families, Generations & Live Status Updates ─────────────────────
@@ -710,6 +765,80 @@ pub struct UpdatesOut {
     pub data: Vec<StatusUpdate>,
     #[serde(default)]
     pub total: usize,
+}
+
+// ── Binary ZAP v2 Realtime Events (`/v1/zap` & `/v1/ws`) ─────────────────────
+
+/// One decoded binary ZAP v2 `MethodEventPush` (`0x0013`) Zoo event delivered
+/// over `/v1/ws` (full-duplex) or `POST /v1/zap` (length-prefixed cursor replay).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZooZapEvent {
+    /// Durable bus sequence number for cursor tracking and `0x0012` Ack.
+    pub seq: u64,
+    /// Subscription identifier echoed by the ZAP router.
+    pub sub_id: u32,
+    /// Subject/topic the event arrived on (e.g. `zoo.public`, `t-hanzo-zoo.private`).
+    pub topic: String,
+    /// Native subscriptions accept moderated publication changes only.
+    pub event: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub org: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub species: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub visibility: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub timestamp: String,
+    pub data: Value,
+    #[serde(skip_serializing)]
+    pub raw_payload: String,
+}
+
+impl ZooZapEvent {
+    /// Returns true if this event satisfies optional `--species` and `--family` filters.
+    pub fn matches_query(&self, query: &ZooStreamQuery) -> bool {
+        if let Some(want) = query
+            .species
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let got = if !self.species.is_empty() {
+                self.species.as_str()
+            } else {
+                self.data["species"]
+                    .as_str()
+                    .or_else(|| self.data["family"].as_str())
+                    .unwrap_or("")
+            };
+            if !got.eq_ignore_ascii_case(want) {
+                return false;
+            }
+        }
+        if let Some(want) = query
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let got = if !self.family.is_empty() {
+                self.family.as_str()
+            } else {
+                self.data["family"]
+                    .as_str()
+                    .or_else(|| self.data["species"].as_str())
+                    .unwrap_or("")
+            };
+            if !got.eq_ignore_ascii_case(want) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 // ── Event-Driven SSE Stream (`GET /v1/zoo/stream`) ───────────────────────────

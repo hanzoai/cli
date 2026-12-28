@@ -270,14 +270,29 @@ pub enum ZooCommand {
     Health,
 
     /// Watch authorized catalog snapshots and changes over SSE. Use `zoo fleet` for job and worker evidence.
-    #[command(name = "watch", visible_alias = "stream")]
-    Stream {
+    Watch {
         /// Optional species filter
         #[arg(long, value_name = "SPECIES")]
         species: Option<String>,
         /// Optional family filter
         #[arg(long, value_name = "FAMILY")]
         family: Option<String>,
+    },
+
+    /// Subscribe to native Zoo publication notices or replay them from a bus cursor
+    Stream {
+        /// For scoped snapshots, use zoo watch instead
+        #[arg(long, value_name = "SPECIES")]
+        species: Option<String>,
+        /// For scoped snapshots, use zoo watch instead
+        #[arg(long, value_name = "FAMILY")]
+        family: Option<String>,
+        /// Durable bus sequence cursor to resume/replay from (`0` = live tail)
+        #[arg(long, value_name = "SEQ", default_value_t = 0)]
+        cursor: u64,
+        /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
+        #[arg(long = "replay-once")]
+        replay_once: bool,
     },
 
     /// Print the canonical interactive Zoo Dashboard URL (`GET /v1/zoo/dashboard`), optionally opening it

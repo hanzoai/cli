@@ -270,7 +270,7 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
             &[
                 "hanzo",
                 "zoo",
-                "stream",
+                "watch",
                 "--org",
                 "hanzo",
                 "--include-private",
@@ -282,7 +282,7 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
     for (argv, expect_substr) in invocations {
         let args = parse_zoo(argv);
         let mut buf = Vec::new();
-        let stream = matches!(args.command.as_ref(), Some(ZooCommand::Stream { .. }));
+        let stream = matches!(args.command.as_ref(), Some(ZooCommand::Watch { .. }));
         let opened = std::cell::Cell::new(false);
         let result = execute(
             || {

@@ -650,6 +650,18 @@ fn parses_catalog_and_research_subcommands_and_global_flags() {
         &["hanzo", "zoo", "federated"],
         &["hanzo", "zoo", "chain"],
         &["hanzo", "zoo", "health"],
+        &["hanzo", "zoo", "watch", "--org", "lab", "--include-private"],
+        &[
+            "hanzo",
+            "zoo",
+            "stream",
+            "--org",
+            "lab",
+            "--cursor",
+            "100",
+            "--replay-once",
+            "--json",
+        ],
         &[
             "hanzo",
             "zoo",

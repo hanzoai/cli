@@ -47,7 +47,7 @@ pub(super) async fn stream_to_writer(
             let mut written = Ok(());
             let mut authorized = None;
             let stream = client
-                .stream_events(query, CONNECT_TIMEOUT, |event| {
+                .watch_events(query, CONNECT_TIMEOUT, |event| {
                     if event.event == "snapshot" {
                         authorized = Some(Instant::now());
                     }

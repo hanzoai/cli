@@ -3,8 +3,7 @@
 //! `jin`, `satori`, `zoo`, `search`, `guard`, `agents`).
 //!
 //! Supports both anonymous public reads and authenticated Bearer + `X-Org-Id`
-//! reads/writes, loopback `.no_proxy()`, and true zero-polling streaming SSE
-//! over `GET /v1/zoo/stream`.
+//! reads/writes, loopback `.no_proxy()`, SSE catalog watches and native ZAP subscriptions.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +28,8 @@ use crate::API;
 mod audit;
 #[path = "zoo_lease.rs"]
 mod lease;
+#[path = "zoo_native.rs"]
+mod native;
 #[path = "zoo_publication.rs"]
 pub mod publication;
 #[path = "zoo_research.rs"]
@@ -109,6 +110,11 @@ impl ZooClient<Http> {
         query: &ZooStreamQuery,
         connect_timeout: Duration,
     ) -> Result<reqwest::Response, Error> {
+        if query.cursor != 0 {
+            return Err(research::invalid(
+                "A durable bus cursor requires a native Zoo subscription",
+            ));
+        }
         if query.include_private {
             self.require_iam()?;
         }
@@ -167,7 +173,7 @@ impl ZooClient<Http> {
     /// Read one authorized Zoo session. Only a callback that returns false
     /// closes successfully. On disconnect obtain a new snapshot, as event
     /// sequence numbers are local to each connection.
-    pub async fn stream_events(
+    pub async fn watch_events(
         &self,
         query: &ZooStreamQuery,
         connect_timeout: Duration,

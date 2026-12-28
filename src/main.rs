@@ -98,7 +98,7 @@ enum Commands {
     /// Experiments, benchmarks, research artifacts, evals, and reproducibility
     Science(commands::science::ScienceArgs),
 
-    /// Hanzo Zoo for model lineage, Science evaluations, release receipts and live research
+    /// Hanzo Zoo for model lineage, Science evaluations, release receipts, SSE watch and native ZAP events
     Zoo(commands::zoo_types::ZooArgs),
 
     /// Models, weights, training, distillation, editing, continual learning, and inference

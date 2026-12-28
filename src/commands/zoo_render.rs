@@ -5,7 +5,7 @@ use hanzo_client::zoo_types::{
     AuditOut, ChainOut, CommonsArtifact, CommonsOut, DatasetsOut, FamiliesOut, FamilyDetailOut,
     FederatedOut, GenerationDetailOut, GenerationLease, GenerationRecord, HealthOut, LeaseOut,
     MemoryBank, MemoryBanksOut, ModelDetailOut, ModelsOut, OverviewOut, PostUpdateOut,
-    ReleaseAuditRecord, ReleaseIndexOut, RunsOut, UpdatesOut, ZooSseEvent,
+    ReleaseAuditRecord, ReleaseIndexOut, RunsOut, UpdatesOut, ZooSseEvent, ZooZapEvent,
 };
 use serde_json::Value;
 
@@ -113,6 +113,16 @@ pub fn render_overview(ov: &OverviewOut) -> String {
         ov.chain.qchain_height,
         ov.chain.quasar_has_quorum
     ));
+    if !ov.realtime.protocol.is_empty() {
+        out.push_str(&format!(
+            "  Realtime: {} ({}, {}) | public={} private={}\n",
+            ov.realtime.protocol,
+            dash_if_empty(&ov.realtime.endpoint),
+            dash_if_empty(&ov.realtime.ws_endpoint),
+            dash_if_empty(&ov.realtime.subjects.public),
+            dash_if_empty(&ov.realtime.subjects.private)
+        ));
+    }
     if !ov.models.by_family.is_empty() {
         out.push('\n');
         let rows: Vec<Vec<String>> = ov
@@ -956,26 +966,24 @@ pub fn render_sse_event(ev: &ZooSseEvent, as_json: bool) -> String {
     format!("[{}{id_part}] Catalog changed", ev.event)
 }
 
-#[cfg(test)]
-mod watch_tests {
-    use super::*;
-
-    #[test]
-    fn notifications_never_imply_scores_or_workers() {
-        let event = ZooSseEvent {
-            event: "generation_updated".into(),
-            id: Some("1".into()),
-            data: serde_json::json!({}),
-            raw_data: "{}".into(),
-        };
-        assert_eq!(
-            render_sse_event(&event, false),
-            "[generation_updated #1] Catalog changed"
-        );
-        let ndjson = render_sse_event(&event, true);
-        let value: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
-        assert_eq!(value["data"], serde_json::json!({}));
-        assert_eq!(value["id"], "1");
-        assert!(!ndjson.contains('\n'));
+pub fn render_zap_event(ev: &ZooZapEvent, as_json: bool) -> String {
+    if ev.event != "publication_changed"
+        || ev.visibility != "public"
+        || !ev.data.as_object().is_some_and(|v| v.is_empty())
+    {
+        return "[invalid] Unexpected Zoo notice".into();
     }
+    if as_json {
+        return serde_json::json!({
+            "event": ev.event, "seq": ev.seq, "sub_id": ev.sub_id,
+            "topic": ev.topic, "org": ev.org, "visibility": ev.visibility,
+            "timestamp": ev.timestamp, "data": {}
+        })
+        .to_string();
+    }
+    format!("[publication_changed #{}] Catalog changed", ev.seq)
 }
+
+#[cfg(test)]
+#[path = "zoo_render_tests.rs"]
+mod watch_tests;
