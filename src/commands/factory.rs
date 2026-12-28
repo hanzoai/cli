@@ -12,10 +12,10 @@
 //! | `rerun`  | `POST /v1/git/runs/{id}/rerun`                          |
 //! | `build`  | `POST /v1/build`, then `GET /v1/build/{id}` to its end  |
 //!
-//! `status` is a view, and its law is the one `hanzo status` keeps: what is
-//! broken leads, and a surface that did not answer is UNAVAILABLE, never zero. A
-//! pool with jobs queued and no runner online is named before anything else, and
-//! a forge that could not be read says so instead of reporting no runners.
+//! `status` counts visible queue rows by requested labels. Unlabelled rows
+//! can include parent workflows. A runner can match several label sets,
+//! and on-demand runners may register only after a lease is granted.
+//! Unreadable sources are reported independently of these observations.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
@@ -42,7 +42,7 @@ const POLL: Duration = Duration::from_secs(3);
 
 #[derive(Subcommand)]
 pub enum FactoryCommands {
-    /// Runners, the queue, and the latest run of each repository
+    /// Visible runner pools, labelled and unlabelled queue rows, and latest runs
     Status {
         /// Print the composed document as JSON
         #[arg(long)]
@@ -195,7 +195,7 @@ pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
         }
     }
     if !status_complete(&doc) {
-        bail!("Factory status is incomplete. Check runner availability and CI history freshness.");
+        bail!("Factory status is incomplete. Check runner data and CI history freshness.");
     }
     Ok(())
 }
@@ -213,45 +213,78 @@ fn payload(body: &Value) -> &Value {
     }
 }
 
-/// What the forge's runners answered: each pool, and a fault when the forge
-/// could not be read.
+/// Cloud assigns each queue row to one label set. Its runner counts overlap
+/// across sets. In particular, every runner matches the empty set.
 fn pools(body: &Value) -> std::result::Result<Value, String> {
     let p = payload(body);
-    if p.get("fault").is_some_and(history::fault) {
-        return Ok(json!({ "pools": [], "queued": null, "fault": "Factory source unavailable" }));
+    if [body, p].iter().any(|v| {
+        v.get("fault").is_some_and(history::fault) || v.get("sourceErr").is_some_and(history::fault)
+    }) {
+        return Ok(json!({ "pools": [], "queued": null, "labelled": null,
+            "unlabelled": null, "fault": "Factory source unavailable" }));
     }
     let list = p
         .get("pools")
         .and_then(Value::as_array)
         .ok_or("unreadable — the answer carried no `pools` list")?;
     let mut result = Vec::with_capacity(list.len());
-    let mut total = 0i64;
+    let mut seen = std::collections::HashSet::new();
+    let mut labelled = 0i64;
+    let mut unlabelled = 0i64;
     for row in list {
-        let name = row["pool"].as_str().ok_or("missing runner pool name")?;
+        let name = row["pool"]
+            .as_str()
+            .ok_or("missing runner pool name")?
+            .trim();
+        if !seen.insert(name) || name.chars().any(char::is_control) {
+            return Err("invalid or duplicate runner pool".to_owned());
+        }
+        // Older responses can omit labels. When supplied, use Cloud's
+        // sorted, distinct set to catch contradictory names and aliases.
+        if let Some(labels) = row.get("labels") {
+            let mut labels = labels
+                .as_array()
+                .ok_or("invalid runner labels")?
+                .iter()
+                .map(|v| v.as_str().map(str::trim))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("invalid runner label")?;
+            labels.sort_unstable();
+            labels.dedup();
+            if labels.join("+") != name || (!name.is_empty() && labels.contains(&"")) {
+                return Err("inconsistent runner labels".to_owned());
+            }
+        }
         let count = |key: &str| {
             row[key]
                 .as_i64()
                 .filter(|n| *n >= 0)
                 .ok_or("invalid runner counts")
         };
-        let (runners, online, busy, queued) = (
-            count("runners")?,
-            count("online")?,
-            count("busy")?,
-            count("queued")?,
-        );
+        let queued = count("queued")?;
+        if name.is_empty() {
+            unlabelled = queued;
+            continue;
+        }
+        let (runners, online, busy) = (count("runners")?, count("online")?, count("busy")?);
         if online > runners || busy > runners {
             return Err("inconsistent runner counts".to_owned());
         }
-        total = total.checked_add(queued).ok_or("invalid queue total")?;
+        labelled = labelled.checked_add(queued).ok_or("invalid queue total")?;
         result.push(json!({
             "pool": name, "runners": runners, "online": online, "busy": busy,
-            "queued": queued, "dead": queued > 0 && online == 0,
+            "queued": queued,
         }));
     }
+    let total = labelled
+        .checked_add(unlabelled)
+        .ok_or("invalid queue total")?;
     // Cloud reports only pools serving this viewer's visible jobs unless
     // IAM grants fleet-wide access. No role is inferred by the CLI.
-    Ok(json!({ "pools": result, "queued": total, "fault": null, "scope": "visible_pools" }))
+    Ok(
+        json!({ "pools": result, "queued": total, "labelled": labelled,
+        "unlabelled": unlabelled, "fault": null, "scope": "visible_pools" }),
+    )
 }
 
 /// `org/repo` of a run row.
@@ -354,33 +387,40 @@ fn render(doc: &Value) -> Vec<String> {
         } else if pools.is_empty() {
             out.push("  no pools visible for this request".to_string());
         }
-        // dead pools first: work waits there and nothing will start it
-        let mut sorted: Vec<&Value> = pools.iter().collect();
-        sorted.sort_by_key(|p| !p["dead"].as_bool().unwrap_or(false));
-        for p in sorted {
+        for p in pools {
             let n = |k: &str| {
                 p[k].as_u64()
                     .map_or_else(|| "?".to_owned(), |n| n.to_string())
             };
-            let line = format!(
-                "{:<36} {}/{} online, {} busy, {} queued",
+            out.push(format!(
+                "  {:<36} {}/{} matching runners online, {} busy, {} queued",
                 p["pool"].as_str().unwrap_or(""),
                 n("online"),
                 n("runners"),
                 n("busy"),
                 n("queued")
-            );
-            if p["dead"].as_bool().unwrap_or(false) {
-                out.push(format!(
-                    "  {} {line} — queued work and no runner online",
-                    "✗".red()
-                ));
-            } else {
-                out.push(format!("  {line}"));
-            }
+            ));
         }
-        if let Some(queue) = r["queued"].as_u64() {
-            out.push(format!("  queue: {queue} waiting in visible pools"));
+        if pools.len() > 1 {
+            out.push("  A runner can match several pools.".to_owned());
+        }
+        if pools
+            .iter()
+            .any(|p| p["online"] == 0 && p["queued"].as_u64().is_some_and(|n| n > 0))
+        {
+            out.push("  On-demand runners may be waiting for a lease or starting up.".to_owned());
+        }
+        if let (Some(queue), Some(labelled), Some(unlabelled)) = (
+            r["queued"].as_u64(),
+            r["labelled"].as_u64(),
+            r["unlabelled"].as_u64(),
+        ) {
+            out.push(format!(
+                "  queue: {queue} visible job rows · {labelled} labelled · {unlabelled} unlabelled"
+            ));
+            if unlabelled > 0 {
+                out.push("  Unlabelled rows can include waiting parent workflows. Runner demand is unknown.".to_owned());
+            }
         }
     }
     out.push(String::new());
@@ -701,7 +741,7 @@ pub(crate) async fn fetch_surface(cfg: &mut Config, path: &str, as_json: bool) -
         println!("{}", serde_json::to_string_pretty(payload(&body))?);
     }
     if path == RUNNERS_ROUTE && !pools(&body).is_ok_and(|p| p["queued"].is_u64()) {
-        bail!("Factory runner availability could not be verified");
+        bail!("Factory runner and queue data could not be verified");
     }
     Ok(())
 }
@@ -720,12 +760,20 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_with_work_and_no_runner_online_is_dead() {
+    fn zero_online_is_an_observation_for_on_demand_pools() {
         let body = json!({"data": [], "pools": [pool("linux-amd64", 2, 0, 0, 3), pool("linux-arm64", 1, 1, 0, 0)]});
         let p = pools(&body).unwrap();
-        assert_eq!(p["pools"][0]["dead"], json!(true));
-        assert_eq!(p["pools"][1]["dead"], json!(false));
+        assert_eq!(p["pools"][0]["online"], 0);
+        assert_eq!(p["pools"][1]["online"], 1);
+        assert!(p["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("dead").is_none()));
         assert!(p["fault"].is_null());
+        let text = render(&compose(Ok(p), Err("unavailable".into()))).join("\n");
+        assert!(text.contains("On-demand runners"));
+        assert!(!text.contains("✗"));
     }
 
     /// The forge that could not be read is not a fleet of none: the fault is carried.
@@ -837,11 +885,13 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_is_the_sum_of_the_pools() {
+    fn the_visible_queue_counts_each_labelled_job_once() {
         let body = json!({"pools": [pool("a", 1, 1, 0, 2), pool("b", 0, 0, 0, 1)]});
         let doc = compose(pools(&body), Err("unavailable".into()));
         assert_eq!(doc["runners"]["queued"], json!(3));
-        assert!(render(&doc).join("\n").contains("queue: 3 waiting"));
+        assert!(render(&doc)
+            .join("\n")
+            .contains("queue: 3 visible job rows · 3 labelled · 0 unlabelled"));
     }
 
     #[test]
