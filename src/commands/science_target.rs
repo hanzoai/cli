@@ -28,6 +28,12 @@ fn field<'a>(r: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+// The same bounded identifiers are used on both sides of a research report.
+// The caller chooses the role, never a value recovered from another field.
+pub(crate) fn label(value: &str) -> Option<String> {
+    investigator::subject(Some(value))
+}
+
 // Reader is the answering model in apps/research.Run. A system alone could
 // name a harness, engine or router. An evolution candidate is a separate ID.
 pub(crate) fn model(run: &Value) -> Option<String> {
@@ -37,7 +43,7 @@ pub(crate) fn model(run: &Value) -> Option<String> {
             let Some(raw) = field(record, key) else {
                 continue;
             };
-            let value = investigator::subject(Some(raw))?;
+            let value = label(raw)?;
             if name.as_ref().is_some_and(|n| n != &value) {
                 return None;
             }
