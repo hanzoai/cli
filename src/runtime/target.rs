@@ -324,12 +324,6 @@ impl ExecFlags {
         self.budget.as_deref().map(parse_budget_usd).transpose()
     }
 
-    pub fn budget_micro_usd(&self) -> Result<Option<u64>> {
-        Ok(self
-            .budget_usd()?
-            .map(|usd| (usd * 1_000_000.0).round().max(1.0) as u64))
-    }
-
     pub fn timeout_duration(&self) -> Result<Option<Duration>> {
         self.timeout.as_deref().map(parse_timeout).transpose()
     }
