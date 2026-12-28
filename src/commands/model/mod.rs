@@ -256,7 +256,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
             runtime::emit_receipt(&receipt, exec.json)
         }
         ModelCommands::Finetune(args) => finetune::run(config, *args).await,
@@ -320,7 +320,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
             runtime::emit_receipt(&receipt, exec.json)
         }
         ModelCommands::Edit(args) => {
@@ -362,7 +362,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                         },
                     )
                     .await?;
-                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                    let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
                     return runtime::emit_receipt(&receipt, exec.json);
                 }
                 return commands::forward::wsp(commands::forward::Forward { args: rest }).await;
@@ -418,7 +418,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                         },
                     )
                     .await?;
-                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                    let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
                     return runtime::emit_receipt(&receipt, exec.json);
                 }
             }

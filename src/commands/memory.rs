@@ -1946,7 +1946,7 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                     )
                 })
             } else {
-                let receipt = runtime::receipt_from_dispatch(&plan, &out);
+                let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
                 runtime::emit_receipt(&receipt, a.exec.json)
             }
         }

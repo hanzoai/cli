@@ -96,13 +96,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                         },
                     )
                     .await?;
-                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                    let _ = runtime::jobs::record_last_run(
-                        &receipt.run_id,
-                        commands::watch::DEFAULT_FLOW_NAMESPACE,
-                        Some(&plan.display_target),
-                        "run",
-                    );
+                    let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
                     runtime::emit_receipt(&receipt, exec.json)?;
                     return Ok(());
                 }

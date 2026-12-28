@@ -366,13 +366,7 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
-            let _ = runtime::jobs::record_last_run(
-                &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
-                Some(&plan.display_target),
-                "model.eval",
-            );
+            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
             return runtime::emit_receipt(&receipt, eff_exec.json);
         }
     }

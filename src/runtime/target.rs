@@ -635,6 +635,7 @@ impl PlacementPlan {
 /// Unified run receipt returned for both local and cloud/node execution.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReceipt {
+    pub job_id: String,
     pub run_id: String,
     pub operation: String,
     pub status: String,
@@ -663,30 +664,29 @@ pub struct RunReceipt {
 
 /// Build a sanitized `RunReceipt` from a `/v1/flow` dispatch response without
 /// leaking internal queue names or device IDs.
-pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> RunReceipt {
-    let run_id = raw
-        .get("id")
-        .or_else(|| raw.get("activityId"))
-        .or_else(|| raw.get("runId"))
+pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> Result<RunReceipt> {
+    use crate::runtime::jobs::activity_pages as pages;
+    let (job, run) = pages::execution(raw)?;
+    pages::verify_status(raw)?;
+    let ns = raw
+        .get("workflow_namespace")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("queued")
-        .to_string();
-    let status = raw
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("queued")
-        .to_string();
+        .unwrap_or(DEFAULT_FLOW_NAMESPACE);
+    let ns = if ns == pages::DEFAULT_WORKFLOW_NAMESPACE {
+        DEFAULT_FLOW_NAMESPACE
+    } else {
+        ns
+    };
     let deduplicated = raw
         .get("deduplicated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let details = deduplicated.then(|| serde_json::json!({ "deduplicated": true }));
-    RunReceipt {
-        run_id,
+    Ok(RunReceipt {
+        job_id: job.into(),
+        run_id: run.into(),
         operation: plan.operation.clone(),
-        status,
+        status: pages::status(raw).into(),
         mode: plan.mode,
         display_target: plan.display_target.clone(),
         backend: plan.backend.clone(),
@@ -697,10 +697,10 @@ pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> RunReceipt {
         budget_usd: plan.budget_usd,
         timeout_secs: plan.timeout_secs,
         detached: plan.detach || !plan.watch,
-        namespace: DEFAULT_FLOW_NAMESPACE.to_string(),
+        namespace: ns.to_owned(),
         reproducibility: plan.reproducibility.clone(),
         details,
-    }
+    })
 }
 
 // ── Fleet JSON Normalization ─────────────────────────────────────────────────
@@ -1395,8 +1395,9 @@ pub fn emit_receipt(receipt: &RunReceipt, as_json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(receipt)?);
     } else {
         println!(
-            "Run {} [{}] status={} target={} ({}, backend={})",
+            "Run {} (job {}) [{}] status={} requested={} ({}, backend={})",
             receipt.run_id,
+            receipt.job_id,
             receipt.operation,
             receipt.status,
             receipt.display_target,
@@ -1796,12 +1797,16 @@ mod tests {
         let receipt = receipt_from_dispatch(
             &plan,
             &json!({
-                "id": "run-123",
-                "status": "queued",
+                "execution":{"workflowId":"job-123","runId":"run-123"},
+                "status":"queued",
                 "taskQueue": "queue:dgx.hanzod.run",
                 "worker_id": "dev_dgx_999"
             }),
-        );
+        )
+        .unwrap();
+        assert_eq!(receipt.job_id, "job-123");
+        assert_eq!(receipt.run_id, "run-123");
+        assert!(receipt_from_dispatch(&plan, &json!({"id":"job-only"})).is_err());
         assert_no_internal_leaks(&serde_json::to_string_pretty(&receipt).unwrap());
     }
 }

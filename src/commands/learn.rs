@@ -285,7 +285,7 @@ pub async fn run(cfg: &mut Config, args: LearnArgs) -> Result<()> {
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
             return runtime::emit_receipt(&receipt, as_json);
         }
     }

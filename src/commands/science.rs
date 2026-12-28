@@ -3844,7 +3844,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
+            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
             return runtime::emit_receipt(&receipt, as_json);
         }
         _ => {}
@@ -4064,8 +4064,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 )
                 .await?;
                 // dispatch_gpu_queue has already recorded both identifiers.
-                let mut receipt = runtime::receipt_from_dispatch(&plan, &out);
-                receipt.run_id = pages::execution(&out)?.1.to_string();
+                let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
                 return runtime::emit_receipt(&receipt, as_json || j);
             }
 
