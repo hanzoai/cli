@@ -141,6 +141,10 @@ impl Pages {
         if runs.is_none() {
             alerts.push("Recent Science ledger unavailable");
         }
+        let runs_partial = runs.as_ref().is_some_and(|r| r.get("next").is_some());
+        if runs_partial {
+            alerts.push("Recent Science ledger limited to the requested page");
+        }
         let mut workers = vec![];
         let mut active = vec![];
         let mut pending = vec![];
@@ -211,7 +215,7 @@ impl Pages {
             json!({"generated_at":now.to_rfc3339(),"observed_at":self.observed,"visibility":"private_included",
             "cloud_connected":true,"sources":src,"fleet":workers,"online_workers":online,
             "active_jobs":active,"pending_jobs":pending,"recent_jobs":recent,"scientists":people,
-            "scientists_source":"declared","newest_runs":newest,"degraded":alerts}),
+            "scientists_source":"declared","newest_runs":newest,"newest_runs_partial":runs_partial,"degraded":alerts}),
         )
     }
 }
@@ -274,7 +278,7 @@ fn render_report(report: &Value) -> String {
             show(row, "id"),
             show(row, "completion"),
             show(row, "agent_model"),
-            show(row, "system")
+            show(row, "reader")
         );
     }
     out
@@ -309,6 +313,7 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
         "Managed fleet exceeds the page budget. Filter with hanzo zoo fleet"
     );
     let opts = RunListArgs {
+        project: Some("default".into()),
         view: Some("attribution".into()),
         limit: Some(args.limit as usize),
         ..Default::default()

@@ -413,36 +413,42 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                 "discordant_b_only": 11
             }),
         ),
-        ("GET", "/v1/research/runs/run-pinned-1") => Resp::Json(
+        ("GET", p) if p.split('?').next() == Some("/v1/research/runs/run-pinned-1") => Resp::Json(
             200,
             json!({
                 "id": "run-pinned-1",
+                "project": "default",
                 "study": "s-qual",
                 "benchmark": "aime_2025",
-                "candidate": "zen7",
+                "reader": "zen7",
                 "harness_commit": "deadbeef1234",
                 "model_sha256": MODEL_SHA,
                 "dataset_sha256": DATA_SHA,
                 "config": {"temperature": 0.0, "seed": 42}
             }),
         ),
-        ("GET", "/v1/research/runs/run-unpinned-1") => Resp::Json(
-            200,
-            json!({
-                "id": "run-unpinned-1",
-                "benchmark": "aime_2025",
-                "candidate": "zen7"
-            }),
-        ),
+        ("GET", p) if p.split('?').next() == Some("/v1/research/runs/run-unpinned-1") => {
+            Resp::Json(
+                200,
+                json!({
+                    "id": "run-unpinned-1",
+                    "project": "default",
+                    "benchmark": "aime_2025",
+                    "reader": "zen7"
+                }),
+            )
+        }
         ("GET", p) if p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/runs") => {
             Resp::Json(
                 200,
                 json!({
+                    "total": 3,
                     "data": [
                         {
+                            "project": "default",
                             "id": "r-zen-aime",
                             "study": "s-qual",
-                            "candidate": "zen7",
+                            "reader": "zen7",
                             "benchmark": "aime_2025",
                             "mode": "qualification",
                             "completion": "complete",
@@ -454,20 +460,23 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                             "harness_commit": "deadbeef1234"
                         },
                         {
+                            "project": "default",
                             "id": "r-sota-aime",
                             "study": "s-qual",
-                            "candidate": "sota-1",
+                            "reader": "sota-1",
                             "benchmark": "aime_2025",
                             "mode": "qualification",
                             "completion": "complete",
                             "questions": 30,
                             "answered": 30,
-                            "passed": 27
+                            "passed": 27,
+                            "dataset_sha256": DATA_SHA
                         },
                         {
+                            "project": "default",
                             "id": "r-zen-retracted",
                             "study": "s-qual",
-                            "candidate": "zen7",
+                            "reader": "zen7",
                             "benchmark": "gpqa_diamond",
                             "status": "retracted",
                             "score": 0.99
@@ -664,7 +673,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         String::from_utf8_lossy(&rep.stderr)
     );
     let rep_j: Value = serde_json::from_slice(&rep.stdout).unwrap();
-    assert_eq!(rep_j["qualification_tier"], json!("qualified_verified"));
+    assert_eq!(rep_j["qualification_tier"], json!("unverified"));
     assert_eq!(rep_j["retracted_excluded"], json!(1));
     assert!(rep_j["runs"][0]["wilson_ci_95"].is_object());
 

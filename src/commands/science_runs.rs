@@ -49,7 +49,21 @@ fn filters(opts: &RunListArgs) -> Result<Vec<(String, String)>> {
 // A recorded system is a target. No claim about a live worker or controller
 // can be derived from it. Omit free text, actor identity and nested metadata.
 fn attribution(run: &mut Value) {
+    let subject = super::target::model(run);
     if let Some(row) = run.as_object_mut() {
+        // Cloud's graded runs record the answerer in all three fields.
+        // That duplication supplies no evidence about the investigator.
+        if row.get("kind").and_then(Value::as_str) == Some("eval")
+            && row.get("agent_harness").and_then(Value::as_str) == Some("eval")
+            && row.get("reader") == row.get("system")
+            && row.get("reader") == row.get("agent_model")
+        {
+            row.remove("agent_model");
+        }
+        row.remove("reader");
+        if let Some(model) = subject {
+            row.insert("reader".into(), Value::String(model));
+        }
         row.retain(|key, value| {
             matches!(
                 key.as_str(),
@@ -57,6 +71,7 @@ fn attribution(run: &mut Value) {
                     | "study"
                     | "benchmark"
                     | "system"
+                    | "reader"
                     | "version"
                     | "kind"
                     | "agent_model"
@@ -103,6 +118,10 @@ pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
                 "list Science runs",
             )
             .await?;
+        ensure!(
+            !partial(&page, false),
+            "Partial Science data. Unsupported continuation or truncated results."
+        );
         let matched = page["total"]
             .as_u64()
             .context("Science response missing run total")?;
@@ -128,6 +147,10 @@ pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
         );
         for mut run in data.drain(..) {
             let project = run["project"].as_str().unwrap_or_default();
+            ensure!(
+                opts.project.as_deref().is_none_or(|p| p.trim() == project),
+                "Science run returned from a different project"
+            );
             let id = run["id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -148,7 +171,7 @@ pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
         if cursor.is_none() || rows.len() == limit {
             ensure!(
                 cursor.is_some() || opts.cursor.is_some() || rows.len() as u64 == matched,
-                "incomplete Science listing. Missing continuation cursor."
+                "Partial Science data. Missing continuation cursor."
             );
             if opts.view.as_deref() == Some("attribution") {
                 let mut result = json!({"data":rows,"total":matched});
@@ -161,32 +184,99 @@ pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
             return Ok(page);
         }
     }
-    anyhow::bail!("Science page cap reached. Narrow the project or time range.")
+    anyhow::bail!("Partial Science data. Page cap reached. Narrow the project or time range.")
 }
 
-pub(crate) async fn all_for_study(seam: &Seam, study: Option<&str>) -> Result<Vec<Value>> {
+fn partial(page: &Value, include_next: bool) -> bool {
+    (include_next && page.get("next").is_some())
+        || ["next_cursor", "nextCursor", "next_page_token"]
+            .iter()
+            .any(|k| page.get(*k).is_some_and(|v| !v.is_null() && v != ""))
+        || [
+            "has_more",
+            "hasMore",
+            "truncated",
+            "partial",
+            "history_truncated",
+        ]
+        .iter()
+        .any(|k| page.get(*k).is_some_and(|v| v != false))
+}
+
+// Never compute a comparison, range, or verdict from a bounded prefix.
+pub(crate) fn ensure_complete(page: &Value) -> Result<()> {
+    ensure!(
+        !partial(page, true),
+        "Partial Science data. Fetch all pages before comparing."
+    );
+    if let Some(upstream) = page.get("upstream").filter(|v| v.is_object()) {
+        ensure_complete(upstream)?;
+    }
+    for key in ["data", "runs", "items"] {
+        if let (Some(rows), Some(total)) = (page[key].as_array(), page.get("total")) {
+            ensure!(
+                total.as_u64() == Some(rows.len() as u64),
+                "Partial Science data. Row count does not match total."
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn all_for_study(
+    seam: &Seam,
+    project: &str,
+    study: Option<&str>,
+    candidate: Option<&str>,
+) -> Result<Vec<Value>> {
     let opts = RunListArgs {
-        study: study
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        project: Some(project.trim().to_owned()),
+        study: study.map(str::trim).map(str::to_owned),
+        candidate: candidate.map(str::trim).map(str::to_owned),
         limit: Some(MAX_ROWS),
         ..Default::default()
     };
     let mut page = list(seam, &opts).await?;
-    ensure!(
-        page.get("next").is_none(),
-        "More than {MAX_ROWS} runs. Narrow the study before computing aggregates."
-    );
-    Ok(std::mem::take(
-        page["data"].as_array_mut().context("missing run data")?,
-    ))
+    ensure_complete(&page)?;
+    let rows = page["data"].as_array_mut().context("missing run data")?;
+    for row in rows.iter() {
+        ensure!(
+            opts.study.as_deref().is_none_or(|s| row["study"] == s)
+                && opts
+                    .candidate
+                    .as_deref()
+                    .is_none_or(|c| row["candidate"] == c),
+            "Science run scope mismatch"
+        );
+    }
+    Ok(std::mem::take(rows))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::{Args, Command, FromArgMatches};
+
+    #[test]
+    fn eval_answerer_is_not_an_investigator() {
+        let mut run = json!({"kind":"eval","agent_harness":"eval","reader":"subject","system":"subject","agent_model":"subject"});
+        attribution(&mut run);
+        assert_eq!(run["reader"], "subject");
+        assert!(run.get("agent_model").is_none());
+    }
+
+    #[test]
+    fn aggregates_reject_partial_pages() {
+        for key in ["next", "next_cursor", "nextCursor", "next_page_token"] {
+            assert!(ensure_complete(&json!({(key):"cursor"})).is_err());
+        }
+        for key in ["partial", "truncated", "has_more", "history_truncated"] {
+            assert!(ensure_complete(&json!({(key):true})).is_err());
+        }
+        assert!(ensure_complete(&json!({"upstream":{"data":[],"next":"cursor"}})).is_err());
+        assert!(ensure_complete(&json!({"data":[],"total":1})).is_err());
+        assert!(ensure_complete(&json!({"data":[],"total":0})).is_ok());
+    }
 
     #[test]
     fn attribution_keeps_controller_filters_distinct_from_target() {

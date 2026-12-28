@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::commands::eval::wilson_interval;
 use crate::commands::product::{enc, Seam};
 use crate::commands::science::{
-    dispatch_gpu_queue, is_science_unavailable_error, send_with_fallback, GpuQueueDispatchOptions,
-    STUDY_MODES,
+    dispatch_gpu_queue, is_science_unavailable_error, ledger_runs, send_with_fallback, target,
+    GpuQueueDispatchOptions, STUDY_MODES,
 };
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
@@ -27,6 +27,9 @@ use crate::runtime::{self, ExecFlags};
 
 #[derive(Args, Debug, Clone)]
 pub struct FrontierArgs {
+    /// Research project for this assessment
+    #[arg(long, default_value = "default")]
+    pub project: String,
     /// Model or candidate identifier (e.g. `zen7`)
     pub model: String,
     /// Optional study filter
@@ -39,6 +42,9 @@ pub struct FrontierArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct RadarArgs {
+    /// Research project for this assessment
+    #[arg(long, default_value = "default")]
+    pub project: String,
     /// Model or candidate identifier (e.g. `zen7`)
     pub model: String,
     /// Optional study filter
@@ -51,6 +57,9 @@ pub struct RadarArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct ReportArgs {
+    /// Research project for this assessment
+    #[arg(long, default_value = "default")]
+    pub project: String,
     /// Model or candidate identifier (e.g. `zen7`)
     pub model: String,
     /// Optional study filter
@@ -122,15 +131,28 @@ pub fn is_valid_hex_sha256(raw: &str) -> bool {
     let hex = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
     hex.len() == 64
         && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        && !hex.to_ascii_lowercase().ends_with("000000000000000000000000")
+        && !hex
+            .to_ascii_lowercase()
+            .ends_with("000000000000000000000000")
 }
 
 fn str_path<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for k in keys {
-        if let Some(s) = v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(s) = v
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(s);
         }
-        if let Some(p) = v.get("provenance").and_then(|p| p.get(*k)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = v
+            .get("provenance")
+            .and_then(|p| p.get(*k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(p);
         }
     }
@@ -138,65 +160,28 @@ fn str_path<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 pub fn is_retracted_run(run: &Value) -> bool {
-    if run.get("retracted").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    for k in ["status", "state", "visibility", "qualification_tier"] {
-        if let Some(s) = run.get(k).and_then(Value::as_str) {
-            if s.trim().eq_ignore_ascii_case("retracted") {
-                return true;
-            }
-        }
-    }
-    false
+    !target::active(run)
 }
 
 fn run_model_label(run: &Value) -> String {
-    str_path(
-        run,
-        &[
-            "candidate",
-            "candidate_id",
-            "model",
-            "agent_model",
-            "model_id",
-            "checkpoint",
-        ],
-    )
-    .unwrap_or("")
-    .to_string()
+    target::model(run).unwrap_or_default()
 }
 
 fn run_matches_model(run: &Value, model: &str) -> bool {
-    let want = model.trim();
-    if want.is_empty() {
-        return false;
-    }
-    for k in [
-        "id",
-        "run_id",
-        "candidate",
-        "candidate_id",
-        "model",
-        "agent_model",
-        "model_id",
-        "checkpoint",
-    ] {
-        if let Some(v) = run.get(k).and_then(Value::as_str) {
-            if v.trim().eq_ignore_ascii_case(want) {
-                return true;
-            }
-        }
-    }
-    false
+    target::matches(run, model)
 }
 
 fn run_benchmark(run: &Value) -> Option<String> {
-    str_path(run, &["benchmark", "benchmark_id", "suite", "dimension"])
-        .map(str::to_string)
+    str_path(run, &["benchmark", "benchmark_id", "suite", "dimension"]).map(str::to_string)
 }
 
 fn run_score(run: &Value) -> Option<f64> {
+    if !target::complete(run) {
+        return None;
+    }
+    if run["kind"] == "eval" {
+        return target::accuracy(run);
+    }
     for k in ["score", "accuracy", "pass_rate", "value"] {
         if let Some(v) = run.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()) {
             return Some(if v > 1.0 && v <= 100.0 { v / 100.0 } else { v });
@@ -245,60 +230,30 @@ fn run_n_and_passed(run: &Value) -> (usize, Option<usize>) {
         .map(|v| v as usize)
         .or_else(|| {
             let s = run_score(run)?;
-            (n > 0 && (0.0..=1.0).contains(&s)).then(|| (s * n as f64).round() as usize)
+            let count = s * n as f64;
+            (n > 0
+                && (0.0..=1.0).contains(&s)
+                && (count - count.round()).abs() <= f64::EPSILON * n as f64)
+                .then(|| count.round() as usize)
         });
     (n, passed)
 }
 
 pub fn run_has_verified_provenance(run: &Value) -> bool {
-    if run.get("provenance_verified").and_then(Value::as_bool) == Some(false) {
-        return false;
-    }
-    let has_model_sha = str_path(
-        run,
-        &["model_sha256", "base_model_sha256", "checkpoint_sha256"],
-    )
-    .is_some_and(is_valid_hex_sha256);
-    let has_data_sha = str_path(run, &["dataset_sha256", "dataset_digest"])
-        .is_some_and(is_valid_hex_sha256);
-    let has_commit = str_path(run, &["harness_commit", "commit", "git_commit", "git_ref"])
-        .is_some();
-    if has_model_sha && has_data_sha && has_commit {
-        return true;
-    }
-    run.get("provenance_verified").and_then(Value::as_bool) == Some(true)
+    let valid = |key: &str| run[key].as_str().is_some_and(is_valid_hex_sha256);
+    run["kind"] == "eval"
+        && run["canonical"] == true
+        && run["provenance_clean"] == true
+        && run.get("provenance_verified").is_none_or(|v| v == true)
+        && target::checkpoint(run).is_some()
+        && valid("receipt_sha256")
+        && valid("dataset_digest")
+        && target::dataset(run).is_some()
+        && target::complete(run)
 }
 
 fn run_is_complete(run: &Value) -> bool {
-    let completion = run
-        .get("completion")
-        .or_else(|| run.pointer("/metrics/completion"))
-        .or_else(|| run.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if completion.eq_ignore_ascii_case("partial")
-        || completion.eq_ignore_ascii_case("pending")
-        || completion.eq_ignore_ascii_case("failed")
-        || completion.eq_ignore_ascii_case("retracted")
-    {
-        return false;
-    }
-    let q = run
-        .get("questions")
-        .or_else(|| run.pointer("/metrics/questions"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let a = run
-        .get("answered")
-        .or_else(|| run.pointer("/metrics/answered"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if q > 0 && a < q {
-        return false;
-    }
-    completion.eq_ignore_ascii_case("complete")
-        || completion.eq_ignore_ascii_case("completed")
-        || (q > 0 && a >= q)
+    target::complete(run)
 }
 
 fn extract_runs_array(val: &Value) -> Vec<Value> {
@@ -311,8 +266,12 @@ fn extract_runs_array(val: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-pub async fn fetch_research_runs(seam: &Seam, study: Option<&str>) -> Result<Vec<Value>> {
-    crate::commands::science::ledger_runs::all_for_study(seam, study).await
+pub async fn fetch_research_runs(
+    seam: &Seam,
+    project: &str,
+    study: Option<&str>,
+) -> Result<Vec<Value>> {
+    ledger_runs::all_for_study(seam, project, study, None).await
 }
 
 // ── Evolve Validation ────────────────────────────────────────────────────────
@@ -371,6 +330,7 @@ pub fn validate_evolve_dimensions(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_compare(
     seam: &Seam,
+    project: &str,
     pos_a: Option<String>,
     pos_b: Option<String>,
     study: Option<String>,
@@ -381,88 +341,61 @@ pub async fn run_compare(
     model_b: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let a = pos_a
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let b = pos_b
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let eff_model_a = model_a.or_else(|| a.clone());
-    let eff_model_b = model_b.or_else(|| b.clone());
-    let eff_baseline = baseline.or(a);
-    let eff_candidate = candidate.or(b);
-
-    let mut q = Vec::new();
-    if let Some(v) = &study {
-        q.push(("study".to_string(), v.clone()));
+    let project = project.trim();
+    if project.is_empty() {
+        bail!("project must not be empty");
     }
-    if let Some(v) = &eff_baseline {
-        q.push(("baseline".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_candidate {
-        q.push(("candidate".to_string(), v.clone()));
-    }
-    if let Some(v) = &benchmark {
-        q.push(("benchmark".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_model_a {
-        q.push(("model_a".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_model_b {
-        q.push(("model_b".to_string(), v.clone()));
-    }
-
-    let (fb_path, fb_q) =
-        if let (Some(bm), Some(ma), Some(mb)) = (&benchmark, &eff_model_a, &eff_model_b) {
-            (
-                "/v1/benchmark/compare",
-                vec![
-                    ("benchmark".to_string(), bm.clone()),
-                    ("a".to_string(), ma.clone()),
-                    ("b".to_string(), mb.clone()),
-                ],
+    let left = target::selector(pos_a, baseline, model_a)?;
+    let right = target::selector(pos_b, candidate, model_b)?;
+    // The global benchmark operation takes no project or study. The
+    // canonical research comparison accepts two run IDs, not model names.
+    let server_val =
+        if study.is_none() && benchmark.is_none() && !left.model_only && !right.model_only {
+            let q = vec![
+                ("project".to_owned(), project.to_owned()),
+                ("baseline".to_owned(), left.id.clone()),
+                ("candidate".to_owned(), right.id.clone()),
+                ("model_a".to_owned(), left.id.clone()),
+                ("model_b".to_owned(), right.id.clone()),
+            ];
+            let run_ids = vec![
+                ("a".to_owned(), left.id.clone()),
+                ("b".to_owned(), right.id.clone()),
+                ("project".to_owned(), project.to_owned()),
+            ];
+            match send_with_fallback(
+                seam,
+                Method::GET,
+                "/v1/science/compare",
+                &q,
+                None,
+                "/v1/research/compare",
+                &run_ids,
+                None,
+                "compare science runs",
             )
+            .await
+            {
+                Ok(v) => {
+                    ledger_runs::ensure_complete(&v)?;
+                    Some(v)
+                }
+                Err(e) if is_science_unavailable_error(&e) => None,
+                Err(e) => return Err(e),
+            }
         } else {
-            ("/v1/research/compare", q.clone())
+            None
         };
-
-    let server_val = send_with_fallback(
-        seam,
-        Method::GET,
-        "/v1/science/compare",
-        &q,
-        None,
-        fb_path,
-        &fb_q,
-        None,
-        "compare science runs",
-    )
-    .await;
-
-    let mut out = match server_val {
-        Ok(mut v) => {
-            enrich_compare_stats(&mut v);
-            v
-        }
-        Err(e) if is_science_unavailable_error(&e) => {
-            let Some(arm_a) = eff_model_a.as_deref() else {
-                return Err(e);
-            };
-            let Some(arm_b) = eff_model_b.as_deref() else {
-                return Err(e);
-            };
-            let runs = fetch_research_runs(seam, study.as_deref()).await?;
-            compute_local_compare(arm_a, arm_b, benchmark.as_deref(), &runs)
-        }
-        Err(e) => return Err(e),
+    let mut out = if let Some(v) = server_val {
+        v
+    } else {
+        let runs = fetch_research_runs(seam, project, study.as_deref()).await?;
+        compute_local_compare(&left, &right, benchmark.as_deref(), &runs)
     };
 
-    enrich_compare_stats(&mut out);
+    if out["comparable"] != false {
+        enrich_compare_stats(&mut out);
+    }
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -511,23 +444,34 @@ fn enrich_compare_stats(val: &mut Value) {
     }
 }
 
-pub fn compute_local_compare(
-    arm_a: &str,
-    arm_b: &str,
+fn compute_local_compare(
+    arm_a: &target::Selector,
+    arm_b: &target::Selector,
     benchmark: Option<&str>,
     runs: &[Value],
 ) -> Value {
-    let valid: Vec<&Value> = runs.iter().filter(|r| !is_retracted_run(r)).collect();
-    let pick = |arm: &str| -> Option<&Value> {
-        valid.iter().copied().find(|r| {
-            run_matches_model(r, arm)
-                && benchmark.is_none_or(|bm| {
-                    run_benchmark(r).is_some_and(|b| b.eq_ignore_ascii_case(bm))
-                })
-        })
+    // A positional arm may name a run explicitly. A repeated model or a
+    // collision between a run ID and a model needs disambiguation.
+    let pick = |arm: &target::Selector| -> Option<&Value> {
+        let mut matches = runs.iter().filter(|r| {
+            target::complete(r)
+                && arm.accepts(r)
+                && benchmark.is_none_or(|bm| run_benchmark(r).as_deref() == Some(bm))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     };
     let ra = pick(arm_a);
     let rb = pick(arm_b);
+    let comparable = ra.zip(rb).is_some_and(|(a, b)| {
+        !std::ptr::eq(a, b)
+            && target::same_cohort(a, b)
+            && run_benchmark(a).is_some()
+            && run_benchmark(a) == run_benchmark(b)
+    });
+    if !comparable {
+        return json!({"comparable": false, "reason": "Select two unique complete runs from the same project, study, benchmark, split and dataset."});
+    }
 
     let arm_summary = |label: &str, r: Option<&Value>| -> Value {
         let Some(run) = r else {
@@ -600,8 +544,8 @@ pub fn compute_local_compare(
     };
 
     json!({
-        "a": arm_summary(arm_a, ra),
-        "b": arm_summary(arm_b, rb),
+        "a": arm_summary(&arm_a.id, ra),
+        "b": arm_summary(&arm_b.id, rb),
         "delta_b_minus_a": delta,
         "mcnemar": paired,
         "mcnemar_p": paired.as_ref().and_then(|m| m.get("p_value")).cloned(),
@@ -625,33 +569,36 @@ pub fn build_frontier_report(model: &str, runs: &[Value]) -> Value {
 
     let mut rows = Vec::new();
     for (bench, group) in by_bench {
-        let mut sota: Option<(f64, String, Option<String>)> = None;
-        let mut best_model: Option<(f64, &Value)> = None;
-
-        for r in &group {
-            let Some(score) = run_score(r) else {
+        let best_model = group
+            .iter()
+            .copied()
+            .filter(|r| run_matches_model(r, model))
+            .filter_map(|r| Some((run_score(r)?, r)))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((model_score, mr)) = best_model {
+            // A differently scoped record is not a competing result. Never compare
+            // measurements from different studies, dataset revisions or budgets.
+            let Some((sota_score, sota_model, sota_run_id)) = group
+                .iter()
+                .copied()
+                .filter(|r| target::same_cohort(mr, r))
+                .filter_map(|r| {
+                    Some((
+                        run_score(r)?,
+                        target::model(r)?,
+                        str_path(r, &["id", "run_id"]),
+                    ))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+            else {
                 continue;
             };
-            let label = run_model_label(r);
-            let rid = str_path(r, &["id", "run_id"]).map(str::to_string);
-            if sota.as_ref().is_none_or(|(s, _, _)| score > *s) {
-                sota = Some((score, label, rid));
-            }
-            if run_matches_model(r, model)
-                && best_model.as_ref().is_none_or(|(s, _)| score > *s)
-            {
-                best_model = Some((score, *r));
-            }
-        }
-
-        if let Some((model_score, mr)) = best_model {
-            let (sota_score, sota_model, sota_run_id) =
-                sota.unwrap_or((model_score, model.to_string(), None));
             let (n, passed) = run_n_and_passed(mr);
             let ci = passed.and_then(|k| wilson_interval(k, n));
             let gap = model_score - sota_score;
             rows.push(json!({
                 "benchmark": bench,
+                "project":mr["project"], "study":mr["study"],"split":mr["split"], "dataset_digest":target::dataset(mr),
                 "model_score": model_score,
                 "frontier_score": sota_score,
                 "frontier_model": sota_model,
@@ -675,7 +622,7 @@ pub fn build_frontier_report(model: &str, runs: &[Value]) -> Value {
 }
 
 pub async fn run_frontier(seam: &Seam, args: FrontierArgs, default_json: bool) -> Result<()> {
-    let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
+    let runs = fetch_research_runs(seam, &args.project, args.study.as_deref()).await?;
     let report = build_frontier_report(args.model.trim(), &runs);
     if args.json || default_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -720,6 +667,9 @@ pub fn build_radar_report(model: &str, runs: &[Value]) -> Value {
         let Some(bm) = run_benchmark(r) else {
             continue;
         };
+        if target::model(r).is_none() {
+            continue;
+        }
         all_benchmarks.insert(bm.clone());
         if run_matches_model(r, model) {
             if let Some(score) = run_score(r) {
@@ -777,7 +727,7 @@ pub fn build_radar_report(model: &str, runs: &[Value]) -> Value {
 }
 
 pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Result<()> {
-    let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
+    let runs = fetch_research_runs(seam, &args.project, args.study.as_deref()).await?;
     let radar = build_radar_report(args.model.trim(), &runs);
     if args.json || default_json {
         println!("{}", serde_json::to_string_pretty(&radar)?);
@@ -820,7 +770,10 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
                 }
                 _ => String::new(),
             };
-            println!("  {name:<22} [{bar}] {:>5.1}%  (n={n}{ci_txt})", score * 100.0);
+            println!(
+                "  {name:<22} [{bar}] {:>5.1}%  (n={n}{ci_txt})",
+                score * 100.0
+            );
         } else {
             println!("  {name:<22} [····················]   unmeasured");
         }
@@ -854,17 +807,13 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
     let mut commits = BTreeSet::new();
     let mut all_complete = !matched.is_empty();
     let mut all_provenance = !matched.is_empty();
-    let mut all_qualifying_mode = !matched.is_empty();
 
     let mut benchmark_entries = Vec::new();
     for r in &matched {
-        if let Some(s) = str_path(
-            r,
-            &["model_sha256", "base_model_sha256", "checkpoint_sha256"],
-        ) {
+        if let Some(s) = target::checkpoint(r) {
             model_shas.insert(s.to_string());
         }
-        if let Some(s) = str_path(r, &["dataset_sha256", "dataset_digest"]) {
+        if let Some(s) = target::dataset(r) {
             dataset_shas.insert(s.to_string());
         }
         if let Some(s) = str_path(r, &["harness_commit", "commit", "git_commit"]) {
@@ -873,18 +822,13 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
         let complete = run_is_complete(r);
         let prov = run_has_verified_provenance(r);
         let mode = str_path(r, &["mode"]).unwrap_or("");
-        let tier_hint = str_path(r, &["qualification_tier"]).unwrap_or("");
-        let qual_mode = matches!(mode, "confirmatory" | "replication" | "qualification")
-            || tier_hint == "qualified_verified";
         if !complete {
             all_complete = false;
         }
         if !prov {
             all_provenance = false;
         }
-        if !qual_mode {
-            all_qualifying_mode = false;
-        }
+
         let (n, passed) = run_n_and_passed(r);
         let ci = passed.and_then(|k| wilson_interval(k, n));
         benchmark_entries.push(json!({
@@ -901,10 +845,9 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
         }));
     }
 
+    // Local aggregates cannot certify a candidate or an artifact.
     let qualification_tier = if matched.is_empty() {
         "no_runs"
-    } else if all_complete && all_provenance && all_qualifying_mode {
-        "qualified_verified"
     } else if all_complete && all_provenance {
         "candidate"
     } else {
@@ -930,7 +873,7 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
 }
 
 pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Result<()> {
-    let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
+    let runs = fetch_research_runs(seam, &args.project, args.study.as_deref()).await?;
     let report = build_scientific_report(args.model.trim(), &runs);
     if args.json || default_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -988,16 +931,15 @@ pub fn extract_pinned_provenance(run_id: &str, run: &Value) -> Result<PinnedProv
     let commit = str_path(run, &["harness_commit", "commit", "git_commit", "git_ref"])
         .ok_or_else(|| anyhow!("run {run_id:?} is missing pinned commit / harness_commit — refusing unpinned reproduction"))?
         .to_string();
-    let model_sha256 = str_path(
-        run,
-        &["model_sha256", "base_model_sha256", "checkpoint_sha256"],
-    )
-    .ok_or_else(|| anyhow!("run {run_id:?} is missing pinned model_sha256 — refusing unpinned reproduction"))?;
+    let model_sha256 = target::checkpoint(run).ok_or_else(|| {
+        anyhow!("run {run_id:?} is missing pinned model_sha256 — refusing unpinned reproduction")
+    })?;
     if !is_valid_hex_sha256(model_sha256) {
         bail!("run {run_id:?} has invalid pinned model_sha256 {model_sha256:?}");
     }
-    let dataset_sha256 = str_path(run, &["dataset_sha256", "dataset_digest"])
-        .ok_or_else(|| anyhow!("run {run_id:?} is missing pinned dataset_sha256 — refusing unpinned reproduction"))?;
+    let dataset_sha256 = target::dataset(run).ok_or_else(|| {
+        anyhow!("run {run_id:?} is missing pinned dataset_sha256 — refusing unpinned reproduction")
+    })?;
     if !is_valid_hex_sha256(dataset_sha256) {
         bail!("run {run_id:?} has invalid pinned dataset_sha256 {dataset_sha256:?}");
     }
@@ -1021,20 +963,35 @@ pub fn extract_pinned_provenance(run_id: &str, run: &Value) -> Result<PinnedProv
     })
 }
 
-async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
+async fn fetch_single_run(seam: &Seam, project: &str, run_id: &str) -> Result<Value> {
     let direct_path = format!("/v1/research/runs/{}", enc(run_id));
-    if let Ok(v) = seam
-        .send_json(Method::GET, &direct_path, &[], None, "fetch pinned run")
+    let scoped =
+        |v: &Value| str_path(v, &["id", "run_id"]) == Some(run_id) && v["project"] == project;
+    match seam
+        .send_json(
+            Method::GET,
+            &direct_path,
+            &[format!("project={project}")],
+            None,
+            "fetch pinned run",
+        )
         .await
     {
-        if let Some(d) = v.get("data").filter(|d| d.is_object()) {
-            return Ok(d.clone());
+        Ok(v) => {
+            ledger_runs::ensure_complete(&v)?;
+            let run = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
+            if !scoped(run) {
+                bail!("pinned run response does not match requested project and run");
+            }
+            return Ok(run.clone());
         }
-        if v.is_object() && v.get("error").is_none() {
-            return Ok(v);
-        }
+        Err(err) if is_science_unavailable_error(&err) => {}
+        Err(err) => return Err(err),
     }
-    let q = vec![("id".to_string(), run_id.to_string())];
+    let q = vec![
+        ("id".to_string(), run_id.to_string()),
+        ("project".to_string(), project.to_owned()),
+    ];
     let list = send_with_fallback(
         seam,
         Method::GET,
@@ -1047,10 +1004,12 @@ async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
         "fetch pinned run by id",
     )
     .await?;
-    extract_runs_array(&list)
-        .into_iter()
-        .find(|r| str_path(r, &["id", "run_id"]) == Some(run_id))
-        .ok_or_else(|| anyhow!("run {run_id:?} not found in /v1/research/runs"))
+    ledger_runs::ensure_complete(&list)?;
+    let mut rows = extract_runs_array(&list);
+    if rows.len() != 1 || !scoped(&rows[0]) {
+        bail!("expected one exact run in the selected project");
+    }
+    Ok(rows.remove(0))
 }
 
 pub async fn run_reproduce(
@@ -1064,7 +1023,11 @@ pub async fn run_reproduce(
         bail!("run ID is required for `hanzo science reproduce`");
     }
     let as_json = args.exec.json || default_json;
-    let raw = fetch_single_run(seam, run_id).await?;
+    let project = args.exec.project.as_deref().unwrap_or("default").trim();
+    if project.is_empty() {
+        bail!("project must not be empty");
+    }
+    let raw = fetch_single_run(seam, project, run_id).await?;
     let pinned = extract_pinned_provenance(run_id, &raw)?;
 
     let req = args
@@ -1271,7 +1234,7 @@ mod tests {
         let runs = vec![
             json!({
                 "id": "r-zen-math",
-                "candidate": "zen7",
+                "reader": "zen7",
                 "benchmark": "aime_2025",
                 "mode": "qualification",
                 "completion": "complete",
@@ -1284,23 +1247,30 @@ mod tests {
             }),
             json!({
                 "id": "r-sota-math",
-                "candidate": "frontier-x",
+                "reader": "frontier-x",
                 "benchmark": "aime_2025",
                 "mode": "qualification",
                 "completion": "complete",
                 "questions": 30,
                 "answered": 30,
                 "passed": 27,
+                "dataset_sha256": VALID_SHA,
             }),
             json!({
                 "id": "r-retracted-fake",
-                "candidate": "zen7",
+                "reader": "zen7",
                 "benchmark": "gpqa_diamond",
                 "status": "retracted",
                 "score": 0.99,
             }),
         ];
 
+        let mut mismatched = runs.clone();
+        mismatched[1]["study"] = json!("another");
+        assert_eq!(
+            build_frontier_report("zen7", &mismatched)["benchmarks"][0]["frontier_model"],
+            "zen7"
+        );
         let frontier = build_frontier_report("zen7", &runs);
         assert_eq!(frontier["retracted_excluded"], json!(1));
         assert_eq!(frontier["benchmarks"].as_array().unwrap().len(), 1);
@@ -1315,14 +1285,31 @@ mod tests {
         assert_eq!(radar["total_dimensions"], json!(1));
 
         let rep = build_scientific_report("zen7", &runs);
-        assert_eq!(rep["qualification_tier"], json!("qualified_verified"));
+        assert_eq!(rep["qualification_tier"], json!("unverified"));
         assert_eq!(rep["retracted_excluded"], json!(1));
-        assert_eq!(rep["provenance_verified"], json!(true));
+        assert_eq!(rep["provenance_verified"], json!(false));
         assert!(rep["runs"][0]["wilson_ci_95"].is_object());
 
         // Unknown model gets zero fabricated scores
         let empty = build_frontier_report("nonexistent-model", &runs);
         assert!(empty["benchmarks"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_model_does_not_resolve_to_a_run_id_or_controller() {
+        let control = target::selector(None, None, Some("agent".into())).unwrap();
+        let subject = target::selector(None, None, Some("answer".into())).unwrap();
+        let r = json!({"completion":"complete","id":"agent","agent_model":"agent","reader":"answer","benchmark":"task"});
+        assert!(!control.accepts(&r));
+        assert!(subject.accepts(&r));
+        assert!(target::selector(Some("a".into()), None, Some("b".into())).is_err());
+        let other = json!({"completion":"complete","id":"other","reader":"agent","benchmark":"task","study":"different"});
+        let verdict = compute_local_compare(&control, &subject, None, &[r, other]);
+        assert_eq!(verdict["comparable"], false);
+        assert_eq!(
+            run_n_and_passed(&json!({"completion":"complete","n":3,"accuracy":0.66})),
+            (3, None)
+        );
     }
 
     #[test]

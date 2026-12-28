@@ -30,6 +30,9 @@ use investigator::Scientist;
 #[path = "science_runs.rs"]
 pub(crate) mod ledger_runs;
 
+#[path = "science_target.rs"]
+pub(crate) mod target;
+
 pub const STUDY_MODES: &[&str] = &[
     "exploratory",
     "confirmatory",
@@ -330,6 +333,9 @@ pub enum ScienceCommand {
     Cancel(CancelArgs),
     /// Compare two models/runs with paired McNemar & Wilson 95% CI (`/v1/science/compare`)
     Compare {
+        /// Scope the ledger to one project
+        #[arg(long, default_value = "default")]
+        project: String,
         /// Baseline model or run ID
         a: Option<String>,
         /// Candidate model or run ID
@@ -403,6 +409,9 @@ pub enum ScienceCommand {
     },
     /// Fail-closed qualification review reconciling expected benchmarks (`POST /v1/science/review`)
     Review {
+        /// Scope the ledger to one project
+        #[arg(long, default_value = "default")]
+        project: String,
         #[arg(long)]
         study: String,
         #[arg(long)]
@@ -4250,6 +4259,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         | Some(ScienceCommand::Evolve(_)) => unreachable!(),
         Some(ScienceCommand::Other(words)) => Err(super::verb::refuse("science", &words)),
         Some(ScienceCommand::Compare {
+            project,
             a,
             b,
             study,
@@ -4262,6 +4272,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         }) => {
             crate::commands::science_highlevel::run_compare(
                 &seam,
+                &project,
                 a,
                 b,
                 study,
@@ -4359,6 +4370,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             emit(&val, json || default_json)
         }
         Some(ScienceCommand::Review {
+            project,
             study,
             candidate,
             benchmarks,
@@ -4376,64 +4388,39 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 validate_run_identity(&study, b, &mode)?;
             }
             let body = json!({
+                "project": project,
                 "study_id": study,
                 "candidate_id": candidate,
                 "required_mode": mode,
                 "expected_benchmarks": benchmarks,
             });
             let live_token = seam.current_token()?;
-            let val = if confined_science_route(&live_token, "/v1/research/runs") {
-                let raw = seam
-                    .send_json(
-                        Method::GET,
-                        "/v1/research/runs",
-                        &[format!("study={}", enc(&study))],
-                        None,
-                        "fetch study runs for local fail-closed reconciliation",
-                    )
-                    .await?;
-                let runs = raw
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let verdict =
-                    reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
-                serde_json::to_value(verdict)?
-            } else {
+            if !confined_science_route(&live_token, "/v1/research/runs") {
                 match seam
                     .send_json(
                         Method::POST,
                         "/v1/science/review",
                         &[],
                         Some(body),
-                        "run fail-closed science qualification review",
+                        "review Science qualification evidence",
                     )
                     .await
                 {
-                    Ok(v) => v,
-                    Err(e) if is_science_unavailable_error(&e) => {
-                        let raw = seam
-                            .send_json(
-                                Method::GET,
-                                "/v1/research/runs",
-                                &[format!("study={}", enc(&study))],
-                                None,
-                                "fetch study runs for local fail-closed reconciliation",
-                            )
-                            .await?;
-                        let runs = raw
-                            .get("data")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let verdict =
-                            reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
-                        serde_json::to_value(verdict)?
+                    Ok(v) => {
+                        ledger_runs::ensure_complete(&v)?;
+                        return emit(&v, json || default_json);
                     }
+                    Err(e) if is_science_unavailable_error(&e) => {}
                     Err(e) => return Err(e),
                 }
-            };
+            }
+            let runs =
+                ledger_runs::all_for_study(&seam, &project, Some(&study), Some(&candidate)).await?;
+            let verdict = reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
+            let mut val = serde_json::to_value(verdict)?;
+            val["source"] = json!("local_reconciliation");
+            val["assessment_only"] = json!(true);
+            val["promoted"] = json!(false);
             emit(&val, json || default_json)
         }
         Some(ScienceCommand::Publish {

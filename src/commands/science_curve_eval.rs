@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{find_checkpoint, validate_suite, PromotionGate, CURVE_SUITES, EXCLUSION_MANIFEST};
-use crate::commands::product::{enc, HttpStatusError, Seam};
+use crate::commands::product::{HttpStatusError, Seam};
 
 const GATEWAY_HOSTS: &[&str] = &[
     "api.hanzo.ai",
@@ -151,27 +151,56 @@ pub(crate) async fn fetch_promotion_gate(
     study: &str,
     drift: Option<f64>,
 ) -> Result<PromotionGate> {
-    let q = [format!("study={}", enc(study)), "candidate=zen7_10k".into()];
-    let resp = seam
-        .send_json(
-            Method::GET,
-            "/v1/science/runs",
-            &q,
-            None,
-            "fetch zen7_10k runs",
-        )
-        .await
-        .unwrap_or_default();
-    let (mut suites, mut measured) = (HashSet::new(), drift);
-    for r in jrows(&resp, &["data", "runs"]) {
-        if jstr(r, &["candidate_id", "candidate"]) == "zen7_10k" {
-            let b = jstr(r, &["benchmark_id", "benchmark"]);
-            if CURVE_SUITES.contains(&b) {
-                suites.insert(b.to_string());
-            }
-            measured =
-                measured.or_else(|| r.get("protected_canary_drift_pp").and_then(Value::as_f64));
+    let runs =
+        crate::commands::science::ledger_runs::all_for_study(seam, "default", Some(study), None)
+            .await?;
+    gate_from_runs(&runs, drift)
+}
+
+// A declared candidate or controller does not identify the evaluated reader.
+// All four suites must use the same checkpoint. The caller can supply a
+// stricter drift bound, but cannot replace missing evidence or reduce drift.
+fn gate_from_runs(runs: &[Value], drift: Option<f64>) -> Result<PromotionGate> {
+    use crate::commands::science::target;
+    let rung = find_checkpoint("zen7_10k")?;
+    let mut checkpoint = None;
+    let mut suites = HashSet::new();
+    let mut measured: Option<f64> = None;
+    for r in runs {
+        if !target::active(r)
+            || !(target::matches(r, rung.id) || target::matches(r, rung.model_ref))
+        {
+            continue;
         }
+        let b = jstr(r, &["benchmark"]);
+        if !CURVE_SUITES.contains(&b) {
+            continue;
+        }
+        if !crate::commands::science_highlevel::run_has_verified_provenance(r)
+            || target::accuracy(r).is_none()
+        {
+            bail!("Incomplete or unverified zen7_10k suite {b}");
+        }
+        let sha = target::checkpoint(r).context("missing zen7_10k checkpoint")?;
+        if checkpoint
+            .replace(sha)
+            .is_some_and(|previous| previous != sha)
+        {
+            bail!("zen7_10k evaluations name different checkpoints");
+        }
+        suites.insert(b.to_owned());
+        for m in jrows(r, &["measures"]) {
+            if m["metric"] == "protected_canary_drift_pp" {
+                let d = m["value"].as_f64().context("missing canary measurement")?;
+                measured = Some(measured.unwrap_or(0.0).max(d.abs()));
+            }
+        }
+    }
+    if let Some(d) = drift {
+        if !d.is_finite() {
+            bail!("invalid canary drift")
+        }
+        measured = measured.map(|m| m.max(d.abs()));
     }
     let mut evaluated_suites: Vec<String> = suites.into_iter().collect();
     evaluated_suites.sort();
