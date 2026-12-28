@@ -435,7 +435,7 @@ pub enum ScienceCommand {
     Curve(crate::commands::science_curve::CurveArgs),
     /// Emit a live agent heartbeat (`POST /v1/zoo/agents/heartbeat`, `--done` -> `DELETE /v1/zoo/agents/<id>`)
     Heartbeat(Box<crate::commands::science_fleet::HeartbeatArgs>),
-    /// Show the live Zoo Science agent fleet table and active collision/stale alerts (`GET /v1/zoo/fleet`)
+    /// Show private agent self-reports and Cloud alerts. Use `hanzo zoo fleet` for managed execution evidence
     Fleet(crate::commands::science_fleet::FleetArgs),
     /// Recorded research artifacts (`artifacts get <sha256>`)
     Artifacts {
