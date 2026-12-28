@@ -98,7 +98,7 @@ pub struct ZooArgs {
     #[arg(long = "include-private", global = true)]
     pub include_private: bool,
 
-    /// Emit machine-readable JSON (or NDJSON for `stream`)
+    /// Emit machine-readable JSON (or NDJSON for `watch`)
     #[arg(long, global = true)]
     pub json: bool,
 }
@@ -266,7 +266,7 @@ pub enum ZooCommand {
     /// Liveness & upstream readiness of `/v1/zoo` (`GET /v1/zoo/health`)
     Health,
 
-    /// Stream live SSE events (`snapshot`, `generation_updated`, `status_update`) from `GET /v1/zoo/stream` (zero polling)
+    /// Watch authorized catalog snapshots and changes over SSE. Use `zoo fleet` for job and worker evidence.
     #[command(name = "watch", visible_alias = "stream")]
     Stream {
         /// Optional species filter

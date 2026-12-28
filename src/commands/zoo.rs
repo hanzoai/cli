@@ -1,7 +1,6 @@
 //! Hanzo Zoo catalog, private research records and live events.
 
 use std::io::Write;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hanzo_client::zoo_types::{
@@ -23,7 +22,8 @@ use crate::iam::paths::DEFAULT_BRAND;
 #[path = "zoo_tests.rs"]
 mod tests;
 
-const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+#[path = "zoo_watch.rs"]
+mod watch;
 
 fn build_client(seam: &Seam, explicit_org: Option<&str>, cfg_org: Option<&str>) -> Result<ZooClient<Http>> {
     let base = seam.http_base_url();
@@ -60,17 +60,23 @@ fn emit<T: Serialize>(
 /// Entry point wired from `cli_dispatch::dispatch`.
 pub async fn run(cfg: &mut Config, args: ZooArgs) -> Result<()> {
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let client = build_client(&seam, args.zoo_org.as_deref(), cfg.org.as_deref())?;
+    let org = args.zoo_org.clone();
     let mut stdout = std::io::stdout().lock();
-    execute(&client, args, &mut stdout).await
+    execute(
+        || build_client(&seam, org.as_deref(), cfg.org.as_deref()),
+        args,
+        &mut stdout,
+    )
+    .await
 }
 
-/// Core testable executor taking a [`ZooClient`] and output writer.
+/// Reopen the same IAM-scoped client when the server rotates its stream.
 pub(crate) async fn execute(
-    client: &ZooClient<Http>,
+    open: impl Fn() -> Result<ZooClient<Http>>,
     args: ZooArgs,
     out: &mut impl Write,
 ) -> Result<()> {
+    let client = open()?;
     let as_json = args.json;
     let org = args.zoo_org.clone();
     let include_private = args.include_private;
@@ -82,7 +88,7 @@ pub(crate) async fn execute(
     let cmd = args.command.unwrap_or(ZooCommand::Overview);
     match cmd {
         ZooCommand::Research(command) => {
-            return super::zoo_research::run(client, &scope, command, as_json, out).await;
+            return super::zoo_research::run(&client, &scope, command, as_json, out).await;
         }
         ZooCommand::Overview => {
             let res = client.overview(&scope).await?;
@@ -149,7 +155,7 @@ pub(crate) async fn execute(
             emit(&res, as_json, zoo_render::render_models, out)?;
         }
         ZooCommand::Model { id } if super::zoo_research::is_generation(&id) => {
-            return super::zoo_research::show_generation(client, &scope, &id, as_json, out).await;
+            return super::zoo_research::show_generation(&client, &scope, &id, as_json, out).await;
         }
         ZooCommand::Model { id } => {
             let res = client.model(&id, &scope).await?;
@@ -259,7 +265,7 @@ pub(crate) async fn execute(
                 org,
                 include_private,
             };
-            stream_to_writer(client, &query, as_json, out).await?;
+            watch::stream_to_writer(client, open, &query, as_json, out).await?;
         }
         ZooCommand::Dashboard { open } => {
             let url = if client.base_url().trim_end_matches('/') == "https://api.hanzo.ai" {
@@ -475,23 +481,4 @@ pub(crate) async fn execute(
         }
     }
     Ok(())
-}
-
-/// True event-driven SSE stream over HTTP (`GET /v1/zoo/stream`) until EOF or Ctrl-C.
-/// Zero polling, zero sleep.
-pub(crate) async fn stream_to_writer(
-    client: &ZooClient<Http>,
-    query: &ZooStreamQuery,
-    as_json: bool,
-    out: &mut impl Write,
-) -> Result<()> {
-    let mut written = Ok(());
-    tokio::select! {
-        stopped = tokio::signal::ctrl_c() => stopped.context("listening for interrupt")?,
-        stream = client.stream_events(query, STREAM_CONNECT_TIMEOUT, |event| {
-            written = writeln!(out, "{}", zoo_render::render_sse_event(&event, as_json)).and_then(|_| out.flush());
-            written.is_ok()
-        }) => stream?,
-    }
-    written.context("writing Zoo events")
 }

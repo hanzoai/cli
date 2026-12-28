@@ -920,72 +920,45 @@ pub fn render_sse_event(ev: &ZooSseEvent, as_json: bool) -> String {
         .as_deref()
         .map(|i| format!(" #{i}"))
         .unwrap_or_default();
-    match ev.event.as_str() {
-        "snapshot" => {
-            let vis = ev.data["visibility"].as_str().unwrap_or("public");
-            let fam_count = ev.data["families"]
-                .as_array()
-                .map(Vec::len)
-                .unwrap_or(0);
-            let upd_count = ev.data["updates"].as_array().map(Vec::len).unwrap_or(0);
-            format!("[snapshot{id_part}] visibility={vis} species={fam_count} updates={upd_count}")
-        }
-        "generation_updated" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let id = ev.data["id"].as_str().unwrap_or("-");
-            let stage = ev.data["stage"].as_str().unwrap_or("-");
-            let bf16 = ev.data["gate"]["bf16_gates_passed"].as_i64().unwrap_or(0);
-            let quant = ev.data["gate"]["quant_gates_passed"].as_i64().unwrap_or(0);
-            let total = ev.data["gate"]["gate_total"].as_i64().unwrap_or(12);
-            format!(
-                "[generation_updated{id_part}] {sp}/{id} stage={stage} gates=BF16:{bf16}/{total},Q:{quant}/{total}"
-            )
-        }
-        "status_update" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let gen = ev.data["generation"].as_str().unwrap_or("-");
-            let kind = ev.data["kind"].as_str().unwrap_or("note");
-            let title = ev.data["title"].as_str().unwrap_or("");
-            format!("[status_update{id_part}] {sp}/{gen} ({kind}) {title}")
-        }
-        "lease_claimed" | "lease_renewed" | "lease_released" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let gen = ev.data["generation"].as_str().unwrap_or("-");
-            let holder = ev.data["holder"].as_str().unwrap_or("-");
-            let token = ev.data["fencing_token"].as_u64().unwrap_or(0);
-            let track = ev.data["track"].as_str().unwrap_or("");
-            let track_part = if track.is_empty() {
-                String::new()
-            } else {
-                format!(" track={track}")
-            };
-            format!(
-                "[{}{id_part}] {sp}/{gen} holder={holder} token=#{token}{track_part}",
-                ev.event
-            )
-        }
-        "audit_updated" | "audit_confirmed" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let gen = ev.data["generation"].as_str().unwrap_or("-");
-            let artifact = ev.data["artifact"].as_str().unwrap_or("-");
-            let confirmed = ev.data["confirmed"].as_bool().unwrap_or(false);
-            format!(
-                "[{}{id_part}] {sp}/{gen} artifact={artifact} confirmed={confirmed}",
-                ev.event
-            )
-        }
-        other => format!("[{other}{id_part}] {}", ev.raw_data),
+    if ev.event == "snapshot" {
+        let (Some(vis), Some(families), Some(updates)) = (
+            ev.data["visibility"].as_str(),
+            ev.data["families"].as_array(),
+            ev.data["updates"].as_array(),
+        ) else {
+            return "[snapshot] Catalog unavailable".into();
+        };
+        return format!(
+            "[snapshot{id_part}] visibility={vis} families={} recent_updates={}",
+            families.len(),
+            updates.len()
+        );
+    }
+    // Cloud intentionally omits details from invalidations until the caller
+    // requests a new authorized read. There is no gate score in this frame.
+    format!("[{}{id_part}] Catalog changed", ev.event)
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn notifications_never_imply_scores_or_workers() {
+        let event = ZooSseEvent {
+            event: "generation_updated".into(),
+            id: Some("1".into()),
+            data: serde_json::json!({}),
+            raw_data: "{}".into(),
+        };
+        assert_eq!(
+            render_sse_event(&event, false),
+            "[generation_updated #1] Catalog changed"
+        );
+        let ndjson = render_sse_event(&event, true);
+        let value: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
+        assert_eq!(value["data"], serde_json::json!({}));
+        assert_eq!(value["id"], "1");
+        assert!(!ndjson.contains('\n'));
     }
 }

@@ -62,7 +62,7 @@ impl ZooClient<Http> {
 
     /// Open a live event-driven SSE stream (`GET /v1/zoo/stream`) with zero
     /// polling. Returns the underlying streaming [`reqwest::Response`] once the
-    /// server answers `2xx`.
+    /// server answers `200` with the SSE content type.
     pub async fn open_stream(
         &self,
         query: &ZooStreamQuery,
@@ -94,12 +94,12 @@ impl ZooClient<Http> {
         if let Some(org) = self.effective_org(query.org.as_deref()) {
             req = req.header("X-Org-Id", org);
         }
-        let resp = req.send().await.map_err(|e| Error::Wire {
-            url: url.clone(),
-            cause: e.to_string(),
-        })?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| interrupted(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
+        if status != 200 {
             let text = resp.text().await.unwrap_or_default();
             let body = if text.is_empty() {
                 Value::Null
@@ -123,54 +123,188 @@ impl ZooClient<Http> {
         Ok(resp)
     }
 
-    /// Stream live SSE events from `GET /v1/zoo/stream` until EOF or until
-    /// `on_event` returns `false`. Zero polling, zero sleep.
+    /// Read one authorized Zoo session. Only a callback that returns false
+    /// closes successfully. On disconnect obtain a new snapshot, as event
+    /// sequence numbers are local to each connection.
     pub async fn stream_events(
         &self,
         query: &ZooStreamQuery,
         connect_timeout: Duration,
         mut on_event: impl FnMut(ZooSseEvent) -> bool,
     ) -> Result<(), Error> {
-        let mut resp = self.open_stream(query, connect_timeout).await?;
-        let mut parser = ZooSseParser::default();
-        // Chunk boundaries can split a Unicode codepoint. Decode complete lines only.
-        let mut pending = Vec::new();
-        let mut size = 0;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| Error::Wire {
-            url: "/v1/zoo/stream".into(),
-            cause: e.without_url().to_string(),
-        })? {
-            for bytes in chunk.split_inclusive(|b| *b == b'\n') {
-                size += bytes.len();
-                if size > 4 * 1024 * 1024 {
-                    return Err(Error::Wire {
-                        url: "/v1/zoo/stream".into(),
-                        cause: "SSE frame exceeds 4 MiB".into(),
-                    });
-                }
-                pending.extend_from_slice(bytes);
-                if bytes.last() != Some(&b'\n') {
-                    continue;
-                }
-                let line = std::str::from_utf8(&pending)
-                    .map_err(|_| Error::Wire {
-                        url: "/v1/zoo/stream".into(),
-                        cause: "Invalid UTF-8 in Zoo stream".into(),
-                    })?
-                    .trim_end_matches(['\r', '\n']);
-                if line.is_empty() {
-                    size = 0;
-                }
-                if let Some(event) = parser.feed_line(line) {
-                    if !on_event(event) {
-                        return Ok(());
-                    }
-                }
-                pending.clear();
+        use tokio::time::{timeout_at, Instant};
+
+        let deadline = Instant::now() + connect_timeout;
+        let mut resp = timeout_at(deadline, self.open_stream(query, connect_timeout))
+            .await
+            .map_err(|_| interrupted("Zoo stream connection timed out"))??;
+        let mut frames = StreamFrames::new(query.include_private);
+        loop {
+            let idle = if frames.next == 0 {
+                deadline
+            } else {
+                Instant::now() + STREAM_IDLE
+            };
+            let Some(chunk) = timeout_at(idle, resp.chunk())
+                .await
+                .map_err(|_| interrupted("Zoo stream stopped responding"))?
+                .map_err(|e| interrupted(e.without_url().to_string()))?
+            else {
+                return Err(frames.end());
+            };
+            if !frames.feed(&chunk, &mut on_event)? {
+                return Ok(());
             }
         }
-        // Never publish a torn or unframed event at EOF.
+    }
+}
+
+const STREAM_PATH: &str = "/v1/zoo/stream";
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+// The server emits comments every 25 seconds, including quiet sessions.
+const STREAM_IDLE: Duration = Duration::from_secs(75);
+
+fn interrupted(cause: impl Into<String>) -> Error {
+    Error::Wire {
+        url: STREAM_PATH.into(),
+        cause: cause.into(),
+    }
+}
+
+fn invalid_frame(cause: &str) -> Error {
+    Error::Decode {
+        status: 200,
+        source: serde::de::Error::custom(cause),
+    }
+}
+
+// Each connection is independently authorized. Zoo starts with a complete
+// snapshot, then emits empty change notifications numbered from one. A
+// notification never carries a result, a gate decision or a fleet update.
+struct StreamFrames {
+    private: bool,
+    next: u64,
+    parser: ZooSseParser,
+    pending: Vec<u8>,
+    size: usize,
+}
+
+impl StreamFrames {
+    fn new(private: bool) -> Self {
+        Self {
+            private,
+            next: 0,
+            parser: ZooSseParser::default(),
+            pending: Vec::new(),
+            size: 0,
+        }
+    }
+
+    fn accept(&mut self, event: &ZooSseEvent) -> Result<(), Error> {
+        let payload = &event.data;
+        if self.next == 0 {
+            let visibility = if self.private {
+                "private_included"
+            } else {
+                "public"
+            };
+            if event.event != "snapshot"
+                || event.id.is_some()
+                || !payload.as_object().is_some_and(|map| {
+                    map.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "timestamp" | "visibility" | "families" | "summary" | "updates"
+                        )
+                    })
+                })
+                || payload.get("visibility").and_then(Value::as_str) != Some(visibility)
+                || !["families", "updates"].into_iter().all(|key| {
+                    payload
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .is_some_and(|records| records.iter().all(Value::is_object))
+                })
+                || !payload.get("summary").is_some_and(Value::is_object)
+                || !payload
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(invalid_frame(
+                    "Zoo stream requires a complete snapshot in the requested scope",
+                ));
+            }
+        } else {
+            let allowed = event.event == "publication_changed"
+                || self.private
+                    && matches!(
+                        event.event.as_str(),
+                        "generation_updated"
+                            | "status_update"
+                            | "revision_saved"
+                            | "update_posted"
+                            | "model_updated"
+                            | "gate_updated"
+                            | "lease_claimed"
+                            | "lease_renewed"
+                            | "lease_released"
+                            | "audit_updated"
+                            | "audit_confirmed"
+                    );
+            if !allowed || !payload.as_object().is_some_and(|data| data.is_empty()) {
+                return Err(invalid_frame("unexpected Zoo change notification"));
+            }
+            if event.id.as_deref().and_then(|s| s.parse::<u64>().ok()) != Some(self.next) {
+                return Err(interrupted(
+                    "Zoo event sequence changed, a fresh snapshot is required",
+                ));
+            }
+        }
+        self.next += 1;
         Ok(())
+    }
+
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        on_event: &mut impl FnMut(ZooSseEvent) -> bool,
+    ) -> Result<bool, Error> {
+        for bytes in chunk.split_inclusive(|b| *b == b'\n') {
+            self.size += bytes.len();
+            if self.size > MAX_FRAME_BYTES {
+                return Err(invalid_frame("SSE frame exceeds 4 MiB"));
+            }
+            self.pending.extend_from_slice(bytes);
+            if bytes.last() != Some(&b'\n') {
+                continue;
+            }
+            let line = std::str::from_utf8(&self.pending)
+                .map_err(|_| invalid_frame("invalid UTF-8 in Zoo stream"))?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                self.size = 0;
+            }
+            let event = self.parser.feed_line(line);
+            self.pending.clear();
+            if let Some(event) = event {
+                self.accept(&event)?;
+                if !on_event(event) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn end(&self) -> Error {
+        interrupted(if self.next == 0 {
+            "Zoo stream closed before an authorized snapshot"
+        } else if self.size != 0 {
+            "Zoo stream closed with an incomplete event"
+        } else {
+            "Zoo stream ended, a fresh snapshot is required"
+        })
     }
 }
 
@@ -756,223 +890,5 @@ fn encode_query(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    async fn spawn_mock_http(
-        responses: Vec<(&'static str, String)>,
-    ) -> (String, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_bg = Arc::clone(&seen);
-        tokio::spawn(async move {
-            for (content_type, body) in responses {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 16384];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                seen_bg.lock().unwrap().push(req);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        (format!("http://127.0.0.1:{}", addr.port()), seen)
-    }
-
-    #[test]
-    fn url_helpers_and_sse_parser() {
-        let client = ZooClient::new()
-            .base("https://api.hanzo.ai/")
-            .org("hanzo");
-        assert_eq!(client.dashboard_url(), "https://api.hanzo.ai/v1/zoo/dashboard");
-        let stream_url = client.stream_url(&ZooStreamQuery {
-            species: Some("zen".to_string()),
-            include_private: true,
-            ..Default::default()
-        });
-        assert_eq!(
-            stream_url,
-            "https://api.hanzo.ai/v1/zoo/stream?species=zen&org=hanzo&include_private=true"
-        );
-
-        let mut parser = ZooSseParser::default();
-        assert!(parser.feed_line(": heartbeat").is_none());
-        assert!(parser.feed_line("id: 7").is_none());
-        assert!(parser.feed_line("event: generation_updated").is_none());
-        assert!(parser
-            .feed_line(r#"data: {"id":"zen7","stage":"public"}"#)
-            .is_none());
-        let ev = parser.feed_line("").expect("emits frame on blank line");
-        assert_eq!(ev.event, "generation_updated");
-        assert_eq!(ev.id.as_deref(), Some("7"));
-        assert_eq!(ev.data["id"], json!("zen7"));
-    }
-
-    #[tokio::test]
-    async fn sdk_covers_read_write_and_sse_over_loopback() {
-        let overview_body = json!({
-            "visibility": "public",
-            "models": {"total": 18, "by_family": {"Zen 7": 4}},
-            "studies_total": 6,
-            "runs_total": 42,
-            "datasets_total": 10,
-            "confirmed_improvements": 5,
-            "falsifications": 2,
-            "scientific_credit": 7,
-            "satori_milestones": [],
-            "federated": {"mode": "spec_and_reference", "recorded_rounds": 0, "specs": ["ZIP-0410"], "governance_url": "https://zips.zoo.ngo"},
-            "memory_banks": {"total": 3, "public_count": 2, "endpoint": "/v1/zoo/memory-banks", "commons_total": 9, "commons_public": 7, "commons_endpoint": "/v1/zoo/commons", "marketplace_url": "https://zoo.network"},
-            "chain": {"status": "live", "zoo_chain_id": 200200, "zoo_height": 1234, "zoo_has_quorum": true, "hanzo_chain_id": 36963, "hanzo_height": 5678, "hanzo_has_quorum": true}
-        })
-        .to_string();
-
-        let update_gen_body = json!({
-            "visibility": "private_included",
-            "family": "zen",
-            "species": "zen",
-            "generation": {
-                "id": "zen7",
-                "family": "zen",
-                "species": "zen",
-                "name": "Zen 7",
-                "stage": "gating",
-                "visibility": "public",
-                "owner": "zen-release",
-                "sha256_verified": true,
-                "gate": {"program": "hanzo-gate-dual-12", "gate_total": 12, "bf16_gates_passed": 12, "quant_gates_passed": 12, "certified": true, "receipt_refs": []},
-                "blockers": []
-            },
-            "benchmarks": {},
-            "recent_runs": [],
-            "recent_updates": []
-        })
-        .to_string();
-
-        let post_update_body = json!({
-            "visibility": "private_included",
-            "update": {
-                "id": "upd_1",
-                "family": "zen",
-                "species": "zen",
-                "generation": "zen7",
-                "kind": "gate",
-                "title": "Dual 12/12 PASS",
-                "body": "BF16 + PTQ1_0 verified",
-                "commit_sha": "abc1234",
-                "visibility": "public",
-                "actor": "z",
-                "created_at": "2026-12-27T21:00:00Z"
-            }
-        })
-        .to_string();
-
-        let (base, seen) = spawn_mock_http(vec![
-            ("application/json", overview_body),
-            ("application/json", update_gen_body),
-            ("application/json", post_update_body),
-        ])
-        .await;
-
-        let client = ZooClient::with_token("secret-tok")
-            .base(base)
-            .org("hanzo");
-
-        let ov = client
-            .overview(&ScopeQuery::public().include_private(true))
-            .await
-            .unwrap();
-        assert_eq!(ov.models.total, 18);
-        assert_eq!(ov.chain.zoo_height, 1234);
-
-        let updated = client
-            .update_generation(
-                "zen",
-                "zen7",
-                &UpdateGenerationRequest {
-                    stage: Some("gating".to_string()),
-                    bf16_gates_passed: Some(12),
-                    quant_gates_passed: Some(12),
-                    gate_total: Some(12),
-                    sha256_verified: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(updated.generation.gate.certified);
-
-        let posted = client
-            .post_update(
-                "zen",
-                "zen7",
-                &PostUpdateRequest {
-                    kind: "gate".to_string(),
-                    title: "Dual 12/12 PASS".to_string(),
-                    body: Some("BF16 + PTQ1_0 verified".to_string()),
-                    commit_sha: Some("abc1234".to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(posted.update.id, "upd_1");
-
-        let reqs = seen.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
-        assert!(reqs[0].starts_with("GET /v1/zoo/overview?org=hanzo&include_private=true "));
-        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer secret-tok"));
-        assert!(reqs[0].to_ascii_lowercase().contains("x-org-id: hanzo"));
-        assert!(reqs[1].starts_with("PUT /v1/zoo/families/zen/generations/zen7 "));
-        assert!(reqs[2].starts_with("POST /v1/zoo/families/zen/generations/zen7/updates "));
-    }
-
-    #[tokio::test]
-    async fn sdk_streams_sse_frames_without_polling() {
-        let sse = concat!(
-            "event: snapshot\n",
-            "data: {\"visibility\":\"public\",\"families\":[]}\n\n",
-            "id: 42\n",
-            "event: status_update\n",
-            "data: {\"id\":\"u1\",\"family\":\"zen\",\"generation\":\"zen7\",\"kind\":\"gate\",\"title\":\"12/12 PASS\"}\n\n"
-        )
-        .to_string();
-        let (base, seen) = spawn_mock_http(vec![("text/event-stream", sse)]).await;
-        let client = ZooClient::with_token("tok-sse").base(base).org("hanzo");
-
-        let mut received = Vec::new();
-        client
-            .stream_events(
-                &ZooStreamQuery {
-                    include_private: true,
-                    ..Default::default()
-                },
-                Duration::from_secs(5),
-                |ev| {
-                    received.push(ev);
-                    true
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(received.len(), 2);
-        assert_eq!(received[0].event, "snapshot");
-        assert_eq!(received[1].event, "status_update");
-        assert_eq!(received[1].id.as_deref(), Some("42"));
-        let reqs = seen.lock().unwrap();
-        assert!(reqs[0].starts_with("GET /v1/zoo/stream?org=hanzo&include_private=true "));
-        assert!(reqs[0].to_ascii_lowercase().contains("accept: text/event-stream"));
-        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer tok-sse"));
-    }
-}
+#[path = "zoo_tests.rs"]
+mod tests;
