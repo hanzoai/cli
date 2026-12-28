@@ -1128,6 +1128,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     let timeout_secs = args.exec.timeout_secs()?;
     let out_str = out_path.display().to_string();
     let opts = GpuQueueDispatchOptions {
+        target_model: args.exec.model.clone(),
         command: build_remote_compile_command(
             &from,
             &domain,

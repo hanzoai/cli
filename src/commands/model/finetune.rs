@@ -413,6 +413,7 @@ pub async fn run(cfg: &mut Config, args: FinetuneArgs) -> Result<()> {
             let out = dispatch_gpu_queue(
                 &seam,
                 &GpuQueueDispatchOptions {
+                    target_model: plan.model.clone(),
                     command: remote_cmd,
                     target: plan.dispatch_target(),
                     min_memory_gb: plan.vram_gib.map(|v| v as f64),

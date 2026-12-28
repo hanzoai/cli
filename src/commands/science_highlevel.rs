@@ -1087,6 +1087,7 @@ pub async fn run_reproduce(
     let out = dispatch_gpu_queue(
         seam,
         &GpuQueueDispatchOptions {
+            target_model: pinned.model.clone(),
             command: replay_cmd,
             target: plan.dispatch_target(),
             min_memory_gb: plan.vram_gib.map(|v| v as f64),

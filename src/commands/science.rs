@@ -23,6 +23,10 @@ use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::jobs::{activity_pages as pages, describe_activity};
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
+#[path = "science_investigator.rs"]
+mod investigator;
+use investigator::Scientist;
+
 #[path = "science_runs.rs"]
 pub(crate) mod ledger_runs;
 
@@ -570,6 +574,9 @@ pub struct RunCreateArgs {
     pub expected_questions: i64,
     #[arg(long, default_value_t = 0)]
     pub answered: i64,
+    /// Declared investigator ID, separate from IAM identity and execution evidence
+    #[arg(long)]
+    pub agent_id: Option<String>,
     #[arg(long = "agent-model")]
     pub agent_model: Option<String>,
     #[arg(long = "agent-harness")]
@@ -613,179 +620,23 @@ pub struct RunCreateArgs {
     pub exec: ExecFlags,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ResolvedAgentAttribution {
-    agent_model: Option<String>,
-    agent_harness: Option<String>,
-    mcp_client: String,
-    experiment_group: Option<String>,
-}
-
-fn first_non_empty_env(keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
-
-fn infer_agent_harness_from_env() -> Option<String> {
-    if let Some(h) = first_non_empty_env(&["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]) {
-        return Some(h);
-    }
-    for (env_key, canonical) in [
-        ("CLAUDECODE", "claude-code"),
-        ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
-        ("CODEX_CI", "codex"),
-        ("CODEX_THREAD_ID", "codex"),
-        ("ANTIGRAVITY_AGENT", "antigravity"),
-        ("ANTIGRAVITY_SESSION_ID", "antigravity"),
-        ("OPENCODE", "opencode"),
-        ("CURSOR_TRACE_ID", "cursor"),
-    ] {
-        if first_non_empty_env(&[env_key]).is_some() {
-            return Some(canonical.to_string());
-        }
-    }
-    None
-}
-
-fn infer_agent_model_from_env() -> Option<String> {
-    first_non_empty_env(&[
-        "HANZO_AGENT_MODEL",
-        "AGENT_MODEL",
-        "ANTHROPIC_MODEL",
-        "OPENAI_MODEL",
-    ])
-}
-
-fn resolve_agent_attribution(
-    agent_model: Option<String>,
-    agent_harness: Option<String>,
-    mcp_client: Option<String>,
-    experiment_group: Option<String>,
-) -> ResolvedAgentAttribution {
-    let model = non_empty_opt(agent_model).or_else(infer_agent_model_from_env);
-    let harness = non_empty_opt(agent_harness).or_else(infer_agent_harness_from_env);
-    let mcp = non_empty_opt(mcp_client)
-        .or_else(|| first_non_empty_env(&["HANZO_MCP_CLIENT"]))
-        .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
-    let group = non_empty_opt(experiment_group)
-        .or_else(|| first_non_empty_env(&["HANZO_EXPERIMENT_GROUP"]));
-    ResolvedAgentAttribution {
-        agent_model: model,
-        agent_harness: harness,
-        mcp_client: mcp,
-        experiment_group: group,
-    }
-}
-
-fn build_scientist_v1_by(
-    agent_model: Option<&str>,
-    agent_harness: Option<&str>,
-    mcp_client: Option<&str>,
-    experiment_group: Option<&str>,
-) -> Option<String> {
-    let model = agent_model.map(str::trim).filter(|s| !s.is_empty());
-    let harness = agent_harness.map(str::trim).filter(|s| !s.is_empty());
-    if model.is_none() && harness.is_none() {
-        return None;
-    }
-    let agent_id = match (harness, model) {
-        (Some(h), Some(m)) => format!("{h}:{m}"),
-        (Some(h), None) => h.to_string(),
-        (None, Some(m)) => format!("agent:{m}"),
-        (None, None) => return None,
-    };
-    let mut obj = Map::new();
-    obj.insert("schema".into(), json!("scientist/v1"));
-    obj.insert("agent_id".into(), json!(agent_id));
-    if let Some(m) = model {
-        obj.insert("model".into(), json!(m));
-        obj.insert("agent_model".into(), json!(m));
-    }
-    if let Some(h) = harness {
-        obj.insert("harness".into(), json!(h));
-        obj.insert("agent_harness".into(), json!(h));
-    }
-    if let Some(c) = mcp_client.map(str::trim).filter(|s| !s.is_empty()) {
-        obj.insert("mcp_client".into(), json!(c));
-    }
-    if let Some(g) = experiment_group.map(str::trim).filter(|s| !s.is_empty()) {
-        obj.insert("experiment_group".into(), json!(g));
-    }
-    if let Some(host) = first_non_empty_env(&["HOSTNAME"]) {
-        obj.insert("machine".into(), json!(host));
-    }
-    Some(Value::Object(obj).to_string())
-}
-
-struct ScienceOperationRecord<'a> {
-    run_id: &'a str,
-    study_id: Option<&'a str>,
-    benchmark_id: Option<&'a str>,
-    candidate_id: Option<&'a str>,
-    attr: &'a ResolvedAgentAttribution,
-    kind: &'a str,
-    surface: &'a str,
-    status: &'a str,
-    summary: Option<String>,
-}
-
-async fn record_science_operation_best_effort(seam: &Seam, rec: ScienceOperationRecord<'_>) {
-    let rid = rec.run_id.trim();
-    if rid.is_empty() {
-        return;
-    }
-    let mut run_ref = Map::new();
-    run_ref.insert("runId".into(), json!(rid));
-    if let Some(s) = rec.study_id.map(str::trim).filter(|s| !s.is_empty()) {
-        run_ref.insert("studyId".into(), json!(s));
-    }
-    if let Some(b) = rec.benchmark_id.map(str::trim).filter(|s| !s.is_empty()) {
-        run_ref.insert("benchmarkId".into(), json!(b));
-    }
-    if let Some(c) = rec.candidate_id.map(str::trim).filter(|s| !s.is_empty()) {
-        run_ref.insert("candidateId".into(), json!(c));
-    }
-    if let Some(ref m) = rec.attr.agent_model {
-        run_ref.insert("agentModel".into(), json!(m));
-    }
-    if let Some(ref h) = rec.attr.agent_harness {
-        run_ref.insert("agentHarness".into(), json!(h));
-    }
-    if !rec.attr.mcp_client.trim().is_empty() {
-        run_ref.insert("mcpClient".into(), json!(rec.attr.mcp_client));
-    }
-    if let Some(ref g) = rec.attr.experiment_group {
-        run_ref.insert("experimentGroup".into(), json!(g));
-    }
-    let mut body = Map::new();
-    body.insert("kind".into(), json!(rec.kind));
-    body.insert("surface".into(), json!(rec.surface));
-    body.insert(
-        "upstreamRef".into(),
-        json!(format!("/v1/research/runs?id={rid}")),
-    );
-    body.insert("runRef".into(), Value::Object(run_ref));
-    body.insert("status".into(), json!(rec.status));
-    if let Some(sum) = rec.summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        body.insert("summary".into(), json!(sum));
-    }
-    let _ = seam
-        .send_json(
-            Method::POST,
-            "/v1/science/operations",
-            &[],
-            Some(Value::Object(body)),
-            "record science operation pointer",
-        )
-        .await;
-}
-
 #[derive(Args, Debug, Clone, Default)]
 pub struct DispatchJobArgs {
+    /// Declared investigator ID for managed GPU queue activities
+    #[arg(long)]
+    pub agent_id: Option<String>,
+    /// Investigator's model, separate from the workload --model
+    #[arg(long)]
+    pub agent_model: Option<String>,
+    /// Investigator's harness
+    #[arg(long)]
+    pub agent_harness: Option<String>,
+    /// Submitting MCP client label
+    #[arg(long)]
+    pub mcp_client: Option<String>,
+    /// Cohort label for comparing investigators on one experiment
+    #[arg(long)]
+    pub experiment_group: Option<String>,
     /// Workload kind (`build`, `test`, `train`, or `bench`) for `/v1/research/dispatch`
     #[arg(long, value_parser = ["build", "test", "train", "bench"])]
     pub kind: Option<String>,
@@ -840,18 +691,6 @@ pub struct DispatchJobArgs {
     /// Bypass duplicate detection and launch a fresh job
     #[arg(long = "force-new")]
     pub force_new: bool,
-    /// Autonomous agent model driving this dispatch (e.g. `claude-opus-4-6`, `gpt-5.2`)
-    #[arg(long = "agent-model")]
-    pub agent_model: Option<String>,
-    /// Agent harness name (e.g. `claude-code`, `codex`, `antigravity`, `hanzo-dev`)
-    #[arg(long = "agent-harness")]
-    pub agent_harness: Option<String>,
-    /// MCP client identifier
-    #[arg(long = "mcp-client")]
-    pub mcp_client: Option<String>,
-    /// Experiment cohort identifier for cross-agent comparison
-    #[arg(long = "experiment-group")]
-    pub experiment_group: Option<String>,
     /// Subscribe to live SSE stream (`/v1/flow/events`) until terminal completion
     #[arg(long)]
     pub wait: bool,
@@ -862,6 +701,12 @@ pub struct DispatchJobArgs {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuQueueDispatchOptions {
+    pub target_model: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_model: Option<String>,
+    pub agent_harness: Option<String>,
+    pub mcp_client: Option<String>,
+    pub experiment_group: Option<String>,
     pub command: String,
     pub target: Option<String>,
     pub backend: Option<String>,
@@ -873,10 +718,6 @@ pub struct GpuQueueDispatchOptions {
     pub namespace: Option<String>,
     pub study_id: Option<String>,
     pub experiment_id: Option<String>,
-    pub agent_model: Option<String>,
-    pub agent_harness: Option<String>,
-    pub mcp_client: Option<String>,
-    pub experiment_group: Option<String>,
     pub idempotency_key: Option<String>,
     pub force_new: bool,
     pub dry_run: bool,
@@ -991,13 +832,13 @@ impl DispatchJobArgs {
             .ok()
             .flatten()
             .and_then(|p| p.reproducibility_pin(self.exec.model.as_deref(), None));
-        let attr = resolve_agent_attribution(
-            self.agent_model,
-            self.agent_harness,
-            self.mcp_client,
-            self.experiment_group,
-        );
         Ok(GpuQueueDispatchOptions {
+            target_model: investigator::subject(self.exec.model.as_deref()),
+            agent_id: self.agent_id,
+            agent_model: self.agent_model,
+            agent_harness: self.agent_harness,
+            mcp_client: self.mcp_client,
+            experiment_group: self.experiment_group,
             command,
             target,
             backend,
@@ -1009,10 +850,6 @@ impl DispatchJobArgs {
             namespace: non_empty_opt(self.namespace),
             study_id: non_empty_opt(self.study_id),
             experiment_id: non_empty_opt(self.experiment_id),
-            agent_model: attr.agent_model,
-            agent_harness: attr.agent_harness,
-            mcp_client: Some(attr.mcp_client),
-            experiment_group: attr.experiment_group,
             idempotency_key: non_empty_opt(self.idempotency_key),
             force_new: self.force_new,
             dry_run: self.exec.dry_run,
@@ -1023,6 +860,15 @@ impl DispatchJobArgs {
     }
 
     pub fn into_request(self) -> Result<ResearchDispatchRequest> {
+        if self.agent_id.is_some()
+            || self.agent_model.is_some()
+            || self.agent_harness.is_some()
+            || self.mcp_client.is_some()
+            || self.experiment_group.is_some()
+            || self.exec.model.is_some()
+        {
+            bail!("confined Research dispatch does not support investigator or workload model labels. No job was submitted");
+        }
         let kind = self
             .kind
             .as_deref()
@@ -1039,18 +885,6 @@ impl DispatchJobArgs {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
             .to_string();
-        let attr = resolve_agent_attribution(
-            self.agent_model,
-            self.agent_harness,
-            self.mcp_client,
-            self.experiment_group,
-        );
-        let by = build_scientist_v1_by(
-            attr.agent_model.as_deref(),
-            attr.agent_harness.as_deref(),
-            Some(attr.mcp_client.as_str()),
-            attr.experiment_group.as_deref(),
-        );
         let req = ResearchDispatchRequest {
             kind,
             repo: non_empty_opt(self.repo),
@@ -1061,11 +895,7 @@ impl DispatchJobArgs {
             budget_micro_usd: self.budget_micro_usd.or(self.exec.budget_micro_usd()?),
             timeout_seconds: self.timeout_seconds.or(self.exec.timeout_secs()?),
             idempotency_key: non_empty_opt(self.idempotency_key),
-            agent_model: attr.agent_model,
-            agent_harness: attr.agent_harness,
-            mcp_client: Some(attr.mcp_client),
-            experiment_group: attr.experiment_group,
-            by,
+            ..Default::default()
         };
         validate_dispatch_request(&req)?;
         Ok(req)
@@ -1073,6 +903,17 @@ impl DispatchJobArgs {
 }
 
 pub fn validate_dispatch_request(req: &ResearchDispatchRequest) -> Result<()> {
+    // The bounded Research dispatch contract does not persist investigator
+    // labels. Retain the typed fields for callers but never discard a label
+    // silently or allow a client to supply its own IAM author.
+    if req.agent_model.is_some()
+        || req.agent_harness.is_some()
+        || req.mcp_client.is_some()
+        || req.experiment_group.is_some()
+        || req.by.is_some()
+    {
+        bail!("Research dispatch cannot record investigator labels. Use the managed GPU queue instead");
+    }
     let kind = req.kind.trim();
     if !DISPATCH_KINDS.contains(&kind) {
         bail!(
@@ -1373,6 +1214,39 @@ pub(crate) async fn send_with_fallback(
     fallback_body: Option<Value>,
     label: &str,
 ) -> Result<Value> {
+    let (_, value) = send_with_route(
+        seam,
+        method,
+        science_path,
+        science_query,
+        science_body,
+        fallback_path,
+        fallback_query,
+        fallback_body,
+        label,
+    )
+    .await?;
+    Ok(value)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Science,
+    Confined,
+    Fallback,
+}
+
+async fn send_with_route(
+    seam: &Seam,
+    method: Method,
+    science_path: &str,
+    science_query: &[(String, String)],
+    science_body: Option<Value>,
+    fallback_path: &str,
+    fallback_query: &[(String, String)],
+    fallback_body: Option<Value>,
+    label: &str,
+) -> Result<(Route, Value)> {
     // A confined caller must go straight to the existing bounded research
     // surface. The composition route is not permitted by the boundary.
     // Re-read the live token first so missing/empty HANZO_API_KEY_FILE fails closed.
@@ -1386,14 +1260,15 @@ pub(crate) async fn send_with_fallback(
                 fallback_body,
                 label,
             )
-            .await;
+            .await
+            .map(|v| (Route::Confined, v));
     }
     let sq = encode_query(science_query);
     match seam
         .send_json(method.clone(), science_path, &sq, science_body, label)
         .await
     {
-        Ok(val) => Ok(val),
+        Ok(val) => Ok((Route::Science, val)),
         Err(err) if is_science_unavailable_error(&err) => {
             let fq = encode_query(fallback_query);
             seam.send_json(
@@ -1404,6 +1279,7 @@ pub(crate) async fn send_with_fallback(
                 &format!("{label} (fallback {fallback_path})"),
             )
             .await
+            .map(|v| (Route::Fallback, v))
         }
         Err(err) => Err(err),
     }
@@ -2812,34 +2688,6 @@ async fn dispatch_single_gpu_activity(
             enriched_input.insert("experiment_id".into(), json!(exp.trim()));
         }
     }
-    if let Some(ref model) = opts.agent_model {
-        if !model.trim().is_empty() {
-            enriched_input.insert("agent_model".into(), json!(model.trim()));
-        }
-    }
-    if let Some(ref harness) = opts.agent_harness {
-        if !harness.trim().is_empty() {
-            enriched_input.insert("agent_harness".into(), json!(harness.trim()));
-        }
-    }
-    if let Some(ref mcp) = opts.mcp_client {
-        if !mcp.trim().is_empty() {
-            enriched_input.insert("mcp_client".into(), json!(mcp.trim()));
-        }
-    }
-    if let Some(ref group) = opts.experiment_group {
-        if !group.trim().is_empty() {
-            enriched_input.insert("experiment_group".into(), json!(group.trim()));
-        }
-    }
-    if let Some(by) = build_scientist_v1_by(
-        opts.agent_model.as_deref(),
-        opts.agent_harness.as_deref(),
-        opts.mcp_client.as_deref(),
-        opts.experiment_group.as_deref(),
-    ) {
-        enriched_input.insert("by".into(), json!(by));
-    }
     if let Some(ref pin) = opts.reproducibility {
         enriched_input.insert("reproducibility".into(), json!(pin));
     }
@@ -2864,6 +2712,12 @@ async fn dispatch_single_gpu_activity(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let dedup_key = compute_dedup_key(ns, &queue, act_type, &enriched_input, explicit_idem);
+    // Declarations describe the submitter. A new CLI version or another
+    // investigator must never create a duplicate of an existing workload.
+    Scientist::for_queue(opts)?.annotate(&mut enriched_input, opts.target_model.as_deref());
+    if let Some(group) = investigator::group(opts.experiment_group.as_deref())? {
+        enriched_input.insert("experiment_group".into(), json!(group));
+    }
     enriched_input.insert("_dedup_key".into(), json!(dedup_key));
 
     let (jid, rid, req_id) = if opts.force_new {
@@ -2915,6 +2769,7 @@ async fn dispatch_single_gpu_activity(
             }
         }
         if let Some(existing_job) = existing {
+            investigator::check_subject(&existing_job, opts.target_model.as_deref())?;
             let attached = format_dedup_attachment(
                 existing_job,
                 &DedupAttachmentMeta {
@@ -3030,6 +2885,7 @@ async fn dispatch_single_gpu_activity(
             None => Value::Null,
         },
     );
+
     Ok(Value::Object(out))
 }
 
@@ -3500,8 +3356,59 @@ async fn dispatch_science_command(
     } else {
         let req = args.into_request()?;
         let receipt = dispatch_research_job(seam, &req).await?;
-        emit(&serde_json::to_value(receipt)?, as_json)
+        emit_research_receipt(receipt, as_json)
     }
+}
+
+/// Linking happens only after an acknowledged, unconfined Research write.
+/// A failed pointer write must not prompt a retry of the original record.
+async fn link_registration(seam: &Seam, run: &Value, receipt: &Value) {
+    let pointer = match investigator::registration_pointer(run, receipt) {
+        Ok(Some(value)) => value,
+        Ok(None) => return,
+        Err(_) => {
+            eprintln!("Science pointer skipped. Verify the Research receipt before any retry.");
+            return;
+        }
+    };
+    if !seam
+        .current_token()
+        .is_ok_and(|token| !confined_science_route(&token, "/v1/research/runs"))
+    {
+        eprintln!("Research recorded. Session no longer permits Science linking. Do not resubmit.");
+        return;
+    }
+    let linked = seam
+        .send_json(
+            Method::POST,
+            "/v1/science/operations",
+            &[],
+            Some(pointer.clone()),
+            "link planned Research registration",
+        )
+        .await;
+    if !linked.is_ok_and(|saved| investigator::verifies_pointer(&saved, &pointer)) {
+        eprintln!("Research recorded. Verify the separate Science operation before retrying. Do not resubmit the run.");
+    }
+}
+
+fn emit_science_result(response: &Value, requested: &str, as_json: bool) -> Result<()> {
+    let saved = investigator::resolved_run(response, requested)
+        .and_then(|id| runtime::jobs::record_last_run(id, "science", None, "science.run"));
+    emit(response, as_json)?;
+    saved.context("Science already accepted this record but --last could not be saved. Keep the returned receipt and do not resubmit")?;
+    Ok(())
+}
+
+fn emit_research_receipt(receipt: ResearchDispatchReceipt, as_json: bool) -> Result<()> {
+    let saved = runtime::jobs::record_research_dispatch(
+        &receipt.id,
+        &receipt.scheduler_id,
+        &receipt.ledger_receipt_id,
+    );
+    emit(&serde_json::to_value(receipt)?, as_json)?;
+    saved.context("Research already accepted this job but --last could not be saved. Keep the returned receipt and do not resubmit")?;
+    Ok(())
 }
 
 async fn lookup_item_with_research_fallback(
@@ -3834,6 +3741,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     target: plan.dispatch_target(),
                     min_memory_gb: plan.vram_gib.map(|v| v as f64),
                     max_compute_seconds: plan.timeout_secs,
+                    target_model: investigator::subject(model_name.as_deref()),
                     activity_type: Some("research.evolve".to_string()),
                     namespace: Some(DEFAULT_JOBS_NAMESPACE.to_string()),
                     study_id: study,
@@ -3981,6 +3889,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 split,
                 expected_questions,
                 answered,
+                agent_id,
                 agent_model,
                 agent_harness,
                 mcp_client,
@@ -4015,23 +3924,29 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let attr = resolve_agent_attribution(
-                agent_model,
-                agent_harness,
-                mcp_client,
-                experiment_group,
-            );
-            let scientist_by = build_scientist_v1_by(
-                attr.agent_model.as_deref(),
-                attr.agent_harness.as_deref(),
-                Some(attr.mcp_client.as_str()),
-                attr.experiment_group.as_deref(),
-            );
-
+            let explicit_labels = agent_id.is_some()
+                || agent_model.is_some()
+                || agent_harness.is_some()
+                || mcp_client.is_some()
+                || experiment_group.is_some();
+            let experiment_group = investigator::group(experiment_group.as_deref())?;
+            let scientist = Scientist::resolve(
+                agent_id.as_deref(),
+                agent_model.as_deref(),
+                agent_harness.as_deref(),
+                mcp_client.as_deref(),
+            )?;
+            let target_model = investigator::subject(exec.model.as_deref());
+            // A positional target can be a program or benchmark. Only --model
+            // declares the model under test.
             // High-level ergonomic `hanzo science run <target>` (e.g. `hanzo science run satori`)
             if let (Some(tgt), None, None) = (&target_opt, &study_opt, &bench_opt) {
                 crate::commands::science_highlevel::ensure_valid_study_mode(&mode)?;
-                let req = exec.to_request("science.run", Some(tgt.clone()), false)?;
+                let req = exec.to_request(
+                    "science.run",
+                    exec.model.clone().or_else(|| Some(tgt.clone())),
+                    false,
+                )?;
                 let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
                 if exec.dry_run {
                     return runtime::emit_plan(&plan, as_json || j);
@@ -4046,16 +3961,18 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     &seam,
                     &GpuQueueDispatchOptions {
                         command: run_cmd,
+                        target_model,
+                        agent_id: scientist.agent_id,
+                        agent_model: scientist.model,
+                        agent_harness: scientist.harness,
+                        mcp_client: scientist.client,
+                        experiment_group,
                         target: plan.dispatch_target(),
                         min_memory_gb: plan.vram_gib.map(|v| v as f64),
                         max_compute_seconds: timeout_seconds.or(plan.timeout_secs),
                         activity_type: Some("research.bench".to_string()),
                         namespace: Some(DEFAULT_JOBS_NAMESPACE.to_string()),
                         study_id: Some(tgt.clone()),
-                        agent_model: attr.agent_model.clone(),
-                        agent_harness: attr.agent_harness.clone(),
-                        mcp_client: Some(attr.mcp_client.clone()),
-                        experiment_group: attr.experiment_group.clone(),
                         idempotency_key: non_empty_opt(idempotency_key),
                         wait: plan.watch && !plan.detach,
                         wait_timeout_seconds: timeout_seconds.or(plan.timeout_secs),
@@ -4082,10 +3999,10 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             if exec.dry_run {
                 let req = exec.to_request(
                     "science.run",
-                    target_opt
+                    exec.model
                         .clone()
-                        .or_else(|| candidate.clone())
-                        .or_else(|| attr.agent_model.clone()),
+                        .or_else(|| target_opt.clone())
+                        .or_else(|| candidate.clone()),
                     false,
                 )?;
                 let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
@@ -4093,10 +4010,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
             let budget_micro_usd = budget_micro_usd.or(exec.budget_micro_usd()?);
             let timeout_seconds = timeout_seconds.or(exec.timeout_secs()?);
-            let agent_model = attr.agent_model.clone();
-            let agent_harness = attr.agent_harness.clone();
-            let mcp_client = attr.mcp_client.clone();
-            let experiment_group = attr.experiment_group.clone();
+            let agent_model = &scientist.model;
 
             let run_id = id.unwrap_or_else(|| {
                 let ts_ms = chrono::Utc::now().timestamp_millis();
@@ -4144,9 +4058,6 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "split": split,
                 "expected_questions": expected_questions,
                 "answered": answered,
-                "agent_model": agent_model,
-                "agent_harness": agent_harness,
-                "mcp_client": mcp_client,
                 "experiment_group": experiment_group,
                 "retry": retry,
                 "dispatch": dispatch,
@@ -4154,47 +4065,18 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "command": command,
                 "notes": notes,
             });
-            if let Some(ref by) = scientist_by {
-                science_body["by"] = json!(by);
-            }
-            let completion = if dispatch {
-                "pending"
-            } else if expected_questions > 0 && answered >= expected_questions {
-                "complete"
-            } else {
-                "partial"
-            };
-            let op_status = if dispatch { "running" } else { completion };
-            let mut fb_run = json!({
-                "id": run_id,
-                "study": study,
-                "benchmark": benchmark,
-                "split": split,
-                "questions": expected_questions,
-                "answered": if dispatch { 0 } else { answered },
-                "completion": completion,
-                "mcp_client": mcp_client,
-                "notes": format!("mode={mode} | {}", notes.unwrap_or_default()),
-            });
-            if let Some(ref c) = candidate {
-                fb_run["candidate"] = json!(c);
-            }
-            if let Some(ref m) = agent_model {
-                fb_run["agent_model"] = json!(m);
-            }
-            if let Some(ref h) = agent_harness {
-                fb_run["agent_harness"] = json!(h);
-            }
-            if let Some(ref g) = experiment_group {
-                fb_run["experiment_group"] = json!(g);
-            }
-            if let Some(ref by) = scientist_by {
-                fb_run["by"] = json!(by);
-            }
-            let candidate_opt = non_empty_opt(candidate);
+            scientist.annotate(
+                science_body
+                    .as_object_mut()
+                    .context("invalid Science run policy")?,
+                target_model.as_deref(),
+            );
             if dispatch {
                 let live_token = seam.current_token()?;
                 if confined_science_route(&live_token, "/v1/research/dispatch") {
+                    if explicit_labels || exec.model.is_some() {
+                        bail!("confined Research dispatch cannot preserve investigator or target model labels. No job was submitted");
+                    }
                     let cmd = command
                         .as_deref()
                         .map(str::trim)
@@ -4215,35 +4097,10 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         budget_micro_usd,
                         timeout_seconds,
                         idempotency_key: non_empty_opt(idempotency_key),
-                        agent_model: agent_model.clone(),
-                        agent_harness: agent_harness.clone(),
-                        mcp_client: Some(mcp_client.clone()),
-                        experiment_group: experiment_group.clone(),
-                        by: scientist_by.clone(),
+                        ..Default::default()
                     };
                     let receipt = dispatch_research_job(&seam, &req).await?;
-                    let _ = runtime::jobs::record_last_run(
-                        &receipt.id,
-                        DEFAULT_JOBS_NAMESPACE,
-                        None,
-                        "science.run",
-                    );
-                    record_science_operation_best_effort(
-                        &seam,
-                        ScienceOperationRecord {
-                            run_id: &receipt.id,
-                            study_id: Some(&study),
-                            benchmark_id: Some(&benchmark),
-                            candidate_id: candidate_opt.as_deref(),
-                            attr: &attr,
-                            kind: "execute",
-                            surface: "/v1/eval",
-                            status: "running",
-                            summary: Some(format!("dispatched research run {}", receipt.id)),
-                        },
-                    )
-                    .await;
-                    return emit(&serde_json::to_value(receipt)?, as_json || j);
+                    return emit_research_receipt(receipt, as_json || j);
                 }
                 let val = seam
                     .send_json(
@@ -4254,64 +4111,43 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         "dispatch science run",
                     )
                     .await?;
-                let _ = runtime::jobs::record_last_run(
-                    &run_id,
-                    DEFAULT_JOBS_NAMESPACE,
-                    None,
-                    "science.run",
-                );
-                record_science_operation_best_effort(
-                    &seam,
-                    ScienceOperationRecord {
-                        run_id: &run_id,
-                        study_id: Some(&study),
-                        benchmark_id: Some(&benchmark),
-                        candidate_id: candidate_opt.as_deref(),
-                        attr: &attr,
-                        kind: "execute",
-                        surface: "/v1/eval",
-                        status: op_status,
-                        summary: None,
-                    },
-                )
-                .await;
-                return emit(&val, as_json || j);
+                return emit_science_result(&val, &run_id, as_json || j);
             }
-            let fallback_body = json!({ "runs": [fb_run] });
-            let val = send_with_fallback(
+            // The bounded Research endpoint cannot accept caller-supplied
+            // counts or an agent ID. Never downgrade those writes.
+            if expected_questions != 0 || answered != 0 || agent_id.is_some() {
+                if confined_science_route(&seam.current_token()?, "/v1/research/runs") {
+                    bail!("Research registration cannot set measurements or the investigator ID. Use managed queue declarations and the evaluation service");
+                }
+                let val = seam
+                    .send_json(
+                        Method::POST,
+                        "/v1/science/runs",
+                        &[],
+                        Some(science_body),
+                        "record Science run",
+                    )
+                    .await
+                    .context("no Research fallback for counts or investigator ID")?;
+                return emit_science_result(&val, &run_id, as_json || j);
+            }
+            let fallback_body = scientist.registration(&science_body)?;
+            let (route, val) = send_with_route(
                 &seam,
                 Method::POST,
                 "/v1/science/runs",
                 &[],
-                Some(science_body),
+                Some(science_body.clone()),
                 "/v1/research/runs",
                 &[],
                 Some(fallback_body),
                 "record or dispatch science run",
             )
             .await?;
-            let _ = runtime::jobs::record_last_run(
-                &run_id,
-                DEFAULT_JOBS_NAMESPACE,
-                None,
-                "science.run",
-            );
-            record_science_operation_best_effort(
-                &seam,
-                ScienceOperationRecord {
-                    run_id: &run_id,
-                    study_id: Some(&study),
-                    benchmark_id: Some(&benchmark),
-                    candidate_id: candidate_opt.as_deref(),
-                    attr: &attr,
-                    kind: "execute",
-                    surface: "/v1/eval",
-                    status: op_status,
-                    summary: None,
-                },
-            )
-            .await;
-            emit(&val, as_json || j)
+            if route == Route::Fallback {
+                link_registration(&seam, &science_body, &val).await;
+            }
+            emit_science_result(&val, &run_id, as_json || j)
         }
         Some(ScienceCommand::Machines(MachinesArgs {
             exclude_busy,
@@ -5613,13 +5449,13 @@ mod tests {
             "--idempotency-key",
             "eval-gpqa-1",
             "--agent-model",
-            "claude-opus-4-6",
+            "org/investigator",
             "--agent-harness",
-            "antigravity",
+            "runner",
             "--mcp-client",
-            "hanzo-mcp@test",
+            "hanzo-mcp@1.0",
             "--experiment-group",
-            "zen7-final",
+            "head-to-head",
             "--force-new",
             "--dry-run",
             "--wait",
@@ -5640,10 +5476,10 @@ mod tests {
                 assert_eq!(opts.activity_type.as_deref(), Some("research.bench"));
                 assert_eq!(opts.namespace.as_deref(), Some("runs"));
                 assert_eq!(opts.idempotency_key.as_deref(), Some("eval-gpqa-1"));
-                assert_eq!(opts.agent_model.as_deref(), Some("claude-opus-4-6"));
-                assert_eq!(opts.agent_harness.as_deref(), Some("antigravity"));
-                assert_eq!(opts.mcp_client.as_deref(), Some("hanzo-mcp@test"));
-                assert_eq!(opts.experiment_group.as_deref(), Some("zen7-final"));
+                assert_eq!(opts.agent_model.as_deref(), Some("org/investigator"));
+                assert_eq!(opts.agent_harness.as_deref(), Some("runner"));
+                assert_eq!(opts.mcp_client.as_deref(), Some("hanzo-mcp@1.0"));
+                assert_eq!(opts.experiment_group.as_deref(), Some("head-to-head"));
                 assert!(opts.force_new);
                 assert!(opts.dry_run);
                 assert!(opts.wait);
@@ -6215,115 +6051,5 @@ mod tests {
         write_artifact_atomic(&out, b"\x00new").unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"\x00new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn scientist_v1_attribution_matches_cloud_correlate_contract() {
-        let attr = ResolvedAgentAttribution {
-            agent_model: Some("claude-opus-4-6".to_string()),
-            agent_harness: Some("antigravity".to_string()),
-            mcp_client: "hanzo-cli@test".to_string(),
-            experiment_group: Some("zen7-final".to_string()),
-        };
-        let raw = build_scientist_v1_by(
-            attr.agent_model.as_deref(),
-            attr.agent_harness.as_deref(),
-            Some(attr.mcp_client.as_str()),
-            attr.experiment_group.as_deref(),
-        )
-        .expect("scientist/v1 payload must build");
-        let parsed: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["schema"], json!("scientist/v1"));
-        assert_eq!(parsed["agent_id"], json!("antigravity:claude-opus-4-6"));
-        assert_eq!(parsed["model"], json!("claude-opus-4-6"));
-        assert_eq!(parsed["agent_model"], json!("claude-opus-4-6"));
-        assert_eq!(parsed["harness"], json!("antigravity"));
-        assert_eq!(parsed["agent_harness"], json!("antigravity"));
-        assert_eq!(parsed["experiment_group"], json!("zen7-final"));
-    }
-
-    #[tokio::test]
-    async fn dispatch_job_stamps_scientist_attribution_and_records_science_operation() {
-        let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
-            match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/devices") => (
-                    200,
-                    json!({
-                        "devices": [{
-                            "id": "dgx",
-                            "hostname": "dgx",
-                            "status": "online",
-                            "busy": false,
-                            "memory": "128 GiB",
-                            "gpus": [{"name": "NVIDIA GB10", "memoryTotal": "128 GiB"}]
-                        }]
-                    }),
-                ),
-                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
-                    (200, json!({"activities": []}))
-                }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
-                    200,
-                    json!({
-                        "activityId": req.body["activityId"],
-                        "runId": req.body["runId"],
-                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                        "taskQueue": req.body["taskQueue"]
-                    }),
-                ),
-                ("POST", "/v1/science/operations") => (201, json!({"id": "sciop_test"})),
-                _ => (404, json!({"error": "not found"})),
-            }
-        })
-        .await;
-
-        let seam = Seam::for_http_test(&base_url, "test-token", None);
-        let opts = GpuQueueDispatchOptions {
-            command: "hanzo-gate run-suite --target nvfp4".to_string(),
-            target: Some("dgx".to_string()),
-            study_id: Some("zen7-final-v1".to_string()),
-            experiment_id: Some("exp-nvfp4-1".to_string()),
-            agent_model: Some("claude-opus-4-6".to_string()),
-            agent_harness: Some("antigravity".to_string()),
-            mcp_client: Some("hanzo-mcp@test".to_string()),
-            experiment_group: Some("zen7-release".to_string()),
-            ..Default::default()
-        };
-        let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
-        assert_eq!(dispatched["machine"], json!("dgx"));
-
-        let log = reqs.lock().unwrap();
-        let wf_post = log
-            .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
-            .expect("workflow post");
-        assert_eq!(wf_post.body["input"]["agent_model"], json!("claude-opus-4-6"));
-        assert_eq!(wf_post.body["input"]["agent_harness"], json!("antigravity"));
-        assert_eq!(wf_post.body["input"]["experiment_group"], json!("zen7-release"));
-        let by_val: Value =
-            serde_json::from_str(wf_post.body["input"]["by"].as_str().unwrap()).unwrap();
-        assert_eq!(by_val["schema"], json!("scientist/v1"));
-
-        let op_post = log
-            .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/science/operations")
-            .expect("science operation post");
-        assert_eq!(op_post.body["kind"], json!("execute"));
-        assert_eq!(op_post.body["surface"], json!("/v1/eval"));
-        assert_eq!(op_post.body["status"], json!("running"));
-        assert_eq!(op_post.body["runRef"]["studyId"], json!("zen7-final-v1"));
-        assert_eq!(
-            op_post.body["runRef"]["agentModel"],
-            json!("claude-opus-4-6")
-        );
-        assert_eq!(
-            op_post.body["runRef"]["agentHarness"],
-            json!("antigravity")
-        );
-        assert_eq!(
-            op_post.body["runRef"]["experimentGroup"],
-            json!("zen7-release")
-        );
     }
 }

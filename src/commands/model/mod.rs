@@ -242,6 +242,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
             let out = dispatch_gpu_queue(
                 &seam,
                 &GpuQueueDispatchOptions {
+                    target_model: plan.model.clone(),
                     command: cmd,
                     target: plan.dispatch_target(),
                     min_memory_gb: plan.vram_gib.map(|v| v as f64),
@@ -307,6 +308,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
             let out = dispatch_gpu_queue(
                 &seam,
                 &GpuQueueDispatchOptions {
+                    target_model: Some(student.trim().to_owned()),
                     command: cmd,
                     target: plan.dispatch_target(),
                     min_memory_gb: plan.vram_gib.map(|v| v as f64),
@@ -349,6 +351,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                     let out = dispatch_gpu_queue(
                         &seam,
                         &GpuQueueDispatchOptions {
+                            target_model: exec.model.clone(),
                             command: cmd,
                             target: plan.dispatch_target(),
                             min_memory_gb: plan.vram_gib.map(|v| v as f64),
@@ -405,6 +408,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                     let out = dispatch_gpu_queue(
                         &seam,
                         &GpuQueueDispatchOptions {
+                            target_model: plan.model.clone(),
                             command: cmd,
                             target: plan.dispatch_target(),
                             min_memory_gb: plan.vram_gib.map(|v| v as f64),

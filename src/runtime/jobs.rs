@@ -78,7 +78,14 @@ pub const TERMINAL_FLOW_SSE_EVENTS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastRunRecord {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_receipt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     pub namespace: String,
@@ -264,6 +271,9 @@ fn write_last_run(
     };
     let clean_target = target.and_then(sanitize_human_name);
     let rec = LastRunRecord {
+        dispatch_id: None,
+        scheduler_id: None,
+        ledger_receipt_id: None,
         job_id: job_id.map(str::to_owned),
         run_id: run_id.to_string(),
         namespace: ns.to_string(),
@@ -271,9 +281,40 @@ fn write_last_run(
         kind: kind.trim().to_string(),
         updated_at: Utc::now().to_rfc3339(),
     };
+    persist_last(rec)
+}
+
+fn persist_last(rec: LastRunRecord) -> Result<LastRunRecord> {
     let body = serde_json::to_string_pretty(&rec)?;
     write_atomic_text(&last_run_path(), &body)?;
     Ok(rec)
+}
+
+/// Research's confined scheduler does not return a Tasks execution.
+/// Preserve its own identifiers and prevent a stale --last from selecting
+/// the preceding GPU job, even if the caller supplies a namespace.
+pub(crate) fn record_research_dispatch(
+    id: &str,
+    scheduler: &str,
+    ledger: &str,
+) -> Result<LastRunRecord> {
+    if [id, scheduler, ledger]
+        .iter()
+        .any(|v| v.trim().is_empty() || v.len() > 256 || v.chars().any(char::is_control))
+    {
+        bail!("incomplete research dispatch receipt");
+    }
+    persist_last(LastRunRecord {
+        dispatch_id: Some(id.into()),
+        scheduler_id: Some(scheduler.into()),
+        ledger_receipt_id: Some(ledger.into()),
+        run_id: String::new(),
+        job_id: None,
+        namespace: "research".into(),
+        target: None,
+        kind: "research.dispatch".into(),
+        updated_at: Utc::now().to_rfc3339(),
+    })
 }
 
 /// Keep the activity and execution IDs distinct, including when a
@@ -334,6 +375,15 @@ pub(crate) fn resolve_activity_target(
                 last_run_path().display()
             );
         };
+        if rec.dispatch_id.is_some()
+            || rec.scheduler_id.is_some()
+            || rec.kind == "research.dispatch"
+        {
+            bail!("--last refers to a Research dispatch. Consult the Research receipt or specify a Tasks job ID")
+        }
+        if rec.job_id.is_none() && rec.kind == "science.run" {
+            bail!("--last refers to a Science record without a Tasks execution. Specify a managed job ID")
+        }
         let ns = namespace_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -732,6 +782,15 @@ mod tests {
         );
         assert!(resolve_activity_target(None, true, Some("gpu")).is_err());
         assert_eq!(resolve_run_target(None, true, None).unwrap().0, "run-b");
+        let saved = record_research_dispatch("dispatch", "scheduler", "ledger").unwrap();
+        assert_eq!(load_last_run().unwrap().unwrap(), saved);
+        assert!(saved.job_id.is_none() && saved.run_id.is_empty());
+        assert_eq!(saved.dispatch_id.as_deref(), Some("dispatch"));
+        assert_eq!(saved.scheduler_id.as_deref(), Some("scheduler"));
+        assert_eq!(saved.ledger_receipt_id.as_deref(), Some("ledger"));
+        assert!(resolve_activity_target(None, true, Some("gpu-jobs")).is_err());
+        record_last_run("run", "science", None, "science.run").unwrap();
+        assert!(resolve_run_target(None, true, None).is_err());
         save_sse_cursor("evt-100").unwrap();
         assert_eq!(load_sse_cursor().as_deref(), Some("evt-100"));
 
