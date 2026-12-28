@@ -282,7 +282,9 @@ async fn a_run_is_sent_again_from_what_cloud_reports_of_it() {
         "GET" => ok(json!({
             "run_id": "r1", "kind": "eval", "command": "hanzo science eval m",
             "machine": "dev_1", "machine_name": "isis", "required_backend": "CUDA",
-            "study_id": "s", "benchmark_id": "b", "state": "failed"
+            "study_id": "s", "benchmark_id": "b", "state": "failed",
+            "memory_gb": 24, "timeout_seconds": 600, "artifact_paths": ["out.json"],
+            "candidate_id": "c", "mode": "confirmatory"
         })),
         _ => ok(json!({"run_id": "r2"})),
     })
@@ -293,7 +295,9 @@ async fn a_run_is_sent_again_from_what_cloud_reports_of_it() {
         json!({
             "dispatch": true, "kind": "eval", "command": "hanzo science eval m",
             "target": "dev_1", "required_backend": "CUDA",
-            "study_id": "s", "benchmark_id": "b"
+            "memory_gb": 24, "timeout_seconds": 600, "artifact_paths": ["out.json"],
+            "study_id": "s", "benchmark_id": "b",
+            "candidate_id": "c", "mode": "confirmatory"
         })
     );
 }

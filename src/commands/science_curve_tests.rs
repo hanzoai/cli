@@ -225,7 +225,7 @@ fn wilson_ci_and_exact_mcnemar_math() {
 
 #[tokio::test]
 async fn resume_rung1_starts_missing_runs_and_eval_spools_its_wal() {
-    let (url, reqs) = spawn_http(|m, path, _| match (m, path) {
+    let (url, reqs) = spawn_http(|m, path, body| match (m, path) {
         ("GET", "/v1/learning/identity") => (
             200,
             "application/json",
@@ -247,10 +247,15 @@ async fn resume_rung1_starts_missing_runs_and_eval_spools_its_wal() {
             ]})
             .to_string(),
         ),
-        ("POST", "/v1/science/runs") => (
+        ("POST", "/v1/science/runs") if body["dispatch"] == json!(true) => (
             200,
             "application/json",
             json!({"run_id": "queued-1", "dispatched": true}).to_string(),
+        ),
+        ("POST", "/v1/science/runs") => (
+            503,
+            "application/json",
+            json!({"error": "transient"}).to_string(),
         ),
         _ => (404, "application/json", "{}".into()),
     })

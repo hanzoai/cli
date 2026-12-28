@@ -27,7 +27,9 @@ pub const KINDS: &[&str] = &["build", "test", "bench", "eval", "train", "serve"]
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct RunSpec {
     pub dispatch: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
@@ -188,12 +190,22 @@ pub async fn again(seam: &Seam, id: &str) -> Result<Value> {
         kind: field("kind").unwrap_or_default(),
         command: field("command")
             .ok_or_else(|| anyhow!("run {id} reports no command, so it cannot be sent again"))?,
-        target: field("machine"),
+        target: field("target").or_else(|| field("machine")),
         required_backend: field("required_backend"),
+        memory_gb: was["memory_gb"].as_u64(),
+        timeout_seconds: was["timeout_seconds"].as_u64(),
+        artifact_paths: was["artifact_paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect(),
         repo: field("repo"),
         git_ref: field("ref"),
         study_id: field("study_id"),
         benchmark_id: field("benchmark_id"),
+        candidate_id: field("candidate_id"),
+        mode: field("mode"),
         ..Default::default()
     };
     submit(seam, &spec).await
