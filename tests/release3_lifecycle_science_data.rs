@@ -477,11 +477,14 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
             )
         }
         ("POST", "/v1/science/review") => {
+            assert!(req.body.get("action").is_none());
             let cand = req.body["candidate_id"].as_str().unwrap_or("");
             match cand {
                 "zen7-qualified" => Resp::Json(
                     200,
                     json!({
+                        "candidate_id": cand,
+                        "project": "default",
                         "passed": true,
                         "qualification_tier": "qualified_verified",
                         "provenance_verified": true,
@@ -759,7 +762,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         "unpinned reproduce must fail closed"
     );
 
-    // 7. `science promote`: fails closed on unverified or regressed candidate, succeeds on qualified_verified
+    // 7. A successful Science review is an assessment, never a promotion receipt.
     let prom_ok = run_in(
         home.path(),
         home.path(),
@@ -780,7 +783,9 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         String::from_utf8_lossy(&prom_ok.stderr)
     );
     let prom_j: Value = serde_json::from_slice(&prom_ok.stdout).unwrap();
-    assert_eq!(prom_j["promoted"], json!(true));
+    assert_eq!(prom_j["promoted"], json!(false));
+    assert_eq!(prom_j["assessment_only"], json!(true));
+    assert_eq!(prom_j["approval_required"], json!(true));
 
     for bad_cand in ["zen7-unverified", "zen7-regressed"] {
         let r = run_in(

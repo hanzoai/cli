@@ -357,7 +357,7 @@ pub enum ScienceCommand {
     Report(crate::commands::science_highlevel::ReportArgs),
     /// Fetch pinned provenance from `/v1/research/runs/{id}` and replay with exact verification
     Reproduce(Box<crate::commands::science_highlevel::ReproduceArgs>),
-    /// Fail-closed candidate promotion gate (`qualified_verified`, provenance verified, zero protected regression)
+    /// Read-only candidate assessment. Independent Research approval is separate.
     Promote(crate::commands::science_highlevel::PromoteArgs),
     /// Correlate and rank agent models & harnesses head-to-head (`GET /v1/science/correlate`, fallback `/v1/research/correlate`)
     Correlate {
@@ -412,7 +412,7 @@ pub enum ScienceCommand {
         benchmarks: Vec<String>,
         #[arg(long, default_value = "qualification")]
         mode: String,
-        /// Optional action when review passes: `qualify` or `promote`
+        /// Lifecycle actions require the separate authorized Research operation
         #[arg(long)]
         action: Option<String>,
         #[arg(long)]
@@ -4366,6 +4366,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             action,
             json,
         }) => {
+            if action.is_some() {
+                bail!("science review is read-only. Use the authorized Research lifecycle operation for qualification or promotion.");
+            }
             if benchmarks.is_empty() {
                 bail!("--benchmarks must list at least one expected benchmark ID");
             }
@@ -4377,7 +4380,6 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "candidate_id": candidate,
                 "required_mode": mode,
                 "expected_benchmarks": benchmarks,
-                "action": action,
             });
             let live_token = seam.current_token()?;
             let val = if confined_science_route(&live_token, "/v1/research/runs") {
