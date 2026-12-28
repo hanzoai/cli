@@ -103,16 +103,20 @@ pub fn render_overview(ov: &OverviewOut) -> String {
         dash_if_empty(&ov.federated.mode),
         ov.federated.recorded_rounds
     ));
-    out.push_str(&format!(
-        "  Chain ({}): Zoo #{} (quorum={}) | Hanzo #{} (quorum={}) | Q-Chain #{} | Quasar quorum={}\n",
-        dash_if_empty(&ov.chain.status),
-        ov.chain.zoo_height,
-        ov.chain.zoo_has_quorum,
-        ov.chain.hanzo_height,
-        ov.chain.hanzo_has_quorum,
-        ov.chain.qchain_height,
-        ov.chain.quasar_has_quorum
-    ));
+    // The summary's counters are meaningful only when every source reported.
+    if ov.chain.status == "live" {
+        out.push_str(&format!(
+            "  Chain (live): Zoo #{} (quorum={}) | Hanzo #{} (quorum={}) | Q-Chain #{} | Quasar quorum={}\n",
+            ov.chain.zoo_height,
+            ov.chain.zoo_has_quorum,
+            ov.chain.hanzo_height,
+            ov.chain.hanzo_has_quorum,
+            ov.chain.qchain_height,
+            ov.chain.quasar_has_quorum
+        ));
+    } else {
+        out.push_str("  Chain: unavailable. Run hanzo zoo chain for individual networks.\n");
+    }
     if !ov.realtime.protocol.is_empty() {
         out.push_str(&format!(
             "  Realtime: {} ({}, {}) | public={} private={}\n",
@@ -694,31 +698,35 @@ pub fn render_federated(fed: &FederatedOut) -> String {
 }
 
 pub fn render_chain(chain: &ChainOut) -> String {
+    let status = match chain.status.as_str() {
+        "live" | "degraded" => chain.status.as_str(),
+        _ => "unavailable",
+    };
+    let live = status == "live";
     let mut out = format!(
-        "{} — status={} cached={}\n",
+        "{} — status={status} cached={}\n",
         "Zoo & Hanzo Chain State".bold(),
-        chain.status,
         chain.cached
     );
-    if let Some(z) = &chain.zoo_mainnet {
-        out.push_str(&format!(
-            "  Zoo Mainnet (chain_id={}): height={} quorum={} ({}/{} peers)\n",
-            z.chain_id, z.height, z.has_quorum, z.peers_connected, z.peers_expected
-        ));
+    for (name, state) in [("Zoo", &chain.zoo_mainnet), ("Hanzo", &chain.hanzo_mainnet)] {
+        if let Some(net) = state.as_ref().filter(|_| live) {
+            out.push_str(&format!(
+                "  {name} Mainnet (chain_id={}): height={} quorum={} ({}/{} peers)\n",
+                net.chain_id, net.height, net.has_quorum, net.peers_connected, net.peers_expected
+            ));
+        } else {
+            out.push_str(&format!("  {name} Mainnet: unavailable\n"));
+        }
     }
-    if let Some(h) = &chain.hanzo_mainnet {
-        out.push_str(&format!(
-            "  Hanzo Mainnet (chain_id={}): height={} quorum={} ({}/{} peers)\n",
-            h.chain_id, h.height, h.has_quorum, h.peers_connected, h.peers_expected
-        ));
-    }
-    if let Some(q) = &chain.qchain {
+    if let Some(q) = chain.qchain.as_ref().filter(|_| live) {
         out.push_str(&format!(
             "  Q-Chain: height={} epoch={}\n",
             q.height, q.epoch
         ));
+    } else {
+        out.push_str("  Q-Chain: unavailable\n");
     }
-    if let Some(qs) = &chain.quasar {
+    if let Some(qs) = chain.quasar.as_ref().filter(|_| live) {
         out.push_str(&format!(
             "  Quasar: height={} quorum={} alive={}/{} root={}\n",
             qs.height,
@@ -727,6 +735,8 @@ pub fn render_chain(chain: &ChainOut) -> String {
             qs.quorum_threshold,
             dash_if_empty(&qs.state_root)
         ));
+    } else {
+        out.push_str("  Quasar: unavailable\n");
     }
     if !chain.poai_anchors.is_empty() {
         out.push_str(&format!("  PoAI Anchors: {}\n", chain.poai_anchors.len()));

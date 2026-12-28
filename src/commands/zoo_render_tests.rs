@@ -45,3 +45,64 @@ fn native_notification_has_no_unfiltered_fallback() {
         assert!(!render_zap_event(&event, as_json).contains("unreviewed"));
     }
 }
+
+#[test]
+fn unavailable_summary_hides_defaults_and_partial_observations() {
+    let mut overview = OverviewOut::default();
+    for status in ["", "degraded", "ready", "initializing"] {
+        overview.chain.status = status.into();
+        let text = render_overview(&overview);
+        assert!(text.contains("Chain: unavailable"));
+        assert!(!text.contains("quorum=") && !text.contains("Zoo #"));
+        overview.chain.zoo_height = 7;
+        overview.chain.hanzo_has_quorum = true;
+    }
+}
+
+#[test]
+fn live_summary_preserves_zero_height_and_false_quorum() {
+    let overview: OverviewOut = serde_json::from_value(serde_json::json!({
+        "chain": {
+            "status": "live", "zoo_chain_id": 200200, "zoo_height": 0, "zoo_has_quorum": false,
+            "hanzo_chain_id": 36963, "hanzo_height": 12, "hanzo_has_quorum": true,
+            "qchain_height": 0, "quasar_has_quorum": false
+        }
+    }))
+    .unwrap();
+    let text = render_overview(&overview);
+    assert!(text.contains("Zoo #0 (quorum=false) | Hanzo #12 (quorum=true)"));
+    assert!(text.contains("Q-Chain #0 | Quasar quorum=false"));
+}
+
+#[test]
+fn chain_state_distinguishes_absent_services_from_real_zeroes() {
+    let mut chain: ChainOut = serde_json::from_value(serde_json::json!({
+        "status": "live", "cached": true,
+        "zoo_mainnet": {"chain_id": 200200, "height": 0, "has_quorum": false},
+        "hanzo_mainnet": {"chain_id": 36963, "height": 9, "has_quorum": true},
+        "qchain": {"height": 0, "epoch": 0}
+    }))
+    .unwrap();
+    let text = render_chain(&chain);
+    assert!(text.contains("Zoo Mainnet (chain_id=200200): height=0 quorum=false"));
+    assert!(text.contains("Hanzo Mainnet (chain_id=36963): height=9 quorum=true"));
+    assert!(text.contains("Q-Chain: height=0 epoch=0"));
+    assert!(text.contains("Quasar: unavailable"));
+
+    chain.quasar = serde_json::from_str(r#"{"height":0,"has_quorum":false}"#).unwrap();
+    chain.qchain = None;
+    chain.hanzo_mainnet = None;
+    let text = render_chain(&chain);
+    assert!(text.contains("Quasar: height=0 quorum=false"));
+    assert!(text.contains("Q-Chain: unavailable"));
+    assert!(text.contains("Hanzo Mainnet: unavailable"));
+
+    for status in ["", "ready", "degraded", "stale"] {
+        chain.status = status.into();
+        let text = render_chain(&chain);
+        assert!(!text.contains("height=") && !text.contains("quorum="));
+        for label in ["Zoo Mainnet", "Hanzo Mainnet", "Q-Chain", "Quasar"] {
+            assert!(text.contains(&format!("{label}: unavailable")));
+        }
+    }
+}
