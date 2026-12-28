@@ -6,7 +6,6 @@
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -14,12 +13,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::commands::product::{enc, Seam};
-use crate::commands::science;
 use crate::runtime::target::sanitize_human_name;
 
+#[path = "activity.rs"]
+mod activity;
+#[path = "activity_pages.rs"]
+pub(crate) mod activity_pages;
+pub(crate) use activity::{
+    cancel_activity, describe_activity, resolve_execution, scan_queue, submit_activity,
+};
+use activity_pages as pages;
+pub use pages::{DEFAULT_FLOW_NAMESPACE, DEFAULT_WORKFLOW_NAMESPACE};
 pub const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
-pub const DEFAULT_FLOW_NAMESPACE: &str = "runs";
-pub const DEFAULT_WORKFLOW_NAMESPACE: &str = "gpu-jobs";
 
 /// Map the user-facing/default namespace (`""` or `"runs"`) to the live
 /// `hanzod` / cloud workflow namespace (`"gpu-jobs"`), preserving explicit
@@ -71,19 +76,11 @@ pub const TERMINAL_FLOW_SSE_EVENTS: &[&str] = &[
     "flow.canceled",
 ];
 
-const TERMINAL_STATUS_TOKENS: &[&str] = &[
-    "completed",
-    "failed",
-    "canceled",
-    "cancelled",
-    "timed_out",
-    "timedout",
-    "stopped",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastRunRecord {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
@@ -101,6 +98,10 @@ pub struct FlowRunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    #[serde(default)]
+    pub heartbeat_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,18 +243,28 @@ pub fn record_last_run(
     target: Option<&str>,
     kind: &str,
 ) -> Result<LastRunRecord> {
+    write_last_run(None, run_id, namespace, target, kind)
+}
+
+fn write_last_run(
+    job_id: Option<&str>,
+    run_id: &str,
+    namespace: &str,
+    target: Option<&str>,
+    kind: &str,
+) -> Result<LastRunRecord> {
     let run_id = run_id.trim();
     if run_id.is_empty() {
-        bail!("cannot record empty run_id");
+        bail!("cannot record empty run_id")
     }
-    let ns = namespace.trim();
-    let ns = if ns.is_empty() || ns == "gpu-jobs" {
+    let ns = if namespace.trim().is_empty() {
         DEFAULT_FLOW_NAMESPACE
     } else {
-        ns
+        namespace.trim()
     };
     let clean_target = target.and_then(sanitize_human_name);
     let rec = LastRunRecord {
+        job_id: job_id.map(str::to_owned),
         run_id: run_id.to_string(),
         namespace: ns.to_string(),
         target: clean_target,
@@ -265,33 +276,21 @@ pub fn record_last_run(
     Ok(rec)
 }
 
-/// Extract a run ID from a dispatch/flow JSON response and persist it.
-pub fn record_last_run_from_value(
-    val: &Value,
+/// Keep the activity and execution IDs distinct, including when a
+/// dispatch attaches to an existing execution.
+pub(crate) fn record_activity(
+    row: &Value,
     namespace: &str,
     target: Option<&str>,
     kind: &str,
-) -> Option<LastRunRecord> {
-    let id = val
-        .get("run_id")
-        .or_else(|| val.get("activityId"))
-        .or_else(|| val.get("runId"))
-        .or_else(|| val.get("id"))
-        .or_else(|| val.get("job_id"))
-        .or_else(|| {
-            val.get("jobs")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|j| {
-                    j.get("activityId")
-                        .or_else(|| j.get("runId"))
-                        .or_else(|| j.get("id"))
-                })
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    record_last_run(id, namespace, target, kind).ok()
+) -> Result<()> {
+    let (job, run) = pages::execution(row)?;
+    let ns = workflow_namespace(namespace);
+    pages::validate_scope(row, ns)?;
+    write_last_run(Some(job), run, ns, target, kind).with_context(|| {
+        format!("accepted {ns}/{job}/{run}, but could not update --last. Do not resubmit")
+    })?;
+    Ok(())
 }
 
 pub fn load_last_run() -> Result<Option<LastRunRecord>> {
@@ -315,6 +314,15 @@ pub fn resolve_run_target(
     use_last: bool,
     namespace_override: Option<&str>,
 ) -> Result<(String, String)> {
+    let (job, ns, run) = resolve_activity_target(explicit_id, use_last, namespace_override)?;
+    Ok((run.unwrap_or(job), ns))
+}
+
+pub(crate) fn resolve_activity_target(
+    explicit_id: Option<&str>,
+    use_last: bool,
+    namespace_override: Option<&str>,
+) -> Result<(String, String, Option<String>)> {
     let explicit = explicit_id.map(str::trim).filter(|s| !s.is_empty());
     if use_last && explicit.is_some() {
         bail!("cannot pass both an explicit ID and `--last`");
@@ -331,7 +339,13 @@ pub fn resolve_run_target(
             .filter(|s| !s.is_empty())
             .unwrap_or(&rec.namespace)
             .to_string();
-        return Ok((rec.run_id, ns));
+        if let Some(job) = rec.job_id {
+            if workflow_namespace(&ns) != workflow_namespace(&rec.namespace) {
+                bail!("--namespace does not match the recorded execution")
+            }
+            return Ok((job, rec.namespace, Some(rec.run_id)));
+        }
+        return Ok((rec.run_id, ns, None));
     }
     let Some(id) = explicit else {
         bail!("run ID is required (or pass `--last` to target the most recent run)");
@@ -341,7 +355,7 @@ pub fn resolve_run_target(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_FLOW_NAMESPACE)
         .to_string();
-    Ok((id.to_string(), ns))
+    Ok((id.to_string(), ns, None))
 }
 
 pub fn load_sse_cursor() -> Option<String> {
@@ -377,10 +391,10 @@ pub async fn stream_flow_events_resumable(
     mut on_event: impl FnMut(&FlowSseEvent),
 ) -> Result<Vec<FlowSseEvent>> {
     let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-    let mut query = vec![format!("namespace={}", enc(workflow_namespace(namespace)))];
+    let mut query = vec![format!("namespace={}", workflow_namespace(namespace))];
     if tracked.len() == 1 {
         if let Some(only) = tracked.iter().next() {
-            query.push(format!("run_id={}", enc(only)));
+            query.push(format!("run_id={only}"));
         }
     }
     let resume_id = if persist_cursor {
@@ -456,46 +470,12 @@ pub async fn stream_flow_events_resumable(
 
 // ── `/v1/flow` Run Operations (Zero Internal Queue / Device Leaks) ───────────
 
-fn normalize_run_status(raw: &str) -> (String, bool) {
-    let lower = raw
-        .trim()
-        .strip_prefix("ACTIVITY_TASK_STATE_")
-        .unwrap_or(raw.trim())
-        .to_ascii_lowercase();
-    let is_terminal = TERMINAL_STATUS_TOKENS.iter().any(|t| lower == *t);
-    let label = match lower.as_str() {
-        "" | "scheduled" | "queued" | "pending" => "Queued",
-        "running" | "started" | "active" => "Running",
-        "completed" | "succeeded" | "done" => "Completed",
-        "failed" | "error" => "Failed",
-        "canceled" | "cancelled" => "Canceled",
-        "timed_out" | "timedout" => "TimedOut",
-        "paused" => "Paused",
-        _ => "Running",
-    };
-    (label.to_string(), !is_terminal)
-}
-
 fn clean_target_from_activity(item: &Value) -> Option<String> {
-    for key in ["target", "machine", "node", "hostname"] {
-        if let Some(s) = item.get(key).and_then(Value::as_str) {
-            if let Some(clean) = sanitize_human_name(s) {
-                return Some(clean);
-            }
-        }
-    }
-    if let Some(tq) = item.get("taskQueue").and_then(Value::as_str) {
-        let stripped = tq
-            .trim()
-            .strip_prefix("gpu:")
-            .or_else(|| tq.trim().strip_prefix("queue:"))
-            .unwrap_or(tq.trim());
-        let host = stripped.split('.').next().unwrap_or(stripped);
-        if let Some(clean) = sanitize_human_name(host) {
-            return Some(clean);
-        }
-    }
-    None
+    ["taskQueue", "task_queue", "target"]
+        .iter()
+        .find_map(|key| item.get(key).and_then(Value::as_str))
+        .and_then(pages::queue_target)
+        .and_then(sanitize_human_name)
 }
 
 /// Sanitize arbitrary `/v1/flow` JSON so no raw `dev_*`, `queue:*`, `gpu-jobs`,
@@ -505,15 +485,12 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
+                if matches!(k.as_str(), "leaseToken" | "lease_token") {
+                    continue;
+                }
                 if k == "taskQueue" || k == "device_id" || k == "deviceId" {
                     if let Some(s) = v.as_str() {
-                        let stripped = s
-                            .trim()
-                            .strip_prefix("gpu:")
-                            .or_else(|| s.trim().strip_prefix("queue:"))
-                            .unwrap_or(s.trim());
-                        let host = stripped.split('.').next().unwrap_or(stripped);
-                        if let Some(clean) = sanitize_human_name(host) {
+                        if let Some(clean) = pages::queue_target(s).and_then(sanitize_human_name) {
                             out.insert("target".to_string(), json!(clean));
                         }
                     }
@@ -535,252 +512,122 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
     }
 }
 
-/// Resolve the latest/active `runId` for a workflow activity `id` in `namespace`
-/// by scanning `/v1/workflow/namespaces/{ns}/activities`. Prefers an active
-/// (non-terminal) execution over a terminal one, and the latest `startTime`
-/// among matches. Falls back to `id` when no matching entry is listed.
-pub async fn resolve_workflow_run_id(
-    seam: &Seam,
-    namespace: &str,
-    id: &str,
-    explicit: Option<&str>,
-) -> String {
-    if let Some(rid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return rid.to_string();
-    }
-    let path = workflow_activities_path(namespace);
-    let mut cursor = String::new();
-    let mut seen_cursors = HashSet::new();
-    let mut best: Option<(bool, String, String)> = None; // (is_active, start_time, run_id)
-
-    for _ in 0..10 {
-        let mut q = vec!["pageSize=100".to_string()];
-        if !cursor.is_empty() {
-            q.push(format!("cursor={}", enc(&cursor)));
-        }
-        let Ok(resp) = seam
-            .send_json(Method::GET, &path, &q, None, "resolve workflow run id")
-            .await
-        else {
-            break;
-        };
-        let items = resp
-            .get("activities")
-            .or_else(|| resp.get("runs"))
-            .or_else(|| resp.get("data"))
-            .or_else(|| resp.get("jobs"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for item in &items {
-            let aid = item
-                .pointer("/execution/workflowId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| jstr(item, &["activityId", "id", "workflow_id"]));
-            if aid != id {
-                continue;
-            }
-            let rid = item
-                .pointer("/execution/runId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| jstr(item, &["runId", "run_id"]))
-                .trim();
-            if rid.is_empty() {
-                continue;
-            }
-            let (_, active) = normalize_run_status(jstr(item, &["status", "state"]));
-            let start_time = jstr(item, &["startTime", "start_time", "createdAt"]).to_string();
-            let take = match &best {
-                None => true,
-                Some((best_active, best_start, _)) => {
-                    (active && !best_active)
-                        || (active == *best_active && start_time >= *best_start)
-                }
-            };
-            if take {
-                best = Some((active, start_time, rid.to_string()));
-            }
-        }
-        let next = resp
-            .get("nextCursor")
-            .or_else(|| resp.get("nextPageToken"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if next.is_empty() || !seen_cursors.insert(next.clone()) {
-            break;
-        }
-        cursor = next;
-    }
-
-    best.map(|(_, _, rid)| rid)
-        .unwrap_or_else(|| id.to_string())
-}
-
 pub async fn list_flow_runs(
     seam: &Seam,
     namespace: &str,
     include_all: bool,
 ) -> Result<Vec<FlowRunSummary>> {
-    let path = workflow_activities_path(namespace);
-    let query = vec!["limit=100".to_string()];
-    let raw = seam
-        .send_json(Method::GET, &path, &query, None, "list flow runs")
-        .await?;
-    let items = raw
-        .get("activities")
-        .or_else(|| raw.get("runs"))
-        .or_else(|| raw.get("data"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
     let mut runs = Vec::new();
-    for item in items {
-        let id = item
-            .pointer("/execution/workflowId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| jstr(&item, &["activityId", "id", "workflow_id"]))
-            .to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let run_id = item
-            .pointer("/execution/runId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let r = jstr(&item, &["runId", "run_id"]);
-                if r.is_empty() {
-                    id.clone()
-                } else {
-                    r.to_string()
-                }
-            });
-        let raw_status = jstr(&item, &["status", "state"]);
-        let (status, active) = normalize_run_status(raw_status);
-        if !include_all && !active {
-            continue;
-        }
-        let kind = item
-            .pointer("/type/name")
-            .and_then(Value::as_str)
-            .or_else(|| item.pointer("/activityType/name").and_then(Value::as_str))
-            .or_else(|| item.get("type").and_then(Value::as_str))
-            .unwrap_or("run")
-            .to_string();
-        let target = clean_target_from_activity(&item);
-        runs.push(FlowRunSummary {
-            id,
-            run_id,
-            namespace: namespace.to_string(),
-            status,
-            kind,
-            target,
-            active,
-        });
+    let now = Utc::now();
+    for ns in pages::read_namespaces(namespace) {
+        scan_queue(seam, ns, |item| {
+            let (id, run_id) = pages::execution(&item)?;
+            let (status, active) = pages::lifecycle(pages::status(&item));
+            if include_all || active {
+                runs.push(FlowRunSummary {
+                    id: id.into(),
+                    run_id: run_id.into(),
+                    namespace: ns.into(),
+                    status: status.into(),
+                    kind: pages::job_kind(&item).unwrap_or("run").into(),
+                    target: clean_target_from_activity(&item),
+                    active,
+                    attempt: item.get("attempt").and_then(Value::as_u64),
+                    heartbeat_state: pages::heartbeat(&item, now).into(),
+                });
+            }
+            Ok(())
+        })
+        .await?;
     }
     Ok(runs)
 }
 
-pub async fn fetch_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let rid = resolve_workflow_run_id(seam, namespace, id, None).await;
-    let path = workflow_activity_path(namespace, id, &rid);
-    let raw = seam
-        .send_json(Method::GET, &path, &[], None, "fetch flow run")
-        .await?;
-    Ok(sanitize_flow_value(&raw))
-}
-
-pub async fn cancel_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let rid = resolve_workflow_run_id(seam, namespace, id, None).await;
-    let flow_path = workflow_activity_cancel_path(namespace, id, &rid);
-    let val = match seam
-        .send_json(
-            Method::POST,
-            &flow_path,
-            &[],
-            Some(json!({ "reason": "stopped via `hanzo stop`" })),
-            "cancel flow run",
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(_) => science::cancel_research_dispatch(seam, id).await?,
-    };
+pub(crate) async fn resume_flow_run(
+    seam: &Seam,
+    namespace: &str,
+    id: &str,
+    run: Option<&str>,
+) -> Result<Value> {
+    let key = activity::resolve_write(seam, namespace, id, run).await?;
+    let previous = describe_activity(seam, &key.namespace, id, &key.run).await?;
+    let queue = previous
+        .get("taskQueue")
+        .and_then(Value::as_str)
+        .filter(|x| !x.is_empty())
+        .context("missing original queue")?;
+    let resume_id = format!("{id}-resume-{:08x}", rand::random::<u32>());
+    let body = json!({
+        "id":resume_id,"activityId":resume_id,"runId":resume_id,
+        "requestId":resume_id, "type":"flow.resume","activityType":{"name":"flow.resume"},
+        "taskQueue":queue, "input":{"resume_id":id,"run_id":key.run,"namespace":key.namespace},
+    });
+    let val = submit_activity(seam, &key.namespace, body).await?;
+    record_activity(
+        &val,
+        &key.namespace,
+        pages::queue_target(queue),
+        "flow.resume",
+    )?;
     Ok(sanitize_flow_value(&val))
 }
 
-pub async fn resume_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let flow_path = workflow_activities_path(namespace);
-    let resume_id = format!("{id}-resume-{:08x}", rand::random::<u32>());
-    let body = json!({
-        "id": resume_id,
-        "activityId": resume_id,
-        "runId": resume_id,
-        "type": "flow.resume",
-        "activityType": { "name": "flow.resume" },
-        "taskQueue": namespace,
-        "input": { "resume_id": id, "namespace": namespace },
-    });
-    let val = seam
-        .send_json(Method::POST, &flow_path, &[], Some(body), "resume flow run")
-        .await?;
-    let clean = sanitize_flow_value(&val);
-    let _ = record_last_run_from_value(&clean, namespace, None, "flow.resume")
-        .or_else(|| record_last_run(&resume_id, namespace, None, "flow.resume").ok());
-    Ok(clean)
-}
-
-pub async fn retry_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let existing = fetch_flow_run(seam, namespace, id)
-        .await
-        .unwrap_or(Value::Null);
-    let nonce = rand::random::<u64>();
-    let retry_id = format!("{id}-retry-{:08x}", (nonce & 0xffff_ffff) as u32);
-    let idempotency_key = format!("retry-{id}-{nonce:016x}");
-    let post_path = workflow_activities_path(namespace);
-    let activity_type = existing
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            existing
-                .get("activityType")
-                .and_then(|v| v.get("name"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("research.bench");
-    let body = json!({
-        "id": retry_id,
-        "activityId": retry_id,
-        "runId": retry_id,
-        "idempotencyKey": idempotency_key,
-        "type": activity_type,
-        "activityType": { "name": activity_type },
-        "taskQueue": namespace,
-        "input": {
-            "retry_of": id,
-            "idempotency_key": idempotency_key,
-            "previous_input": existing.get("input").cloned().unwrap_or(Value::Null),
-        },
-    });
-    let val = seam
-        .send_json(Method::POST, &post_path, &[], Some(body), "retry flow run")
-        .await?;
-    let mut clean = sanitize_flow_value(&val);
-    if let Some(obj) = clean.as_object_mut() {
-        obj.entry("idempotency_key".to_string())
-            .or_insert_with(|| json!(idempotency_key));
-        obj.entry("retry_of".to_string())
-            .or_insert_with(|| json!(id));
+pub(crate) async fn retry_flow_run(
+    seam: &Seam,
+    namespace: &str,
+    id: &str,
+    run: Option<&str>,
+) -> Result<Value> {
+    let key = activity::resolve_write(seam, namespace, id, run).await?;
+    let previous = describe_activity(seam, &key.namespace, id, &key.run).await?;
+    if pages::lifecycle(pages::status(&previous)).1 {
+        bail!("cannot retry an active execution")
     }
-    let _ = record_last_run_from_value(&clean, namespace, None, activity_type)
-        .or_else(|| record_last_run(&retry_id, namespace, None, activity_type).ok());
+    let queue = previous
+        .get("taskQueue")
+        .and_then(Value::as_str)
+        .filter(|x| !x.is_empty())
+        .context("missing original queue")?;
+    let activity_type = pages::job_kind(&previous).context("missing original activity type")?;
+    let mut input = previous
+        .get("input")
+        .and_then(Value::as_object)
+        .cloned()
+        .context("missing original activity input")?;
+    let nonce = rand::random::<u64>();
+    let retry_id = format!("{id}-retry-{:08x}", nonce as u32);
+    let idempotency_key = format!("retry-{id}-{nonce:016x}");
+    input.insert("retry_of".into(), json!(id));
+    input.insert("retry_run_id".into(), json!(key.run));
+    input.insert("idempotency_key".into(), json!(idempotency_key));
+    let mut body = json!({
+        "id":retry_id,"activityId":retry_id,"runId":retry_id,
+        "requestId":idempotency_key,"idempotencyKey":idempotency_key,
+        "type":activity_type,"activityType":{"name":activity_type},
+        "taskQueue":queue,"input":input,
+    });
+    for field in [
+        "retryPolicy",
+        "priority",
+        "scheduleToCloseTimeout",
+        "scheduleToStartTimeout",
+        "startToCloseTimeout",
+        "heartbeatTimeout",
+    ] {
+        if let Some(v) = previous.get(field) {
+            body[field] = v.clone();
+        }
+    }
+    let val = submit_activity(seam, &key.namespace, body).await?;
+    record_activity(
+        &val,
+        &key.namespace,
+        pages::queue_target(queue),
+        activity_type,
+    )?;
+    let mut clean = sanitize_flow_value(&val);
+    clean["idempotency_key"] = json!(idempotency_key);
+    clean["retry_of"] = json!(id);
     Ok(clean)
 }
 
@@ -790,14 +637,17 @@ pub async fn stream_run_logs(
     seam: &Seam,
     namespace: &str,
     id: &str,
+    run: Option<&str>,
     follow: bool,
     timeout: Duration,
     as_json: bool,
 ) -> Result<()> {
-    let initial = fetch_flow_run(seam, namespace, id).await.ok();
-    if let Some(ref snap) = initial {
+    let key = resolve_execution(seam, namespace, id, run).await?;
+    let initial = describe_activity(seam, &key.namespace, id, &key.run).await?;
+    {
+        let snap = sanitize_flow_value(&initial);
         if as_json {
-            println!("{}", serde_json::to_string_pretty(snap)?);
+            println!("{}", serde_json::to_string_pretty(&snap)?);
         } else if let Some(logs) = snap.get("logs").and_then(Value::as_str) {
             if !logs.is_empty() {
                 print!("{logs}");
@@ -812,19 +662,17 @@ pub async fn stream_run_logs(
                 }
             }
         } else if !follow {
-            println!("{}", serde_json::to_string_pretty(snap)?);
+            println!("{}", serde_json::to_string_pretty(&snap)?);
         }
-    } else if !follow {
-        bail!("run {id:?} not found in namespace {namespace:?}");
     }
 
-    if !follow {
+    if !follow || !pages::lifecycle(pages::status(&initial)).1 {
         return Ok(());
     }
 
     let mut tracked = HashSet::new();
-    tracked.insert(id.to_string());
-    stream_flow_events_resumable(seam, namespace, &tracked, timeout, true, |ev| {
+    tracked.insert(key.run);
+    stream_flow_events_resumable(seam, &key.namespace, &tracked, timeout, true, |ev| {
         if as_json {
             println!(
                 "{}",
@@ -875,6 +723,15 @@ mod tests {
         assert_eq!((id.as_str(), ns.as_str()), ("run-42", "runs"));
         assert!(resolve_run_target(Some("run-99"), true, None).is_err());
 
+        let row = json!({"execution":{"workflowId":"job-a","runId":"run-b"}});
+        record_activity(&row, "gpu-jobs", None, "research.tick").unwrap();
+        let (job, ns, run) = resolve_activity_target(None, true, None).unwrap();
+        assert_eq!(
+            (job.as_str(), ns.as_str(), run.as_deref()),
+            ("job-a", "gpu-jobs", Some("run-b"))
+        );
+        assert!(resolve_activity_target(None, true, Some("gpu")).is_err());
+        assert_eq!(resolve_run_target(None, true, None).unwrap().0, "run-b");
         save_sse_cursor("evt-100").unwrap();
         assert_eq!(load_sse_cursor().as_deref(), Some("evt-100"));
 

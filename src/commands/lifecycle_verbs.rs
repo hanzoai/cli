@@ -20,26 +20,39 @@ use crate::runtime::jobs::{self, DEFAULT_FLOW_NAMESPACE};
 /// Lists active local runtime/platform/app rows AND active (or `--all`) `/v1/flow`
 /// runs cleanly without leaking internal device IDs or queue names.
 pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
-    let mut rows = lifecycle::status::build_local_ps_rows()
-        .await
-        .unwrap_or_default();
+    let mut rows = lifecycle::status::build_local_ps_rows().await?;
 
-    let mut flow_runs = Vec::new();
-    if let Ok(seam) = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await {
-        if seam.current_token().ok().is_some_and(|t| !t.trim().is_empty()) {
-            if let Ok(runs) = jobs::list_flow_runs(&seam, DEFAULT_FLOW_NAMESPACE, all).await {
-                flow_runs = runs;
-            }
+    let (flow_runs, managed) = match Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await {
+        Ok(seam)
+            if seam
+                .current_token()
+                .ok()
+                .is_some_and(|t| !t.trim().is_empty()) =>
+        {
+            jobs::list_flow_runs(&seam, DEFAULT_FLOW_NAMESPACE, all)
+                .await
+                .map(|runs| (runs, "ready"))
+                .unwrap_or_else(|_| (Vec::new(), "unavailable"))
         }
+        Ok(_) => (Vec::new(), "signed_out"),
+        Err(_) => (Vec::new(), "unavailable"),
+    };
+    if !as_json && managed != "ready" {
+        eprintln!("Managed runs unavailable ({managed}). Listing local processes only.");
     }
-
     for run in &flow_runs {
-        let mut detail = format!("ns/{}", run.namespace);
+        let mut detail = format!(
+            "ns/{} · run {} · heartbeat {}",
+            run.namespace, run.run_id, run.heartbeat_state
+        );
+        if let Some(attempt) = run.attempt {
+            detail.push_str(&format!(" · attempt {attempt}"));
+        }
         if !run.kind.is_empty() {
             detail.push_str(&format!(" · {}", run.kind));
         }
         if let Some(ref tgt) = run.target {
-            detail.push_str(&format!(" · on {tgt}"));
+            detail.push_str(&format!(" · requested {tgt}"));
         }
         rows.push(lifecycle::client::PsRow {
             component: run.id.clone(),
@@ -55,6 +68,7 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
         let out = json!({
             "rows": rows,
             "runs": flow_runs,
+            "managed":managed,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -97,12 +111,14 @@ pub async fn logs(
             .is_some_and(|t| is_likely_run_id(t) && !is_registered_local_app(t));
 
     if wants_flow {
-        let (id, ns) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
+        let (id, ns, run) =
+            jobs::resolve_activity_target(target.as_deref(), last, namespace.as_deref())?;
         let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
         return jobs::stream_run_logs(
             &seam,
             &ns,
             &id,
+            run.as_deref(),
             follow,
             Duration::from_secs(3600),
             as_json,
@@ -149,9 +165,12 @@ pub async fn stop(
     {
         return lifecycle::runtime_stop(cfg).await;
     }
-    let (id, ns) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
+    let (id, ns, run) =
+        jobs::resolve_activity_target(target.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = jobs::cancel_flow_run(&seam, &ns, &id).await?;
+    let val = jobs::sanitize_flow_value(
+        &jobs::cancel_activity(&seam, &ns, &id, run.as_deref(), "stopped via `hanzo stop`").await?,
+    );
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
@@ -168,9 +187,10 @@ pub async fn resume(
     namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
+    let (resolved_id, ns, run) =
+        jobs::resolve_activity_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = jobs::resume_flow_run(&seam, &ns, &resolved_id).await?;
+    let val = jobs::resume_flow_run(&seam, &ns, &resolved_id, run.as_deref()).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
@@ -187,9 +207,10 @@ pub async fn retry(
     namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
+    let (resolved_id, ns, run) =
+        jobs::resolve_activity_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = jobs::retry_flow_run(&seam, &ns, &resolved_id).await?;
+    let val = jobs::retry_flow_run(&seam, &ns, &resolved_id, run.as_deref()).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
@@ -244,16 +265,15 @@ pub async fn inspect(
         }
     }
 
-    let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
-    if resolved_id.is_empty() {
-        bail!("target ID or path is required for `hanzo inspect`");
-    }
-
+    let (resolved_id, ns, run) =
+        jobs::resolve_activity_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = match science::lookup_status(&seam, &resolved_id, None, &ns).await {
-        Ok(v) => jobs::sanitize_flow_value(&v),
-        Err(_) => jobs::fetch_flow_run(&seam, &ns, &resolved_id).await?,
-    };
+    let result = science::lookup_status(&seam, &resolved_id, run.as_deref(), &ns).await?;
+    let ns = result
+        .pointer("/data/workflow_namespace")
+        .and_then(|n| n.as_str())
+        .unwrap_or(&ns);
+    let val = jobs::sanitize_flow_value(&result);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {

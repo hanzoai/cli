@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+use crate::runtime::jobs::{activity_pages as pages, describe_activity};
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 #[path = "science_runs.rs"]
@@ -98,12 +99,7 @@ const MACHINES_PATH: &str = "/v1/devices";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
 const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
-const TERMINAL_ACTIVITY_STATES: &[&str] = &[
-    "ACTIVITY_TASK_STATE_COMPLETED",
-    "ACTIVITY_TASK_STATE_FAILED",
-    "ACTIVITY_TASK_STATE_CANCELED",
-    "ACTIVITY_TASK_STATE_TIMED_OUT",
-];
+
 const TERMINAL_SSE_EVENTS: &[&str] = &[
     "activity.completed",
     "activity.failed",
@@ -213,7 +209,7 @@ pub struct RunListArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct JobsListArgs {
-    /// Workflow namespace (defaults to `runs`)
+    /// The default `runs` combines both queues. Specify gpu or gpu-jobs to restrict reads.
     #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
     pub namespace: String,
     /// Show only non-terminal (queued/running) jobs
@@ -1345,11 +1341,9 @@ fn emit(val: &Value, _as_json: bool) -> Result<()> {
     Ok(())
 }
 
+// The shared product target handles URL encoding once, including opaque cursors.
 fn encode_query(pairs: &[(String, String)]) -> Vec<String> {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
-        .collect()
+    pairs.iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
 // The claim is an unverified routing hint only. Cloud verifies the actual bearer
@@ -2200,10 +2194,7 @@ async fn fetch_machines(
 }
 
 fn is_scheduled_job(row: &Value) -> bool {
-    row.get("status")
-        .or_else(|| row.get("state"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.ends_with("SCHEDULED"))
+    pages::lifecycle(pages::status(row)).0 == "Queued"
 }
 
 fn why_job_waiting(row: &Value, machines: &[Value]) -> Option<String> {
@@ -2361,126 +2352,45 @@ async fn annotate_waiting_jobs(seam: &Seam, jobs: &mut [Value]) {
     }
 }
 
-fn job_matches_target(task_queue: &str, target: &str) -> bool {
-    let clean = target.trim();
-    if clean.is_empty() || clean.eq_ignore_ascii_case("any") {
-        return true;
-    }
-    task_queue == clean
-        || task_queue == format!("gpu:{clean}")
-        || task_queue.starts_with(&format!("queue:{clean}."))
-}
-
-fn normalize_job_row(raw: &Value) -> Option<Value> {
-    let mut obj = raw.as_object()?.clone();
-    let exec_ref = obj.get("execution").and_then(Value::as_object);
-    let aid = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| obj.get("activityId"))
-        .or_else(|| obj.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let rid = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| obj.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| aid.clone());
-    let status = obj
-        .get("status")
-        .or_else(|| obj.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    obj.entry("id".to_string()).or_insert_with(|| json!(aid));
-    obj.entry("activityId".to_string())
-        .or_insert_with(|| json!(aid));
-    obj.entry("runId".to_string()).or_insert_with(|| json!(rid));
-    if !status.is_empty() {
-        obj.entry("status".to_string())
-            .or_insert_with(|| json!(status));
-    }
-    Some(Value::Object(obj))
-}
-
 async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
-    let ns = args.namespace.trim();
-    let ns = if ns.is_empty() {
-        DEFAULT_JOBS_NAMESPACE
-    } else {
-        ns
+    let ns = match args.namespace.trim() {
+        "" => DEFAULT_JOBS_NAMESPACE,
+        s => s,
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let mut results: Vec<Value> = Vec::new();
-    let mut cursor = String::new();
-    let mut seen_cursors = std::collections::HashSet::new();
-
-    for _ in 0..50 {
-        let mut q = vec![("pageSize".to_string(), "100".to_string())];
-        if !cursor.is_empty() {
-            q.push(("cursor".to_string(), cursor.clone()));
-        }
-        let resp = seam
-            .send_json(
-                Method::GET,
-                &path,
-                &encode_query(&q),
-                None,
-                "list science jobs",
-            )
-            .await?;
-        for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-            let Some(row) = normalize_job_row(raw) else {
-                continue;
-            };
-            let st = row.get("status").and_then(Value::as_str).unwrap_or("");
-            if args.active && TERMINAL_ACTIVITY_STATES.contains(&st) {
-                continue;
+    let namespaces = pages::read_namespaces(ns);
+    let mut selected = pages::Selection::new(cap);
+    for physical in &namespaces {
+        runtime::jobs::scan_queue(seam, physical, |raw| {
+            if args.active && is_terminal_activity(&raw) {
+                return Ok(());
             }
             if let Some(ref target) = args.target {
-                let tq = row
+                let queue = raw
                     .get("taskQueue")
-                    .or_else(|| row.get("task_queue"))
+                    .or_else(|| raw.get("task_queue"))
                     .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !job_matches_target(tq, target) {
-                    continue;
+                    .unwrap_or_default();
+                if !pages::matches_target(queue, target) {
+                    return Ok(());
                 }
             }
-            results.push(row);
-            if results.len() >= cap {
-                break;
-            }
-        }
-        if results.len() >= cap {
-            break;
-        }
-        let next = resp
-            .get("nextCursor")
-            .or_else(|| resp.get("nextPageToken"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if next.is_empty() || !seen_cursors.insert(next.clone()) {
-            break;
-        }
-        cursor = next;
+            selected.push(pages::normalize(raw, physical)?);
+            Ok(())
+        })
+        .await?;
     }
-
+    let (total, mut results) = selected.finish();
     annotate_waiting_jobs(seam, &mut results).await;
     Ok(json!({
         "namespace": ns,
+        "workflow_namespace": runtime::jobs::workflow_namespace(ns),
+        "workflow_namespaces":namespaces,
+        "truncated": total>results.len(),
         "count": results.len(),
+        "total": total,
         "data": results,
     }))
-}
-
-async fn resolve_job_run_id(seam: &Seam, ns: &str, job_id: &str, explicit: Option<&str>) -> String {
-    crate::runtime::jobs::resolve_workflow_run_id(seam, ns, job_id, explicit).await
 }
 
 async fn get_job(
@@ -2490,21 +2400,10 @@ async fn get_job(
     run_id: Option<&str>,
 ) -> Result<Value> {
     let job_id = validate_dispatch_id(job_id)?;
-    let ns = namespace.trim();
-    let ns = if ns.is_empty() {
-        DEFAULT_JOBS_NAMESPACE
-    } else {
-        ns
-    };
-    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, &rid);
-    let mut val = seam
-        .send_json(Method::GET, &path, &[], None, "inspect science job")
-        .await?;
+    let key = runtime::jobs::resolve_execution(seam, namespace, job_id, run_id).await?;
+    let mut val = describe_activity(seam, &key.namespace, job_id, &key.run).await?;
     if is_scheduled_job(&val) {
-        let mut slice = [val];
-        annotate_waiting_jobs(seam, &mut slice).await;
-        val = slice.into_iter().next().unwrap();
+        annotate_waiting_jobs(seam, std::slice::from_mut(&mut val)).await;
     }
     Ok(val)
 }
@@ -2517,26 +2416,11 @@ async fn cancel_job(
     reason: Option<&str>,
 ) -> Result<Value> {
     let job_id = validate_dispatch_id(job_id)?;
-    let ns = namespace.trim();
-    let ns = if ns.is_empty() {
-        DEFAULT_JOBS_NAMESPACE
-    } else {
-        ns
-    };
-    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = crate::runtime::jobs::workflow_activity_cancel_path(ns, job_id, &rid);
     let reason = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("cancelled via hanzo cli");
-    seam.send_json(
-        Method::POST,
-        &path,
-        &[],
-        Some(json!({ "reason": reason })),
-        "cancel science job",
-    )
-    .await
+    runtime::jobs::cancel_activity(seam, namespace, job_id, run_id, reason).await
 }
 
 /// Parse single or comma-separated target names (e.g. `"evo,dgx"` -> `["evo", "dgx"]`).
@@ -2715,36 +2599,8 @@ pub fn compute_dedup_key(
     hex
 }
 
-fn activity_state(val: &Value) -> &str {
-    val.get("status")
-        .or_else(|| val.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-}
-
 fn is_terminal_activity(val: &Value) -> bool {
-    TERMINAL_ACTIVITY_STATES.contains(&activity_state(val))
-}
-
-async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
-    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, run_id);
-    let mut val = seam
-        .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
-        .await?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.entry("id".to_string()).or_insert_with(|| json!(job_id));
-        let st = obj
-            .get("status")
-            .or_else(|| obj.get("state"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_default();
-        if !st.is_empty() {
-            obj.entry("status".to_string()).or_insert_with(|| json!(st));
-            obj.entry("state".to_string()).or_insert_with(|| json!(st));
-        }
-    }
-    Ok(val)
+    !pages::lifecycle(pages::status(val)).1
 }
 
 async fn probe_activity_if_exists(
@@ -2755,7 +2611,13 @@ async fn probe_activity_if_exists(
 ) -> Result<Option<Value>> {
     match describe_activity(seam, ns, job_id, run_id).await {
         Ok(val) => Ok(Some(val)),
-        Err(err) if is_science_unavailable_error(&err) => Ok(None),
+        Err(err)
+            if err
+                .downcast_ref::<HttpStatusError>()
+                .is_some_and(|e| e.status == 404) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
 }
@@ -2776,19 +2638,15 @@ async fn resolve_idempotent_slot(
         let Some(existing) = probe_activity_if_exists(seam, ns, &slot, &slot).await? else {
             return Ok((slot, None, ""));
         };
-        let st = activity_state(&existing);
-        if !TERMINAL_ACTIVITY_STATES.contains(&st) {
+        let (label, active) = pages::lifecycle(pages::status(&existing));
+        if active {
             return Ok((slot, Some(existing), "attached_to_inflight_activity"));
         }
-        if strict_idempotent && st == "ACTIVITY_TASK_STATE_COMPLETED" {
+        if strict_idempotent && label == "Completed" {
             return Ok((slot, Some(existing), "reused_completed_idempotent_result"));
         }
     }
-    Ok((
-        format!("{base_id}-{}", Utc::now().timestamp_millis()),
-        None,
-        "",
-    ))
+    bail!("all {MAX_IDEMPOTENT_SLOTS} idempotent slots are occupied. Reconcile existing executions before dispatch")
 }
 
 async fn find_active_duplicate_in_namespace(
@@ -2799,61 +2657,37 @@ async fn find_active_duplicate_in_namespace(
     dedup_key: &str,
     explicit_idem: Option<&str>,
 ) -> Result<Option<Value>> {
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let resp = match seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".to_string()],
-            None,
-            "scan active gpu queue jobs for duplicates",
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(err) if is_science_unavailable_error(&err) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-        let Some(row) = normalize_job_row(raw) else {
-            continue;
-        };
-        if is_terminal_activity(&row) {
-            continue;
+    let mut found = None;
+    runtime::jobs::scan_queue(seam, ns, |raw| {
+        if is_terminal_activity(&raw) {
+            return Ok(());
         }
+        let row = pages::normalize(raw, runtime::jobs::workflow_namespace(ns))?;
         let row_queue = row
             .get("taskQueue")
             .or_else(|| row.get("task_queue"))
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let row_type = row
-            .get("type")
-            .and_then(|t| t.as_str().or_else(|| t.get("name").and_then(Value::as_str)))
-            .or_else(|| row.pointer("/activityType/name").and_then(Value::as_str))
-            .unwrap_or("");
-        let row_input = row.get("input").and_then(Value::as_object);
-
-        if let Some(inp) = row_input {
-            if inp.get("_dedup_key").and_then(Value::as_str) == Some(dedup_key) {
-                return Ok(Some(row));
-            }
-            if let Some(idem) = explicit_idem {
-                if row_queue == queue
-                    && (row_type.is_empty() || row_type == act_type)
-                    && inp.get("idempotency_key").and_then(Value::as_str) == Some(idem)
-                {
-                    return Ok(Some(row));
-                }
-            }
-            if row_queue == queue
-                && (row_type.is_empty() || row_type == act_type)
-                && compute_dedup_key(ns, row_queue, act_type, inp, None) == dedup_key
-            {
-                return Ok(Some(row));
-            }
+            .unwrap_or_default();
+        if row_queue != queue || pages::job_kind(&row).is_some_and(|kind| kind != act_type) {
+            return Ok(());
         }
-    }
-    Ok(None)
+        let Some(inp) = row.get("input").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let same_key = inp.get("_dedup_key").and_then(Value::as_str) == Some(dedup_key);
+        let same_id = explicit_idem
+            .is_some_and(|idem| inp.get("idempotency_key").and_then(Value::as_str) == Some(idem));
+        if same_key || same_id || compute_dedup_key(ns, row_queue, act_type, inp, None) == dedup_key
+        {
+            if found.is_some() {
+                bail!("multiple active duplicates. Reconcile exact job and run IDs before dispatch")
+            }
+            found = Some(row);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(found)
 }
 
 struct DedupAttachmentMeta<'a> {
@@ -2903,6 +2737,7 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
         .or_insert_with(|| json!(meta.machine_status));
     obj.entry("scheduleToCloseTimeout".to_string())
         .or_insert_with(|| json!(meta.sched_to_close));
+    obj.insert("requested_machine".into(), json!(meta.machine_name));
     obj.insert("deduplicated".into(), json!(true));
     obj.insert("existing".into(), json!(true));
     obj.insert("dedup_key".into(), json!(meta.dedup_key));
@@ -3109,6 +2944,7 @@ async fn dispatch_single_gpu_activity(
                     "existing_job": attached,
                 }));
             }
+            runtime::jobs::record_activity(&attached, ns, pages::queue_target(&queue), act_type)?;
             return Ok(attached);
         }
 
@@ -3155,48 +2991,12 @@ async fn dispatch_single_gpu_activity(
         "requestId": req_id,
     });
 
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let resp = seam
-        .send_json(
-            Method::POST,
-            &path,
-            &[],
-            Some(body),
-            "dispatch shared gpu queue activity",
-        )
-        .await?;
-
-    let mut out = match resp {
-        Value::Object(m) => m,
-        _ => Map::new(),
+    let resp = runtime::jobs::submit_activity(seam, ns, body).await?;
+    runtime::jobs::record_activity(&resp, ns, pages::queue_target(&queue), act_type)?;
+    let Value::Object(mut out) = resp else {
+        bail!("missing dispatch evidence for {jid}/{rid}")
     };
-    let exec_ref = out.get("execution").and_then(Value::as_object);
-    let resolved_id = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| out.get("activityId"))
-        .or_else(|| out.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| jid.clone());
-    let resolved_run = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| out.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| rid.clone());
-
-    out.entry("id".to_string())
-        .or_insert_with(|| json!(resolved_id));
-    out.entry("activityId".to_string())
-        .or_insert_with(|| json!(resolved_id));
-    out.entry("activity_id".to_string())
-        .or_insert_with(|| json!(resolved_id));
-    out.entry("runId".to_string())
-        .or_insert_with(|| json!(resolved_run));
-    out.entry("run_id".to_string())
-        .or_insert_with(|| json!(resolved_run));
+    out.insert("requested_machine".into(), json!(machine_name));
     out.entry("taskQueue".to_string())
         .or_insert_with(|| json!(queue));
     out.entry("task_queue".to_string())
@@ -3230,45 +3030,6 @@ async fn dispatch_single_gpu_activity(
             None => Value::Null,
         },
     );
-    let _ = runtime::jobs::record_last_run(
-        &resolved_id,
-        ns,
-        Some(machine_name),
-        opts.activity_type
-            .as_deref()
-            .unwrap_or(DEFAULT_ACTIVITY_TYPE),
-    );
-    let has_science_tracking = opts.study_id.is_some()
-        || opts.experiment_id.is_some()
-        || opts.agent_model.is_some()
-        || opts.agent_harness.is_some()
-        || opts.experiment_group.is_some();
-    if has_science_tracking {
-        let track_attr = ResolvedAgentAttribution {
-            agent_model: opts.agent_model.clone(),
-            agent_harness: opts.agent_harness.clone(),
-            mcp_client: opts
-                .mcp_client
-                .clone()
-                .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION"))),
-            experiment_group: opts.experiment_group.clone(),
-        };
-        record_science_operation_best_effort(
-            seam,
-            ScienceOperationRecord {
-                run_id: &resolved_run,
-                study_id: opts.study_id.as_deref(),
-                benchmark_id: Some(act_type),
-                candidate_id: None,
-                attr: &track_attr,
-                kind: "execute",
-                surface: "/v1/eval",
-                status: "running",
-                summary: Some(format!("dispatched {act_type} to {queue}")),
-            },
-        )
-        .await;
-    }
     Ok(Value::Object(out))
 }
 
@@ -3340,7 +3101,9 @@ impl<'a> SseWaitState<'a> {
             .or_else(|| obj.get("runId"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let ns_ok = ev_ns.is_empty() || ev_ns == self.ns;
+        let ns_ok = ev_ns.is_empty()
+            || runtime::jobs::workflow_namespace(ev_ns)
+                == runtime::jobs::workflow_namespace(self.ns);
         let run_ok = ev_run.is_empty() || ev_run == self.run_id;
         if !(ns_ok && ev_wf == self.job_id && run_ok) {
             return None;
@@ -3371,6 +3134,7 @@ async fn wait_gpu_job(
     run_id: &str,
     timeout: Duration,
 ) -> Result<Value> {
+    let ns = runtime::jobs::workflow_namespace(ns);
     let base_budget = timeout.max(Duration::from_millis(50));
     let start = Instant::now();
     let mut state = SseWaitState {
@@ -3404,7 +3168,7 @@ async fn wait_gpu_job(
             let mut slice = [snap0];
             annotate_waiting_jobs(seam, &mut slice).await;
             let last = &slice[0];
-            let st = activity_state(last);
+            let st = pages::status(last);
             let dc = last
                 .get("deferCount")
                 .and_then(Value::as_i64)
@@ -3497,6 +3261,9 @@ async fn wait_gpu_job(
 
         if let Some(ev_kind) = terminal_event {
             let mut final_snap = describe_activity(seam, ns, job_id, run_id).await?;
+            if !is_terminal_activity(&final_snap) {
+                bail!("terminal event disagrees with state for {job_id}/{run_id}. Reconcile before retrying");
+            }
             if let Some(obj) = final_snap.as_object_mut() {
                 obj.insert("terminal_event".into(), json!(ev_kind));
             }
@@ -3585,7 +3352,7 @@ pub(crate) async fn dispatch_gpu_queue(
             );
         }
     } else {
-        let mut machines = match fetch_machines(
+        let mut machines = fetch_machines(
             seam,
             !opts.allow_when_busy,
             false,
@@ -3594,11 +3361,7 @@ pub(crate) async fn dispatch_gpu_queue(
             None,
         )
         .await
-        {
-            Ok(list) => list,
-            Err(err) if is_science_unavailable_error(&err) => Vec::new(),
-            Err(err) => return Err(err),
-        };
+        .context("machine inventory unavailable. No dispatch attempted")?;
         if let Some(min_gb) = opts.min_memory_gb {
             machines.retain(|m| {
                 let mem = machine_memory_gb(m);
@@ -3668,18 +3431,8 @@ pub(crate) async fn dispatch_gpu_queue(
                 completed.push(d);
                 continue;
             }
-            let job_id = d
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let run_id = d
-                .get("runId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&job_id)
-                .to_string();
-            let mut res = wait_gpu_job(seam, ns, &job_id, &run_id, timeout).await?;
+            let (job_id, run_id) = pages::execution(&d)?;
+            let mut res = wait_gpu_job(seam, ns, job_id, run_id, timeout).await?;
             if let Some(obj) = res.as_object_mut() {
                 for key in [
                     "taskQueue",
@@ -3825,6 +3578,10 @@ pub(crate) async fn lookup_status(
         bail!("status requires a non-empty id");
     }
 
+    if run_id.is_some() || pages::read_namespaces(namespace).len() == 1 {
+        let data = get_job(seam, namespace, id, run_id).await?;
+        return Ok(json!({"kind":"job","id":id,"data":data}));
+    }
     if let Some(found) = lookup_item_with_research_fallback(
         seam,
         "/v1/science/runs",
@@ -3851,13 +3608,8 @@ pub(crate) async fn lookup_status(
         return Ok(json!({ "kind": "study", "id": id, "data": found }));
     }
 
-    match get_job(seam, namespace, id, run_id).await {
-        Ok(val) => Ok(json!({ "kind": "job", "id": id, "data": val })),
-        Err(err) if is_science_unavailable_error(&err) => {
-            bail!("no run, study, or job found with id {id:?}")
-        }
-        Err(err) => Err(err),
-    }
+    let data = get_job(seam, namespace, id, run_id).await?;
+    Ok(json!({"kind":"job","id":id,"data":data}))
 }
 
 /// The 64 lowercase hex digits of a `sha256:<hex>` or bare hash.
@@ -4311,13 +4063,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     },
                 )
                 .await?;
-                let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                let _ = runtime::jobs::record_last_run(
-                    &receipt.run_id,
-                    DEFAULT_JOBS_NAMESPACE,
-                    Some(&plan.display_target),
-                    "science.run",
-                );
+                // dispatch_gpu_queue has already recorded both identifiers.
+                let mut receipt = runtime::receipt_from_dispatch(&plan, &out);
+                receipt.run_id = pages::execution(&out)?.1.to_string();
                 return runtime::emit_receipt(&receipt, as_json || j);
             }
 
@@ -5702,6 +5450,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu/activities?") => (200,json!({"activities":[]})),
                 ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
                     200,
                     json!({

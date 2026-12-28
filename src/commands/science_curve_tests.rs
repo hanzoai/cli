@@ -235,7 +235,7 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
     let ev = p.feed_line("").unwrap();
     assert!(ev.is_terminal() && ev.id.as_deref() == Some("7") && ev.workflow_id == "job-1");
 
-    let (url, reqs) = spawn_http(|m, path, _| match (m, path) {
+    let (url, reqs) = spawn_http(|m, path, body| match (m, path) {
         ("GET", "/v1/learning/identity") => (
             200,
             "application/json",
@@ -252,13 +252,16 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             200,
             "application/json",
             json!({"activities": [
-                {"activityId": "s1-rung1-10k-train", "status": "ACTIVITY_TASK_STATE_COMPLETED"},
-                {"activityId": "s1-rung1-10k-eval-aime_2025", "status": "ACTIVITY_TASK_STATE_RUNNING"}
+                {"activityId": "s1-rung1-10k-train", "runId": "s1-rung1-10k-train", "status": "ACTIVITY_TASK_STATE_COMPLETED"},
+                {"activityId": "s1-rung1-10k-eval-aime_2025", "runId": "s1-rung1-10k-eval-aime_2025", "status": "ACTIVITY_TASK_STATE_RUNNING"}
             ]})
             .to_string(),
         ),
         ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            (200, "application/json", json!({"ok": true}).to_string())
+            (200, "application/json", json!({
+                "execution":{"workflowId": body["activityId"],"runId":body["runId"]},
+                "status":"ACTIVITY_TASK_STATE_SCHEDULED"
+            }).to_string())
         }
         ("GET", p) if p.starts_with("/v1/flow/events") => (
             200,

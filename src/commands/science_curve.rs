@@ -4,13 +4,14 @@
 
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
-use hanzo_client::Method;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::commands::product::{enc, Seam};
+use crate::commands::product::Seam;
+use crate::runtime::jobs::{self, activity_pages as pages};
 
 #[path = "science_curve_eval.rs"]
 mod eval;
@@ -23,12 +24,7 @@ pub const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
 pub const DEFAULT_JOBS_NAMESPACE: &str = "runs";
 const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const QWEN4_REF: &str = "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8";
-const TERMINAL_STATES: &[&str] = &[
-    "ACTIVITY_TASK_STATE_COMPLETED",
-    "ACTIVITY_TASK_STATE_FAILED",
-    "ACTIVITY_TASK_STATE_CANCELED",
-    "ACTIVITY_TASK_STATE_TIMED_OUT",
-];
+
 const TERMINAL_SSE: &[&str] = &[
     "activity.completed",
     "activity.failed",
@@ -277,21 +273,17 @@ impl SseEventParser {
 
 async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     let gate = fetch_promotion_gate(seam, &args.study, None).await?;
-    let path = crate::runtime::jobs::workflow_activities_path(&args.namespace);
-    let acts = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".into()],
-            None,
-            "list activities",
-        )
-        .await
-        .unwrap_or_default();
-    let active = jrows(&acts, &["activities", "data"])
-        .iter()
-        .filter(|r| !TERMINAL_STATES.contains(&jstr(r, &["status", "state"])))
-        .count();
+    let mut active = 0usize;
+    let namespaces = pages::read_namespaces(&args.namespace);
+    for ns in &namespaces {
+        jobs::scan_queue(seam, ns, |row| {
+            if pages::lifecycle(pages::status(&row)).1 {
+                active += 1;
+            }
+            Ok(())
+        })
+        .await?;
+    }
     let gate_err = gate.check("zen7_100k").err().map(|e| e.to_string());
     Ok(json!({
         "study": args.study,
@@ -299,6 +291,7 @@ async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
         "suites": CURVE_SUITES,
         "checkpoints": CURVE_CHECKPOINTS,
         "active_activities": active,
+        "workflow_namespaces":namespaces,
         "promotion_gate_100k": { "passed": gate_err.is_none(), "reason": gate_err, "gate": gate },
     }))
 }
@@ -312,13 +305,9 @@ pub(crate) async fn watch_sse_events(
     mut on_event: impl FnMut(&WorkflowSseEvent),
 ) -> Result<Vec<WorkflowSseEvent>> {
     let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-    let q = [format!("namespace={}", enc(namespace))];
+    let q = [format!("namespace={}", jobs::workflow_namespace(namespace))];
     let mut resp = seam
-        .open_sse(
-            FLOW_EVENTS_PATH,
-            &q,
-            timeout.min(Duration::from_secs(30)),
-        )
+        .open_sse(FLOW_EVENTS_PATH, &q, timeout.min(Duration::from_secs(30)))
         .await?;
     let (mut parser, mut buf, mut seen, mut rem_jobs) = (
         SseEventParser::default(),
@@ -371,29 +360,24 @@ pub(crate) async fn watch_sse_events(
 
 pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<Value> {
     let ns = args.namespace.trim();
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let existing = seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".into()],
-            None,
-            "query rung1",
-        )
-        .await?;
     let mut states = BTreeMap::new();
-    for raw in jrows(&existing, &["activities", "data"]) {
-        let mut id = jstr(raw, &["activityId", "id"]);
-        if id.is_empty() {
-            id = raw
-                .pointer("/execution/workflowId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+    let prefix = format!("{}-rung1-10k-", args.study);
+    jobs::scan_queue(seam, ns, |raw| {
+        let (job, run) = pages::execution(&raw)?;
+        if job.starts_with(&prefix) {
+            if states
+                .insert(
+                    job.to_owned(),
+                    (run.to_owned(), pages::lifecycle(pages::status(&raw))),
+                )
+                .is_some()
+            {
+                bail!("multiple runs for {job}. Reconcile the exact executions before resuming")
+            }
         }
-        if !id.is_empty() {
-            states.insert(id.to_string(), jstr(raw, &["status", "state"]).to_string());
-        }
-    }
+        Ok(())
+    })
+    .await?;
     let queue = match args
         .target
         .as_deref()
@@ -424,12 +408,17 @@ pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<
     let (mut skipped_completed, mut skipped_active, mut dispatched, mut tracked) =
         (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
     for (job_id, cmd, is_train) in specs {
-        if let Some(st) = states.get(&job_id) {
-            if st == "ACTIVITY_TASK_STATE_COMPLETED" {
+        if let Some((run, (label, active))) = states.get(&job_id) {
+            if *label == "Completed" {
                 skipped_completed.push(job_id);
                 continue;
             }
-            if !TERMINAL_STATES.contains(&st.as_str()) {
+            if *active {
+                if run != &job_id && !args.no_wait && !args.dry_run {
+                    bail!(
+                        "cannot follow a different execution for {job_id} without its exact run ID"
+                    )
+                }
                 skipped_active.push(job_id.clone());
                 tracked.insert(job_id);
                 continue;
@@ -445,6 +434,7 @@ pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<
                 "id": job_id,
                 "activityId": job_id,
                 "runId": job_id,
+                "requestId":job_id,
                 "type": kind,
                 "activityType": { "name": kind },
                 "taskQueue": queue,
@@ -457,8 +447,8 @@ pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<
                     "trainable": is_train,
                 },
             });
-            seam.send_json(Method::POST, &path, &[], Some(body), "dispatch rung1 job")
-                .await?;
+            let submitted = jobs::submit_activity(seam, ns, body).await?;
+            jobs::record_activity(&submitted, ns, pages::queue_target(&queue), kind)?;
             tracked.insert(job_id.clone());
         }
         dispatched.push(job_id);
