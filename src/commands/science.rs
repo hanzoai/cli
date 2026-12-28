@@ -23,6 +23,10 @@ use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::jobs::{activity_pages as pages, describe_activity};
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
+#[path = "science_budget.rs"]
+mod budget;
+use budget::Budget;
+
 #[path = "science_investigator.rs"]
 mod investigator;
 use investigator::Scientist;
@@ -100,7 +104,6 @@ pub struct ScienceArgs {
 const DEFAULT_JOBS_NAMESPACE: &str = "runs";
 const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
-const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
 const MACHINES_PATH: &str = "/v1/devices";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
@@ -692,7 +695,8 @@ pub struct DispatchJobArgs {
     /// Maximum budget in micro-USD (must be > 0)
     #[arg(long = "budget-micro-usd", value_parser = clap::value_parser!(u64).range(1..))]
     pub budget_micro_usd: Option<u64>,
-    /// Maximum execution or wait timeout in seconds (must be > 0)
+    /// GPU queue client wait only (--wait or --watch). Use --max-compute-seconds for execution.
+    /// On Research dispatch this sets the execution timeout.
     #[arg(long = "timeout-seconds", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout_seconds: Option<u64>,
     /// Client-supplied idempotency key to prevent duplicate job launches
@@ -713,7 +717,8 @@ pub struct DispatchJobArgs {
     /// Allow dispatching to machines currently reporting busy
     #[arg(long = "allow-when-busy")]
     pub allow_when_busy: bool,
-    /// Maximum worker compute budget in seconds (must be > 0)
+    /// Worker execution seconds. Bounded hanzod commands default to 600 s and cap at 86400 s.
+    /// Overrides --timeout for execution. Client waiting has a separate timeout.
     #[arg(long = "max-compute-seconds", value_parser = clap::value_parser!(u64).range(1..))]
     pub max_compute_seconds: Option<u64>,
     /// Workflow activity type for shared GPU queue dispatch (defaults to `research.bench`)
@@ -2634,39 +2639,23 @@ struct DedupAttachmentMeta<'a> {
     queue: &'a str,
     machine_name: &'a str,
     machine_status: &'a str,
-    sched_to_close: &'a str,
     dedup_key: &'a str,
     dedup_reason: &'a str,
-    worker_budget_secs: Option<u64>,
-    client_wait_timeout_seconds: Option<f64>,
+    budget: Budget<'a>,
 }
 
-fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> Value {
+fn annotate_budget(row: &mut Value, budget: Budget<'_>) {
+    let kind = pages::job_kind(row).map(str::to_owned);
+    budget.annotate(row, kind.as_deref());
+}
+
+fn format_dedup_attachment(mut existing: Value, meta: &DedupAttachmentMeta<'_>) -> Value {
+    annotate_budget(&mut existing, meta.budget);
     let mut obj = match existing {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let exec_ref = obj.get("execution").and_then(Value::as_object);
-    let resolved_id = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| obj.get("activityId"))
-        .or_else(|| obj.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let resolved_run = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| obj.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| resolved_id.clone());
-
-    obj.insert("id".into(), json!(resolved_id));
-    obj.insert("activityId".into(), json!(resolved_id));
-    obj.insert("activity_id".into(), json!(resolved_id));
-    obj.insert("runId".into(), json!(resolved_run));
-    obj.insert("run_id".into(), json!(resolved_run));
+    // Both lookup paths already validated and normalized the exact execution.
     obj.entry("taskQueue".to_string())
         .or_insert_with(|| json!(meta.queue));
     obj.entry("task_queue".to_string())
@@ -2675,31 +2664,15 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
         .or_insert_with(|| json!(meta.machine_name));
     obj.entry("machine_status".to_string())
         .or_insert_with(|| json!(meta.machine_status));
-    obj.entry("scheduleToCloseTimeout".to_string())
-        .or_insert_with(|| json!(meta.sched_to_close));
     obj.insert("requested_machine".into(), json!(meta.machine_name));
     obj.insert("deduplicated".into(), json!(true));
     obj.insert("existing".into(), json!(true));
     obj.insert("dedup_key".into(), json!(meta.dedup_key));
     obj.insert("dedup_reason".into(), json!(meta.dedup_reason));
-    obj.insert(
-        "worker_budget_seconds".into(),
-        match meta.worker_budget_secs {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-    );
-    obj.insert(
-        "client_wait_timeout_seconds".into(),
-        match meta.client_wait_timeout_seconds {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-    );
     let next_action = if meta.dedup_reason == "reused_completed_idempotent_result" {
-        "idempotency key already completed — reusing cached result (pass --force-new to intentionally rerun)"
+        "Reusing the completed execution. The original limits are unchanged."
     } else {
-        "identical job is already in flight — attached to existing job (pass --wait to await completion, or --force-new to spawn a parallel copy)"
+        "Attached to the existing execution. The original limits are unchanged. Use --wait to follow it."
     };
     obj.insert("next_action".into(), json!(next_action));
     Value::Object(obj)
@@ -2781,14 +2754,12 @@ async fn dispatch_single_gpu_activity(
         }
         enriched_input.insert("max_compute_seconds".into(), json!(secs));
     }
-    let resolved_start_to_close = match opts.max_compute_seconds {
-        Some(secs) => format!("{}s", secs.max(60)),
-        None => "1800s".to_string(),
-    };
-    let client_wait_timeout_seconds = opts.wait.then(|| {
-        opts.wait_timeout_seconds
-            .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS) as f64
-    });
+    let budget = Budget::new(
+        act_type,
+        opts.max_compute_seconds,
+        opts.wait,
+        opts.wait_timeout_seconds,
+    );
 
     let explicit_idem = opts
         .idempotency_key
@@ -2808,23 +2779,6 @@ async fn dispatch_single_gpu_activity(
         let jid = format!("job-{}-{}", Utc::now().timestamp_millis(), &dedup_key[..12]);
         let rid = jid.clone();
         let req_id = format!("req-{jid}");
-        if opts.dry_run {
-            return Ok(json!({
-                "dry_run": true,
-                "would_dispatch": true,
-                "deduplicated": false,
-                "existing": false,
-                "id": jid,
-                "activityId": jid,
-                "runId": rid,
-                "taskQueue": queue,
-                "machine": machine_name,
-                "machine_status": machine_status,
-                "dedup_key": dedup_key,
-                "worker_budget_seconds": opts.max_compute_seconds,
-                "input": Value::Object(enriched_input),
-            }));
-        }
         (jid, rid, req_id)
     } else {
         let strict = explicit_idem.is_some();
@@ -2860,11 +2814,9 @@ async fn dispatch_single_gpu_activity(
                     queue: &queue,
                     machine_name,
                     machine_status,
-                    sched_to_close,
                     dedup_key: &dedup_key,
                     dedup_reason: reason,
-                    worker_budget_secs: opts.max_compute_seconds,
-                    client_wait_timeout_seconds,
+                    budget,
                 },
             );
             if opts.dry_run {
@@ -2880,6 +2832,7 @@ async fn dispatch_single_gpu_activity(
                     "status": attached.get("status").cloned().unwrap_or(Value::Null),
                     "taskQueue": queue,
                     "machine": machine_name,
+                    "compute_budget": attached.get("compute_budget"),
                     "existing_job": attached,
                 }));
             }
@@ -2890,25 +2843,29 @@ async fn dispatch_single_gpu_activity(
         let jid = resolved_slot;
         let rid = jid.clone();
         let req_id = format!("req-{jid}");
-        if opts.dry_run {
-            return Ok(json!({
-                "dry_run": true,
-                "would_dispatch": true,
-                "deduplicated": false,
-                "existing": false,
-                "id": jid,
-                "activityId": jid,
-                "runId": rid,
-                "taskQueue": queue,
-                "machine": machine_name,
-                "machine_status": machine_status,
-                "dedup_key": dedup_key,
-                "worker_budget_seconds": opts.max_compute_seconds,
-                "input": Value::Object(enriched_input),
-            }));
-        }
         (jid, rid, req_id)
     };
+
+    if opts.dry_run {
+        return Ok(json!({
+            "dry_run": true,
+            "would_dispatch": true,
+            "deduplicated": false,
+            "existing": false,
+            "id": jid,
+            "activityId": jid,
+            "runId": rid,
+            "taskQueue": queue,
+            "machine": machine_name,
+            "machine_status": machine_status,
+            "dedup_key": dedup_key,
+            "worker_budget_seconds": opts.max_compute_seconds,
+            "compute_budget": budget.plan(),
+            "startToCloseTimeout": budget.start_to_close(),
+            "scheduleToCloseTimeout": sched_to_close,
+            "input": Value::Object(enriched_input),
+        }));
+    }
 
     let body = json!({
         "id": jid,
@@ -2917,7 +2874,7 @@ async fn dispatch_single_gpu_activity(
         "type": act_type,
         "activityType": { "name": act_type },
         "taskQueue": queue,
-        "input": Value::Object(enriched_input.clone()),
+        "input": Value::Object(enriched_input),
         "retryPolicy": {
             "initialInterval": "5s",
             "backoffCoefficient": 2.0,
@@ -2925,13 +2882,14 @@ async fn dispatch_single_gpu_activity(
             "maximumAttempts": 8,
         },
         "heartbeatTimeout": "60s",
-        "startToCloseTimeout": resolved_start_to_close,
+        "startToCloseTimeout": budget.start_to_close(),
         "scheduleToCloseTimeout": sched_to_close,
         "requestId": req_id,
     });
 
-    let resp = runtime::jobs::submit_activity(seam, ns, body).await?;
+    let mut resp = runtime::jobs::submit_activity(seam, ns, body).await?;
     runtime::jobs::record_activity(&resp, ns, pages::queue_target(&queue), act_type)?;
+    annotate_budget(&mut resp, budget);
     let Value::Object(mut out) = resp else {
         bail!("missing dispatch evidence for {jid}/{rid}")
     };
@@ -2944,31 +2902,13 @@ async fn dispatch_single_gpu_activity(
         .or_insert_with(|| json!(machine_name));
     out.entry("machine_status".to_string())
         .or_insert_with(|| json!(machine_status));
-    out.entry("scheduleToCloseTimeout".to_string())
-        .or_insert_with(|| json!(sched_to_close));
     out.entry("requestId".to_string())
         .or_insert_with(|| json!(req_id));
-    out.entry("input".to_string())
-        .or_insert_with(|| Value::Object(enriched_input));
     out.entry("deduplicated".to_string())
         .or_insert_with(|| json!(false));
     out.entry("existing".to_string())
         .or_insert_with(|| json!(false));
     out.insert("dedup_key".into(), json!(dedup_key));
-    out.insert(
-        "worker_budget_seconds".into(),
-        match opts.max_compute_seconds {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-    );
-    out.insert(
-        "client_wait_timeout_seconds".into(),
-        match client_wait_timeout_seconds {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-    );
 
     Ok(Value::Object(out))
 }
@@ -3359,7 +3299,7 @@ pub(crate) async fn dispatch_gpu_queue(
     if opts.wait && !opts.dry_run {
         let wait_secs = opts
             .wait_timeout_seconds
-            .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
+            .unwrap_or(budget::DEFAULT_WAIT_SECONDS);
         let timeout = Duration::from_secs(wait_secs.max(1));
         let mut completed = Vec::with_capacity(dispatched.len());
         for d in dispatched {
@@ -3373,13 +3313,16 @@ pub(crate) async fn dispatch_gpu_queue(
             }
             let (job_id, run_id) = pages::execution(&d)?;
             let mut res = wait_gpu_job(seam, ns, job_id, run_id, timeout).await?;
+            annotate_budget(
+                &mut res,
+                Budget::new(act_type, opts.max_compute_seconds, true, Some(wait_secs)),
+            );
             if let Some(obj) = res.as_object_mut() {
                 for key in [
                     "taskQueue",
                     "task_queue",
                     "machine",
                     "machine_status",
-                    "worker_budget_seconds",
                     "deduplicated",
                     "existing",
                     "dedup_key",
@@ -3389,10 +3332,13 @@ pub(crate) async fn dispatch_gpu_queue(
                         obj.entry(key.to_string()).or_insert_with(|| v.clone());
                     }
                 }
-                obj.insert(
-                    "client_wait_timeout_seconds".into(),
-                    json!(wait_secs as f64),
-                );
+                if let (Some(initial), Some(current)) =
+                    (d.get("compute_budget"), obj.get_mut("compute_budget"))
+                {
+                    if initial != current {
+                        current["at_dispatch"] = initial.clone();
+                    }
+                }
             }
             completed.push(res);
         }
@@ -3410,6 +3356,41 @@ pub(crate) async fn dispatch_gpu_queue(
     }
 }
 
+fn emit_gpu_plan(
+    plan: &runtime::target::PlacementPlan,
+    budget: Budget<'_>,
+    as_json: bool,
+) -> Result<()> {
+    if as_json {
+        let mut display = serde_json::to_value(plan)?;
+        display["compute_budget"] = budget.plan();
+        emit(&display, true)
+    } else {
+        runtime::emit_plan(plan, false)?;
+        println!("{}", budget.description());
+        Ok(())
+    }
+}
+
+pub(crate) fn science_receipt(
+    plan: &runtime::target::PlacementPlan,
+    activity: &Value,
+) -> Result<runtime::target::RunReceipt> {
+    let mut receipt = runtime::receipt_from_dispatch(plan, activity)?;
+    if let Some(report) = activity.get("compute_budget") {
+        receipt.details.get_or_insert_with(|| json!({}))["compute_budget"] = report.clone();
+    }
+    Ok(receipt)
+}
+
+pub(crate) fn planned_budget(
+    plan: &runtime::target::PlacementPlan,
+    kind: &str,
+    seconds: Option<u64>,
+) -> Value {
+    Budget::new(kind, seconds, plan.watch && !plan.detach, seconds).plan()
+}
+
 async fn dispatch_science_command(
     cfg: &mut Config,
     seam: &Seam,
@@ -3417,13 +3398,9 @@ async fn dispatch_science_command(
     default_json: bool,
 ) -> Result<()> {
     let as_json = args.exec.json || default_json;
-    if args.exec.dry_run && args.target.is_none() && args.command.is_none() {
-        let req = args.exec.to_request("science.dispatch", None, false)?;
-        let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
-        return runtime::emit_plan(&plan, as_json);
-    }
     if args.exec.dry_run
-        && (args.exec.on.is_some()
+        && ((args.target.is_none() && args.command.is_none())
+            || args.exec.on.is_some()
             || args.exec.gpu.is_some()
             || args.exec.vram.is_some()
             || args.exec.budget.is_some()
@@ -3431,7 +3408,17 @@ async fn dispatch_science_command(
     {
         let req = args.exec.to_request("science.dispatch", None, false)?;
         let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
-        return runtime::emit_plan(&plan, as_json);
+        let budget = Budget::new(
+            args.activity_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_ACTIVITY_TYPE),
+            args.max_compute_seconds.or(plan.timeout_secs),
+            (args.wait || plan.watch) && !plan.detach,
+            args.timeout_seconds.or(plan.timeout_secs),
+        );
+        return emit_gpu_plan(&plan, budget, as_json);
     }
     if args.uses_gpu_queue() {
         let opts = args.into_gpu_queue_options()?;
@@ -3772,9 +3759,16 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             )?;
             let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
             if exec.dry_run {
+                let budget = Budget::new(
+                    "research.evolve",
+                    plan.timeout_secs,
+                    plan.watch && !plan.detach,
+                    plan.timeout_secs,
+                );
                 if as_json {
                     let mut v = serde_json::to_value(&plan)?;
                     if let Some(obj) = v.as_object_mut() {
+                        obj.insert("compute_budget".into(), budget.plan());
                         obj.insert("target_dimensions".to_string(), json!(clean_targets));
                         obj.insert("protected_dimensions".to_string(), json!(clean_protects));
                         obj.insert("generations".to_string(), json!(generations));
@@ -3783,7 +3777,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&v)?);
                     return Ok(());
                 }
-                return runtime::emit_plan(&plan, false);
+                return emit_gpu_plan(&plan, budget, false);
             }
             if matches!(plan.mode, PlacementMode::Local) {
                 bail!(
@@ -3836,7 +3830,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
+            let receipt = science_receipt(&plan, &out)?;
             return runtime::emit_receipt(&receipt, as_json);
         }
         _ => {}
@@ -4044,7 +4038,14 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 )?;
                 let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
                 if exec.dry_run {
-                    return runtime::emit_plan(&plan, as_json || j);
+                    let seconds = timeout_seconds.or(plan.timeout_secs);
+                    let budget = Budget::new(
+                        "research.bench",
+                        seconds,
+                        plan.watch && !plan.detach,
+                        seconds,
+                    );
+                    return emit_gpu_plan(&plan, budget, as_json || j);
                 }
                 let run_cmd = command
                     .as_deref()
@@ -4076,7 +4077,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 )
                 .await?;
                 // dispatch_gpu_queue has already recorded both identifiers.
-                let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
+                let receipt = science_receipt(&plan, &out)?;
                 return runtime::emit_receipt(&receipt, as_json || j);
             }
 
@@ -5615,6 +5616,32 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_keeps_confirmed_input_and_unknown_deadlines() {
+        let meta = DedupAttachmentMeta {
+            queue: "runs",
+            machine_name: "any",
+            machine_status: "queued_until_online",
+            dedup_key: "attachment",
+            dedup_reason: "attached_to_inflight_activity",
+            budget: Budget::new("hanzod.run", Some(1200), false, None),
+        };
+        let existing = json!({"id": "one", "runId": "two", "type": "hanzod.run", "input": {"max_compute_seconds": 60}, "worker_budget_seconds": 30});
+        let reply = format_dedup_attachment(existing.clone(), &meta);
+        for (key, value) in existing.as_object().unwrap() {
+            assert_eq!(reply.get(key), Some(value));
+        }
+        assert_eq!(
+            reply["compute_budget"]["recorded_worker_source"],
+            "conflict"
+        );
+        assert!(reply.get("startToCloseTimeout").is_none());
+        assert!(reply.get("scheduleToCloseTimeout").is_none());
+        let incomplete = format_dedup_attachment(json!({"id":"one","runId":"two"}), &meta);
+        assert!(incomplete["worker_budget_seconds"].is_null());
+        assert!(incomplete.get("input").is_none());
+    }
+
+    #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
         assert_eq!(resolve_task_queue(None), "runs");
         assert_eq!(resolve_task_queue(Some("any")), "runs");
@@ -5759,7 +5786,14 @@ mod tests {
         assert_eq!(dispatched["taskQueue"], json!("gpu:dgx"));
         assert_eq!(dispatched["deduplicated"], json!(false));
         assert_eq!(dispatched["existing"], json!(false));
-        assert_eq!(dispatched["worker_budget_seconds"], json!(900));
+        // This acknowledgement has IDs and status only. Keep the request separate.
+        assert_eq!(
+            dispatched["compute_budget"]["requested_worker_seconds"],
+            900
+        );
+        assert!(dispatched["worker_budget_seconds"].is_null());
+        assert!(dispatched.get("input").is_none());
+        assert!(dispatched["compute_budget"]["recorded_start_to_close"].is_null());
 
         let posts: Vec<RecordedRequest> = reqs
             .lock()
@@ -5777,6 +5811,7 @@ mod tests {
             json!("research.bench")
         );
         assert_eq!(posts[0].body["startToCloseTimeout"], json!("900s"));
+        assert_eq!(posts[0].body["input"]["max_compute_seconds"], 900);
         assert_eq!(posts[0].body["input"]["required_backend"], json!("CUDA"));
         assert_eq!(posts[0].body["input"]["min_memory_gb"], json!(60.0));
         assert_eq!(posts[0].body["input"]["target_machine"], json!("dgx"));
@@ -5879,6 +5914,9 @@ mod tests {
         assert_eq!(dry["would_dispatch"], json!(true));
         assert_eq!(dry["deduplicated"], json!(false));
         assert_eq!(dry["taskQueue"], json!("gpu:dgx"));
+        assert!(dry["input"].get("max_compute_seconds").is_none());
+        assert_eq!(dry["compute_budget"]["planned_worker_seconds"], 600);
+        assert_eq!(dry["startToCloseTimeout"], "1800s");
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -5912,11 +5950,20 @@ mod tests {
 
         // 3. Second dispatch with same --idempotency-key attaches with ZERO additional POSTs
         reqs.lock().unwrap().clear();
-        let dup = dispatch_gpu_queue(&seam, &live_opts).await.unwrap();
+        let revised = GpuQueueDispatchOptions {
+            max_compute_seconds: Some(7200),
+            ..live_opts.clone()
+        };
+        let dup = dispatch_gpu_queue(&seam, &revised).await.unwrap();
         assert_eq!(dup["deduplicated"], json!(true));
         assert_eq!(dup["existing"], json!(true));
         assert_eq!(dup["id"], json!(first_id));
         assert_eq!(dup["runId"], first["runId"]);
+        assert_eq!(dup["input"], first["input"]);
+        assert_eq!(dup["compute_budget"]["requested_worker_seconds"], 7200);
+        assert_eq!(dup["compute_budget"]["recorded_worker_seconds"], 600);
+        assert_eq!(dup["compute_budget"]["worker_matches_plan"], false);
+        assert!(dup.get("scheduleToCloseTimeout").is_none());
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -5929,7 +5976,16 @@ mod tests {
 
         // 4. --dry-run while active detects duplicate with ZERO POSTs
         reqs.lock().unwrap().clear();
-        let dry_dup = dispatch_gpu_queue(&seam, &dry_opts).await.unwrap();
+        let dry_dup = dispatch_gpu_queue(
+            &seam,
+            &GpuQueueDispatchOptions {
+                dry_run: true,
+                ..revised
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry_dup["compute_budget"], dup["compute_budget"]);
         assert_eq!(dry_dup["dry_run"], json!(true));
         assert_eq!(dry_dup["would_dispatch"], json!(false));
         assert_eq!(dry_dup["deduplicated"], json!(true));

@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::commands::eval::wilson_interval;
 use crate::commands::product::{enc, Seam};
 use crate::commands::science::{
-    dispatch_gpu_queue, is_science_unavailable_error, ledger_runs, send_with_fallback, target,
-    GpuQueueDispatchOptions, STUDY_MODES,
+    dispatch_gpu_queue, is_science_unavailable_error, ledger_runs, planned_budget, science_receipt,
+    send_with_fallback, target, GpuQueueDispatchOptions, STUDY_MODES,
 };
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
@@ -1041,6 +1041,7 @@ pub async fn run_reproduce(
             "operation": "science.reproduce",
             "pinned": pinned,
             "placement": plan,
+            "compute_budget": planned_budget(&plan, "research.reproduce", plan.timeout_secs),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -1068,7 +1069,7 @@ pub async fn run_reproduce(
     )
     .await?;
 
-    let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
+    let receipt = science_receipt(&plan, &out)?;
     let reply = json!({
         "reproduce_of": pinned.run_id,
         "pinned": pinned,
