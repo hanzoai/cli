@@ -282,6 +282,9 @@ fn require_managed(args: &ModelEvalArgs) -> Result<&str> {
     if args.checkpoint_dir.is_none() || args.checkpoint_sha256.is_none() || args.family.is_none() {
         bail!("live evaluation requires --family, --checkpoint-dir and --checkpoint-sha256");
     }
+    if args.passthrough.iter().any(|flag| flag == "--candidate-id") {
+        bail!("managed evaluation uses the candidate associated with the Science arm");
+    }
     args.run_id
         .as_deref()
         .filter(|s| eval_arm(s))
@@ -442,6 +445,56 @@ fn managed_command(
     crate::commands::gpu::format_shell_command(&command)
 }
 
+// Tasks deduplicates on namespace, activity ID and request ID. Those IDs
+// must survive a different worker, command, timeout or watch preference.
+fn eval_slot(scope: &ScienceScope, arm: &str) -> String {
+    let key = format!("model.eval.arm/v1\0{}\0{SCIENCE_PROJECT}\0{arm}", scope.org);
+    format!("eval-{}", sha256_hex(key.as_bytes()))
+}
+
+// Completion describes the queue. Only an explicit hanzod job_result
+// can describe the gate process, and it cannot authorize publication.
+fn worker_receipt(row: &Value, command: &str, expected: &str, gates: &str) -> Result<Value> {
+    let result = &row["result"];
+    let receipt = &result["job_result"];
+    let full = gates.eq_ignore_ascii_case("all")
+        || gates.split(',').any(|s| s.eq_ignore_ascii_case("check"));
+    let (job, run) = runtime::jobs::activity_pages::execution(row)?;
+    if job != run
+        || row["attempt"] != 1
+        || result["id"] != format!("task_{job}")
+        || result["status"] != "complete"
+        || result["completion"] != "complete"
+        || result["exit_code"] != 0
+        || !result["error"].is_null()
+        || !row["failureCause"].is_null()
+        || row
+            .get("terminal_event")
+            .is_some_and(|v| v != "activity.completed")
+        || row["input"]["command"] != command
+        || result["command"] != command
+        || receipt["scope"] != "worker_receipt"
+        || receipt["public_release_allowed"] != false
+        || receipt["checkpoint_sha256"] != expected
+        || !valid_digest(expected)
+        || !receipt["summary_sha256"].as_str().is_some_and(valid_digest)
+        || receipt["science_recorded"] != true
+        || !receipt["candidate_recorded"].is_boolean()
+        || if full {
+            receipt["outcome"] != "PASS" || receipt["candidate_recorded"] != true
+        } else {
+            receipt["outcome"] != "PARTIAL" || receipt["candidate_recorded"] != false
+        }
+    {
+        bail!("worker outcome or Science recording unconfirmed. Reconcile this execution before retrying");
+    }
+    Ok(
+        json!({"scope":"worker_receipt","outcome":receipt["outcome"],
+        "science_recorded":true,"candidate_recorded":receipt["candidate_recorded"],
+        "public_release_allowed":false}),
+    )
+}
+
 pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
     validate_args(&args)?;
     if let Some(path) = &args.summary {
@@ -520,7 +573,24 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                 bail!("this evaluation route requires one managed GPU");
             }
             let seam = seam.context("managed placement lacks a Hanzo IAM session")?;
+            if let Some(pin) = plan.reproducibility.as_ref() {
+                if pin.weight_sha256.as_deref().is_some_and(|s| {
+                    let hash = s.strip_prefix("sha256:").unwrap_or(s);
+                    Some(hash) != args.checkpoint_sha256.as_deref()
+                }) || (pin.model_revision.is_some()
+                    && configured.is_some_and(|v| v != target_label))
+                {
+                    bail!("configured model provenance conflicts with the requested evaluation");
+                }
+            }
             let scope = verified_scope(&seam).await?;
+            if project
+                .as_ref()
+                .and_then(|p| p.config.project.org.as_deref())
+                .is_some_and(|org| org != scope.org)
+            {
+                bail!("Hanzo IAM selected a different organization than the project configuration");
+            }
             let cmd = managed_command(&args, &target_label, &scope)?;
             plan.project = Some(SCIENCE_PROJECT.to_owned());
             let dispatch_id = sha256_hex(&serde_json::to_vec(&(
@@ -538,7 +608,7 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                 &seam,
                 &GpuQueueDispatchOptions {
                     target_model: plan.model.clone(),
-                    command: cmd,
+                    command: cmd.clone(),
                     target: plan.dispatch_target(),
                     min_memory_gb: plan.vram_gib.map(|v| v as f64),
                     allow_when_busy: false, // strict idle-only managed lease
@@ -547,6 +617,7 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                     namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
                     study_id: args.study.clone(),
                     zoo_family: args.family.clone(),
+                    eval_slot: Some(eval_slot(&scope, require_managed(&args)?)),
                     idempotency_key: Some(format!("model-eval-{dispatch_id}")),
                     wait: plan.watch && !plan.detach,
                     wait_timeout_seconds: plan.timeout_secs,
@@ -555,9 +626,27 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                 },
             )
             .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out)?;
-            runtime::emit_receipt(&receipt, eff_exec.json)?;
+            let mut receipt = runtime::receipt_from_dispatch(&plan, &out)?;
             let (state, active) = runtime::jobs::activity_pages::lifecycle(&receipt.status);
+            let evidence = (state == "Completed").then(|| {
+                worker_receipt(
+                    &out,
+                    &cmd,
+                    args.checkpoint_sha256.as_deref().unwrap_or_default(),
+                    &args.gates,
+                )
+            });
+            if let Some(check) = &evidence {
+                let details = receipt.details.get_or_insert_with(|| json!({}));
+                details["evaluation"] = check
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|_| json!({"status":"unconfirmed"}));
+            }
+            runtime::emit_receipt(&receipt, eff_exec.json)?;
+            if let Some(outcome) = evidence {
+                outcome?;
+            }
             if state == "Unknown" || (state != "Completed" && (!active || !receipt.detached)) {
                 bail!("managed evaluation {state}. Reconcile this job ID before retrying");
             }
@@ -676,6 +765,28 @@ mod tests {
         args.exec.dry_run = false;
         assert!(build_remote_eval_command(&args, "zen7").is_err());
         assert!(ScienceScope::from_private(&Value::Null, None).is_err());
+    }
+
+    #[test]
+    fn managed_eval_cannot_select_another_candidate_or_attach_a_plain_summary() {
+        let digest = sha256_hex(EVAL_REPORT_SCHEMA.as_bytes());
+        let id = format!("ev_{}-a", &digest[..32]);
+        let mut args = parse(&[
+            "zen7",
+            "--remote",
+            "--run-id",
+            &id,
+            "--checkpoint-dir",
+            "./weights",
+            "--family",
+            "zen7",
+            "--checkpoint-sha256",
+            &digest,
+        ]);
+        assert!(require_managed(&args).is_ok());
+        args.passthrough = vec!["--candidate-id".into(), "other".into()];
+        assert!(require_managed(&args).is_err());
+        assert!(worker_receipt(&Value::Null, "", &digest, "all").is_err());
     }
 
     #[test]

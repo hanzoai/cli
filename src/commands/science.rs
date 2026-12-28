@@ -740,6 +740,8 @@ pub struct DispatchJobArgs {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuQueueDispatchOptions {
+    /// Managed evaluations alone have a single scoped activity across worker queues.
+    pub(crate) eval_slot: Option<String>,
     pub target_model: Option<String>,
     pub agent_id: Option<String>,
     pub agent_model: Option<String>,
@@ -894,6 +896,7 @@ impl DispatchJobArgs {
             .flatten()
             .and_then(|p| p.reproducibility_pin(self.exec.model.as_deref(), None));
         Ok(GpuQueueDispatchOptions {
+            eval_slot: None,
             target_model: investigator::subject(self.exec.model.as_deref()),
             agent_id: self.agent_id,
             agent_model: self.agent_model,
@@ -2678,6 +2681,32 @@ fn format_dedup_attachment(mut existing: Value, meta: &DedupAttachmentMeta<'_>) 
     Value::Object(obj)
 }
 
+fn verify_eval_input(row: &Value, opts: &GpuQueueDispatchOptions, digest: &str) -> Result<()> {
+    let input = &row["input"];
+    let target = opts.target_model.as_deref();
+    let queue = resolve_task_queue(input["target_machine"].as_str());
+    if target.is_none()
+        || input["target_model"].as_str() != target
+        || row["taskQueue"] != queue
+        || opts
+            .target
+            .as_deref()
+            .is_some_and(|t| resolve_task_queue(Some(t)) != queue)
+        || input["command"].as_str() != Some(opts.command.as_str())
+        || input["_dedup_key"].as_str() != Some(digest)
+        || input["when_idle_only"] != true
+        || input["allow_when_busy"] != false
+        || input["max_compute_seconds"].as_u64() != opts.max_compute_seconds
+        || input["min_memory_gb"].as_f64() != opts.min_memory_gb
+        || pages::job_kind(row) != Some(DEFAULT_ACTIVITY_TYPE)
+        || row["maximumAttempts"] != 1
+        || row["attempt"] != 1
+    {
+        bail!("the existing Science arm has a different or incomplete request. Reconcile it before retrying");
+    }
+    investigator::check_subject(row, target)
+}
+
 async fn dispatch_single_gpu_activity(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -2766,7 +2795,14 @@ async fn dispatch_single_gpu_activity(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let dedup_key = compute_dedup_key(ns, &queue, act_type, &enriched_input, explicit_idem);
+    // Automatic placement can change while an earlier job is still running.
+    // Its worker is not part of a managed Eval arm’s replay identity.
+    let key_queue = if opts.eval_slot.is_some() {
+        DEFAULT_JOBS_NAMESPACE
+    } else {
+        &queue
+    };
+    let dedup_key = compute_dedup_key(ns, key_queue, act_type, &enriched_input, explicit_idem);
     // Declarations describe the submitter. A new CLI version or another
     // investigator must never create a duplicate of an existing workload.
     Scientist::for_queue(opts)?.annotate(&mut enriched_input, opts.target_model.as_deref());
@@ -2775,7 +2811,19 @@ async fn dispatch_single_gpu_activity(
     }
     enriched_input.insert("_dedup_key".into(), json!(dedup_key));
 
-    let (jid, rid, req_id) = if opts.force_new {
+    let (jid, rid, req_id) = if let Some(slot) = opts.eval_slot.as_deref() {
+        // Return every recorded outcome, including failure or cancellation.
+        // Never advance to another slot or switch workers after a failed arm.
+        if let Some(mut prior) = probe_activity_if_exists(seam, ns, slot, slot).await? {
+            verify_eval_input(&prior, opts, &dedup_key)?;
+            prior["deduplicated"] = json!(true);
+            annotate_budget(&mut prior, budget);
+            let prior_queue = prior["taskQueue"].as_str().unwrap_or_default();
+            runtime::jobs::record_activity(&prior, ns, pages::queue_target(prior_queue), act_type)?;
+            return Ok(prior);
+        }
+        (slot.to_owned(), slot.to_owned(), format!("req-{slot}"))
+    } else if opts.force_new {
         let jid = format!("job-{}-{}", Utc::now().timestamp_millis(), &dedup_key[..12]);
         let rid = jid.clone();
         let req_id = format!("req-{jid}");
@@ -2879,7 +2927,7 @@ async fn dispatch_single_gpu_activity(
             "initialInterval": "5s",
             "backoffCoefficient": 2.0,
             "maximumInterval": "60s",
-            "maximumAttempts": 8,
+            "maximumAttempts": if opts.eval_slot.is_some() { 1 } else { 8 },
         },
         "heartbeatTimeout": "60s",
         "startToCloseTimeout": budget.start_to_close(),
@@ -2888,7 +2936,16 @@ async fn dispatch_single_gpu_activity(
     });
 
     let mut resp = runtime::jobs::submit_activity(seam, ns, body).await?;
-    runtime::jobs::record_activity(&resp, ns, pages::queue_target(&queue), act_type)?;
+    // A concurrent submission may have won the atomic Tasks request ID.
+    if opts.eval_slot.is_some() {
+        verify_eval_input(&resp, opts, &dedup_key)?;
+    }
+    let recorded_queue = if opts.eval_slot.is_some() {
+        resp["taskQueue"].as_str().unwrap_or_default()
+    } else {
+        &queue
+    };
+    runtime::jobs::record_activity(&resp, ns, pages::queue_target(recorded_queue), act_type)?;
     annotate_budget(&mut resp, budget);
     let Value::Object(mut out) = resp else {
         bail!("missing dispatch evidence for {jid}/{rid}")
@@ -3194,6 +3251,29 @@ pub(crate) async fn dispatch_gpu_queue(
 
     let mut dispatched: Vec<Value> = Vec::new();
     let multi_mode = opts.fanout || explicit_targets.len() > 1;
+
+    if let Some(slot) = opts.eval_slot.as_deref() {
+        if multi_mode
+            || opts.force_new
+            || opts.dry_run
+            || opts.allow_when_busy
+            || ns != DEFAULT_JOBS_NAMESPACE
+            || act_type != DEFAULT_ACTIVITY_TYPE
+            || opts.idempotency_key.as_deref().is_none_or(str::is_empty)
+            || opts.max_compute_seconds.is_none_or(|s| s == 0)
+            || opts
+                .min_memory_gb
+                .is_none_or(|gb| !gb.is_finite() || gb <= 0.0)
+            || slot.strip_prefix("eval-").is_none_or(|s| {
+                s.len() != 64
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        {
+            bail!("a managed evaluation requires one idle-only, scoped Science submission");
+        }
+    }
 
     if !explicit_targets.is_empty() {
         let mut status_map: std::collections::HashMap<String, &'static str> =
