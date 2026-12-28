@@ -327,6 +327,16 @@ fn managed_inputs(args: &ModelEvalArgs) -> Result<()> {
     }
     for pair in args.passthrough.windows(2) {
         match pair[0].as_str() {
+            "--diagnostic-dir" => {
+                if !worker_path(&pair[1])
+                    || args.out != Path::new(&pair[1]).join("report.json")
+                    || args.gates != "7,8"
+                    || !args.passthrough.iter().any(|s| s == "--no-resume")
+                    || !args.passthrough.iter().any(|s| s == "--engine-bin")
+                {
+                    bail!("use --gates 7,8 --no-resume --engine-bin <file> --diagnostic-dir <dir> with --out <dir>/report.json");
+                }
+            }
             "--propaganda-items"
             | "--data-dir"
             | "--engine-bin"
@@ -447,7 +457,8 @@ fn validate_args(args: &ModelEvalArgs) -> Result<()> {
         }
         match flag.as_str() {
             "--no-resume" => (),
-            "--propaganda-items"
+            "--diagnostic-dir"
+            | "--propaganda-items"
             | "--data-dir"
             | "--qwen4-control"
             | "--hardware"
@@ -921,6 +932,27 @@ mod tests {
             managed_inputs(&args).unwrap();
         }
         args.out = "out.json".into();
+        assert!(managed_inputs(&args).is_err());
+    }
+
+    #[test]
+    fn diagnostics_require_fresh_measurements_in_one_private_scope() {
+        let mut args = parse(&["zen6-nano-2b", "--gates", "7,8"]);
+        args.checkpoint_dir = Some("/weights".into());
+        args.out = "/work/diag/report.json".into();
+        args.passthrough = "--engine-bin /engine --no-resume --diagnostic-dir /work/diag"
+            .split_ascii_whitespace()
+            .map(String::from)
+            .collect();
+        validate_args(&args).unwrap();
+        managed_inputs(&args).unwrap();
+        args.out = "/other/report.json".into();
+        assert!(managed_inputs(&args).is_err());
+        args.out = "/work/diag/report.json".into();
+        args.gates = "all".into();
+        assert!(managed_inputs(&args).is_err());
+        args.gates = "7,8".into();
+        args.passthrough.remove(2);
         assert!(managed_inputs(&args).is_err());
     }
 
