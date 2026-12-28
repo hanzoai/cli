@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
+use hanzo_client::zoo::publication::PublishRequest;
 use hanzo_client::zoo::research::{
     Axis, Collection, Filters, FleetQuery, GateUpdate, ModelCard, Resource, Selection,
     StatusUpdate, View,
@@ -203,6 +204,22 @@ pub(crate) enum Research {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Export reviewed claims for an exact release. Requires --include-private and IAM publication permission.
+    Publish {
+        /// Exact model ID
+        model: String,
+        /// Reviewed JSON containing subject_digest and the complete replacement claims, summary or gate disclosure
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Withdraw one claim by ID. Public display stops until the remaining claims are reviewed.
+    Retract {
+        /// Exact model ID
+        model: String,
+        /// Claim ID from the private publication receipt
+        #[arg(long)]
+        claim_id: String,
+    },
     /// Change a project's release status, job or blockers
     UpdateModel {
         model: String,
@@ -370,6 +387,13 @@ pub(crate) async fn run(
                     .await?,
             )
         }
+        Publish { model, file } => {
+            let req = input::<PublishRequest>(&file)?;
+            return print(out, &client.publish(&model, &req, scope).await?);
+        }
+        Retract { model, claim_id } => {
+            return print(out, &client.retract(&model, &claim_id, scope).await?);
+        }
         UpdateModel { model, file } => {
             return print(
                 out,
@@ -493,4 +517,41 @@ pub(crate) async fn run(
         writeln!(out, "Next cursor  {}", text(next))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn publication_commands_require_a_review_document_or_exact_claim() {
+    use super::zoo_types::ZooArgs;
+    use clap::{Args, FromArgMatches};
+    let cmd = ZooArgs::augment_args(clap::Command::new("zoo"));
+    cmd.clone().debug_assert();
+    let parse = |args: &[&str]| {
+        cmd.clone()
+            .try_get_matches_from(args.iter().copied())
+            .and_then(|m| ZooArgs::from_arg_matches(&m))
+    };
+    let publish = parse(&[
+        "zoo",
+        "publish",
+        "model",
+        "--file",
+        "-",
+        "--include-private",
+    ])
+    .unwrap();
+    assert!(publish.include_private);
+    assert!(parse(&["zoo", "publish", "model", "--weights", "-"]).is_err());
+    assert!(parse(&["zoo", "publish", "model"]).is_err());
+    assert!(parse(&["zoo", "retract", "model", "--include-private"]).is_err());
+    let claim = "10".repeat(32);
+    assert!(parse(&[
+        "zoo",
+        "retract",
+        "model",
+        "--claim-id",
+        &claim,
+        "--include-private"
+    ])
+    .is_ok());
 }

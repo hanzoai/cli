@@ -29,6 +29,8 @@ use crate::API;
 mod audit;
 #[path = "zoo_lease.rs"]
 mod lease;
+#[path = "zoo_publication.rs"]
+pub mod publication;
 #[path = "zoo_research.rs"]
 pub mod research;
 

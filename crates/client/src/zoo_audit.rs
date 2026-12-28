@@ -8,7 +8,7 @@ use super::{
 use crate::zoo_types::ReleaseAuditRecord;
 use serde_json::json;
 
-fn digest(raw: &str) -> Result<String, Error> {
+pub(super) fn digest(raw: &str) -> Result<String, Error> {
     let lower = raw.trim().to_ascii_lowercase();
     let s = lower.strip_prefix("sha256:").unwrap_or(&lower);
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
