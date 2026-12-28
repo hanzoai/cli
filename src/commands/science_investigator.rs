@@ -490,7 +490,7 @@ mod tests {
             "unknown",
             "org/sub/model",
             "dir/../path",
-            "file.local",
+            "reserved.internal",
             "person@example.net",
             "https://example.invalid",
             "1.2.3.4",

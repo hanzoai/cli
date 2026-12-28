@@ -266,10 +266,10 @@ pub struct StatusArgs {
     /// Run, study, or workflow job ID (omit to show live fleet & scientist status)
     pub id: Option<String>,
     /// Optional workflow run ID when resolving a job
-    #[arg(long = "run-id")]
+    #[arg(long = "run-id", requires = "id")]
     pub run_id: Option<String>,
     /// Workflow namespace when resolving a job (defaults to `runs`)
-    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
+    #[arg(long,requires="id",default_value = DEFAULT_JOBS_NAMESPACE)]
     pub namespace: String,
     /// Emit raw JSON output
     #[arg(long)]

@@ -25,7 +25,7 @@ mod tests;
 #[path = "zoo_watch.rs"]
 mod watch;
 
-fn build_client(
+pub(super) fn build_client(
     seam: &Seam,
     explicit_org: Option<&str>,
     cfg_org: Option<&str>,

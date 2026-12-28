@@ -73,7 +73,7 @@ fn attribution(run: &mut Value) {
     }
 }
 
-pub(super) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
+pub(crate) async fn list(seam: &Seam, opts: &RunListArgs) -> Result<Value> {
     let limit = opts.limit.unwrap_or(100);
     ensure!((1..=MAX_ROWS).contains(&limit), "invalid run limit");
     let filter = filters(opts)?;
