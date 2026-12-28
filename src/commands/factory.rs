@@ -31,6 +31,8 @@ use crate::commands::status::{opened, reason};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
+mod history;
+
 const RUNNERS_ROUTE: &str = "/v1/git/runners";
 const RUNS_ROUTE: &str = "/v1/ci/runs";
 const BUILD_ROUTE: &str = "/v1/build";
@@ -51,7 +53,7 @@ pub enum FactoryCommands {
         /// Only this repository, owner/name
         #[arg(long)]
         repo: Option<String>,
-        /// How many runs to show
+        /// How many runs to show (positive, server maximum 200)
         #[arg(long, default_value_t = 20)]
         limit: usize,
         /// Print the runs as JSON
@@ -127,18 +129,52 @@ async fn open(cfg: &mut Config) -> Result<Seam> {
     Ok(seam)
 }
 
-/// One answer, or why there is none: the status and the server's own words.
+/// Keep upstream diagnostics out of shared CI snapshots and stderr.
 async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<Value, String> {
-    let Reply { status, body } = seam
-        .send(Method::GET, path, query, None)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let protected = path == RUNS_ROUTE || path.starts_with("/v1/git/");
+    let Reply { status, mut body } =
+        seam.send(Method::GET, path, query, None)
+            .await
+            .map_err(|e| {
+                if protected {
+                    "Factory read failed".to_owned()
+                } else {
+                    format!("{e:#}")
+                }
+            })?;
     if !(200..300).contains(&status) {
-        return Err(reason(status, &body));
+        return Err(if protected {
+            format!("Factory read failed (HTTP {status})")
+        } else {
+            reason(status, &body)
+        });
     }
-    match envelope_error(&body) {
-        Some(msg) => Err(msg),
-        None => Ok(body),
+    if let Some(msg) = envelope_error(&body) {
+        return Err(if protected {
+            "Factory did not confirm this read".to_owned()
+        } else {
+            msg
+        });
+    }
+    if path.starts_with("/v1/git/") {
+        redact_faults(&mut body);
+    }
+    Ok(body)
+}
+
+fn redact_faults(body: &mut Value) {
+    match body {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(key.as_str(), "fault" | "sourceErr") && history::fault(value) {
+                    *value = json!("Factory source unavailable");
+                } else {
+                    redact_faults(value);
+                }
+            }
+        }
+        Value::Array(rows) => rows.iter_mut().for_each(redact_faults),
+        _ => {}
     }
 }
 
@@ -147,7 +183,10 @@ async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<V
 pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let (runners, runs) = tokio::join!(get(&seam, RUNNERS_ROUTE, &[]), get(&seam, RUNS_ROUTE, &[]));
-    let doc = compose(runners.and_then(|b| pools(&b)), runs.and_then(|b| rows(&b)));
+    let doc = compose(
+        runners.and_then(|b| pools(&b)),
+        runs.and_then(|b| history::report(&b, None, usize::MAX)),
+    );
     if json {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
@@ -155,7 +194,14 @@ pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
             println!("{line}");
         }
     }
+    if !status_complete(&doc) {
+        bail!("Factory status is incomplete. Check runner availability and CI history freshness.");
+    }
     Ok(())
+}
+
+fn status_complete(doc: &Value) -> bool {
+    history::current(doc) && doc["repos"].is_array() && doc["runners"]["queued"].is_u64()
 }
 
 /// The payload of an answer: the `/v1` envelope's `data` when it is an object,
@@ -171,39 +217,41 @@ fn payload(body: &Value) -> &Value {
 /// could not be read.
 fn pools(body: &Value) -> std::result::Result<Value, String> {
     let p = payload(body);
+    if p.get("fault").is_some_and(history::fault) {
+        return Ok(json!({ "pools": [], "queued": null, "fault": "Factory source unavailable" }));
+    }
     let list = p
         .get("pools")
         .and_then(Value::as_array)
         .ok_or("unreadable — the answer carried no `pools` list")?;
-    let pools: Vec<Value> = list
-        .iter()
-        .map(|r| {
-            let n = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0);
-            json!({
-                "pool": r.get("pool").and_then(Value::as_str).unwrap_or(""),
-                "runners": n("runners"),
-                "online": n("online"),
-                "busy": n("busy"),
-                "queued": n("queued"),
-                // A pool with work waiting and no runner up is dead: nothing starts the work.
-                "dead": n("queued") > 0 && n("online") == 0,
-            })
-        })
-        .collect();
-    let fault = p
-        .get("fault")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    Ok(json!({ "pools": pools, "fault": fault }))
-}
-
-/// The runs an answer carried.
-fn rows(body: &Value) -> std::result::Result<Value, String> {
-    payload(body)
-        .get("runs")
-        .filter(|r| r.is_array())
-        .cloned()
-        .ok_or_else(|| "unreadable — the answer carried no `runs` list".to_string())
+    let mut result = Vec::with_capacity(list.len());
+    let mut total = 0i64;
+    for row in list {
+        let name = row["pool"].as_str().ok_or("missing runner pool name")?;
+        let count = |key: &str| {
+            row[key]
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or("invalid runner counts")
+        };
+        let (runners, online, busy, queued) = (
+            count("runners")?,
+            count("online")?,
+            count("busy")?,
+            count("queued")?,
+        );
+        if online > runners || busy > runners {
+            return Err("inconsistent runner counts".to_owned());
+        }
+        total = total.checked_add(queued).ok_or("invalid queue total")?;
+        result.push(json!({
+            "pool": name, "runners": runners, "online": online, "busy": busy,
+            "queued": queued, "dead": queued > 0 && online == 0,
+        }));
+    }
+    // Cloud reports only pools serving this viewer's visible jobs unless
+    // IAM grants fleet-wide access. No role is inferred by the CLI.
+    Ok(json!({ "pools": result, "queued": total, "fault": null, "scope": "visible_pools" }))
 }
 
 /// `org/repo` of a run row.
@@ -217,20 +265,26 @@ fn verdict_of(run: &Value) -> &str {
     let s = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("");
     match (s("status"), s("conclusion")) {
         ("completed", c) if !c.is_empty() => c,
-        ("", c) if !c.is_empty() => c,
-        (st, _) if !st.is_empty() => st,
+        (st @ ("queued" | "waiting" | "blocked" | "running" | "in_progress"), _) => st,
         _ => "unknown",
     }
 }
 
 /// The newest run of each repository, broken ones first.
 fn latest(runs: &[Value]) -> Vec<Value> {
-    fn stamp(r: &Value) -> (&str, i64) {
-        (
-            r.get("startedAt").and_then(Value::as_str).unwrap_or(""),
-            r.get("id").and_then(Value::as_i64).unwrap_or(0),
-        )
-    }
+    let newer = |candidate: &Value, previous: &Value| {
+        // A queued run can have no start time. Never rank that as year one
+        // behind a finished older run for the same repository.
+        if let (Some(a), Some(b)) = (
+            history::timestamp(&candidate["startedAt"]),
+            history::timestamp(&previous["startedAt"]),
+        ) {
+            if a != b {
+                return a > b;
+            }
+        }
+        candidate["id"].as_i64() > previous["id"].as_i64()
+    };
     let mut index: std::collections::HashMap<(&str, &str), usize> =
         std::collections::HashMap::with_capacity(runs.len().min(64));
     let mut newest: Vec<&Value> = Vec::new();
@@ -241,7 +295,7 @@ fn latest(runs: &[Value]) -> Vec<Value> {
         );
         match index.get(&key).copied() {
             Some(pos) => {
-                if stamp(r) > stamp(newest[pos]) {
+                if newer(r, newest[pos]) {
                     newest[pos] = r;
                 }
             }
@@ -252,8 +306,8 @@ fn latest(runs: &[Value]) -> Vec<Value> {
         }
     }
     let rank = |r: &Value| match verdict_of(r) {
-        "failure" | "cancelled" | "timed_out" | "error" => 0,
-        "queued" | "waiting" | "in_progress" | "running" => 1,
+        "failure" | "cancelled" | "timed_out" | "error" | "unknown" => 0,
+        "queued" | "waiting" | "in_progress" | "running" | "blocked" => 1,
         _ => 2,
     };
     newest.sort_by_key(|r| rank(r));
@@ -266,26 +320,28 @@ fn compose(
     runners: std::result::Result<Value, String>,
     runs: std::result::Result<Value, String>,
 ) -> Value {
-    let runners = match runners {
-        Ok(v) => {
-            let queued: i64 = v["pools"]
-                .as_array()
-                .map_or(0, |p| p.iter().filter_map(|r| r["queued"].as_i64()).sum());
-            json!({ "pools": v["pools"], "queued": queued, "fault": v["fault"] })
+    let mut doc = match runs {
+        Ok(mut history) => {
+            let values = history.as_object_mut().and_then(|obj| obj.remove("runs"));
+            history["repos"] = match values.as_ref().and_then(Value::as_array) {
+                Some(rows) => json!(latest(rows)),
+                None => json!({ "unavailable": "unreadable CI history" }),
+            };
+            history
         }
-        Err(why) => json!({ "unavailable": why }),
+        Err(why) => json!({
+            "repos": { "unavailable": why }, "fetchedAt": null, "stale": null,
+            "sourceErr": null, "freshness": "unavailable",
+        }),
     };
-    let repos = match runs {
-        Ok(v) => json!(latest(v.as_array().map_or(&[][..], Vec::as_slice))),
-        Err(why) => json!({ "unavailable": why }),
-    };
-    json!({ "runners": runners, "repos": repos })
+    doc["runners"] = runners.unwrap_or_else(|why| json!({ "unavailable": why }));
+    doc
 }
 
 fn render(doc: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let r = &doc["runners"];
-    out.push("runners".bold().to_string());
+    out.push("visible runner pools".bold().to_string());
     if let Some(why) = r["unavailable"].as_str() {
         out.push(format!("  {} ({why})", "unavailable".yellow()));
     } else {
@@ -296,13 +352,16 @@ fn render(doc: &Value) -> Vec<String> {
                 "forge runners unreadable".yellow()
             ));
         } else if pools.is_empty() {
-            out.push("  none registered, nothing queued".to_string());
+            out.push("  no pools visible for this request".to_string());
         }
         // dead pools first: work waits there and nothing will start it
         let mut sorted: Vec<&Value> = pools.iter().collect();
         sorted.sort_by_key(|p| !p["dead"].as_bool().unwrap_or(false));
         for p in sorted {
-            let n = |k: &str| p[k].as_i64().unwrap_or(0);
+            let n = |k: &str| {
+                p[k].as_u64()
+                    .map_or_else(|| "?".to_owned(), |n| n.to_string())
+            };
             let line = format!(
                 "{:<36} {}/{} online, {} busy, {} queued",
                 p["pool"].as_str().unwrap_or(""),
@@ -320,25 +379,25 @@ fn render(doc: &Value) -> Vec<String> {
                 out.push(format!("  {line}"));
             }
         }
-        if r["fault"].is_null() {
-            out.push(format!(
-                "  queue: {} waiting",
-                r["queued"].as_i64().unwrap_or(0)
-            ));
+        if let Some(queue) = r["queued"].as_u64() {
+            out.push(format!("  queue: {queue} waiting in visible pools"));
         }
     }
     out.push(String::new());
-    out.push("latest run of each repository".bold().to_string());
+    out.push("latest visible run per repository".bold().to_string());
+    out.push(format!("  {}", history::heading(doc)));
     match doc["repos"].as_array() {
         None => out.push(format!(
             "  {} ({})",
             "unavailable".yellow(),
             doc["repos"]["unavailable"].as_str().unwrap_or("unreadable")
         )),
-        Some(rows) if rows.is_empty() => out.push("  none reported".to_string()),
+        Some(rows) if rows.is_empty() && history::current(doc) => {
+            out.push("  no runs in this snapshot".to_string())
+        }
         Some(rows) => {
             for run in rows {
-                out.push(format!("  {}", run_line(run)));
+                out.push(format!("  {}", run_line(run, history::current(doc))));
             }
         }
     }
@@ -346,28 +405,33 @@ fn render(doc: &Value) -> Vec<String> {
 }
 
 /// One run on one line: how it ended, whose, which commit, when.
-fn run_line(run: &Value) -> String {
+fn run_line(run: &Value, current: bool) -> String {
     let s = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("");
     let verdict = verdict_of(run);
     let shown = match verdict {
-        "success" => verdict.green().to_string(),
+        "success" if current => verdict.green().to_string(),
         "failure" | "cancelled" | "timed_out" | "error" => verdict.red().to_string(),
         _ => verdict.yellow().to_string(),
     };
     let sha: String = s("sha").chars().take(7).collect();
-    let when = if s("endedAt").is_empty() {
-        s("startedAt")
-    } else {
-        s("endedAt")
-    };
+    let when = history::timestamp(&run["endedAt"])
+        .or_else(|| history::timestamp(&run["startedAt"]))
+        .map(|t| {
+            t.with_timezone(&chrono::Utc)
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        })
+        .unwrap_or_else(|| "time unknown".to_string());
     format!(
         "{:<32} {:<11} #{:<7} {:<10} {:<8} {}  {}",
         repo_of(run),
         shown,
-        run.get("id").and_then(Value::as_i64).unwrap_or(0),
+        run["id"]
+            .as_u64()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string()),
         s("branch"),
         sha,
-        when.get(..16).unwrap_or(when).replace('T', " "),
+        when,
         s("title")
     )
 }
@@ -375,6 +439,9 @@ fn run_line(run: &Value) -> String {
 // ---- runs -------------------------------------------------------------------
 
 async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) -> Result<()> {
+    if limit == 0 {
+        bail!("--limit must be positive");
+    }
     let repo = repo.map(owner_name).transpose()?;
     let seam = open(cfg).await?;
     let mut query = vec![format!("limit={limit}")];
@@ -384,29 +451,21 @@ async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) ->
     let body = get(&seam, RUNS_ROUTE, &query)
         .await
         .map_err(|e| anyhow!("{RUNS_ROUTE}: {e}"))?;
-    let mut list = rows(&body)
-        .map_err(|e| anyhow!("{RUNS_ROUTE}: {e}"))?
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if let Some((owner, name)) = &repo {
-        list.retain(|r| {
-            r.get("org").and_then(Value::as_str).unwrap_or("") == owner.as_str()
-                && r.get("repo").and_then(Value::as_str).unwrap_or("") == name.as_str()
-        });
-    }
-    list.truncate(limit);
+    let doc =
+        history::report(&body, repo.as_ref(), limit).map_err(|e| anyhow!("{RUNS_ROUTE}: {e}"))?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "runs": list }))?
-        );
-    } else if list.is_empty() {
-        println!("no runs");
-    } else {
-        for run in &list {
-            println!("{}", run_line(run));
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else if let Some(list) = doc["runs"].as_array() {
+        println!("{}", history::heading(&doc));
+        if list.is_empty() && history::current(&doc) {
+            println!("no runs in this snapshot");
         }
+        for run in list {
+            println!("{}", run_line(run, history::current(&doc)));
+        }
+    }
+    if !history::current(&doc) {
+        bail!("CI history could not be verified");
     }
     Ok(())
 }
@@ -415,19 +474,19 @@ async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) ->
 
 /// `owner/name` split into its two segments, or why it is not one.
 fn owner_name(repo: &str) -> Result<(String, String)> {
-    match repo.split_once('/') {
-        Some((o, n))
-            if !o.is_empty()
-                && !n.is_empty()
-                && !n.contains('/')
-                && !repo.chars().any(char::is_whitespace)
-                && o != ".."
-                && n != ".." =>
-        {
-            Ok((o.to_string(), n.trim_end_matches(".git").to_string()))
+    let valid = |s: &str| {
+        !matches!(s, "" | ".")
+            && !s.contains("..")
+            && !s.contains(['/', '\\', '?', '#', '%', '&', '='])
+            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if let Some((owner, name)) = repo.split_once('/') {
+        if valid(owner) && valid(name) && !name.ends_with(".git") {
+            return Ok((owner.to_owned(), name.to_owned()));
         }
-        _ => bail!("a repository is owner/name, got `{repo}`"),
     }
+    bail!("a repository must be an exact owner/name")
 }
 
 pub(crate) async fn act(
@@ -641,6 +700,9 @@ pub(crate) async fn fetch_surface(cfg: &mut Config, path: &str, as_json: bool) -
     } else {
         println!("{}", serde_json::to_string_pretty(payload(&body))?);
     }
+    if path == RUNNERS_ROUTE && !pools(&body).is_ok_and(|p| p["queued"].is_u64()) {
+        bail!("Factory runner availability could not be verified");
+    }
     Ok(())
 }
 
@@ -671,11 +733,12 @@ mod tests {
     fn a_forge_that_could_not_be_read_carries_its_fault_and_never_reads_as_zero_runners() {
         let body =
             json!({"data": [], "pools": [], "fault": "the forge's runners could not be read"});
-        let doc = compose(pools(&body), Ok(json!([])));
-        assert_eq!(
-            doc["runners"]["fault"],
-            json!("the forge's runners could not be read")
-        );
+        let doc = compose(pools(&body), Err("unavailable".into()));
+        assert_eq!(doc["runners"]["fault"], json!("Factory source unavailable"));
+        assert!(doc["runners"]["queued"].is_null());
+        assert!(!doc
+            .to_string()
+            .contains("the forge's runners could not be read"));
         let text = render(&doc).join("\n");
         assert!(text.contains("forge runners unreadable"), "{text}");
         assert!(!text.contains("none registered"), "{text}");
@@ -688,7 +751,7 @@ mod tests {
         assert!(pools(&json!({"data": []}))
             .unwrap_err()
             .contains("no `pools` list"));
-        assert!(rows(&json!({"orgs": []}))
+        assert!(history::report(&json!({"orgs": []}), None, 20)
             .unwrap_err()
             .contains("no `runs` list"));
     }
@@ -767,7 +830,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            !text.contains("none reported") && !text.contains("queue: 0"),
+            !text.contains("no runs in this snapshot") && !text.contains("queue: 0"),
             "{text}"
         );
         assert!(doc["repos"]["unavailable"].is_string());
@@ -776,7 +839,7 @@ mod tests {
     #[test]
     fn the_queue_is_the_sum_of_the_pools() {
         let body = json!({"pools": [pool("a", 1, 1, 0, 2), pool("b", 0, 0, 0, 1)]});
-        let doc = compose(pools(&body), Ok(json!([])));
+        let doc = compose(pools(&body), Err("unavailable".into()));
         assert_eq!(doc["runners"]["queued"], json!(3));
         assert!(render(&doc).join("\n").contains("queue: 3 waiting"));
     }
@@ -796,6 +859,11 @@ mod tests {
             "a b/c",
             "../cli",
             "hanzoai/..",
+            "hanzoai/.git",
+            "hanzoai/cli.git.git",
+            "hanzoai/a..b",
+            "hanzoai/cli&repo=other",
+            "hanzoai/cli%2Fother",
         ] {
             assert!(owner_name(bad).is_err(), "{bad}");
         }
