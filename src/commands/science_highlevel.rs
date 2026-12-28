@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::commands::eval::wilson_interval;
 use crate::commands::product::{enc, Seam};
 use crate::commands::science::{
-    is_science_unavailable_error, reconcile_runs_locally, send_with_fallback, STUDY_MODES,
+    is_science_unavailable_error, reconcile_runs_locally, send_with_fallback,
 };
 use crate::commands::science_runs::{self, RunSpec};
 use crate::config::Config;

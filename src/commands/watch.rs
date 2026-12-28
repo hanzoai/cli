@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 #[cfg(test)]
 use crate::runtime::jobs::SseEventParser;
-pub use crate::runtime::jobs::{stream_flow_events_resumable, FlowSseEvent};
+pub use crate::runtime::jobs::stream_flow_events_resumable;
 
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {

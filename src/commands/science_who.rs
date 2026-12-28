@@ -1253,8 +1253,6 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
                 None,
                 None,
                 None,
-                None,
-                None,
                 la.unwrap_or_default(),
                 lm,
             )
