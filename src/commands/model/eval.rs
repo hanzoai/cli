@@ -33,7 +33,7 @@ pub struct ModelEvalArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
 
-    /// Explicit checkpoint directory path
+    /// Checkpoint directory. Managed execution requires an absolute worker path.
     #[arg(long = "checkpoint-dir", value_name = "DIR")]
     pub checkpoint_dir: Option<PathBuf>,
 
@@ -49,11 +49,11 @@ pub struct ModelEvalArgs {
     #[arg(long, default_value = "flagship")]
     pub variant: String,
 
-    /// Gates to run (`all` for full 12/12 including 803-prompt Propaganda_Eval, or specific gate number)
+    /// Native suite steps. Use all or a comma-separated list of preflight, 2 through 11, check.
     #[arg(long, default_value = "all")]
     pub gates: String,
 
-    /// Gate profile file (`hanzo.json`)
+    /// Gate profile name or file. Use an absolute worker path for managed files.
     #[arg(long = "profile", value_name = "FILE")]
     pub gate_config: Option<PathBuf>,
 
@@ -73,7 +73,7 @@ pub struct ModelEvalArgs {
     #[arg(long, value_name = "FILE")]
     pub summary: Option<PathBuf>,
 
-    /// Native suite summary on the worker or a separate local inspection report
+    /// Managed report defaults to the task directory. Overrides require absolute worker paths.
     #[arg(long, default_value = "eval_report.json", value_name = "FILE")]
     pub out: PathBuf,
 
@@ -87,7 +87,8 @@ pub struct ModelEvalArgs {
 
     /// Required for managed execution. Existing Science scored Eval arm ID
     /// (ev_ followed by 32 lowercase hex digits, a hyphen and 1–8 lowercase
-    /// letters or digits). A Tasks job or execution ID is not an Eval arm.
+    /// letters or digits). For a prior job, even with an offline worker, use its task receipt
+    /// IDs with hanzo science status JOB_ID --run-id RUN_ID --namespace gpu-jobs.
     #[arg(long = "run-id", value_name = "EVAL_ARM_ID")]
     pub run_id: Option<String>,
 
@@ -275,6 +276,73 @@ impl ScienceScope {
     }
 }
 
+// Gate's run-suite grammar (hanzo_gate::suite_runner::parse_suite_steps).
+// These are step names only. The worker resolves the profile and all gate policies.
+fn native_steps(raw: &str) -> bool {
+    if raw.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    let mut seen = std::collections::HashSet::new();
+    raw.split(',').all(|part| {
+        let step = part.to_ascii_lowercase();
+        (matches!(step.as_str(), "preflight" | "check")
+            || (2..REQUIRED_GATES_TOTAL).any(|id| step == id.to_string()))
+            && seen.insert(step)
+    })
+}
+
+// A managed worker starts in its own empty task directory. Its Linux/macOS
+// path syntax is independent of the client OS. Never inspect the local host.
+fn worker_path(value: &str) -> bool {
+    value.starts_with('/')
+        && !value.starts_with("//")
+        && value.len() > 1
+        && !value.chars().any(char::is_control)
+        && !value.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+fn managed_inputs(args: &ModelEvalArgs) -> Result<()> {
+    if !native_steps(&args.gates) {
+        bail!("use --gates all or distinct native suite steps (preflight, 2 through 11, check)");
+    }
+    if !args
+        .checkpoint_dir
+        .as_deref()
+        .and_then(Path::to_str)
+        .is_some_and(worker_path)
+    {
+        bail!("--checkpoint-dir must be an absolute path on the selected worker");
+    }
+    if let Some(profile) = &args.gate_config {
+        let name = profile.to_str().context("invalid worker profile")?;
+        if !worker_path(name)
+            && (name.contains('/')
+                || crate::commands::science::target::label(name).as_deref() != Some(name))
+        {
+            bail!("--profile requires a registered short name or absolute worker path");
+        }
+    }
+    if args.out != Path::new("eval_report.json") && !args.out.to_str().is_some_and(worker_path) {
+        bail!("use the default task-local report or an absolute worker path for --out");
+    }
+    for pair in args.passthrough.windows(2) {
+        match pair[0].as_str() {
+            "--propaganda-items"
+            | "--data-dir"
+            | "--engine-bin"
+            | "--qwen4-control"
+            | "--control-summary-json"
+                if !worker_path(&pair[1]) =>
+            {
+                bail!("{} requires an absolute worker path", pair[0])
+            }
+            "--port" if pair[1].parse::<u16>().is_err() => bail!("invalid native --port"),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
 fn require_managed(args: &ModelEvalArgs) -> Result<&str> {
     if args.summary.is_some() || args.base_url.is_some() || args.exec.dry_run {
         bail!("a managed suite must run against its own checkpoint");
@@ -282,6 +350,7 @@ fn require_managed(args: &ModelEvalArgs) -> Result<&str> {
     if args.checkpoint_dir.is_none() || args.checkpoint_sha256.is_none() || args.family.is_none() {
         bail!("live evaluation requires --family, --checkpoint-dir and --checkpoint-sha256");
     }
+    managed_inputs(args)?;
     if args.passthrough.iter().any(|flag| flag == "--candidate-id") {
         bail!("managed evaluation uses the candidate associated with the Science arm");
     }
@@ -554,7 +623,9 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
         if req.project.as_deref().is_some_and(|p| p != SCIENCE_PROJECT) {
             bail!("select --project default explicitly for managed evaluation");
         }
-        let (mut plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
+        let (mut plan, seam) = runtime::resolve_placement_live(cfg, &req)
+            .await
+            .context("Cannot resolve managed placement. Check a prior task using hanzo science status JOB_ID --run-id RUN_ID --namespace gpu-jobs with the IDs from its receipt")?;
         if !matches!(plan.mode, PlacementMode::Local) {
             if plan.model.as_deref() != Some(target_label.as_str())
                 || plan
@@ -797,7 +868,7 @@ mod tests {
             "--run-id",
             &id,
             "--checkpoint-dir",
-            "./weights",
+            "/weights",
             "--family",
             "zen7",
             "--checkpoint-sha256",
@@ -807,6 +878,50 @@ mod tests {
         args.passthrough = vec!["--candidate-id".into(), "other".into()];
         assert!(require_managed(&args).is_err());
         assert!(worker_receipt(&Value::Null, "", &digest, "all").is_err());
+    }
+
+    #[test]
+    fn native_steps_and_paths_are_validated_before_a_managed_dispatch() {
+        for valid in ["ALL", "preflight", "PREflight,5,11,Check", "2,3", "check"] {
+            assert!(native_steps(valid));
+        }
+        for invalid in [
+            "",
+            "1",
+            "12",
+            "02",
+            "+2",
+            "2,",
+            "2,,3",
+            "2,2",
+            "check,Check",
+            "all,2",
+        ] {
+            assert!(!native_steps(invalid));
+        }
+        let mut args = parse(&["zen7", "--checkpoint-dir", "./weights"]);
+        assert!(validate_args(&args).is_ok());
+        assert!(managed_inputs(&args).is_err());
+        args.checkpoint_dir = Some("/models/with spaces/weights".into());
+        args.gate_config = Some("zen7".into());
+        managed_inputs(&args).unwrap();
+        args.gate_config = Some("profiles/zen7.json".into());
+        assert!(managed_inputs(&args).is_err());
+        args.gate_config = Some("/profiles/zen7.json".into());
+        for flag in [
+            "--engine-bin",
+            "--data-dir",
+            "--propaganda-items",
+            "--qwen4-control",
+            "--control-summary-json",
+        ] {
+            args.passthrough = vec![flag.into(), "../input".into()];
+            assert!(managed_inputs(&args).is_err());
+            args.passthrough[1] = "/data/worker's file".into();
+            managed_inputs(&args).unwrap();
+        }
+        args.out = "out.json".into();
+        assert!(managed_inputs(&args).is_err());
     }
 
     #[test]
