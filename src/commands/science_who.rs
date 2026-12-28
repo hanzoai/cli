@@ -46,9 +46,14 @@ fn time(v: &Value, k: &str) -> Option<DateTime<Utc>> {
 // Worker inventory and agent reports are independent observations.
 // Expired or incomplete signed claims never become an execution here.
 fn live(v: &Value, now: DateTime<Utc>) -> bool {
-    let j = &v["job"];
-    v["status"] == "running"
-        && j["state"] == "running"
+    v["status"] == "running" && signed_assignment(&v["job"], now)
+}
+
+fn signed_assignment(j: &Value, now: DateTime<Utc>) -> bool {
+    let Some(start) = time(j, "started") else {
+        return false;
+    };
+    j["state"] == "running"
         && j["heartbeat_state"] == "fresh"
         && j["claim"] == "signed_device"
         && field(j, "claimed_worker").is_some()
@@ -56,11 +61,109 @@ fn live(v: &Value, now: DateTime<Utc>) -> bool {
             .iter()
             .all(|k| field(j, k).is_some())
         && j["attempt"].as_u64().is_some_and(|n| n > 0)
-        && j.get("closed").is_none()
+        && j.get("closed").is_none_or(|c| c == "")
         && time(j, "lease_expiry").is_some_and(|expiry| expiry > now)
-        && time(j, "heartbeat").is_some_and(|beat| beat <= now)
-        && time(j, "worker_observed_at")
-            .is_some_and(|seen| seen <= now && now - seen <= chrono::Duration::seconds(90))
+        && time(j, "heartbeat").is_some_and(|beat| start <= beat && beat <= now)
+        // Compute records the signed observation at whole-second precision.
+        // The Tasks heartbeat retains the full timestamp.
+        && time(j, "worker_observed_at").is_some_and(|seen| {
+            seen.timestamp() >= start.timestamp()
+                && seen <= now
+                && now - seen <= chrono::Duration::seconds(90)
+        })
+}
+
+// Registered capacity is not a signed execution. A current queue page
+// can contain an expired worker, or an older producer's default busy=false.
+fn worker_status(
+    row: &mut serde_json::Map<String, Value>,
+    observed: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let state = row.get("status").and_then(Value::as_str);
+    let w = row.get("worker").context("No managed worker record")?;
+    ensure!(
+        row.get("source").and_then(Value::as_str) == Some("compute")
+            && field(w, "id").is_some()
+            && row.get("id") == w.get("id"),
+        "Unconfirmed worker report"
+    );
+    let heartbeat = time(w, "heartbeat");
+    let current = observed.is_some_and(|at| {
+        at <= now
+            && now - at <= chrono::Duration::seconds(90)
+            && heartbeat
+                .is_some_and(|beat| beat <= at && now - beat <= chrono::Duration::seconds(90))
+    });
+    let status = match (state, field(w, "state")) {
+        (Some("online"), Some("online")) if current => "online",
+        (Some("offline"), Some("offline"))
+            if observed.is_some_and(|at| {
+                at <= now
+                    && now - at <= chrono::Duration::seconds(90)
+                    && heartbeat.is_some_and(|beat| beat <= at)
+            }) =>
+        {
+            "offline"
+        }
+        _ => "unavailable",
+    };
+    let busy = w["busy"]
+        .as_bool()
+        .filter(|_| status == "online" && w["busy_known"] == true);
+    row.insert("status".into(), json!(status));
+    let w = row.get_mut("worker").context("Missing worker")?;
+    w["state"] = json!(status);
+    w["busy_known"] = json!(busy.is_some());
+    w["busy"] = json!(busy);
+    Ok(())
+}
+
+pub(crate) fn project_workers(page: &mut EvidencePage, now: DateTime<Utc>) -> Result<()> {
+    let observed = page
+        .details
+        .get("observed_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.to_utc());
+    for row in &mut page.data {
+        if row.get("kind").and_then(Value::as_str) == Some("worker") {
+            ensure!(
+                page.sources.get("fleet").and_then(Value::as_str) == Some("ready"),
+                "Managed worker inventory unavailable"
+            );
+            worker_status(row, observed, now)?;
+        } else if row.get("kind").and_then(Value::as_str) == Some("job") {
+            let trusted = row.get("source").and_then(Value::as_str) == Some("compute")
+                && row.get("status").and_then(Value::as_str) == Some("running")
+                && ["claims", "queue"]
+                    .iter()
+                    .all(|s| page.sources.get(*s).and_then(Value::as_str) == Some("ready"))
+                && observed
+                    .is_some_and(|at| at <= now && now - at <= chrono::Duration::seconds(90))
+                && row
+                    .get("job")
+                    .is_some_and(|job| signed_assignment(job, now));
+            // Zoo fleet exposes the queue's raw state. Withhold stale claims
+            // without rewriting the scheduler's observation or desired target.
+            if !trusted {
+                if row.get("status").and_then(Value::as_str) == Some("running") {
+                    row.insert("status".into(), json!("unknown"));
+                }
+                if let Some(job) = row.get_mut("job").and_then(Value::as_object_mut) {
+                    for key in [
+                        "claimed_worker",
+                        "worker_name",
+                        "worker_observed_at",
+                        "claim",
+                    ] {
+                        job.remove(key);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -87,7 +190,7 @@ impl Pages {
 
     fn append(
         &mut self,
-        page: EvidencePage,
+        mut page: EvidencePage,
         scope: &Presence,
         requested_org: Option<&str>,
     ) -> Result<Option<String>> {
@@ -96,6 +199,7 @@ impl Pages {
                 && page.sources.get("queue").and_then(Value::as_str) == Some("ready"),
             "Authorized managed queue evidence unavailable"
         );
+        project_workers(&mut page, Utc::now())?;
         let mut sources = Value::Object(page.sources);
         if let Some(fields) = sources.as_object_mut() {
             fields.retain(|key, v| {
@@ -215,22 +319,28 @@ impl Pages {
         let mut pending = vec![];
         let mut people = vec![];
         let mut recent = vec![];
-        for row in &self.rows {
+        for mut row in self.rows {
             if row["kind"] == "worker" {
                 ensure!(
                     src["fleet"] == "ready" && row["worker"]["id"] == row["id"],
                     "Unconfirmed worker report"
                 );
-                if args.all || row["status"] == "online" {
+                worker_status(
+                    row.as_object_mut().context("Invalid worker")?,
+                    // Per-page clocks were checked at ingestion. Recheck age now.
+                    Some(now),
+                    now,
+                )?;
+                if args.all || row["status"] != "offline" {
                     let w = &row["worker"];
                     workers.push(json!({"id":w["id"],"host":w["hostname"],"status":w["state"],
-                        "gpu":w["gpus"],"busy":w["busy"],"last_heartbeat":w["heartbeat"],"task_claim_mode":w["task_claim_mode"]}));
+                        "gpu":w["gpus"],"busy":w["busy"],"busy_known":w["busy_known"],"last_heartbeat":w["heartbeat"],"task_claim_mode":w["task_claim_mode"]}));
                 }
                 continue;
             }
             let j = &row["job"];
-            let running = src["claims"] == "ready" && live(row, now);
-            let mut state = field(row, "status").unwrap_or("unknown");
+            let running = src["claims"] == "ready" && live(&row, now);
+            let mut state = field(&row, "status").unwrap_or("unknown");
             if state == "running" && !running {
                 state = "unknown";
             }
@@ -242,7 +352,7 @@ impl Pages {
             let attribution = &row["attribution"];
             let conflict = attribution["conflict"] == true;
             let mut job = json!({"id":j["job_id"],"run_id":j["run_id"],"namespace":j["namespace"],
-                "attempt":j["attempt"],"status":state,"type":j["type"],"target":j["target"],
+                "attempt":j["attempt"],"started":j["started"],"status":state,"type":j["type"],"target":j["target"],
                 "worker":worker,"target_model":j["model"],"agent_id":j["agent"],
                 "agent_model":j["agent_model"],"harness":j["harness"],"declared_trigger":j["declared_trigger"],
                 "trigger":j["trigger"],"schedule_id":j["schedule_id"],"heartbeat":j["heartbeat"],
@@ -273,7 +383,11 @@ impl Pages {
                 pending.push(job);
             }
         }
-        let online = (src["fleet"] == "ready")
+        let missing = workers.iter().any(|w| w["status"] == "unavailable");
+        if missing {
+            alerts.push("Some worker heartbeats are unavailable. Online total unknown");
+        }
+        let online = (src["fleet"] == "ready" && !missing)
             .then(|| workers.iter().filter(|w| w["status"] == "online").count());
         let newest = runs.as_ref().and_then(|v| v.get("data"));
         let mut out = json!({"generated_at":now.to_rfc3339(),"observed_at":(!self.observed.is_empty()).then_some(self.observed),"visibility":"private_included",
@@ -317,6 +431,61 @@ fn autonomy(value: &Value) -> &'static str {
         None => "unknown",
     }
 }
+fn scope_note(scope: &Value) -> &'static str {
+    match scope.as_str() {
+        Some("own_reports") => "Only your controller reports are visible\n",
+        Some("project") => "Controller scope covers this IAM project\n",
+        _ => "Controller scope is unknown. Coverage may be partial\n",
+    }
+}
+
+pub(crate) fn zoo_who(
+    response: hanzo_client::zoo::research::ScientistRoster,
+    as_json: bool,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    let report = presence::zoo_controllers(response, Utc::now())?;
+    if as_json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        writeln!(
+            out,
+            "Zoo • IAM project {}/{} • {}",
+            show(&report, "org"),
+            show(&report, "project"),
+            show(&report, "generated_at")
+        )?;
+        write!(out, "{}", scope_note(&report["scientist_scope"]))?;
+        writeln!(
+            out,
+            "Self-reported controllers. Use hanzo science who for signed worker assignments."
+        )?;
+        let rows = report["scientists"]
+            .as_array()
+            .context("Missing controllers")?;
+        if rows.is_empty() {
+            writeln!(out, "No current controller reports in this view")?;
+        }
+        for row in rows {
+            writeln!(out, "{}", controller_line(row))?;
+        }
+    }
+    Ok(())
+}
+
+fn controller_line(agent: &Value) -> String {
+    format!(
+        "{}   controller {}   {}   harness {}   model {}   autonomous {}   expires {}",
+        show(agent, "agent_id"),
+        show(agent, "controller_host"),
+        show(agent, "status"),
+        show(agent, "harness"),
+        show(agent, "controller_model"),
+        autonomy(&agent["autonomous"]),
+        show(agent, "expires_at")
+    )
+}
+
 fn render_report(report: &Value) -> String {
     use std::fmt::Write as _;
     let mut out = format!(
@@ -331,28 +500,17 @@ fn render_report(report: &Value) -> String {
     if let Some(agents) = report["controllers"].as_array() {
         let _ = writeln!(
             out,
-            "Research controllers • {} • {} • self-reported",
+            "Research controllers • {}/{} • {} • self-reported",
+            show(report, "controller_org"),
             show(report, "controller_project"),
             show(report, "controllers_as_of")
         );
-        if report["controller_scope"] == "own_reports" {
-            out.push_str("Only your controller reports are visible\n");
-        }
+        out.push_str(scope_note(&report["controller_scope"]));
         if agents.is_empty() {
             out.push_str("No current Research controller reports in this view\n");
         }
         for agent in agents {
-            let _ = writeln!(
-                out,
-                "{}   controller {}   {}   harness {}   model {}   autonomous {}   expires {}",
-                show(agent, "agent_id"),
-                show(agent, "controller_host"),
-                show(agent, "status"),
-                show(agent, "harness"),
-                show(agent, "controller_model"),
-                autonomy(&agent["autonomous"]),
-                show(agent, "expires_at")
-            );
+            let _ = writeln!(out, "{}", controller_line(agent));
         }
         for row in report["stale_controllers"].as_array().into_iter().flatten() {
             let _ = writeln!(
@@ -378,10 +536,11 @@ fn render_report(report: &Value) -> String {
     for worker in report["fleet"].as_array().into_iter().flatten() {
         let _ = writeln!(
             out,
-            "Worker {} ({})  {}",
+            "Registered worker {} ({})  {}  busy {}",
             show(worker, "id"),
             show(worker, "host"),
-            show(worker, "status")
+            show(worker, "status"),
+            autonomy(&worker["busy"])
         );
     }
     let jobs = report["active_jobs"].as_array().into_iter().flatten();
@@ -392,7 +551,7 @@ fn render_report(report: &Value) -> String {
         out.push_str("No current signed assignment in this view\n");
     }
     for job in jobs {
-        let _=writeln!(out,"{} / {}   worker {} ({})   agent {}   harness {}   agent model {}   target model {}   trigger {}",
+        let _=writeln!(out,"{} / {}   signed worker {} ({})   declared agent {}   harness {}   agent model {}   target model {}   trigger {}",
             show(job,"namespace"),show(job,"id"),show(job,"worker"),show(job,"worker_name"),show(job,"agent_id"),show(job,"harness"),
             show(job,"agent_model"),show(job,"target_model"),show(job,"trigger"));
         if job["attribution_conflict"] == true {
@@ -585,5 +744,148 @@ mod tests {
         assert!(Pages::default()
             .report(&WhoArgs::default(), None, Utc::now())
             .is_err());
+    }
+
+    #[test]
+    fn signed_assignment_is_bound_to_the_actual_start_time() {
+        let now = DateTime::from_timestamp(1_800_000_005, 0).unwrap();
+        let start = DateTime::from_timestamp(now.timestamp() - 2, 500_000_000).unwrap();
+        let stamp = DateTime::from_timestamp(start.timestamp(), 0).unwrap();
+        let row = json!({
+            "kind":"job","source":"compute","status":"running",
+            "job":{"namespace":"gpu-jobs","job_id":"job","run_id":"execution","attempt":2,
+                "state":"running","started":start,"heartbeat":start,"heartbeat_state":"fresh",
+                "lease_expiry":now+chrono::Duration::seconds(40),"worker_observed_at":stamp,
+                "claim":"signed_device","claimed_worker":"slot","target":"requested"}
+        });
+        let projected = |value: Value| {
+            let mut page: EvidencePage = serde_json::from_value(json!({
+                "observed_at":now,"visibility":"private_included","total":1,
+                "sources":{"queue":"ready","claims":"ready"},"data":[value]
+            }))
+            .unwrap();
+            project_workers(&mut page, now).unwrap();
+            page.data.pop().unwrap()
+        };
+        assert!(live(&row, now));
+        assert_eq!(projected(row.clone())["job"]["claimed_worker"], "slot");
+        for (key, value) in [
+            ("started", Value::Null),
+            ("heartbeat", json!(start - chrono::Duration::nanoseconds(1))),
+            (
+                "worker_observed_at",
+                json!(stamp - chrono::Duration::nanoseconds(1)),
+            ),
+            (
+                "worker_observed_at",
+                json!(now + chrono::Duration::nanoseconds(1)),
+            ),
+            ("lease_expiry", json!(now)),
+            ("closed", json!(now)),
+        ] {
+            let mut invalid = row.clone();
+            invalid["job"][key] = value;
+            assert!(!live(&invalid, now));
+            let hidden = projected(invalid);
+            assert_eq!(hidden["status"], "unknown");
+            assert_eq!(hidden["job"]["target"], "requested");
+            assert!(hidden["job"].get("claimed_worker").is_none());
+        }
+    }
+
+    #[test]
+    fn managed_capacity_requires_a_current_heartbeat_and_explicit_busy_observation() {
+        let now = Utc::now();
+        for (age, known, busy, expected) in [
+            (90, json!(true), json!(false), json!(false)),
+            (0, json!(true), json!(true), json!(true)),
+            (0, json!(false), json!(true), Value::Null),
+            (0, Value::Null, json!(false), Value::Null),
+            (0, json!(true), json!("true"), Value::Null),
+            (91, json!(true), json!(false), Value::Null),
+            (-1, json!(true), json!(false), Value::Null),
+            (999, json!(true), json!(true), Value::Null),
+        ] {
+            let mut row = json!({"source":"compute","id":"slot","kind":"worker","status":"online",
+                "worker":{"id":"slot","state":"online","busy":busy,"busy_known":known}});
+            if age != 999 {
+                row["worker"]["heartbeat"] =
+                    json!((now - chrono::Duration::seconds(age)).to_rfc3339());
+            }
+            if age == 0 && known.is_null() {
+                row["worker"].as_object_mut().unwrap().remove("busy_known");
+            }
+            let mut page: EvidencePage = serde_json::from_value(json!({
+                "observed_at":now.to_rfc3339(),"visibility":"private_included","total":1,
+                "sources":{"fleet":"ready","queue":"ready","claims":"ready"},"data":[row]
+            }))
+            .unwrap();
+            project_workers(&mut page, now).unwrap();
+            let w = &page.data[0]["worker"];
+            assert_eq!(w["busy"], expected);
+            assert_eq!(w["busy_known"], expected.is_boolean());
+            let valid = (0..=90).contains(&age);
+            assert_eq!(w["state"] == "online", valid);
+            let pages = Pages {
+                source: Some(json!({"fleet":"ready","queue":"ready","claims":"ready"})),
+                observed: now.to_rfc3339(),
+                rows: vec![row],
+                ..Default::default()
+            };
+            let report = pages.report(&WhoArgs::default(), None, now).unwrap();
+            assert_eq!(report["fleet"][0]["busy"], expected);
+            assert_eq!(report["online_workers"].as_u64(), valid.then_some(1));
+            if expected.is_null() {
+                assert!(render_report(&report).contains("busy unknown"));
+            }
+        }
+    }
+
+    #[test]
+    fn scientist_roster_scope_is_explicit_and_has_no_execution_claim() {
+        let now = Utc::now();
+        let base = json!({
+            "org":"catalog","project":"alpha","visibility":"private_included",
+            "generated_at":now.to_rfc3339(),"scientist_source":"ready",
+            "scientists":[{"project":"alpha","source":"declared","agent_id":"observer","host":"controller",
+                "model":"org/model","autonomous":false,"status":"active","last_seen":now.to_rfc3339(),
+                "expires_at":(now+chrono::Duration::seconds(60)).to_rfc3339()}]
+        });
+        let read = |v: Value| presence::zoo_controllers(serde_json::from_value(v).unwrap(), now);
+        for scope in ["unknown", "own_reports", "project"] {
+            let mut page = base.clone();
+            if scope != "unknown" {
+                page["scientist_scope"] = json!(scope);
+            }
+            let out = read(page).unwrap();
+            assert_eq!(out["scientist_scope"], scope);
+            let row = &out["scientists"][0];
+            assert_eq!(row["controller_host"], "controller");
+            assert_eq!(row["controller_model"], "org/model");
+            assert_eq!(row["autonomous"], false);
+            assert!(row.get("worker").is_none());
+            assert!(!scope_note(&out["scientist_scope"]).is_empty());
+        }
+        for (field, value) in [
+            ("scientist_scope", "all"),
+            ("visibility", "public"),
+            ("scientist_source", "omitted"),
+            ("project", "other"),
+        ] {
+            let mut page = base.clone();
+            page[field] = json!(value);
+            assert!(read(page).is_err());
+        }
+        let mut page = base.clone();
+        page["scientists"] = json!([]);
+        assert_eq!(read(page.clone()).unwrap()["scientists"], json!([]));
+        page["generated_at"] = json!((now - chrono::Duration::seconds(91)).to_rfc3339());
+        assert!(read(page).is_err());
+        let mut page = base.clone();
+        page["scientists"][0]["source"] = json!("history");
+        assert!(read(page).is_err());
+        let mut page = base.clone();
+        page["scientists"] = json!([base["scientists"][0], base["scientists"][0]]);
+        assert!(read(page).is_err());
     }
 }

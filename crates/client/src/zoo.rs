@@ -883,9 +883,13 @@ impl<T: Transport> ZooClient<T> {
         body: Option<Value>,
         org_override: Option<&str>,
     ) -> Result<R, Error> {
-        let include_private = query
-            .iter()
-            .any(|(key, value)| *key == "include_private" && value == "true");
+        // The scientist-only fleet read is IAM private even without managed
+        // queue access. Never add include_private to this narrower request.
+        let include_private = query.iter().any(|(key, value)| {
+            value == "true"
+                && (*key == "include_private"
+                    || (path == "/v1/zoo/fleet" && *key == "include_scientists"))
+        });
         if method != Method::GET || include_private {
             self.require_iam()?;
         }

@@ -258,6 +258,34 @@ impl Collection {
     }
 }
 
+/// Current Research declarations. A reported controller is independent of a worker claim.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScientistDeclaration {
+    pub project: String,
+    pub source: String,
+    pub agent_id: String,
+    pub host: String,
+    pub model: Option<String>,
+    pub model_revision: Option<String>,
+    pub harness: Option<String>,
+    pub autonomous: Option<bool>,
+    pub status: String,
+    pub last_seen: String,
+    pub expires_at: String,
+}
+
+/// No managed jobs, machine inventory or user metadata are projected here.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScientistRoster {
+    pub visibility: String,
+    pub org: String,
+    pub project: String,
+    pub generated_at: String,
+    pub scientist_source: Option<String>,
+    pub scientist_scope: Option<String>,
+    pub scientists: Option<Vec<ScientistDeclaration>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FleetQuery {
     pub model: Option<String>,
@@ -407,6 +435,31 @@ impl<T: Transport> ZooClient<T> {
         Ok(result)
     }
 
+    /// Read the active IAM project's declared controllers without requesting the task queue.
+    pub async fn scientists(&self, scope: &ScopeQuery) -> Result<ScientistRoster, Error> {
+        self.require_iam()?;
+        let org = self.effective_org(scope.org.as_deref());
+        let mut pairs = vec![("include_scientists", "true".to_owned())];
+        push_opt(&mut pairs, "org", org);
+        let mut roster: ScientistRoster = self.get_json("/v1/zoo/fleet", &pairs, org).await?;
+        if roster.visibility != "private_included"
+            || roster.org.trim().is_empty()
+            || org.is_some_and(|o| o != roster.org)
+            || roster.project.trim().is_empty()
+            || roster
+                .scientists
+                .iter()
+                .flatten()
+                .any(|r| r.source != "declared" || r.project != roster.project)
+        {
+            return Err(invalid("invalid private scientist roster scope"));
+        }
+        if roster.scientist_source.as_deref() != Some("ready") {
+            roster.scientists = None;
+        }
+        Ok(roster)
+    }
+
     pub async fn fleet(&self, scope: &ScopeQuery) -> Result<Attributes, Error> {
         let page = self.fleet_page(&FleetQuery::default(), scope).await?;
         body(&page)?
@@ -448,6 +501,16 @@ impl<T: Transport> ZooClient<T> {
         }
         let result: EvidencePage = self.scoped("/v1/zoo/fleet", &private, pairs).await?;
         check_scope(&private, &result.visibility)?;
+        let org = result.details.get("org").and_then(Value::as_str);
+        let project = result.details.get("project").and_then(Value::as_str);
+        if !org.is_some_and(|o| !o.trim().is_empty())
+            || self
+                .effective_org(scope.org.as_deref())
+                .is_some_and(|o| Some(o) != org)
+            || !project.is_some_and(|p| !p.trim().is_empty())
+        {
+            return Err(invalid("invalid managed fleet scope"));
+        }
         if result.data.len() > result.total
             || result.data.len() > query.limit.unwrap_or(200) as usize
             || !result.data.iter().all(|row| {

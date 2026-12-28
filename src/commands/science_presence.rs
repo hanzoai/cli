@@ -134,7 +134,10 @@ impl Presence {
         );
         ensure!(
             s.sources.reports == "ready"
-                && matches!(s.sources.presence.as_deref(), None | Some("own_reports"))
+                && matches!(
+                    s.sources.presence.as_deref(),
+                    None | Some("own_reports" | "project")
+                )
                 && s.total_scientists == s.scientists.len(),
             "Incomplete Science controller response"
         );
@@ -171,7 +174,8 @@ impl Presence {
         self.reports
             .as_ref()
             .filter(|s| {
-                s.sources.presence.is_none() && s.sources.research.as_deref() == Some("ready")
+                s.sources.presence.as_deref() != Some("own_reports")
+                    && s.sources.research.as_deref() == Some("ready")
             })
             .map(|s| s.project.as_str())
     }
@@ -200,7 +204,11 @@ impl Presence {
                 .push(json!(format!("Science controller reports {reason}")));
             return Ok(());
         };
-        let own = s.sources.presence.is_some();
+        let scope = match s.sources.presence.as_deref() {
+            Some("own_reports") => "own_reports",
+            Some("project") => "project",
+            _ => "unknown",
+        };
         let mut live = Vec::new();
         let mut stale = Vec::new();
         for r in s.scientists.iter().chain(&s.stale_scientists) {
@@ -211,7 +219,8 @@ impl Presence {
             }
         }
         out["sources"]["controllers"] = json!("ready");
-        out["controller_scope"] = json!(if own { "own_reports" } else { "project" });
+        out["controller_scope"] = json!(scope);
+        out["controller_org"] = json!(s.org);
         out["controller_project"] = json!(s.project);
         out["controllers_as_of"] = json!(s.as_of.to_rfc3339());
         out["controllers"] = Value::Array(live);
@@ -224,6 +233,72 @@ impl Presence {
     }
 }
 
+// GET /v1/zoo/fleet?include_scientists=true is separate from managed queue
+// access. A signed device observation is never derived from a controller.
+pub(super) fn zoo_controllers(
+    response: hanzo_client::zoo::research::ScientistRoster,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    ensure!(
+        response.visibility == "private_included" && id(&response.org) && id(&response.project),
+        "Private IAM organization and project required"
+    );
+    match response.scientist_source.as_deref() {
+        Some("ready") => (),
+        None | Some("unsupported") => {
+            anyhow::bail!("Controller reports unsupported by this Zoo API")
+        }
+        _ => anyhow::bail!("Zoo controller reports unavailable"),
+    }
+    let scope = match response.scientist_scope.as_deref() {
+        Some("own_reports") => "own_reports",
+        Some("project") => "project",
+        None => "unknown",
+        _ => anyhow::bail!("Unexpected scientist visibility"),
+    };
+    let at = DateTime::parse_from_rfc3339(&response.generated_at)?.to_utc();
+    ensure!(
+        at <= now && now - at <= Duration::seconds(FRESH_SECONDS),
+        "Zoo controller snapshot expired or from the future"
+    );
+    let mut seen = HashSet::new();
+    let mut declarations = Vec::new();
+    for row in response
+        .scientists
+        .context("Missing Zoo scientist reports")?
+    {
+        let last = DateTime::parse_from_rfc3339(&row.last_seen)?.to_utc();
+        let until = DateTime::parse_from_rfc3339(&row.expires_at)?.to_utc();
+        let r = Report {
+            source: row.source,
+            project: row.project,
+            agent_id: row.agent_id,
+            host: row.host,
+            model: row.model,
+            model_revision: row.model_revision,
+            harness: row.harness,
+            status: row.status,
+            autonomous: row.autonomous,
+            last_seen: last,
+            expires_at: until,
+            ttl_seconds: (until - last).num_seconds(),
+            live: until > at,
+        };
+        r.validate(&response.project, at, true)?;
+        ensure!(
+            seen.insert((r.host.to_ascii_lowercase(), r.agent_id.to_ascii_lowercase())),
+            "Duplicate Zoo controller report"
+        );
+        if until > now {
+            declarations.push(r.project(now));
+        }
+    }
+    Ok(json!({
+        "org":response.org,"project":response.project,"visibility":response.visibility,
+        "generated_at":response.generated_at,"scientist_source":"ready","scientist_scope":scope,
+        "scientists":declarations
+    }))
+}
 // The optional Zoo array is a separate registry. A machine label could be
 // the intended target. A job ID, actor, session name or similar label cannot
 // establish a join to a Research controller or a signed worker.
@@ -294,9 +369,10 @@ impl ZooAgents {
 
 impl Presence {
     pub(super) fn read_zoo_reports(&self) -> bool {
-        self.reports
-            .as_ref()
-            .is_some_and(|s| s.sources.presence.is_none())
+        self.reports.as_ref().is_some_and(|s| {
+            s.sources.presence.as_deref() == Some("project")
+                || (s.sources.presence.is_none() && s.sources.research.as_deref() == Some("ready"))
+        })
     }
 }
 

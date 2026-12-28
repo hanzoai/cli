@@ -163,6 +163,8 @@ pub(crate) enum Research {
     Receipts(Filter),
     /// Inspect published, withheld or blocked releases
     Releases(Filter),
+    /// Active IAM project controller declarations, including host, model and explicit autonomy. No worker claims.
+    Who,
     /// Inspect private workers, jobs and recorded attribution through Hanzo IAM
     Fleet {
         /// Include historical observations alongside current fleet activity
@@ -358,6 +360,7 @@ pub(crate) async fn run(
                 &client.resource(Resource::Descendants, &id, scope).await?,
             )
         }
+        Who => return super::science_who::zoo_who(client.scientists(scope).await?, as_json, out),
         Fleet {
             model,
             status,
@@ -374,7 +377,9 @@ pub(crate) async fn run(
                 limit,
                 cursor,
             };
-            return print(out, &client.fleet_page(&query, scope).await?);
+            let mut page = client.fleet_page(&query, scope).await?;
+            super::science_who::project_workers(&mut page, chrono::Utc::now())?;
+            return print(out, &page);
         }
         Revisions { model, page } => {
             return print(out, &client.revisions(model.as_deref(), page, scope).await?)
@@ -554,4 +559,26 @@ fn publication_commands_require_a_review_document_or_exact_claim() {
         "--include-private"
     ])
     .is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn who_is_separate_from_managed_fleet_access() {
+    use super::zoo_types::{ZooArgs, ZooCommand};
+    use clap::{Args, FromArgMatches};
+    let cmd = ZooArgs::augment_args(clap::Command::new("zoo"));
+    let args = ZooArgs::from_arg_matches(
+        &cmd.clone()
+            .try_get_matches_from(["zoo", "who", "--json"])
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!args.include_private && args.json);
+    assert!(matches!(
+        args.command,
+        Some(ZooCommand::Research(Research::Who))
+    ));
+    assert!(cmd
+        .try_get_matches_from(["zoo", "who", "--history"])
+        .is_err());
 }

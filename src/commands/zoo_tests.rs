@@ -649,6 +649,7 @@ fn parses_catalog_and_research_subcommands_and_global_flags() {
         &["hanzo", "zoo", "memory-banks", "mb-1"],
         &["hanzo", "zoo", "federated"],
         &["hanzo", "zoo", "chain"],
+        &["hanzo", "zoo", "who", "--json"],
         &["hanzo", "zoo", "health"],
         &["hanzo", "zoo", "watch", "--org", "lab", "--include-private"],
         &[
