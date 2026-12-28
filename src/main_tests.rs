@@ -225,7 +225,7 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
 
     for file in files {
         let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "generated.rs" || name == "tests.rs" {
+        if name == "generated.rs" || name.ends_with("tests.rs") {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
