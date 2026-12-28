@@ -72,13 +72,17 @@ impl Assignment {
 }
 
 fn identifier(s: &str, assignment: bool) -> bool {
-    let lower = s.to_ascii_lowercase();
     !s.is_empty()
         && s.len() <= if assignment { 128 } else { 96 }
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c) || assignment && c == b':')
-        && !s.contains("..")
+        && safe_identifier(s)
+}
+
+fn safe_identifier(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    !s.contains("..")
         && s.parse::<std::net::Ipv4Addr>().is_err()
         && ![".local", ".zt", ".internal", ".lan", ".svc", ".localhost"]
             .iter()
@@ -121,7 +125,7 @@ fn identifier(s: &str, assignment: bool) -> bool {
         })
 }
 
-fn label(raw: &str, kind: &str) -> Option<String> {
+pub(super) fn label(raw: &str, kind: &str) -> Option<String> {
     let s = raw.trim();
     if s.len() > 128
         || matches!(
@@ -140,6 +144,11 @@ fn label(raw: &str, kind: &str) -> Option<String> {
     }
     let is_id = |v: &str| identifier(v, kind == "assignment");
     let valid = match kind {
+        "zoo_agent" => {
+            crate::commands::science_fleet::validate_id(s).is_ok()
+                && safe_identifier(s)
+                && s.split(':').all(safe_identifier)
+        }
         "model" if s.contains('/') => s
             .split_once('/')
             .is_some_and(|(org, model)| !org.contains('.') && is_id(org) && is_id(model)),

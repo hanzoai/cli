@@ -1,6 +1,6 @@
 //! IAM-scoped controller declarations from Research. These reports are
 //! independent of signed worker assignments and never establish execution.
-use crate::commands::science::target::label;
+use crate::commands::science::target::{label, zoo_agent_id};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -320,17 +320,33 @@ struct ZooAgent {
 pub(super) struct ZooAgents {
     at: DateTime<Utc>,
     agents: Vec<ZooAgent>,
+    partial: bool,
 }
 
 impl ZooAgents {
     pub(super) fn read(details: &mut Value) -> Option<Self> {
-        let at = serde_json::from_value(details["generated_at"].take()).ok()?;
-        let agents: Vec<ZooAgent> = serde_json::from_value(details["agents"].take()).ok()?;
+        let at = serde_json::from_value(details.get_mut("generated_at")?.take()).ok()?;
+        let raw = details.get_mut("agents")?.as_array_mut()?;
+        let mut agents = Vec::new();
         let mut seen = HashSet::new();
-        for a in &agents {
+        let mut duplicates = HashSet::new();
+        let mut partial = false;
+        for row in raw {
+            // Discard every occurrence of an ambiguous ID, even if one of
+            // its reports cannot be decoded. Keep unrelated declarations.
+            if let Some(name) = row.get("agent_id").and_then(Value::as_str) {
+                if !seen.insert(name.to_owned()) {
+                    duplicates.insert(name.to_owned());
+                    partial = true;
+                    continue;
+                }
+            }
+            let Ok(a) = serde_json::from_value::<ZooAgent>(row.take()) else {
+                partial = true;
+                continue;
+            };
             if a.source != "declared"
-                || !id(&a.agent_id)
-                || !seen.insert(&a.agent_id)
+                || !zoo_agent_id(&a.agent_id)
                 || !(1..=3600).contains(&a.ttl_seconds)
                 || a.last_heartbeat_at > at
                 || !matches!(
@@ -338,10 +354,17 @@ impl ZooAgents {
                     "active" | "stale" | "expired" | "completed" | "failed"
                 )
             {
-                return None;
+                partial = true;
+                continue;
             }
+            agents.push(a);
         }
-        Some(Self { at, agents })
+        agents.retain(|a| !duplicates.contains(&a.agent_id));
+        Some(Self {
+            at,
+            agents,
+            partial,
+        })
     }
 
     pub(super) fn attach(self, out: &mut Value, now: DateTime<Utc>) {
@@ -349,21 +372,50 @@ impl ZooAgents {
             out["sources"]["zoo_agents"] = json!("stale");
             return;
         }
-        let rows=self.agents.into_iter().filter_map(|a| {
-            let until=a.last_heartbeat_at.checked_add_signed(Duration::seconds(a.ttl_seconds))?;
-            if a.status!="active" || until<=now {return None;}
-            Some(json!({
-                "source":"declared","agent_id":a.agent_id,
-                "reported_machine":optional(&a.machine_id,false).filter(|s| !s.contains('.')),
-                "agent_model":optional(&a.agent_llm,true),"target_model":optional(&a.target_model,true),
-                "harness":optional(&a.agent_harness,false),"phase":optional(&a.phase,false),
-                "declared_autonomous":a.declared_autonomous,
-                "last_heartbeat_at":a.last_heartbeat_at.to_rfc3339(),"expires_at":until.to_rfc3339()
-            }))
-        }).collect();
-        out["sources"]["zoo_agents"] = json!("ready");
+        let mut partial = self.partial;
+        let mut rows = Vec::new();
+        for a in self.agents {
+            if a.status != "active" {
+                continue;
+            }
+            let Some(until) = a
+                .last_heartbeat_at
+                .checked_add_signed(Duration::seconds(a.ttl_seconds))
+            else {
+                partial = true;
+                continue;
+            };
+            if until <= now {
+                continue;
+            }
+            let machine = optional(&a.machine_id, false).filter(|s| !s.contains('.'));
+            let agent_model = optional(&a.agent_llm, true);
+            let target_model = optional(&a.target_model, true);
+            let incomplete = machine.is_none() || agent_model.is_none() || target_model.is_none();
+            partial |= incomplete;
+            rows.push(json!({
+                "source": "declared", "agent_id": a.agent_id,
+                "reported_machine": machine, "agent_model": agent_model, "target_model": target_model,
+                "attribution_partial": incomplete,
+                "harness": optional(&a.agent_harness, false), "phase": optional(&a.phase, false),
+                "declared_autonomous": a.declared_autonomous,
+                "last_heartbeat_at": a.last_heartbeat_at.to_rfc3339(), "expires_at": until.to_rfc3339()
+            }));
+        }
+        if partial {
+            if let Some(alerts) = out["degraded"].as_array_mut() {
+                alerts.push(json!(
+                    "Zoo attribution is partial. Some reports or labels are unavailable"
+                ));
+            }
+        }
+        out["sources"]["zoo_agents"] = json!(if partial { "partial" } else { "ready" });
         out["zoo_agents_as_of"] = json!(self.at.to_rfc3339());
-        out["zoo_agents"] = Value::Array(rows);
+        out["zoo_agents"] = if partial && rows.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(rows)
+        };
     }
 }
 
@@ -382,6 +434,94 @@ mod tests {
     fn time() -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
     }
+
+    fn declaration(agent: &str) -> Value {
+        json!({
+            "source": "declared", "agent_id": agent, "status": "active",
+            "phase": "gate", "machine_id": "controller", "agent_llm": "org/model",
+            "target_model": "zen7", "last_heartbeat_at": time(), "ttl_seconds": 60
+        })
+    }
+
+    fn project_zoo(rows: Value, age: i64) -> Value {
+        let mut details = json!({"generated_at": time(), "agents": rows});
+        let mut out = json!({"sources": {}, "zoo_agents": null, "degraded": []});
+        ZooAgents::read(&mut details)
+            .unwrap()
+            .attach(&mut out, time() + Duration::seconds(age));
+        out
+    }
+
+    #[test]
+    fn zoo_agent_ids_follow_fleet_grammar_and_privacy() {
+        let at_limit = format!("agent:{}", "a".repeat(122));
+        let out = project_zoo(json!([declaration(&at_limit)]), 0);
+        assert_eq!(out["sources"]["zoo_agents"], "ready");
+        assert_eq!(out["zoo_agents"][0]["agent_id"], at_limit);
+        assert_eq!(out["zoo_agents"][0]["attribution_partial"], false);
+        assert!(!zoo_agent_id(&"a".repeat(129)));
+        for name in [
+            "a/b",
+            " agent",
+            "unknown",
+            "note:secret-text",
+            "node.local:task",
+            "lab:127.0.0.1",
+        ] {
+            assert!(!zoo_agent_id(name));
+        }
+    }
+
+    #[test]
+    fn zoo_roster_rejects_ambiguous_rows_independently() {
+        let mut future = declaration("future");
+        future["last_heartbeat_at"] = json!(time() + Duration::seconds(1));
+        let out = project_zoo(
+            json!([
+                declaration("collides"), {"agent_id": "collides"},
+                declaration("hidden.local"), null, declaration("agent:valid"), future
+            ]),
+            0,
+        );
+        assert_eq!(out["sources"]["zoo_agents"], "partial");
+        assert_eq!(out["degraded"].as_array().unwrap().len(), 1);
+        assert_eq!(out["zoo_agents"].as_array().unwrap().len(), 1);
+        assert_eq!(out["zoo_agents"][0]["agent_id"], "agent:valid");
+        assert!(!out.to_string().contains("hidden.local"));
+        assert!(!out.to_string().contains("collides"));
+    }
+
+    #[test]
+    fn zoo_roster_marks_partial_identity_and_preserves_expiry() {
+        let mut declaration = declaration("agent:gate");
+        declaration["machine_id"] = Value::Null;
+        declaration.as_object_mut().unwrap().remove("target_model");
+        declaration["declared_autonomous"] = json!(false);
+        let out = project_zoo(json!([declaration]), 59);
+        let row = &out["zoo_agents"][0];
+        assert_eq!(out["sources"]["zoo_agents"], "partial");
+        assert_eq!(row["attribution_partial"], true);
+        assert!(row["target_model"].is_null() && row["reported_machine"].is_null());
+        assert_eq!(row["agent_model"], "org/model");
+        assert_eq!(row["declared_autonomous"], false);
+        assert!(row.get("worker").is_none());
+        let expired = project_zoo(json!([declaration]), 60);
+        assert_eq!(expired["zoo_agents"], json!([]));
+        let stale = project_zoo(json!([declaration]), 91);
+        assert_eq!(stale["sources"]["zoo_agents"], "stale");
+        assert!(stale["zoo_agents"].is_null());
+    }
+
+    #[test]
+    fn zoo_roster_distinguishes_no_reports_from_invalid_reports() {
+        let empty = project_zoo(json!([]), 0);
+        assert_eq!(empty["sources"]["zoo_agents"], "ready");
+        assert_eq!(empty["zoo_agents"], json!([]));
+        let invalid = project_zoo(json!([{}]), 0);
+        assert_eq!(invalid["sources"]["zoo_agents"], "partial");
+        assert!(invalid["zoo_agents"].is_null());
+    }
+
     fn report() -> Report {
         Report {
             source: "declared".into(),

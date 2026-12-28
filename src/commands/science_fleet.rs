@@ -331,7 +331,7 @@ fn build_fleet_query(args: &FleetArgs) -> Vec<String> {
     q
 }
 
-fn validate_id(id: &str) -> Result<()> {
+pub(super) fn validate_id(id: &str) -> Result<()> {
     if id.len() > 128
         || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         || !id

@@ -8,6 +8,8 @@ use hanzo_client::zoo_types::ScopeQuery;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+#[path = "science_attribution.rs"]
+mod attribution;
 #[path = "science_presence.rs"]
 mod presence;
 use presence::{Presence, ZooAgents};
@@ -349,15 +351,19 @@ impl Pages {
             } else {
                 None
             };
-            let attribution = &row["attribution"];
-            let conflict = attribution["conflict"] == true;
+            let conflict = row["attribution"]["conflict"] == true;
             let mut job = json!({"id":j["job_id"],"run_id":j["run_id"],"namespace":j["namespace"],
                 "attempt":j["attempt"],"started":j["started"],"status":state,"type":j["type"],"target":j["target"],
                 "worker":worker,"target_model":j["model"],"agent_id":j["agent"],
                 "agent_model":j["agent_model"],"harness":j["harness"],"declared_trigger":j["declared_trigger"],
                 "trigger":j["trigger"],"schedule_id":j["schedule_id"],"heartbeat":j["heartbeat"],
-                "lease_expiry":j["lease_expiry"],"attribution_conflict":conflict,
-                "science_run_id":row["run_id"],"receipt_sha256":row["receipt_sha256"]});
+                "lease_expiry":j["lease_expiry"],"attribution_conflict":conflict});
+            attribution::attach(
+                &mut job,
+                &row,
+                self.workspace.as_ref().map(|(_, project)| project.as_str()),
+                src["research"] == "ready",
+            );
             if running {
                 job["worker_name"] = j["worker_name"].clone();
                 job["worker_observed_at"] = j["worker_observed_at"].clone();
@@ -554,9 +560,7 @@ fn render_report(report: &Value) -> String {
         let _=writeln!(out,"{} / {}   signed worker {} ({})   declared agent {}   harness {}   agent model {}   target model {}   trigger {}",
             show(job,"namespace"),show(job,"id"),show(job,"worker"),show(job,"worker_name"),show(job,"agent_id"),show(job,"harness"),
             show(job,"agent_model"),show(job,"target_model"),show(job,"trigger"));
-        if job["attribution_conflict"] == true {
-            out.push_str("  Conflicting investigator declarations\n");
-        }
+        attribution::render(&mut out, job);
     }
     for key in ["pending_jobs", "recent_jobs"] {
         for job in report[key].as_array().into_iter().flatten() {
@@ -569,6 +573,7 @@ fn render_report(report: &Value) -> String {
                 show(job, "target"),
                 show(job, "target_model")
             );
+            attribution::render(&mut out, job);
         }
     }
     for row in report["newest_runs"].as_array().into_iter().flatten() {

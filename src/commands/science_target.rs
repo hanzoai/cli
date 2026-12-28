@@ -34,6 +34,12 @@ pub(crate) fn label(value: &str) -> Option<String> {
     investigator::subject(Some(value))
 }
 
+// Fleet accepts colon-delimited agent IDs up to 128 bytes. Keep the
+// disclosure checks on both sides of each separator.
+pub(crate) fn zoo_agent_id(value: &str) -> bool {
+    investigator::label(value, "zoo_agent").as_deref() == Some(value)
+}
+
 // Reader is the answering model in apps/research.Run. A system alone could
 // name a harness, engine or router. An evolution candidate is a separate ID.
 pub(crate) fn model(run: &Value) -> Option<String> {
