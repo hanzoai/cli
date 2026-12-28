@@ -182,7 +182,11 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         ),
         ("GET", "/v1/science/runs/run-live-1") => Resp::Json(
             200,
-            json!({"run_id": "run-live-1", "state": "completed", "output_tail": "epoch 1 loss=0.42\n"}),
+            json!({
+                "run_id": "run-live-1", "job_id": "science-1", "kind": "serve",
+                "state": "running", "machine": "dgx", "command": "zen7",
+                "output_tail": "loading\n"
+            }),
         ),
         ("POST", "/v1/science/runs/run-live-1/cancel") => {
             Resp::Json(200, json!({"run_id": "run-live-1", "job_id": "science-1"}))
@@ -282,11 +286,11 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         "evt-100"
     );
 
-    // 4. `hanzo logs --last --follow --json` returns the run once it has ended.
+    // 4. `hanzo logs --last --follow` shows live lines from the event stream.
     let logs_out = run_in(
         home.path(),
         home.path(),
-        &["logs", "--last", "--follow", "--json"],
+        &["logs", "--last", "--follow"],
         Some(&api_url),
         Some("tok-r3"),
     );
@@ -298,8 +302,13 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     );
     assert!(logs_stdout.contains("epoch 1 loss=0.42"), "{logs_stdout}");
 
-    // 5. `stop` and `inspect` act on the last run; `resume` and `retry` are gone.
-    for verb in ["stop", "inspect"] {
+    assert_eq!(
+        std::fs::read_to_string(&cursor_file).unwrap().trim(),
+        "evt-101"
+    );
+
+    // 5. `stop`, `inspect` and `retry` act on the last run; a Science run has no resume.
+    for verb in ["stop", "inspect", "retry"] {
         let res = run_in(
             home.path(),
             home.path(),
@@ -315,16 +324,14 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         );
         assert_no_internal_leaks(&out);
     }
-    for verb in ["resume", "retry"] {
-        let res = run_in(
-            home.path(),
-            home.path(),
-            &[verb, "--last"],
-            Some(&api_url),
-            Some("tok-r3"),
-        );
-        assert!(!res.status.success(), "`hanzo {verb}` must be gone");
-    }
+    let resume = run_in(
+        home.path(),
+        home.path(),
+        &["resume", "--last"],
+        Some(&api_url),
+        Some("tok-r3"),
+    );
+    assert!(!resume.status.success());
     let log = reqs.lock().unwrap();
     assert!(
         log.iter().any(|r| r.method == "POST"
@@ -333,6 +340,13 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             && r.body["target"] == json!("dgx")),
         "{log:?}"
     );
+    let streams: Vec<_> = log
+        .iter()
+        .filter(|r| r.path.starts_with("/v1/flow/events"))
+        .collect();
+    assert_eq!(streams.len(), 2, "{log:?}");
+    assert!(streams[1].path.contains("run_id=science-1"), "{log:?}");
+    assert_eq!(streams[1].last_event_id.as_deref(), Some("evt-100"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

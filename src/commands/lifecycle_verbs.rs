@@ -1,19 +1,21 @@
-//! Universal top-level lifecycle verbs (`ps`, `logs`, `stop`, `inspect`) over local
-//! runtime workloads and Science runs (`/v1/science/runs`).
+//! Universal top-level lifecycle verbs (`ps`, `logs`, `stop`, `resume`,
+//! `retry`, `inspect`) over local runtime workloads, Science runs
+//! (`/v1/science/runs`) and flow runs (`runtime::flows`).
 
 use anyhow::{bail, Result};
 use colored::*;
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::commands::lifecycle::{self, resources};
 use crate::commands::memory;
 use crate::commands::product::Seam;
-use crate::commands::science_runs;
+use crate::commands::{science, science_runs};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
-use crate::runtime::jobs;
+use crate::runtime::{flows, jobs};
 
 /// `hanzo ps [--all] [--json]`
 ///
@@ -86,39 +88,92 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo logs [ID] [--last] [-f|--follow] [--json]`
+/// `hanzo logs [ID] [--last] [-f|--follow] [--namespace NS] [--json]`
 ///
-/// For a run, prints the output cloud keeps; `--follow` holds until the run ends.
+/// For a run, prints the output cloud keeps. `--follow` then shows live lines
+/// until the run ends: `/v1/science/runs` has no live output yet, so they are
+/// read from cloud's event stream (`/v1/flow/events`). It is a read, not a
+/// second road to the queue.
 pub async fn logs(
     cfg: &mut Config,
     target: Option<String>,
     last: bool,
     follow: bool,
+    namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     let wants_run = last
+        || namespace.is_some()
         || as_json
         || target
             .as_deref()
             .is_some_and(|t| is_likely_run_id(t) && !is_registered_local_app(t));
 
-    if wants_run {
-        let id = jobs::resolve_run_target(target.as_deref(), last)?;
-        let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-        let run = if follow {
-            science_runs::wait(&seam, &id, Duration::from_secs(3600)).await?
-        } else {
-            science_runs::get(&seam, &id).await?
+    if !wants_run {
+        return resources::app_logs(cfg, target.as_deref(), follow).await;
+    }
+    let (id, flow) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+
+    let (tracked, over) = if let Some(ns) = flow {
+        let run = match flows::get(&seam, &ns, &id).await {
+            Ok(run) => run,
+            Err(err) if follow => {
+                eprintln!("{err:#}");
+                serde_json::Value::Null
+            }
+            Err(err) => return Err(err),
         };
+        let lines = flows::lines(&run);
+        if as_json || (lines.is_empty() && !follow) {
+            println!("{}", serde_json::to_string_pretty(&run)?);
+        } else {
+            lines.iter().for_each(|line| println!("{line}"));
+        }
+        (id.clone(), flows::is_over(&run))
+    } else {
+        let run = science_runs::get(&seam, &id).await?;
+        let over = science_runs::is_terminal(&run);
         if as_json {
             println!("{}", serde_json::to_string_pretty(&run)?);
+        } else if follow && !over {
+            let tail = science_runs::output_of(&run).trim_end();
+            if !tail.is_empty() {
+                println!("{tail}");
+            }
         } else {
             println!("{}", science_runs::render_run(&run));
         }
+        (science_runs::event_id(&run, &id), over)
+    };
+
+    if !follow || over {
         return Ok(());
     }
-
-    resources::app_logs(cfg, target.as_deref(), follow).await
+    let tracked = HashSet::from([tracked]);
+    let timeout = Duration::from_secs(3600);
+    jobs::stream_flow_events_resumable(&seam, &tracked, timeout, true, |ev| {
+        if as_json {
+            println!(
+                "{}",
+                json!({
+                    "event": ev.event,
+                    "id": ev.id,
+                    "kind": ev.kind,
+                    "run_id": ev.run_id,
+                    "namespace": ev.namespace,
+                    "message": ev.message,
+                    "data": ev.data,
+                })
+            );
+        } else if let Some(ref message) = ev.message {
+            println!("{message}");
+        } else {
+            println!("[{}] {}", ev.kind, ev.run_id);
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 fn is_likely_run_id(s: &str) -> bool {
@@ -127,6 +182,8 @@ fn is_likely_run_id(s: &str) -> bool {
         || t.starts_with("job-")
         || t.starts_with("idem-")
         || t.starts_with("disp-")
+        || t.contains("-retry-")
+        || t.contains("-resume-")
 }
 
 fn is_registered_local_app(name: &str) -> bool {
@@ -135,14 +192,15 @@ fn is_registered_local_app(name: &str) -> bool {
         .is_some_and(|st| st.apps.contains_key(name))
 }
 
-/// `hanzo stop [ID] [--last] [--json]`
+/// `hanzo stop [ID] [--last] [--namespace NS] [--json]`
 ///
 /// Without a target (and without `--last`), gracefully drains and stops the local
-/// Hanzo runtime. With an ID or `--last`, cancels that Science run.
+/// Hanzo runtime. With an ID or `--last`, cancels that run.
 pub async fn stop(
     cfg: &mut Config,
     target: Option<String>,
     last: bool,
+    namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     if !last
@@ -154,9 +212,13 @@ pub async fn stop(
     {
         return lifecycle::runtime_stop(cfg).await;
     }
-    let id = jobs::resolve_run_target(target.as_deref(), last)?;
+    let (id, flow) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = science_runs::cancel(&seam, &id).await?;
+    let reason = "stopped via `hanzo stop`";
+    let val = match flow {
+        Some(ns) => flows::cancel(&seam, &ns, &id, reason).await?,
+        None => science_runs::cancel(&seam, &id, Some(reason)).await?,
+    };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
@@ -165,13 +227,77 @@ pub async fn stop(
     Ok(())
 }
 
-/// `hanzo inspect [ID] [--last] [--json]`
+/// `hanzo resume [ID] [--last] --namespace NS [--json]`
 ///
-/// Inspects local `.hmem` files directly; otherwise reads the Science run.
+/// Resumes a flow run. A Science run has no resume.
+pub async fn resume(
+    cfg: &mut Config,
+    id: Option<String>,
+    last: bool,
+    namespace: Option<String>,
+    as_json: bool,
+) -> Result<()> {
+    let (id, flow) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
+    let Some(ns) = flow else {
+        bail!(
+            "a Science run has no resume; `hanzo retry {id}` sends it again. For a flow run pass its `--namespace`"
+        );
+    };
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let val = flows::resume(&seam, &ns, &id).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!("Resumed {id} in namespace {ns}");
+    }
+    Ok(())
+}
+
+/// `hanzo retry [ID] [--last] [--namespace NS] [--json]`
+///
+/// Sends a Science run again as a new run; with `--namespace`, retries a flow run.
+pub async fn retry(
+    cfg: &mut Config,
+    id: Option<String>,
+    last: bool,
+    namespace: Option<String>,
+    as_json: bool,
+) -> Result<()> {
+    let (id, flow) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let val = match flow {
+        Some(ns) => flows::retry(&seam, &ns, &id).await?,
+        None => {
+            let reply = science_runs::again(&seam, &id).await?;
+            let _ = jobs::record_last_run(
+                science_runs::id_of(&reply),
+                Some(science_runs::machine_of(&reply)),
+                "retry",
+            );
+            reply
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        let new = ["run_id", "activityId", "id"]
+            .iter()
+            .find_map(|k| val.get(k).and_then(|v| v.as_str()))
+            .unwrap_or("-");
+        println!("Retried {id} as {new}");
+    }
+    Ok(())
+}
+
+/// `hanzo inspect [ID] [--last] [--namespace NS] [--json]`
+///
+/// Inspects local `.hmem` files directly; otherwise a Science run or study, or
+/// with `--namespace` a flow run.
 pub async fn inspect(
     cfg: &mut Config,
     id: Option<String>,
     last: bool,
+    namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     if !last {
@@ -204,17 +330,22 @@ pub async fn inspect(
         }
     }
 
-    let id = jobs::resolve_run_target(id.as_deref(), last)?;
+    let (id, flow) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
     if id.is_empty() {
         bail!("target ID or path is required for `hanzo inspect`");
     }
 
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let run = science_runs::get(&seam, &id).await?;
-    if as_json {
+    if let Some(ns) = flow {
+        let run = flows::get(&seam, &ns, &id).await?;
         println!("{}", serde_json::to_string_pretty(&run)?);
+        return Ok(());
+    }
+    let found = science::lookup_status(&seam, &id).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
     } else {
-        println!("{}", science_runs::render_run(&run));
+        println!("{}", science::render_status(&found)?);
     }
     Ok(())
 }

@@ -359,6 +359,7 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                     memory_gb: plan.vram_gib,
                     timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
+                    benchmark_id: Some("hanzo-gate".into()),
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },

@@ -4,6 +4,7 @@
 //! One algebraic model shared across `hanzo model`, `hanzo science`, `hanzo memory`,
 //! and all 8 lifecycle verbs — zero duplicated flag definitions and zero leaked internal IDs.
 
+pub mod flows;
 pub mod jobs;
 pub mod project;
 pub mod target;

@@ -132,6 +132,8 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Logs { .. } => "logs",
         Commands::Watch(..) => "watch",
         Commands::Stop { .. } => "stop",
+        Commands::Resume { .. } => "resume",
+        Commands::Retry { .. } => "retry",
         Commands::Inspect { .. } => "inspect",
         Commands::Login { .. } => "login",
         Commands::Init { .. } => "init",

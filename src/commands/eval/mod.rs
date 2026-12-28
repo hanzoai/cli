@@ -716,6 +716,7 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
                     memory_gb: plan.vram_gib,
                     timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
+                    benchmark_id: args.suite.clone(),
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },

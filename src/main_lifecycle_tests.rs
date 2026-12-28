@@ -1,7 +1,7 @@
 //! Canonical CLI Lifecycle Specification conformance tests under the
 //! consolidated 22-command grammar (`hanzo cloud up|down|start|restart|reset`,
 //! `hanzo model ...`, `hanzo compute ...`, and top-level lifecycle verbs
-//! `run`, `ps`, `logs`, `watch`, `stop`, `inspect`).
+//! `run`, `ps`, `logs`, `watch`, `stop`, `resume`, `retry`, `inspect`).
 
 use crate::*;
 use clap::{CommandFactory, Parser};

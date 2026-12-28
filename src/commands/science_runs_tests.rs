@@ -131,13 +131,14 @@ fn a_run_without_a_target_names_none() {
 fn run_refuses_bad_arguments() {
     for argv in [
         &["--", "true"][..],
-        &["--kind", "build"],
         &["--kind", "dance", "--", "true"],
         &["--kind", "build", "--memory-gb", "0", "--", "true"],
         &["satori"],
     ] {
         assert!(parse(argv).is_err(), "{argv:?}");
     }
+    // Neither a command to run nor a study to record.
+    assert!(parse(&["--kind", "build"]).unwrap().spec().is_err());
 }
 
 #[test]
@@ -145,8 +146,6 @@ fn replaced_commands_are_gone() {
     for argv in [
         &["hanzo", "science", "dispatch", "--command", "true"][..],
         &["hanzo", "science", "jobs"],
-        &["hanzo", "resume", "r1"],
-        &["hanzo", "retry", "r1"],
     ] {
         let parsed = crate::Cli::try_parse_from(argv);
         let refused = match parsed.map(|c| c.command) {
@@ -183,7 +182,7 @@ async fn every_verb_uses_the_science_routes() {
     let runs = list(&seam, &["study=s".into()]).await.unwrap();
     assert!(render_runs(&runs).contains("isis is offline"));
     get(&seam, "r1").await.unwrap();
-    cancel(&seam, "r1").await.unwrap();
+    cancel(&seam, "r1", None).await.unwrap();
     assert!(render_machines(&machines(&seam).await.unwrap()).contains("isis"));
 
     let seen = seen.lock().unwrap();
@@ -246,4 +245,82 @@ async fn wait_re_reads_the_run_when_the_stream_says_something_ended() {
     let run = wait(&seam, "r1", Duration::from_secs(5)).await.unwrap();
     assert!(succeeded(&run));
     assert_eq!(*reads.lock().unwrap(), 2);
+}
+
+#[test]
+fn a_run_without_a_command_is_a_record_of_a_measured_one() {
+    let spec = parse(&[
+        "--study",
+        "s",
+        "--benchmark",
+        "b",
+        "--questions",
+        "10",
+        "--answered",
+        "9",
+    ])
+    .unwrap()
+    .spec()
+    .unwrap();
+    let body = serde_json::to_value(&spec).unwrap();
+    for (key, want) in [
+        ("dispatch", json!(false)),
+        ("mode", json!("confirmatory")),
+        ("split", json!("all")),
+        ("expected_questions", json!(10)),
+        ("answered", json!(9)),
+    ] {
+        assert_eq!(body[key], want, "{key}");
+    }
+    assert!(body.get("kind").is_none());
+    assert!(parse(&["--study", "s"]).unwrap().spec().is_err());
+}
+
+#[tokio::test]
+async fn a_run_is_sent_again_from_what_cloud_reports_of_it() {
+    let (seam, seen) = serve(|method, _| match method {
+        "GET" => ok(json!({
+            "run_id": "r1", "kind": "eval", "command": "hanzo science eval m",
+            "machine": "dev_1", "machine_name": "isis", "required_backend": "CUDA",
+            "study_id": "s", "benchmark_id": "b", "state": "failed"
+        })),
+        _ => ok(json!({"run_id": "r2"})),
+    })
+    .await;
+    assert_eq!(id_of(&again(&seam, "r1").await.unwrap()), "r2");
+    assert_eq!(
+        seen.lock().unwrap()[1].2,
+        json!({
+            "dispatch": true, "kind": "eval", "command": "hanzo science eval m",
+            "target": "dev_1", "required_backend": "CUDA",
+            "study_id": "s", "benchmark_id": "b"
+        })
+    );
+}
+
+#[tokio::test]
+async fn flow_verbs_stay_in_their_own_namespace() {
+    use crate::runtime::flows;
+    let (seam, seen) = serve(|method, path| match method {
+        "GET" if path.ends_with("?pageSize=100") => ok(json!({"activities": []})),
+        "GET" => ok(json!({"type": "ingest", "input": {"n": 1}})),
+        _ => ok(json!({})),
+    })
+    .await;
+    flows::cancel(&seam, "fleet", "j", "why").await.unwrap();
+    flows::retry(&seam, "fleet", "j").await.unwrap();
+    assert!(flows::resume(&seam, "gpu-jobs", "j").await.is_err());
+
+    let seen = seen.lock().unwrap();
+    assert!(seen
+        .iter()
+        .all(|(_, p, _)| p.starts_with("/v1/workflow/namespaces/fleet/activities")));
+    let cancelled = seen
+        .iter()
+        .find(|(_, p, _)| p.ends_with("/j/j/cancel"))
+        .unwrap();
+    assert_eq!(cancelled.2, json!({"reason": "why"}));
+    let retried = &seen.last().unwrap().2;
+    assert_eq!(retried["type"], "ingest");
+    assert_eq!(retried["input"]["previous_input"], json!({"n": 1}));
 }

@@ -8,7 +8,7 @@
 use anyhow::{anyhow, bail, Result};
 use hanzo_client::Method;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 use crate::commands::product::{enc, HttpStatusError, Seam};
@@ -69,6 +69,15 @@ pub struct RunSpec {
     pub experiment_group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reproducibility: Option<ReproducibilityPin>,
+    /// The same `run_id` again, under a fresh idempotency key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 /// One argument is a shell line and is kept as written; several are quoted so
@@ -163,6 +172,41 @@ pub async fn submit(seam: &Seam, spec: &RunSpec) -> Result<Value> {
     Ok(reply)
 }
 
+/// Record a run measured elsewhere: the same route with `dispatch` false.
+pub async fn record(seam: &Seam, spec: &RunSpec) -> Result<Value> {
+    let mut spec = spec.clone();
+    spec.dispatch = false;
+    let body = serde_json::to_value(&spec)?;
+    call(seam, Method::POST, RUNS_PATH, &[], Some(body), "record run").await
+}
+
+/// Send run `id` to its machine again, as a new run, from what cloud reports of it.
+pub async fn again(seam: &Seam, id: &str) -> Result<Value> {
+    let was = get(seam, id).await?;
+    let field = |key: &str| Some(text(&was, &[key]).to_string()).filter(|s| !s.is_empty());
+    let spec = RunSpec {
+        kind: field("kind").unwrap_or_default(),
+        command: field("command")
+            .ok_or_else(|| anyhow!("run {id} reports no command, so it cannot be sent again"))?,
+        target: field("machine"),
+        required_backend: field("required_backend"),
+        repo: field("repo"),
+        git_ref: field("ref"),
+        study_id: field("study_id"),
+        benchmark_id: field("benchmark_id"),
+        ..Default::default()
+    };
+    submit(seam, &spec).await
+}
+
+/// The id cloud's events carry for a run: its job when it has one.
+pub fn event_id(run: &Value, id: &str) -> String {
+    match text(run, &["job_id"]) {
+        "" => id.to_string(),
+        job => job.to_string(),
+    }
+}
+
 /// Start a run and, when `wait` is set, hold until it ends.
 pub async fn start(seam: &Seam, spec: &RunSpec, wait: bool) -> Result<Value> {
     let reply = submit(seam, spec).await?;
@@ -173,8 +217,13 @@ pub async fn start(seam: &Seam, spec: &RunSpec, wait: bool) -> Result<Value> {
     self::wait(seam, id_of(&reply), timeout).await
 }
 
+/// The whole reply: the queue's `runs` and the research ledger beside them.
+pub async fn read_runs(seam: &Seam, query: &[String]) -> Result<Value> {
+    call(seam, Method::GET, RUNS_PATH, query, None, "list runs").await
+}
+
 pub async fn list(seam: &Seam, query: &[String]) -> Result<Vec<Value>> {
-    let reply = call(seam, Method::GET, RUNS_PATH, query, None, "list runs").await?;
+    let reply = read_runs(seam, query).await?;
     rows(&reply, "runs").ok_or_else(|| {
         anyhow!(
             "cloud does not answer the run list on GET {RUNS_PATH} yet: the reply has no `runs`"
@@ -187,9 +236,10 @@ pub async fn get(seam: &Seam, id: &str) -> Result<Value> {
     call(seam, Method::GET, &path, &[], None, "read run").await
 }
 
-pub async fn cancel(seam: &Seam, id: &str) -> Result<Value> {
+pub async fn cancel(seam: &Seam, id: &str, reason: Option<&str>) -> Result<Value> {
     let path = cancel_path(id)?;
-    call(seam, Method::POST, &path, &[], None, "cancel run").await
+    let body = reason.map(|reason| json!({ "reason": reason }));
+    call(seam, Method::POST, &path, &[], body, "cancel run").await
 }
 
 pub async fn machines(seam: &Seam) -> Result<Vec<Value>> {

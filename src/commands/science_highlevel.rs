@@ -1128,6 +1128,7 @@ pub async fn run_reproduce(
             memory_gb: plan.vram_gib,
             timeout_seconds: plan.timeout_secs,
             study_id: pinned.study.clone(),
+            benchmark_id: pinned.benchmark.clone(),
             ..Default::default()
         },
         plan.watch && !plan.detach,

@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::commands::product::Seam;
+use crate::commands::science_runs;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 #[cfg(test)]
@@ -24,6 +25,9 @@ pub struct WatchArgs {
     /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
     #[arg(long)]
     pub last: bool,
+    /// Flow namespace, to watch a flow run
+    #[arg(long)]
+    pub namespace: Option<String>,
     /// Maximum watch duration in seconds
     #[arg(long = "timeout-secs", default_value_t = 3600)]
     pub timeout_secs: u64,
@@ -33,22 +37,29 @@ pub struct WatchArgs {
 }
 
 pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
-    let mut tracked = HashSet::new();
-    if args.last {
-        tracked.insert(crate::runtime::jobs::resolve_run_target(
+    let named = args.last || args.target.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let target = match named {
+        true => Some(crate::runtime::jobs::resolve_run_target(
             args.target.as_deref(),
-            true,
-        )?);
-    } else if let Some(t) = args
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        tracked.insert(t.to_string());
-    }
+            args.last,
+            args.namespace.as_deref(),
+        )?),
+        false => None,
+    };
 
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let mut tracked = HashSet::new();
+    match target {
+        Some((id, Some(_))) => {
+            tracked.insert(id);
+        }
+        // A Science run's events carry its job id.
+        Some((id, None)) => {
+            let run = science_runs::get(&seam, &id).await;
+            tracked.insert(run.map_or_else(|_| id.clone(), |r| science_runs::event_id(&r, &id)));
+        }
+        None => {}
+    }
     let emit_json = args.json;
     let timeout = Duration::from_secs(args.timeout_secs.max(1));
     stream_flow_events_resumable(&seam, &tracked, timeout, true, |ev| {

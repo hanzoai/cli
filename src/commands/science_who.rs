@@ -1198,7 +1198,7 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
                     None,
                     "correlate scientist attribution",
                 ),
-                science_runs::list(s, &runs_q),
+                science_runs::read_runs(s, &runs_q),
                 local_agents_fut,
                 local_models_fut,
             );
@@ -1269,7 +1269,8 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
     );
     let online_workers = fleet.iter().filter(|w| is_online_status(&w.status)).count();
     let runs = runs.unwrap_or_default();
-    let active_runs = active_runs(&runs);
+    let queued = runs.get("runs").and_then(Value::as_array);
+    let active_runs = active_runs(queued.map(Vec::as_slice).unwrap_or_default());
 
     let (scientists_source, cloud_scientists) = match live_raw.as_ref() {
         Some(v) => ("live+local".to_string(), parse_cloud_scientists(v, now)),
@@ -1277,7 +1278,12 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
     };
     let scientists = merge_scientists(cloud_scientists, local_agents);
     let attribution = compute_attribution_health(correlate_raw.as_ref().unwrap_or(&Value::Null));
-    let newest_runs = parse_newest_runs(&Value::Array(runs), limit.min(10));
+    let newest_runs = parse_newest_runs(
+        &Value::Array(crate::commands::science_highlevel::extract_runs_array(
+            &runs,
+        )),
+        limit.min(10),
+    );
 
     let report = ScienceWhoReport {
         generated_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),

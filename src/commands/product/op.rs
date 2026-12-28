@@ -557,6 +557,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
     let run_target_props = json!({
         "target": { "type": "string", "description": "Run ID or target name" },
         "last": { "type": "boolean", "description": "Target the most recent recorded run" },
+        "namespace": { "type": "string", "description": "Flow namespace, for a flow run" },
         "json": { "type": "boolean", "description": "Emit structured JSON" }
     });
 
@@ -604,6 +605,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
                     "target": { "type": "string" },
                     "last": { "type": "boolean" },
                     "follow": { "type": "boolean" },
+                    "namespace": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
                 &[],
@@ -619,6 +621,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
                 json!({
                     "id": { "type": "string" },
                     "last": { "type": "boolean" },
+                    "namespace": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
                 &[],
@@ -630,6 +633,22 @@ fn builtin_operations() -> Vec<OperationSpec> {
         builtin(
             &["stop"],
             "Stop a running flow run or gracefully drain the local runtime",
+            obj_schema(run_target_props.clone(), &[]),
+            &["runs:write"],
+            true,
+            true,
+        ),
+        builtin(
+            &["resume"],
+            "Resume a paused flow run",
+            obj_schema(run_target_props.clone(), &[]),
+            &["runs:write"],
+            true,
+            true,
+        ),
+        builtin(
+            &["retry"],
+            "Send a run again, or with a namespace retry a flow run",
             obj_schema(run_target_props.clone(), &[]),
             &["runs:write"],
             true,

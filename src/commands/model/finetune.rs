@@ -406,6 +406,7 @@ pub async fn run(cfg: &mut Config, args: FinetuneArgs) -> Result<()> {
                     memory_gb: plan.vram_gib,
                     timeout_seconds: plan.timeout_secs,
                     study_id: args.study.clone(),
+                    benchmark_id: crate::runtime::project::declared_benchmark(),
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },

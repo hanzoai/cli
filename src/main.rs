@@ -63,7 +63,7 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 17 canonical nouns + 8 universal lifecycle verbs + 5 onboarding/connection verbs (30 total).
+/// 17 canonical nouns + 10 universal lifecycle verbs + 5 onboarding/connection verbs (32 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
@@ -153,7 +153,7 @@ enum Commands {
         command: ConfigCommands,
     },
 
-    // ── 8 Universal Lifecycle Verbs ─────────────────────────────────────────
+    // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────────
     /// Native polyglot build (Rust, Go, C++, TypeScript, or BuildKit container via `--image`)
     Build(commands::native_build_test::BuildArgs),
 
@@ -188,9 +188,12 @@ enum Commands {
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Follow until it ends
+        /// Follow until it ends, showing live lines from `/v1/flow/events`
         #[arg(short = 'f', long = "follow")]
         follow: bool,
+        /// Flow namespace, for a flow run
+        #[arg(long)]
+        namespace: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
@@ -206,18 +209,54 @@ enum Commands {
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
+        /// Flow namespace, for a flow run
+        #[arg(long)]
+        namespace: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Inspect a run or a local `.hmem` artifact
-    Inspect {
-        /// Run ID or `.hmem` file path (omit when passing `--last`)
+    /// Resume a paused flow run
+    Resume {
+        /// Flow run ID (omit when passing `--last`)
         id: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
+        /// Flow namespace, for a flow run
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a run again (with `--namespace`, retry a flow run)
+    Retry {
+        /// Run ID to retry (omit when passing `--last`)
+        id: Option<String>,
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
+        /// Flow namespace, for a flow run
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect a run, a study, a flow run or a local `.hmem` artifact
+    Inspect {
+        /// Run ID, study ID or `.hmem` file path (omit when passing `--last`)
+        id: Option<String>,
+        /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
+        #[arg(long)]
+        last: bool,
+        /// Flow namespace, for a flow run
+        #[arg(long)]
+        namespace: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,

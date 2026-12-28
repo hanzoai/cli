@@ -249,6 +249,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                     memory_gb: plan.vram_gib,
                     timeout_seconds: plan.timeout_secs,
                     study_id: study,
+                    benchmark_id: crate::runtime::project::declared_benchmark(),
                     reproducibility: plan.reproducibility.clone(),
                     ..Default::default()
                 },
@@ -313,6 +314,7 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
                     memory_gb: plan.vram_gib,
                     timeout_seconds: plan.timeout_secs,
                     study_id: study,
+                    benchmark_id: crate::runtime::project::declared_benchmark(),
                     ..Default::default()
                 },
                 plan.watch && !plan.detach,

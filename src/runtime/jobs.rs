@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::commands::product::{enc, Seam};
+use crate::runtime::flows;
 use crate::runtime::target::sanitize_human_name;
 
 pub const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
@@ -31,6 +32,9 @@ pub const TERMINAL_FLOW_SSE_EVENTS: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastRunRecord {
     pub run_id: String,
+    /// Set for a flow run; a Science run has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub kind: String,
@@ -171,12 +175,27 @@ fn write_atomic_text(path: &Path, content: &str) -> Result<()> {
 
 /// Record the most recent run ID in `~/.hanzo/state/last-run.json`.
 pub fn record_last_run(run_id: &str, target: Option<&str>, kind: &str) -> Result<LastRunRecord> {
+    record(run_id, None, target, kind)
+}
+
+/// The same record for a flow run, with the namespace it lives in.
+pub fn record_last_flow(run_id: &str, namespace: &str, kind: &str) -> Result<LastRunRecord> {
+    record(run_id, Some(namespace), None, kind)
+}
+
+fn record(
+    run_id: &str,
+    namespace: Option<&str>,
+    target: Option<&str>,
+    kind: &str,
+) -> Result<LastRunRecord> {
     let run_id = run_id.trim();
     if run_id.is_empty() {
         bail!("cannot record empty run_id");
     }
     let rec = LastRunRecord {
         run_id: run_id.to_string(),
+        namespace: flows::named(namespace).map(str::to_string),
         target: target.and_then(sanitize_human_name),
         kind: kind.trim().to_string(),
         updated_at: Utc::now().to_rfc3339(),
@@ -201,25 +220,34 @@ pub fn load_last_run() -> Result<Option<LastRunRecord>> {
     Ok(Some(rec))
 }
 
-/// The explicit run ID, or with `--last` the one in `~/.hanzo/state/last-run.json`.
-pub fn resolve_run_target(explicit_id: Option<&str>, use_last: bool) -> Result<String> {
+/// The run a verb means: the explicit ID, or with `--last` the recorded one,
+/// and the flow namespace when it is a flow run.
+pub fn resolve_run_target(
+    explicit_id: Option<&str>,
+    use_last: bool,
+    namespace: Option<&str>,
+) -> Result<(String, Option<String>)> {
     let explicit = explicit_id.map(str::trim).filter(|s| !s.is_empty());
+    let namespace = namespace.map(str::trim).filter(|s| !s.is_empty());
     if use_last && explicit.is_some() {
         bail!("cannot pass both an explicit ID and `--last`");
     }
-    if use_last {
+    let (id, recorded) = if use_last {
         let Some(rec) = load_last_run()? else {
             bail!(
                 "no previous run recorded in {} — run a workload first or pass an explicit ID",
                 last_run_path().display()
             );
         };
-        return Ok(rec.run_id);
-    }
-    let Some(id) = explicit else {
-        bail!("run ID is required (or pass `--last` to target the most recent run)");
+        (rec.run_id, rec.namespace)
+    } else {
+        let Some(id) = explicit else {
+            bail!("run ID is required (or pass `--last` to target the most recent run)");
+        };
+        (id.to_string(), None)
     };
-    Ok(id.to_string())
+    let namespace = namespace.map(str::to_string).or(recorded);
+    Ok((id, flows::named(namespace.as_deref()).map(str::to_string)))
 }
 
 pub fn load_sse_cursor() -> Option<String> {
@@ -344,14 +372,23 @@ mod tests {
         std::env::set_var("HANZO_STATE_DIR", dir.path());
 
         assert!(load_last_run().unwrap().is_none());
-        assert!(resolve_run_target(None, true).is_err());
+        assert!(resolve_run_target(None, true, None).is_err());
 
         let rec = record_last_run("run-42", Some("dgx"), "eval").unwrap();
         assert_eq!(rec.run_id, "run-42");
         assert_eq!(rec.target.as_deref(), Some("dgx"));
 
-        assert_eq!(resolve_run_target(None, true).unwrap(), "run-42");
-        assert!(resolve_run_target(Some("run-99"), true).is_err());
+        assert_eq!(
+            resolve_run_target(None, true, None).unwrap(),
+            ("run-42".to_string(), None)
+        );
+        assert!(resolve_run_target(Some("run-99"), true, None).is_err());
+
+        record_last_flow("job-7", "fleet", "flow.resume").unwrap();
+        assert_eq!(
+            resolve_run_target(None, true, None).unwrap(),
+            ("job-7".to_string(), Some("fleet".to_string()))
+        );
 
         save_sse_cursor("evt-100").unwrap();
         assert_eq!(load_sse_cursor().as_deref(), Some("evt-100"));

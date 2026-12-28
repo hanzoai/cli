@@ -60,7 +60,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
-        // ── 8 Universal Lifecycle Verbs ─────────────────────────────────────
+        // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────
         Commands::Build(args) => commands::native_build_test::run_build(&mut config, args).await?,
         Commands::Test(args) => commands::native_build_test::run_test(args).await?,
         Commands::Run { target, exec, args } => {
@@ -130,15 +130,37 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             target,
             last,
             follow,
+            namespace,
             json,
-        } => commands::lifecycle_verbs::logs(&mut config, target, last, follow, json).await?,
+        } => {
+            commands::lifecycle_verbs::logs(&mut config, target, last, follow, namespace, json)
+                .await?
+        }
         Commands::Watch(args) => commands::watch::run(&mut config, args).await?,
-        Commands::Stop { target, last, json } => {
-            commands::lifecycle_verbs::stop(&mut config, target, last, json).await?
-        }
-        Commands::Inspect { id, last, json } => {
-            commands::lifecycle_verbs::inspect(&mut config, id, last, json).await?
-        }
+        Commands::Stop {
+            target,
+            last,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::stop(&mut config, target, last, namespace, json).await?,
+        Commands::Resume {
+            id,
+            last,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::resume(&mut config, id, last, namespace, json).await?,
+        Commands::Retry {
+            id,
+            last,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::retry(&mut config, id, last, namespace, json).await?,
+        Commands::Inspect {
+            id,
+            last,
+            namespace,
+            json,
+        } => commands::lifecycle_verbs::inspect(&mut config, id, last, namespace, json).await?,
 
         // ── 3 Onboarding Verbs ───────────────────────────────────────────────
         Commands::Login {

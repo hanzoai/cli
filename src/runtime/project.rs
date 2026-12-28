@@ -140,8 +140,9 @@ impl ProjectConfig {
                 .with_context(|| format!("invalid [compute].target {target:?} in hanzo.toml"))?;
         }
         for pref in &self.compute.prefer {
-            parse_exec_target(pref)
-                .with_context(|| format!("invalid [compute].prefer entry {pref:?} in hanzo.toml"))?;
+            parse_exec_target(pref).with_context(|| {
+                format!("invalid [compute].prefer entry {pref:?} in hanzo.toml")
+            })?;
         }
         if let Some(vram) = &self.compute.vram {
             parse_vram_gib(vram)
@@ -174,11 +175,7 @@ impl ProjectConfig {
     }
 
     pub fn compute_vram_gib(&self) -> Result<Option<u64>> {
-        self.compute
-            .vram
-            .as_deref()
-            .map(parse_vram_gib)
-            .transpose()
+        self.compute.vram.as_deref().map(parse_vram_gib).transpose()
     }
 
     /// Canonical SHA-256 hex digest over the normalized deterministic JSON
@@ -280,6 +277,16 @@ pub fn discover_project(start_dir: &Path) -> Result<Option<LoadedProject>> {
         }
     }
     Ok(None)
+}
+
+/// The benchmark this project's `hanzo.toml` declares, when it declares exactly
+/// one. A measured run names it; with several there is no telling which.
+pub fn declared_benchmark() -> Option<String> {
+    let project = discover_cwd_project().ok().flatten()?;
+    match project.config.science.benchmarks.as_slice() {
+        [one] => Some(one.trim().to_string()),
+        _ => None,
+    }
 }
 
 /// Discover `hanzo.toml` starting from the current working directory.

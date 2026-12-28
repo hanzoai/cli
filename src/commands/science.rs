@@ -123,6 +123,12 @@ pub struct RunListArgs {
     pub mcp_client: Option<String>,
     #[arg(long = "experiment-group")]
     pub experiment_group: Option<String>,
+    /// Only runs that have not ended
+    #[arg(long)]
+    pub active: bool,
+    /// Only runs on this machine (name or device id)
+    #[arg(long)]
+    pub target: Option<String>,
     /// Maximum number of runs to return (must be > 0)
     #[arg(long, value_parser = parse_positive_usize)]
     pub limit: Option<usize>,
@@ -133,6 +139,15 @@ pub struct RunListArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct MachinesArgs {
+    /// Leave out machines that are running something
+    #[arg(long = "exclude-busy")]
+    pub exclude_busy: bool,
+    /// Show offline machines too
+    #[arg(long = "include-offline")]
+    pub include_offline: bool,
+    /// Maximum number of machines to show (must be > 0)
+    #[arg(long, value_parser = parse_positive_usize)]
+    pub limit: Option<usize>,
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
@@ -161,6 +176,9 @@ pub struct LedgerArgs {
 pub struct CancelArgs {
     /// Run ID to cancel
     pub id: String,
+    /// Why it is cancelled
+    #[arg(long)]
+    pub reason: Option<String>,
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
@@ -191,7 +209,7 @@ pub enum ScienceCommand {
     Status(StatusArgs),
     /// The evidence ledger (`GET /v1/research/evidence`)
     Ledger(LedgerArgs),
-    /// Start a run: `hanzo science run --kind build --target isis -- cargo build --release`
+    /// Start a run (`--kind build --target isis -- cargo build --release`), or with no command record a measured one
     Run(Box<RunCreateArgs>),
     /// Cancel a run (`POST /v1/science/runs/{id}/cancel`)
     Cancel(CancelArgs),
@@ -402,9 +420,26 @@ pub struct EvolveArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunCreateArgs {
-    /// What the run is
+    /// What the run is (needed with a command)
     #[arg(long, value_parser = ["build", "test", "bench", "eval", "train", "serve"])]
-    pub kind: String,
+    pub kind: Option<String>,
+    /// Run ID (cloud names the run when omitted)
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Run `--id` again under a fresh idempotency key
+    #[arg(long)]
+    pub retry: bool,
+    /// Items split that was measured
+    #[arg(long)]
+    pub split: Option<String>,
+    /// Items answered, when recording
+    #[arg(long)]
+    pub answered: Option<i64>,
+    #[arg(long)]
+    pub notes: Option<String>,
+    /// Print what would be sent, and send nothing
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
     /// Machine name or device id, sent to cloud as typed
     #[arg(long)]
     pub target: Option<String>,
@@ -460,12 +495,14 @@ pub struct RunCreateArgs {
     #[arg(long)]
     pub json: bool,
     /// The command to run, after `--`
-    #[arg(last = true, required = true, value_name = "CMD")]
+    #[arg(last = true, requires = "kind", value_name = "CMD")]
     pub command: Vec<String>,
 }
 
 impl RunCreateArgs {
-    /// The body this invocation sends. Attribution falls back to the agent's environment.
+    /// The body this invocation sends. With a command it starts a run; without
+    /// one it records a run already measured. Attribution falls back to the
+    /// agent's environment.
     pub fn spec(&self) -> Result<RunSpec> {
         let text = |v: &Option<String>| non_empty_opt(v.clone());
         let attr = resolve_agent_attribution(
@@ -474,10 +511,25 @@ impl RunCreateArgs {
             self.mcp_client.clone(),
             self.experiment_group.clone(),
         );
+        let dispatch = !self.command.is_empty();
+        let (command, mode, split) = if dispatch {
+            let command = science_runs::shell_command(&self.command)?;
+            (command, self.mode.clone(), text(&self.split))
+        } else {
+            let mode = self.mode.clone().unwrap_or_else(|| "confirmatory".into());
+            let (Some(study), Some(benchmark)) = (text(&self.study), text(&self.benchmark)) else {
+                bail!(
+                    "give a command after `--` to start a run, or `--study` and `--benchmark` to record one"
+                );
+            };
+            validate_run_identity(&study, &benchmark, &mode)?;
+            let split = text(&self.split).unwrap_or_else(|| "all".into());
+            (String::new(), Some(mode), Some(split))
+        };
         Ok(RunSpec {
-            dispatch: true,
-            kind: self.kind.clone(),
-            command: science_runs::shell_command(&self.command)?,
+            dispatch,
+            kind: self.kind.clone().unwrap_or_default(),
+            command,
             target: self.target.clone(),
             required_backend: self.backend.clone(),
             memory_gb: self.memory_gb,
@@ -489,17 +541,101 @@ impl RunCreateArgs {
             benchmark_id: text(&self.benchmark),
             hypothesis_id: text(&self.hypothesis),
             candidate_id: text(&self.candidate),
-            mode: self.mode.clone(),
+            mode,
             expected_questions: self.questions,
-            run_id: None,
+            run_id: text(&self.id),
             idempotency_key: text(&self.idempotency_key),
             agent_model: attr.agent_model,
             agent_harness: attr.agent_harness,
             mcp_client: Some(attr.mcp_client),
             experiment_group: attr.experiment_group,
             reproducibility: None,
+            retry: self.retry,
+            split,
+            answered: self.answered,
+            notes: text(&self.notes),
         })
     }
+}
+
+/// Point the science operation log at a study's run. Best effort.
+async fn record_science_operation(seam: &Seam, run_id: &str, spec: &RunSpec, status: &str) {
+    let (Some(study), Some(benchmark)) = (&spec.study_id, &spec.benchmark_id) else {
+        return;
+    };
+    let mut run_ref = json!({ "runId": run_id, "studyId": study, "benchmarkId": benchmark });
+    for (key, value) in [
+        ("candidateId", &spec.candidate_id),
+        ("agentModel", &spec.agent_model),
+        ("agentHarness", &spec.agent_harness),
+        ("mcpClient", &spec.mcp_client),
+        ("experimentGroup", &spec.experiment_group),
+    ] {
+        if let Some(value) = value {
+            run_ref[key] = json!(value);
+        }
+    }
+    let body = json!({
+        "kind": "execute",
+        "surface": "/v1/eval",
+        "upstreamRef": format!("/v1/research/runs?id={run_id}"),
+        "runRef": run_ref,
+        "status": status,
+    });
+    let _ = seam
+        .send_json(
+            Method::POST,
+            "/v1/science/operations",
+            &[],
+            Some(body),
+            "record science operation pointer",
+        )
+        .await;
+}
+
+/// A run, else a study, by id: `{kind, id, data}`.
+pub(crate) async fn lookup_status(seam: &Seam, id: &str) -> Result<Value> {
+    let id = id.trim();
+    let no_run = match science_runs::get(seam, id).await {
+        Ok(run) => return Ok(json!({ "kind": "run", "id": id, "data": run })),
+        Err(err) => err,
+    };
+    let query = [("id".to_string(), id.to_string())];
+    let studies = send_with_fallback(
+        seam,
+        Method::GET,
+        "/v1/science/studies",
+        &query,
+        None,
+        "/v1/research/studies",
+        &query,
+        None,
+        "lookup science study",
+    )
+    .await
+    .unwrap_or(Value::Null);
+    ["data", "studies"]
+        .iter()
+        .find_map(|k| studies.get(*k))
+        .unwrap_or(&studies)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| {
+            ["id", "study_id"]
+                .iter()
+                .any(|k| s.get(*k).and_then(Value::as_str) == Some(id))
+        })
+        .map(|study| json!({ "kind": "study", "id": id, "data": study }))
+        .ok_or(no_run)
+}
+
+/// What [`lookup_status`] found, as text.
+pub(crate) fn render_status(found: &Value) -> Result<String> {
+    Ok(match found["kind"].as_str() {
+        Some("run") => science_runs::render_run(&found["data"]),
+        _ => serde_json::to_string_pretty(found)?,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1222,7 +1358,17 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     q.push((key.to_string(), value));
                 }
             }
-            let runs = science_runs::list(&seam, &encode_query(&q)).await?;
+            let mut runs = science_runs::list(&seam, &encode_query(&q)).await?;
+            if opts.active {
+                runs.retain(|run| !science_runs::is_terminal(run));
+            }
+            if let Some(ref machine) = opts.target {
+                runs.retain(|run| {
+                    ["machine", "machine_name"]
+                        .iter()
+                        .any(|k| run.get(*k).and_then(Value::as_str) == Some(machine.as_str()))
+                });
+            }
             if opts.json || default_json {
                 emit(&json!({ "runs": runs }), true)
             } else {
@@ -1232,22 +1378,55 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         }
         Some(ScienceCommand::Run(args)) => {
             let spec = args.spec()?;
-            let run = science_runs::start(&seam, &spec, args.wait).await?;
-            let id = science_runs::id_of(&run).to_string();
-            let _ = runtime::jobs::record_last_run(&id, spec.target.as_deref(), &spec.kind);
-            if args.json || default_json {
+            let as_json = args.json || default_json;
+            if args.dry_run {
+                return emit(&serde_json::to_value(&spec)?, as_json);
+            }
+            let run = if spec.dispatch {
+                science_runs::start(&seam, &spec, args.wait).await?
+            } else {
+                science_runs::record(&seam, &spec).await?
+            };
+            let id = match science_runs::id_of(&run) {
+                "" => spec.run_id.clone().unwrap_or_default(),
+                id => id.to_string(),
+            };
+            let kind = if spec.kind.is_empty() {
+                "science.run"
+            } else {
+                &spec.kind
+            };
+            let _ = runtime::jobs::record_last_run(&id, spec.target.as_deref(), kind);
+            let status = if spec.dispatch {
+                "running"
+            } else if spec.answered.unwrap_or(0) >= spec.expected_questions.unwrap_or(i64::MAX) {
+                "complete"
+            } else {
+                "partial"
+            };
+            record_science_operation(&seam, &id, &spec, status).await;
+            if as_json || !spec.dispatch {
                 emit(&run, true)?;
             } else {
                 println!("{}", science_runs::render_run(&run));
             }
-            if args.wait && !science_runs::succeeded(&run) {
+            if spec.dispatch && args.wait && !science_runs::succeeded(&run) {
                 bail!("run {id} ended {}", science_runs::state_of(&run));
             }
             Ok(())
         }
-        Some(ScienceCommand::Machines(MachinesArgs { json })) => {
-            let machines = science_runs::machines(&seam).await?;
-            if json || default_json {
+        Some(ScienceCommand::Machines(args)) => {
+            let mut machines = science_runs::machines(&seam).await?;
+            machines.retain(|m| {
+                let offline = m.get("online").and_then(Value::as_bool) == Some(false);
+                let busy = m
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|runs| !runs.is_empty());
+                (args.include_offline || !offline) && !(args.exclude_busy && busy)
+            });
+            machines.truncate(args.limit.unwrap_or(usize::MAX));
+            if args.json || default_json {
                 let hanzod = crate::commands::machines::host::hanzod_worker().await;
                 emit(&json!({ "machines": machines, "hanzod": hanzod }), true)
             } else {
@@ -1259,11 +1438,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
         }
         Some(ScienceCommand::Status(StatusArgs { id: Some(id), json })) => {
-            let run = science_runs::get(&seam, &id).await?;
+            let found = lookup_status(&seam, &id).await?;
             if json || default_json {
-                emit(&run, true)
+                emit(&found, true)
             } else {
-                println!("{}", science_runs::render_run(&run));
+                println!("{}", render_status(&found)?);
                 Ok(())
             }
         }
@@ -1281,8 +1460,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 .await?;
             emit(&apply_limit(val, limit), json || default_json)
         }
-        Some(ScienceCommand::Cancel(CancelArgs { id, json })) => {
-            let run = science_runs::cancel(&seam, &id).await?;
+        Some(ScienceCommand::Cancel(CancelArgs { id, reason, json })) => {
+            let run = science_runs::cancel(&seam, &id, reason.as_deref()).await?;
             if json || default_json {
                 emit(&run, true)
             } else {

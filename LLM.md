@@ -177,10 +177,14 @@ is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when sig
 Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
 
 **Work runs through one door, `/v1/science`** (`commands/science_runs.rs`): `hanzo science run --kind
-build|test|bench|eval|train|serve [--target NAME] [--memory-gb N] -- CMD`, then `science runs|status ID|cancel ID|
-machines`, and the top-level `ps|logs|stop|inspect` over the same runs. Cloud places a run and resolves machine
-names; the CLI sends them as typed. A route cloud does not answer is reported, with no other road. `hanzo gpu`
-only lists and shows. `hanzo research
+build|test|bench|eval|train|serve [--target NAME] [--memory-gb N] -- CMD` (with no command it records a
+measured run), then `science runs|status ID|cancel ID|machines`, and the top-level
+`ps|logs|stop|retry|inspect` over the same runs. Cloud places a run, resolves machine names and takes the
+backend from the machine; the CLI sends names as typed. A route cloud does not answer is reported, with no
+other road. `logs --follow` reads live lines from `/v1/flow/events`, keyed by the run's `job_id`. Flow runs
+are not Science runs: `resume`, and `retry|stop|logs|inspect|watch --namespace NS`, act on a named flow
+namespace (`runtime/flows.rs`, which refuses `runs` and `gpu-jobs`). A measured run's benchmark comes from
+what was typed, else the one `[science].benchmarks` entry in `hanzo.toml`. `hanzo gpu` only lists and shows. `hanzo research
 artifacts get <sha256>` (`commands/research.rs`) writes a recorded artifact's bytes exactly, checked against the
 hash that named them; the collision law mounts every generated `/v1/research` operation beside it.
 
