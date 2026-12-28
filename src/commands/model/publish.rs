@@ -1,618 +1,775 @@
-//! `hanzo model publish` — Fail-closed pure-Rust model release publisher.
-//!
-//! Enforces ALL 5 mandatory release gates before uploading via `hanzo-packager` or
-//! pure-Rust Hugging Face Hub REST API (ZERO Python):
-//!   1. Canonical `zenlm/*` organization guard (blocks `hanzoai/zen*` mirrors & non-`zenlm/*` repos).
-//!   2. Verified 12/12 `eval_report.json` (including 803-prompt `Propaganda_Eval` & SHA-256 integrity).
-//!   3. Verified streaming `SHA256SUMS` covering all weight artifacts (no path traversal, no mismatches).
-//!   4. Zero `qwen` filenames anywhere inside the release directory or repo ID.
-//!   5. Zero stale `PQ2_0` / `Q2_0` / `mlx-2bit` ternary pretenders in filenames, repo ID, or `config.json`.
-
-use anyhow::{anyhow, bail, Context, Result};
-use clap::Args;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+//! Publish only through the Rust packager. Its gatekeeper owns full
+//! checkpoint measurement, release policy, public file selection and readback.
+//! A local model-eval summary is never a publication receipt.
 
 use crate::commands::launch;
-use crate::commands::model::eval::{
-    compute_report_sha256, ModelEvalReport, PROPAGANDA_EVAL_PROMPTS, REQUIRED_GATES_TOTAL,
-};
+use crate::commands::model::eval::REQUIRED_GATES_TOTAL;
+use anyhow::{anyhow, ensure, Context, Result};
+use chrono::DateTime;
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const PACKAGER_ENV: &str = "HANZO_PACKAGER_BIN";
-const PACKAGER_BINS: &[&str] = &["hanzo-packager"];
+const RECONCILE: &str =
+    "Publication outcome unknown. Check the release ledger and Hub revision before retrying.";
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone, Debug)]
 pub struct PublishArgs {
-    /// Local checkpoint directory to verify and publish
+    /// Primary checkpoint directory, with its release stamp, gate receipts and SHA256SUMS
     #[arg(value_name = "DIR")]
     pub dir: PathBuf,
 
-    /// Target Hugging Face repository (`zenlm/<model-name>`)
+    /// Independently qualified checkpoint of the same variant in the partner format
+    #[arg(long, value_name = "DIR")]
+    pub paired_dir: PathBuf,
+
+    /// Third independently qualified format. Zen 7 requires BF16 and both serving formats.
+    #[arg(long, value_name = "DIR")]
+    pub third_dir: Option<PathBuf>,
+
+    /// Exact Hanzo Zoo model ID for the release decision, required with --confirm-publish
+    #[arg(long, value_name = "ID", value_parser = release_model)]
+    pub zoo_model: Option<String>,
+
+    /// Exact destination in the model profile
     #[arg(long, value_name = "ORG/REPO")]
     pub repo: String,
 
-    /// Path to verified 12/12 `eval_report.json` (defaults to `<DIR>/eval_report.json`)
-    #[arg(long = "eval-report", value_name = "FILE")]
-    pub eval_report: Option<PathBuf>,
+    /// Variant recorded by the gatekeeper, e.g. flagship
+    #[arg(long)]
+    pub variant: String,
 
-    /// Path to `SHA256SUMS` manifest (defaults to `<DIR>/SHA256SUMS`)
-    #[arg(long = "checksums", value_name = "FILE")]
+    /// Primary format recorded by the gatekeeper, e.g. bf16
+    #[arg(long)]
+    pub format: String,
+
+    /// Shared gate and packaging profile with an explicit public release policy
+    #[arg(long, value_name = "FILE")]
+    pub profile: PathBuf,
+
+    /// Optional assertion of the primary DIR/SHA256SUMS path
+    #[arg(long, value_name = "FILE")]
     pub checksums: Option<PathBuf>,
 
-    /// Optional `hanzo.json` packager profile
-    #[arg(long = "profile", value_name = "FILE")]
-    pub packager_config: Option<PathBuf>,
-
-    /// Explicit opt-in for non-`zenlm/*` orgs (still blocks duplicate `hanzoai/zen*` mirrors)
-    #[arg(long = "allow-non-zenlm-org")]
+    /// Permit a profile-approved destination outside zenlm for a non-Zen model
+    #[arg(long)]
     pub allow_non_zenlm_org: bool,
 
-    /// Required confirmation flag to execute a live Hugging Face upload
-    #[arg(long = "confirm-publish")]
-    pub confirm_publish: bool,
-
-    /// Upload directly via pure-Rust Hugging Face Hub REST API instead of `hanzo-packager hf-release`
-    #[arg(long = "direct-hf")]
-    pub direct_hf: bool,
-
-    /// Run all 5 release preflight checks and print the verdict without uploading
-    #[arg(long = "dry-run")]
+    /// Validate the local checkpoints without contacting the Hub
+    #[arg(
+        long,
+        conflicts_with = "confirm_publish",
+        required_unless_present = "confirm_publish"
+    )]
     pub dry_run: bool,
 
-    /// Emit structured JSON output
+    /// Verify the set locally, then publish the primary with rollback pinning and readback
+    #[arg(long, requires = "zoo_model")]
+    pub confirm_publish: bool,
+
+    /// Emit the validated receipt without process logs or private paths
     #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GateCheckResult {
-    pub name: String,
-    pub passed: bool,
-    pub detail: String,
+fn incompatible_format(s: &str, format: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    // HIP-0904 retires Q2_0 and PQ2_0. MLX is a separate serving format.
+    lower.contains("q2_0")
+        || ((lower.contains("mlx-2bit") || lower.contains("mlx_2bit"))
+            && !matches!(format, "mlx" | "mlx-2bit"))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublishPreflightReport {
-    pub dir: String,
-    pub repo: String,
-    pub all_passed: bool,
-    pub verified_files: usize,
-    pub gates_passed: u32,
-    pub gates_total: u32,
-    pub checks: Vec<GateCheckResult>,
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(['.', '-'])
+        && !s.ends_with(['.', '-'])
+        && !s.contains("..")
+        && !s.contains("--")
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
-const STALE_TERNARY_PRETENDERS: &[&str] = &["pq2_0", "q2_0", "mlx-2bit", "mlx_2bit"];
-
-fn check_canonical_org(repo: &str, allow_non_zenlm: bool) -> Result<GateCheckResult> {
-    let trimmed = repo.trim();
-    let Some((org, name)) = trimmed.split_once('/') else {
-        bail!("invalid target repo `{trimmed}`; expected `<org>/<model>` (e.g. `zenlm/zen7-35b-a3b`)");
-    };
-    if org.is_empty() || name.is_empty() || name.contains('/') {
-        bail!("invalid target repo `{trimmed}`; expected `<org>/<model>`");
-    }
-    let org_l = org.to_ascii_lowercase();
-    let name_l = name.to_ascii_lowercase();
-
-    if name_l.contains("qwen") || org_l.contains("qwen") {
-        bail!("canonical branding guard failed: target repo `{trimmed}` contains forbidden `qwen` identifier");
-    }
-    for pretender in STALE_TERNARY_PRETENDERS {
-        if name_l.contains(pretender) {
-            bail!(
-                "ternary regime guard failed: target repo `{trimmed}` references retired `{pretender}` (true ternary is PTQ1_0 GGUF only)"
-            );
-        }
-    }
-    if org_l == "hanzoai" && name_l.starts_with("zen") {
-        bail!(
-            "canonical org guard failed: duplicate `hanzoai/zen*` mirrors are forbidden (`{trimmed}`); all public Zen weights must publish under `zenlm/*`"
-        );
-    }
-    if !allow_non_zenlm && org_l != "zenlm" {
-        bail!(
-            "canonical org guard failed: target repo `{trimmed}` is outside `zenlm/*` (pass `--allow-non-zenlm-org` only for non-Zen weights)"
-        );
-    }
-    Ok(GateCheckResult {
-        name: "canonical_org".to_string(),
-        passed: true,
-        detail: format!("target repo `{trimmed}` satisfies canonical `zenlm/*` org policy"),
-    })
+// The release authority has not opened this generation for distribution.
+// A locally edited profile cannot grant that permission.
+fn held_generation(id: &str) -> bool {
+    let name = id.to_ascii_lowercase();
+    let suffix = name
+        .strip_prefix("zen8")
+        .or_else(|| name.strip_prefix("zen-8"));
+    name == "satori"
+        || suffix.is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', '.']))
 }
 
-fn check_eval_report(path: &Path) -> Result<(u32, u32, GateCheckResult)> {
-    if !path.is_file() {
-        bail!(
-            "eval gate check failed: missing verified 12/12 report `{}` (run `hanzo model eval` first)",
-            path.display()
-        );
+fn release_model(id: &str) -> Result<String, &'static str> {
+    let generation = id
+        .to_ascii_lowercase()
+        .strip_prefix("zen")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if id.len() > 160
+        || !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !valid_name(id)
+        || generation
+        || held_generation(id)
+    {
+        return Err("Use an exact releasable Zoo model ID, not a generation or repository");
     }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading eval report {}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing eval report JSON {}", path.display()))?;
+    Ok(id.to_owned())
+}
 
-    // If canonical `ModelEvalReport` with `report_sha256`, verify digest integrity.
-    if let Ok(typed) = serde_json::from_value::<ModelEvalReport>(val.clone()) {
-        if !typed.report_sha256.is_empty() {
-            let expected = compute_report_sha256(&typed)?;
-            if typed.report_sha256 != expected {
-                bail!(
-                    "eval gate check failed: tampered `eval_report.json` digest mismatch (declared {}, computed {expected})",
-                    typed.report_sha256
+fn check_destination(args: &PublishArgs, profile: &Value) -> Result<String> {
+    let family = profile["family"]
+        .as_str()
+        .context("Missing profile family")?;
+    ensure!(profile["schema_version"] == "hanzo-model-profile/v1"
+        && valid_name(family)
+        && matches!(profile["publish_policy"].as_str(), Some("public_hf"|"public_after_12gates"))
+        && profile["gate"]["core_gates"]["privacy_mode"] == "public",
+        "The shared model profile must explicitly authorize public HF release and public evaluation");
+    // Zen 7's embedded gate profile cannot supersede a hold in the supplied one.
+    for section in ["gate", "packager"] {
+        for field in ["family", "name", "publish_policy", "receipt_visibility"] {
+            if let Some(value) = profile[section].get(field) {
+                ensure!(
+                    profile.get(field) == Some(value),
+                    "Conflicting {section}.{field} in release profile"
                 );
             }
         }
     }
-
-    let (gates_passed, gates_total) = match (
-        val.get("gates_passed")
-            .or_else(|| val.get("passed_count"))
-            .and_then(Value::as_u64),
-        val.get("gates_total")
-            .or_else(|| val.get("total_count"))
-            .and_then(Value::as_u64),
-    ) {
-        (Some(p), Some(t)) => (p as u32, t as u32),
-        _ => {
-            if let Some(arr) = val.get("gates").and_then(Value::as_array) {
-                let t = arr.len() as u32;
-                let p = arr
-                    .iter()
-                    .filter(|g| g.get("passed").and_then(Value::as_bool) == Some(true))
-                    .count() as u32;
-                (p, t)
-            } else {
-                bail!(
-                    "eval gate check failed: `{}` missing `gates_passed`/`gates_total` fields",
-                    path.display()
-                );
-            }
-        }
+    let (org, name) = args.repo.split_once('/').context("Expected ORG/REPO")?;
+    ensure!(
+        !held_generation(family) && !held_generation(name),
+        "This generation is held for private research"
+    );
+    ensure!(
+        [org, name, &args.variant, &args.format]
+            .iter()
+            .all(|s| valid_name(s))
+            && !args.repo.to_ascii_lowercase().contains("qwen")
+            && !incompatible_format(&args.repo, &args.format),
+        "Invalid or retired release destination, variant or format"
+    );
+    ensure!(
+        org == "zenlm"
+            || (args.allow_non_zenlm_org
+                && !family.to_ascii_lowercase().starts_with("zen")
+                && !name.to_ascii_lowercase().starts_with("zen")),
+        "Public Zen releases require a zenlm destination"
+    );
+    // The gatekeeper calls Zen 7's base variant flagship.
+    let sku = if family == "zen7" && args.variant == "flagship" {
+        "base"
+    } else {
+        &args.variant
     };
+    ensure!(
+        profile["packager"]["hf_repos"]
+            .as_array()
+            .is_some_and(|repos| repos.iter().any(|r| r["repo_id"] == args.repo
+                && r["variant"] == sku
+                && r["format"] == args.format)),
+        "The profile does not list this exact destination, variant and format"
+    );
+    Ok(family.to_owned())
+}
 
-    let all_passed = val
-        .get("all_passed")
-        .or_else(|| val.get("passed"))
-        .and_then(Value::as_bool)
-        .unwrap_or(gates_total >= REQUIRED_GATES_TOTAL && gates_passed == gates_total);
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
-    if gates_total < REQUIRED_GATES_TOTAL || gates_passed < REQUIRED_GATES_TOTAL || !all_passed {
-        bail!(
-            "eval gate check failed: `{}` reports {gates_passed}/{gates_total} (all_passed={all_passed}); independent {REQUIRED_GATES_TOTAL}/{REQUIRED_GATES_TOTAL} `hanzo-gate` PASS is mandatory before upload",
-            path.display()
+fn valid_digest(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && s.bytes().any(|b| b != b'0')
+}
+
+fn metadata(path: &Path) -> Result<Vec<u8>> {
+    const MAX: u64 = 16 * 1024 * 1024;
+    ensure!(
+        fs::symlink_metadata(path)?.is_file(),
+        "Expected a regular release metadata file"
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX, "Release metadata exceeds 16 MiB");
+    Ok(bytes)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Checkpoint {
+    format: String,
+    artifact: String,
+    base: String,
+    inventory: String,
+    files: usize,
+}
+
+impl Checkpoint {
+    fn read(dir: &Path, family: &str, variant: &str) -> Result<Self> {
+        let stamp: Value =
+            serde_json::from_slice(&metadata(&dir.join("zen_release_manifest.json"))?)?;
+        ensure!(
+            stamp["schema_version"] == "zen-release-manifest/v1"
+                && stamp["hash_algorithm"] == "sha256-streaming-v2"
+                && stamp["family"] == family
+                && stamp["variant"] == variant,
+            "Release stamp schema, family or variant mismatch"
         );
-    }
-
-    if let Some(prop) = val.get("propaganda_eval") {
-        let prop_passed = prop.get("passed").and_then(Value::as_bool).unwrap_or(false);
-        let prop_prompts = prop
-            .get("prompt_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
-        if !prop_passed || prop_prompts < PROPAGANDA_EVAL_PROMPTS {
-            bail!(
-                "eval gate check failed: Gate 2 Propaganda_Eval incomplete (passed={prop_passed}, prompts={prop_prompts}/{PROPAGANDA_EVAL_PROMPTS})"
+        let format = stamp["format"]
+            .as_str()
+            .filter(|s| valid_name(s))
+            .context("Missing checkpoint format")?;
+        let artifact = stamp["artifact_sha256"]
+            .as_str()
+            .filter(|s| valid_digest(s, 64))
+            .context("Invalid artifact digest")?;
+        let base = stamp["canonical_base_sha256"]
+            .as_str()
+            .filter(|s| valid_digest(s, 64))
+            .context("Invalid base digest")?;
+        let raw = metadata(&dir.join("SHA256SUMS"))?;
+        let entries = std::str::from_utf8(&raw)?
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'));
+        let mut files = 0;
+        for entry in entries {
+            let (sha, path) = entry
+                .split_once(char::is_whitespace)
+                .context("Invalid SHA256SUMS record")?;
+            let path = path.trim();
+            let path = path.strip_prefix('*').unwrap_or(path);
+            let path = path.strip_prefix("./").unwrap_or(path);
+            ensure!(
+                valid_digest(&sha.to_ascii_lowercase(), 64)
+                    && !path.contains(['\\', ':'])
+                    && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                    && !path.to_ascii_lowercase().contains("qwen")
+                    && !incompatible_format(path, format),
+                "Invalid, unsafe or retired inventory entry"
+            );
+            files += 1;
+        }
+        ensure!(files > 0, "Empty SHA256SUMS");
+        let cfg = dir.join("config.json");
+        if cfg.try_exists()? {
+            ensure!(
+                !incompatible_format(std::str::from_utf8(&metadata(&cfg)?)?, format),
+                "Retired format in config.json"
             );
         }
+        Ok(Self {
+            format: format.to_owned(),
+            artifact: artifact.to_owned(),
+            base: base.to_owned(),
+            inventory: digest(&raw),
+            files,
+        })
     }
-
-    Ok((
-        gates_passed,
-        gates_total,
-        GateCheckResult {
-            name: "eval_report_12_of_12".to_string(),
-            passed: true,
-            detail: format!(
-                "{gates_passed}/{gates_total} gates PASS verified in {}",
-                path.display()
-            ),
-        },
-    ))
 }
 
-fn stream_sha256(path: &Path) -> Result<String> {
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let mut hex = String::with_capacity(64);
-    for b in hasher.finalize() {
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok(hex)
+#[derive(Debug, PartialEq, Eq)]
+struct Request {
+    family: String,
+    profile_digest: String,
+    primary: Checkpoint,
+    paired: Checkpoint,
+    third: Option<Checkpoint>,
 }
 
-fn walk_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(cur).with_context(|| format!("reading {}", cur.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" {
-            continue;
-        }
-        if path.is_dir() {
-            walk_files(root, &path, out)?;
-        } else if path.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_path_buf();
-            out.push(rel);
-        }
-    }
+fn check_zen7_formats(variant: &str, formats: &[&str]) -> Result<()> {
+    let other = match variant {
+        "flagship" | "coder" | "cyber" => "nvfp4",
+        "mini" => "gguf",
+        _ => anyhow::bail!("Unrecognized Zen 7 release variant"),
+    };
+    ensure!(formats.len()==3 && ["bf16","mlx",other].iter().all(|f| formats.contains(f)),
+        "Zen 7 requires BF16, MLX and {other} in distinct directories. Supply --paired-dir and --third-dir.");
     Ok(())
 }
 
-fn check_sha256sums(dir: &Path, sums_path: &Path, all_files: &[PathBuf]) -> Result<(usize, GateCheckResult)> {
-    if !sums_path.is_file() {
-        bail!(
-            "SHA256SUMS check failed: missing `{}` (generate with `hanzo model pack sha256sums {} --write`)",
-            sums_path.display(),
-            dir.display()
-        );
-    }
-    let raw = std::fs::read_to_string(sums_path)
-        .with_context(|| format!("reading {}", sums_path.display()))?;
-    let mut declared: BTreeMap<String, String> = BTreeMap::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let digest = parts
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let rel = parts
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_start_matches('*')
-            .trim_start_matches("./");
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || rel.is_empty() {
-            bail!(
-                "SHA256SUMS check failed: malformed line {} in `{}`",
-                idx + 1,
-                sums_path.display()
+impl Request {
+    fn read(args: &PublishArgs) -> Result<Self> {
+        let bytes = metadata(&args.profile).context("Cannot read the shared profile")?;
+        let profile: Value =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid shared profile JSON"))?;
+        let family = check_destination(args, &profile)?;
+        if family == "zen7" {
+            ensure!(
+                args.third_dir.is_some(),
+                "Zen 7 requires --third-dir for the master and both serving formats"
             );
         }
-        let rel_path = Path::new(rel);
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            bail!("SHA256SUMS check failed: unsafe path `{rel}` in SHA256SUMS");
-        }
-        declared.insert(rel.replace('\\', "/"), digest);
-    }
-    if declared.is_empty() {
-        bail!("SHA256SUMS check failed: `{}` contains zero entries", sums_path.display());
-    }
-
-    for (rel, expected_hex) in &declared {
-        let full = dir.join(rel);
-        if !full.is_file() {
-            bail!("SHA256SUMS check failed: listed file `{rel}` is missing on disk");
-        }
-        let actual_hex = stream_sha256(&full)?;
-        if &actual_hex != expected_hex {
-            bail!(
-                "SHA256SUMS check failed: digest mismatch for `{rel}` (expected {expected_hex}, got {actual_hex})"
+        let primary = Checkpoint::read(&args.dir, &family, &args.variant)
+            .context("Invalid primary checkpoint")?;
+        let paired = Checkpoint::read(&args.paired_dir, &family, &args.variant)
+            .context("Invalid paired checkpoint")?;
+        let third = args
+            .third_dir
+            .as_deref()
+            .map(|path| Checkpoint::read(path, &family, &args.variant))
+            .transpose()
+            .context("Invalid third checkpoint")?;
+        ensure!(
+            primary.format == args.format,
+            "The primary checkpoint must match --format"
+        );
+        let items: Vec<_> = [&primary, &paired]
+            .into_iter()
+            .chain(third.iter())
+            .collect();
+        let targets = profile["gate"]["targets"]
+            .as_object()
+            .context("Missing gate targets")?;
+        for (i, item) in items.iter().enumerate() {
+            ensure!(
+                items[..i].iter().all(|other| other.format != item.format
+                    && other.artifact != item.artifact
+                    && other.base != item.base
+                    && other.inventory != item.inventory),
+                "Each format must use a distinct checkpoint and inventory"
+            );
+            ensure!(
+                targets.values().any(|t| t["format"] == item.format),
+                "Each format must be configured in the shared gate profile"
             );
         }
-    }
-
-    // Ensure every weight / config artifact on disk is covered by SHA256SUMS.
-    let covered: BTreeSet<&str> = declared.keys().map(String::as_str).collect();
-    for rel in all_files {
-        let norm = rel.to_string_lossy().replace('\\', "/");
-        let lower = norm.to_ascii_lowercase();
-        let must_cover = lower.ends_with(".safetensors")
-            || lower.ends_with(".gguf")
-            || lower.ends_with(".uqff")
-            || lower == "config.json";
-        if must_cover && !covered.contains(norm.as_str()) {
-            bail!(
-                "SHA256SUMS check failed: weight/config artifact `{norm}` is NOT covered by SHA256SUMS"
-            );
+        if family == "zen7" {
+            check_zen7_formats(
+                &args.variant,
+                &items.iter().map(|i| i.format.as_str()).collect::<Vec<_>>(),
+            )?;
         }
+        Ok(Self {
+            family,
+            profile_digest: digest(&bytes),
+            primary,
+            paired,
+            third,
+        })
     }
-
-    Ok((
-        declared.len(),
-        GateCheckResult {
-            name: "sha256sums".to_string(),
-            passed: true,
-            detail: format!("verified {} file SHA-256 digest(s)", declared.len()),
-        },
-    ))
 }
 
-fn check_zero_qwen_filenames(all_files: &[PathBuf]) -> Result<GateCheckResult> {
-    let mut offenders = Vec::new();
-    for rel in all_files {
-        let s = rel.to_string_lossy();
-        if s.to_ascii_lowercase().contains("qwen") {
-            offenders.push(s.to_string());
-        }
-    }
-    if !offenders.is_empty() {
-        bail!(
-            "zero-qwen filename guard failed: forbidden `qwen` file(s) present: {}",
-            offenders.join(", ")
-        );
-    }
-    Ok(GateCheckResult {
-        name: "zero_qwen_filenames".to_string(),
-        passed: true,
-        detail: format!("scanned {} file(s); zero `qwen` filenames found", all_files.len()),
-    })
+// No free-form messages, subprocess output or private evidence paths leave this boundary.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Evidence {
+    family: String,
+    variant: String,
+    format: String,
+    gate_profile_sha256: String,
+    artifact_sha256: String,
+    canonical_base_sha256: String,
+    inventory_sha256: String,
+    verified_count: usize,
+    passed: u32,
+    required: u32,
 }
 
-fn check_zero_stale_ternary_pretenders(dir: &Path, all_files: &[PathBuf]) -> Result<GateCheckResult> {
-    let mut offenders = Vec::new();
-    for rel in all_files {
-        let s = rel.to_string_lossy();
-        let lower = s.to_ascii_lowercase();
-        for pretender in STALE_TERNARY_PRETENDERS {
-            if lower.contains(pretender) {
-                offenders.push(format!("{s} (matches `{pretender}`)"));
-            }
-        }
+impl Evidence {
+    fn matches(&self, expected: &Checkpoint, family: &str, variant: &str) -> bool {
+        self.family == family
+            && self.variant == variant
+            && self.format == expected.format
+            && self.artifact_sha256 == expected.artifact
+            && self.canonical_base_sha256 == expected.base
+            && self.inventory_sha256 == expected.inventory
+            && self.verified_count == expected.files
+            && self.required >= REQUIRED_GATES_TOTAL
+            && self.passed == self.required
+            && valid_digest(&self.gate_profile_sha256, 64)
     }
-    let cfg_path = dir.join("config.json");
-    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-        let lower = raw.to_ascii_lowercase();
-        for pretender in STALE_TERNARY_PRETENDERS {
-            if lower.contains(pretender) {
-                offenders.push(format!("config.json (references `{pretender}`)"));
-            }
-        }
-    }
-    if !offenders.is_empty() {
-        bail!(
-            "ternary regime guard failed: stale ternary pretender(s) detected: {} (true ternary is PTQ1_0 GGUF only)",
-            offenders.join(", ")
-        );
-    }
-    Ok(GateCheckResult {
-        name: "zero_stale_ternary_pretenders".to_string(),
-        passed: true,
-        detail: "zero PQ2_0 / Q2_0 / mlx-2bit artifacts or metadata detected".to_string(),
-    })
 }
 
-/// Run all 5 fail-closed pre-publish gates on a candidate release directory.
-pub fn run_preflight_checks(args: &PublishArgs) -> Result<PublishPreflightReport> {
-    if !args.dir.is_dir() {
-        bail!("release directory `{}` does not exist", args.dir.display());
-    }
-    let mut all_files = Vec::new();
-    walk_files(&args.dir, &args.dir, &mut all_files)?;
-    all_files.sort();
-
-    let org_check = check_canonical_org(&args.repo, args.allow_non_zenlm_org)?;
-    let eval_path = args
-        .eval_report
-        .clone()
-        .unwrap_or_else(|| args.dir.join("eval_report.json"));
-    let (gates_passed, gates_total, eval_check) = check_eval_report(&eval_path)?;
-
-    let sums_path = args
-        .checksums
-        .clone()
-        .unwrap_or_else(|| args.dir.join("SHA256SUMS"));
-    let (verified_files, sums_check) = check_sha256sums(&args.dir, &sums_path, &all_files)?;
-    let qwen_check = check_zero_qwen_filenames(&all_files)?;
-    let ternary_check = check_zero_stale_ternary_pretenders(&args.dir, &all_files)?;
-
-    Ok(PublishPreflightReport {
-        dir: args.dir.display().to_string(),
-        repo: args.repo.trim().to_string(),
-        all_passed: true,
-        verified_files,
-        gates_passed,
-        gates_total,
-        checks: vec![org_check, eval_check, sums_check, qwen_check, ternary_check],
-    })
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct GateEvidence {
+    primary: Evidence,
+    paired: Evidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    third: Option<Evidence>,
 }
 
-/// Build `hanzo-packager hf-release` argv after preflight checks pass.
-pub fn build_packager_publish_argv(args: &PublishArgs) -> Vec<String> {
-    let mut argv = Vec::new();
-    if let Some(ref cfg) = args.packager_config {
-        argv.push("-c".to_string());
-        argv.push(cfg.display().to_string());
-    }
-    argv.push("hf-release".to_string());
-    argv.push(if args.dry_run {
-        "preflight".to_string()
+// An offline receipt omits review evidence. A JSON null is neither an
+// absent field nor a valid acknowledgement from an activated release.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+fn review_matches(activated: bool, subject: Option<&str>, verified: Option<bool>) -> bool {
+    if activated {
+        verified == Some(true) && subject.is_some_and(|id| valid_digest(id, 64))
     } else {
-        "stage-hf".to_string()
-    });
-    argv.push("--dir".to_string());
-    argv.push(args.dir.display().to_string());
-    argv.push("--repo".to_string());
-    argv.push(args.repo.trim().to_string());
-    if let Some(ref er) = args.eval_report {
-        argv.push("--eval-report".to_string());
-        argv.push(er.display().to_string());
+        subject.is_none() && verified.is_none()
     }
-    if !args.dry_run && args.confirm_publish {
-        argv.push("--confirm-publish".to_string());
-    }
-    argv
 }
 
-async fn upload_via_pure_rust_hf_api(args: &PublishArgs) -> Result<Value> {
-    let token = std::env::var("HF_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| anyhow!("HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) is required for direct HF API publish"))?;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    action: String,
+    repo_id: String,
+    variant: String,
+    format: String,
+    status: String,
+    gate_evidence: GateEvidence,
+    upload_files_count: usize,
+    uploaded: bool,
+    public_release_allowed: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    zoo_subject_sha256: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    science_reports_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_at_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_stale_deletions: Option<Vec<String>>,
+}
 
-    let api_base =
-        std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".to_string());
-    let api_base = api_base.trim_end_matches('/');
-    let repo = args.repo.trim();
-
-    let client = reqwest::Client::builder()
-        .user_agent(format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
-
-    // Verify target repo exists & token has write access before staging.
-    let meta_url = format!("{api_base}/api/models/{repo}");
-    let resp = client
-        .get(&meta_url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .with_context(|| format!("verifying HF repo {repo}"))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        let (org, name) = repo.split_once('/').unwrap_or(("", repo));
-        let create_resp = client
-            .post(format!("{api_base}/api/repos/create"))
-            .bearer_auth(&token)
-            .json(&json!({
-                "type": "model",
-                "name": name,
-                "organization": org,
-                "private": false,
-            }))
-            .send()
-            .await
-            .context("creating HF model repository")?;
-        if !create_resp.status().is_success() {
-            let st = create_resp.status();
-            let body = create_resp.text().await.unwrap_or_default();
-            bail!("failed to create HF repo `{repo}` ({st}): {body}");
-        }
-    } else if !resp.status().is_success() {
-        let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("HF repo `{repo}` access check failed ({st}): {body}");
-    }
-
-    // Upload small metadata/manifest files via pure-Rust HF commit endpoint; large shards
-    // require `hanzo-packager hf-release stage-hf` (LFS multipart) to avoid buffering GiBs in RAM.
-    let mut all_files = Vec::new();
-    walk_files(&args.dir, &args.dir, &mut all_files)?;
-    let has_large_blobs = all_files.iter().any(|rel| {
-        std::fs::metadata(args.dir.join(rel))
-            .map(|m| m.len() > 10 * 1024 * 1024)
-            .unwrap_or(false)
-    });
-    if has_large_blobs {
-        bail!(
-            "direct HF API commit is limited to metadata-only repos (<=10 MiB/file); install native `hanzo-packager` for streaming LFS shard upload"
+impl Receipt {
+    fn check(&self, args: &PublishArgs, request: &Request, prior: Option<&Self>) -> Result<()> {
+        ensure!(
+            review_matches(prior.is_some(), self.zoo_subject_sha256.as_deref(), self.science_reports_verified),
+            "Expected Zoo release approval and verified Science reports only on a confirmed publication"
         );
-    }
-
-    use base64::Engine as _;
-    let mut ndjson = String::new();
-    ndjson.push_str(&serde_json::to_string(&json!({
-        "key": "header",
-        "value": { "summary": format!("Release {repo} (verified 12/12 hanzo-gate)") }
-    }))?);
-    ndjson.push('\n');
-    for rel in &all_files {
-        let bytes = std::fs::read(args.dir.join(rel))?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        ndjson.push_str(&serde_json::to_string(&json!({
-            "key": "file",
-            "value": {
-                "content": b64,
-                "path": rel.to_string_lossy().replace('\\', "/"),
-                "encoding": "base64",
+        let gates = &self.gate_evidence;
+        let third_matches = match (&gates.third, &request.third) {
+            (Some(evidence), Some(checkpoint)) => {
+                evidence.gate_profile_sha256 == gates.primary.gate_profile_sha256
+                    && evidence.matches(checkpoint, &request.family, &args.variant)
             }
-        }))?);
-        ndjson.push('\n');
-    }
-
-    let commit_url = format!("{api_base}/api/models/{repo}/commit/main");
-    let commit_resp = client
-        .post(&commit_url)
-        .bearer_auth(&token)
-        .header("content-type", "application/x-ndjson")
-        .body(ndjson)
-        .send()
-        .await
-        .with_context(|| format!("committing release files to {commit_url}"))?;
-    if !commit_resp.status().is_success() {
-        let st = commit_resp.status();
-        let body = commit_resp.text().await.unwrap_or_default();
-        bail!("HF commit to `{repo}` failed ({st}): {body}");
-    }
-    let val: Value = commit_resp.json().await.unwrap_or_else(|_| json!({ "ok": true }));
-    Ok(val)
-}
-
-pub async fn run(args: PublishArgs) -> Result<()> {
-    let report = run_preflight_checks(&args)?;
-
-    if args.dry_run {
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            (None, None) => true,
+            _ => false,
+        };
+        ensure!(
+            self.action == "stage-hf"
+                && self.repo_id == args.repo
+                && self.variant == args.variant
+                && self.format == args.format
+                && (1..=request.primary.files).contains(&self.upload_files_count)
+                && third_matches
+                && gates.primary.gate_profile_sha256 == gates.paired.gate_profile_sha256
+                && gates
+                    .primary
+                    .matches(&request.primary, &request.family, &args.variant)
+                && gates
+                    .paired
+                    .matches(&request.paired, &request.family, &args.variant),
+            "The packager receipt does not match every checkpoint and the requested release"
+        );
+        if let Some(local) = prior {
+            let before = self.before_sha.as_deref().context(RECONCILE)?;
+            let after = self.after_sha.as_deref().context(RECONCILE)?;
+            let committed =
+                DateTime::parse_from_rfc3339(self.timestamp_utc.as_deref().context(RECONCILE)?)?;
+            let verified =
+                DateTime::parse_from_rfc3339(self.verified_at_utc.as_deref().context(RECONCILE)?)?;
+            ensure!(
+                self.status == "PUBLISHED"
+                    && self.uploaded
+                    && self.public_release_allowed
+                    && gates == &local.gate_evidence
+                    && self.upload_files_count == local.upload_files_count
+                    && valid_digest(before, 40)
+                    && valid_digest(after, 40)
+                    && after != before
+                    && self
+                        .planned_stale_deletions
+                        .as_ref()
+                        .is_some_and(Vec::is_empty)
+                    && verified >= committed,
+                RECONCILE
+            );
         } else {
-            println!(
-                "PASS: all 5 release preflight checks passed for `{}` -> `{}` ({} files verified, {}/{} gates)",
-                report.dir, report.repo, report.verified_files, report.gates_passed, report.gates_total
+            ensure!(
+                self.status == "LOCAL_PAIR_ONLY"
+                    && !self.uploaded
+                    && !self.public_release_allowed
+                    && self.before_sha.is_none()
+                    && self.after_sha.is_none()
+                    && self.planned_stale_deletions.is_none()
+                    && self.timestamp_utc.is_none()
+                    && self.verified_at_utc.is_none(),
+                "Expected a strictly local paired verification receipt"
             );
-            for c in &report.checks {
-                println!("  ✓ {:<30} {}", c.name, c.detail);
-            }
         }
-        return Ok(());
+        Ok(())
     }
+}
 
-    if !args.confirm_publish {
-        bail!(
-            "all 5 release preflight checks PASSED for `{}` -> `{}`, but `--confirm-publish` is required to execute the live upload",
-            report.dir,
-            report.repo
+fn packager_digest(bin: &Path) -> Result<[u8; 32]> {
+    let mut file = fs::File::open(bin)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().into())
+}
+
+fn check_packager(bin: &Path, require_third: bool, require_zoo: bool) -> Result<()> {
+    let help = Command::new(bin)
+        .arg("--help")
+        .output()
+        .context("Cannot inspect hanzo-packager")?;
+    let advertises = |flag: &str| {
+        [&help.stdout, &help.stderr]
+            .iter()
+            .any(|stream| String::from_utf8_lossy(stream).contains(flag))
+    };
+    ensure!(
+        help.status.success()
+            && [
+                "hf-release",
+                "stage-hf",
+                "--paired-dir",
+                "--profile",
+                "--confirm-publish",
+                "--skip-hf"
+            ]
+            .into_iter()
+            .all(advertises),
+        "Upgrade hanzo-packager to a release with mandatory paired verification"
+    );
+    ensure!(
+        !require_third || advertises("--third-dir"),
+        "Upgrade hanzo-packager to a release supporting --third-dir"
+    );
+    ensure!(
+        !require_zoo
+            || ["--zoo-model", "--zoo-cli", "--zoo-config", "--zoo-org"]
+                .into_iter()
+                .all(advertises),
+        "Upgrade hanzo-packager to a release supporting an IAM-scoped Zoo review"
+    );
+    Ok(())
+}
+
+fn prepare(args: &mut PublishArgs) -> Result<()> {
+    ensure!(
+        args.dry_run != args.confirm_publish,
+        "Select exactly one of --dry-run and --confirm-publish"
+    );
+    ensure!(
+        !args.confirm_publish
+            || args
+                .zoo_model
+                .as_deref()
+                .is_some_and(|id| release_model(id).is_ok()),
+        "Publication requires an exact --zoo-model ID"
+    );
+    let mut checked = Vec::<PathBuf>::new();
+    for dir in [&mut args.dir, &mut args.paired_dir]
+        .into_iter()
+        .chain(args.third_dir.iter_mut())
+    {
+        ensure!(
+            !dir.is_symlink() && dir.is_dir(),
+            "Use real checkpoint directories"
         );
-    }
-
-    if !args.direct_hf {
-        if let Some(bin) = launch::resolve_sibling(PACKAGER_ENV, PACKAGER_BINS) {
-            let argv = build_packager_publish_argv(&args);
-            return launch::exec(&bin, &argv)
-                .with_context(|| "executing `hanzo-packager hf-release stage-hf`");
-        }
-    }
-
-    let result = upload_via_pure_rust_hf_api(&args).await?;
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "preflight": report,
-                "upload": result,
-            }))?
+        *dir = dir
+            .canonicalize()
+            .context("Cannot resolve checkpoint directory")?;
+        ensure!(dir.to_str().is_some(), "The packager requires UTF-8 paths");
+        ensure!(
+            checked
+                .iter()
+                .all(|other| !dir.starts_with(other) && !other.starts_with(&*dir)),
+            "Use disjoint checkpoint directories"
         );
-    } else {
-        println!(
-            "Published `{}` -> `{}` ({} verified files, {}/{} gates)",
-            report.dir, report.repo, report.verified_files, report.gates_passed, report.gates_total
+        checked.push(dir.clone());
+    }
+    args.profile = fs::canonicalize(&args.profile).context("Cannot resolve shared profile")?;
+    ensure!(
+        args.profile.to_str().is_some(),
+        "The packager requires UTF-8 paths"
+    );
+    if let Some(checksums) = &args.checksums {
+        ensure!(
+            fs::canonicalize(checksums)? == args.dir.join("SHA256SUMS"),
+            "--checksums must reference the primary DIR/SHA256SUMS"
         );
     }
     Ok(())
 }
+
+// These are selectors for the invoking CLI and its existing IAM context.
+// Never copy credentials or resolve another installation through PATH.
+struct ZooReview {
+    cli: PathBuf,
+    config: PathBuf,
+    org: Option<String>,
+}
+
+impl ZooReview {
+    fn resolve(config: &Path, org: Option<&str>) -> Result<Self> {
+        let cli = std::env::current_exe().context("Cannot resolve the invoking Hanzo CLI")?;
+        let config = config
+            .canonicalize()
+            .context("Select an existing Hanzo CLI configuration for the Zoo review")?;
+        ensure!(
+            [&cli, &config]
+                .into_iter()
+                .all(|path| path.is_absolute() && path.is_file() && path.to_str().is_some()),
+            "Use an installed CLI and a configuration with UTF-8 paths"
+        );
+        if let Some(id) = org {
+            ensure!(
+                !id.is_empty()
+                    && !id.starts_with('-')
+                    && !id.contains(|c: char| c.is_control() || c.is_whitespace()),
+                "Invalid organization for the Zoo review"
+            );
+        }
+        Ok(Self {
+            cli,
+            config,
+            org: org.map(str::to_owned),
+        })
+    }
+
+    fn bind(&self, cmd: &mut Command) {
+        cmd.arg("--zoo-cli")
+            .arg(&self.cli)
+            .arg("--zoo-config")
+            .arg(&self.config);
+        if let Some(org) = &self.org {
+            cmd.arg("--zoo-org").arg(org);
+        }
+    }
+}
+
+fn stage_command(bin: &Path, args: &PublishArgs, review: Option<&ZooReview>) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["hf-release", "stage-hf", "--repo", &args.repo, "--dir"])
+        .arg(&args.dir)
+        .arg("--paired-dir")
+        .arg(&args.paired_dir)
+        .args([
+            "--variant",
+            &args.variant,
+            "--format",
+            &args.format,
+            "--profile",
+        ])
+        .arg(&args.profile);
+    if let Some(third) = &args.third_dir {
+        cmd.arg("--third-dir").arg(third);
+    }
+    if let Some((review, id)) = review
+        .zip(args.zoo_model.as_deref())
+        .filter(|(_, id)| args.confirm_publish && !args.dry_run && release_model(id).is_ok())
+    {
+        cmd.args(["--zoo-model", id]);
+        review.bind(&mut cmd);
+        cmd.arg("--confirm-publish");
+    } else {
+        cmd.args(["--dry-run", "--skip-hf"]);
+    }
+    cmd
+}
+
+fn stage(
+    bin: &Path,
+    args: &PublishArgs,
+    request: &Request,
+    approval: Option<(&Receipt, &ZooReview)>,
+) -> Result<Receipt> {
+    ensure!(
+        approval.is_none() || (args.confirm_publish && !args.dry_run),
+        "Explicit publication confirmation required"
+    );
+    let output = stage_command(bin, args, approval.map(|(_, review)| review))
+        .output()
+        .context("Cannot run hanzo-packager")?;
+    ensure!(output.status.success(), "Qualification refused. Check all inventories, the profile, gate receipts and privacy audit locally.");
+    let receipt: Receipt = serde_json::from_slice(&output.stdout)
+        .map_err(|_| anyhow!("Expected a paired stage-hf receipt from hanzo-packager"))?;
+    receipt.check(args, request, approval.map(|(prior, _)| prior))?;
+    Ok(receipt)
+}
+
+pub fn run(mut args: PublishArgs, config: &Path, org: Option<&str>) -> Result<()> {
+    prepare(&mut args)?;
+    let review = args
+        .confirm_publish
+        .then(|| ZooReview::resolve(config, org))
+        .transpose()?;
+    let request = Request::read(&args)?;
+    let bin = match std::env::var_os(PACKAGER_ENV) {
+        Some(path) => PathBuf::from(path),
+        None => launch::resolve_sibling(PACKAGER_ENV, &["hanzo-packager"])
+            .context("Install hanzo-packager with paired verification support")?,
+    };
+    let bin = bin
+        .canonicalize()
+        .context("Cannot resolve hanzo-packager")?;
+    ensure!(bin.is_file(), "Expected a hanzo-packager executable");
+    let identity = packager_digest(&bin)?;
+    check_packager(&bin, args.third_dir.is_some(), args.confirm_publish)?;
+    let local = stage(&bin, &args, &request, None)?;
+    ensure!(
+        identity == packager_digest(&bin)? && request == Request::read(&args)?,
+        "The packager or release inputs changed during preflight. No publication attempted."
+    );
+    let result = if let Some(review) = review {
+        // A failed readback may follow a successful remote commit. Never fall
+        // back to another uploader, retry, or echo potentially private logs.
+        let receipt = stage(&bin, &args, &request, Some((&local, &review)))
+            .map_err(|_| anyhow!(RECONCILE))?;
+        ensure!(
+            packager_digest(&bin).is_ok_and(|d| d == identity)
+                && Request::read(&args).is_ok_and(|r| r == request),
+            RECONCILE
+        );
+        receipt
+    } else {
+        local
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        let GateEvidence {
+            primary,
+            paired,
+            third,
+        } = &result.gate_evidence;
+        print!("{} {}", result.status, result.repo_id);
+        for item in [primary, paired].into_iter().chain(third.iter()) {
+            print!("  {} {}/{}", item.format, item.passed, item.required);
+        }
+        println!();
+        if let Some(revision) = result.after_sha {
+            println!("Verified Hub revision {revision}");
+        } else {
+            println!("Local checks only. No Hub authorization, write or readback.");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "publish_tests.rs"]
+mod tests;

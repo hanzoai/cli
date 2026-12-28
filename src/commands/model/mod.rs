@@ -109,7 +109,7 @@ pub(crate) enum ModelCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Fail-closed release publisher (12/12 `eval_report.json`, `SHA256SUMS`, zero `qwen`, zero `PQ2_0`/`Q2_0`/`mlx-2bit`, `zenlm/*`)
+    /// Verify all required formats and publish through the native release gate
     Publish(Box<publish::PublishArgs>),
     /// Pure-Rust continuous learning (`status|consent|skills|inspect|export|import|rollback|reset|budget`)
     Learn(commands::learn::LearnArgs),
@@ -380,7 +380,9 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
         ModelCommands::Eval(args) => eval::run(config, *args).await,
         ModelCommands::Bench(args) => bench::run(config, *args).await,
         ModelCommands::Pack { args } => commands::native_tools::model_pack(args),
-        ModelCommands::Publish(args) => publish::run(*args).await,
+        ModelCommands::Publish(args) => {
+            publish::run(*args, &config.effective_path(), config.org.as_deref())
+        }
         ModelCommands::Learn(args) => commands::learn::run(config, args).await,
         ModelCommands::Weights { command } => commands::weights::run(command).await,
         ModelCommands::Serve {

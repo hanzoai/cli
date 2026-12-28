@@ -98,7 +98,7 @@ pub struct PropagandaEvalSummary {
 }
 
 /// Canonical machine-readable `eval_report.json` emitted by `hanzo model eval`
-/// and verified fail-closed by `hanzo model publish`.
+/// for evaluation review. Publishing requires independent receipts for every required format.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelEvalReport {
     pub schema: String,

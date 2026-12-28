@@ -7,68 +7,10 @@ use crate::commands::native_tools::{plan_model_merge, DispatchPlan};
 use crate::{Cli, Commands};
 use clap::{CommandFactory, Parser};
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::path::Path;
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|v| (*v).to_string()).collect()
-}
-
-fn sha256_file_hex(path: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap();
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(&bytes) {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn make_valid_release_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = dir.path().join("config.json");
-    let shard = dir.path().join("model-00001-of-00001.safetensors");
-    std::fs::write(&cfg, r#"{"architectures":["Zen7ForCausalLM"],"torch_dtype":"bfloat16"}"#)
-        .unwrap();
-    std::fs::write(&shard, b"fake-bf16-weights").unwrap();
-
-    let eval_rep = eval::seal_report(eval::ModelEvalReport {
-        schema: eval::EVAL_REPORT_SCHEMA.to_string(),
-        target: "zenlm/zen7-35b-a3b".to_string(),
-        checkpoint_dir: Some(dir.path().display().to_string()),
-        format: "bf16".to_string(),
-        variant: "flagship".to_string(),
-        gates_requested: "all".to_string(),
-        gates_passed: 12,
-        gates_total: 12,
-        all_passed: true,
-        propaganda_eval: eval::PropagandaEvalSummary {
-            enabled: true,
-            prompt_count: 803,
-            passed: true,
-        },
-        gate_runner: "/usr/local/bin/hanzo-gate".to_string(),
-        exit_code: 0,
-        started_at: "2026-12-26T00:00:00Z".to_string(),
-        finished_at: "2026-12-26T00:05:00Z".to_string(),
-        duration_ms: 300_000,
-        raw_gate_output: None,
-        report_sha256: String::new(),
-    })
-    .unwrap();
-    std::fs::write(
-        dir.path().join("eval_report.json"),
-        serde_json::to_vec_pretty(&eval_rep).unwrap(),
-    )
-    .unwrap();
-
-    let sums = format!(
-        "{}  config.json\n{}  model-00001-of-00001.safetensors\n",
-        sha256_file_hex(&cfg),
-        sha256_file_hex(&shard),
-    );
-    std::fs::write(dir.path().join("SHA256SUMS"), sums).unwrap();
-    dir
 }
 
 #[test]
@@ -151,6 +93,16 @@ fn cli_parses_all_unified_model_lifecycle_subcommands() {
             "./ckpt",
             "--repo",
             "zenlm/zen7-35b-a3b",
+            "--paired-dir",
+            "./paired",
+            "--third-dir",
+            "./third",
+            "--variant",
+            "flagship",
+            "--format",
+            "bf16",
+            "--profile",
+            "./hanzo.json",
             "--dry-run",
         ]
         .as_slice(),
@@ -451,85 +403,6 @@ fn bench_enforces_unified_memory_pa_context_len_guard_and_seals_receipt() {
     .unwrap();
     assert!(receipt.receipt_sha256.starts_with("sha256:"));
     assert_eq!(receipt.receipt_sha256.len(), 71);
-}
-
-#[test]
-fn publish_enforces_all_five_fail_closed_release_gates() {
-    // 1. Happy path: all 5 gates pass.
-    let valid = make_valid_release_dir();
-    let args = publish::PublishArgs {
-        dir: valid.path().to_path_buf(),
-        repo: "zenlm/zen7-35b-a3b".to_string(),
-        eval_report: None,
-        checksums: None,
-        packager_config: None,
-        allow_non_zenlm_org: false,
-        confirm_publish: false,
-        direct_hf: false,
-        dry_run: true,
-        json: false,
-    };
-    let report = publish::run_preflight_checks(&args).expect("valid release must pass all 5 gates");
-    assert!(report.all_passed);
-    assert_eq!(report.checks.len(), 5);
-    assert_eq!(report.verified_files, 2);
-
-    // 2. Rejects non-zenlm org and duplicate hanzoai/zen* mirror.
-    for bad_repo in ["hanzoai/zen7-35b-a3b", "randomorg/zen7-35b-a3b", "zenlm/zen7-mlx-2bit", "zenlm/qwen-zen7"] {
-        let mut bad = args.clone();
-        bad.repo = bad_repo.to_string();
-        assert!(
-            publish::run_preflight_checks(&bad).is_err(),
-            "{bad_repo} must fail org/naming guard"
-        );
-    }
-
-    // 3. Rejects incomplete eval_report.json (11/12) and tampered sha256.
-    let bad_eval = make_valid_release_dir();
-    std::fs::write(
-        bad_eval.path().join("eval_report.json"),
-        r#"{"gates_passed":11,"gates_total":12,"all_passed":false}"#,
-    )
-    .unwrap();
-    let mut bad = args.clone();
-    bad.dir = bad_eval.path().to_path_buf();
-    let err = publish::run_preflight_checks(&bad).unwrap_err();
-    assert!(format!("{err:#}").contains("11/12"), "{err:#}");
-
-    // 4. Rejects SHA256SUMS mismatch.
-    let bad_sum = make_valid_release_dir();
-    std::fs::write(
-        bad_sum.path().join("model-00001-of-00001.safetensors"),
-        b"corrupted-bytes",
-    )
-    .unwrap();
-    let mut bad = args.clone();
-    bad.dir = bad_sum.path().to_path_buf();
-    let err = publish::run_preflight_checks(&bad).unwrap_err();
-    assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
-
-    // 5. Rejects forbidden `qwen` filenames.
-    let bad_qwen = make_valid_release_dir();
-    std::fs::write(bad_qwen.path().join("modeling_qwen3.py"), b"# forbidden").unwrap();
-    let mut bad = args.clone();
-    bad.dir = bad_qwen.path().to_path_buf();
-    let err = publish::run_preflight_checks(&bad).unwrap_err();
-    assert!(format!("{err:#}").contains("qwen"), "{err:#}");
-
-    // 6. Rejects stale ternary pretenders (`PQ2_0`, `Q2_0`, `mlx-2bit`).
-    for bad_file in ["Zen7-PQ2_0.gguf", "Zen7-Q2_0.gguf", "zen7-mlx-2bit.safetensors"] {
-        let bad_tern = make_valid_release_dir();
-        let p = bad_tern.path().join(bad_file);
-        std::fs::write(&p, b"pretender").unwrap();
-        // Even if added to SHA256SUMS, ternary regime guard MUST reject it!
-        let mut sums = std::fs::read_to_string(bad_tern.path().join("SHA256SUMS")).unwrap();
-        sums.push_str(&format!("{}  {bad_file}\n", sha256_file_hex(&p)));
-        std::fs::write(bad_tern.path().join("SHA256SUMS"), sums).unwrap();
-        let mut bad = args.clone();
-        bad.dir = bad_tern.path().to_path_buf();
-        let err = publish::run_preflight_checks(&bad).unwrap_err();
-        assert!(format!("{err:#}").contains("ternary regime guard"), "{err:#}");
-    }
 }
 
 #[test]
