@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use crate::commands::launch;
 use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
+use crate::commands::science::{dispatch_gpu_queue, EvalLease, GpuQueueDispatchOptions};
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
@@ -431,6 +431,7 @@ fn managed_command(
     command.extend([
         "--live-gpu".into(),
         "--require-science".into(),
+        "--require-idle-lease".into(),
         "--expect-org".into(),
         scope.org.clone(),
         "--expect-project".into(),
@@ -563,9 +564,25 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
             {
                 bail!("managed placement does not match the selected model or project");
             }
-            if plan.vram_gib.unwrap_or(0) == 0 || plan.timeout_secs.unwrap_or(0) == 0 {
-                bail!("managed evaluation requires measured peak --vram and a --timeout compute limit");
+            // Placement may fill an absent request with the machine's capacity.
+            // Only the measured workload peak belongs in a worker reservation.
+            let peak_gib = req.vram_gib
+                .filter(|v| *v > 0 && Some(*v) == plan.vram_gib)
+                .context("managed evaluation requires the measured peak --vram, including unified memory")?;
+            if req.timeout_secs != plan.timeout_secs
+                || req.timeout_secs.is_none_or(|s| !(1..=86_400).contains(&s))
+            {
+                bail!("managed evaluation requires --timeout in the worker range of 1 to 86400 seconds");
             }
+            let device = match &plan.internal_route {
+                runtime::target::InternalRoute::NodeQueue { worker_id, .. } => Some(
+                    worker_id
+                        .clone()
+                        .context("selected node has no registry identity")?,
+                ),
+                runtime::target::InternalRoute::CloudQueue { .. } => None,
+                runtime::target::InternalRoute::Local => bail!("missing remote worker placement"),
+            };
             if plan.budget_usd.is_some() {
                 bail!("this evaluation route cannot enforce a dollar cap");
             }
@@ -609,15 +626,17 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
                 &GpuQueueDispatchOptions {
                     target_model: plan.model.clone(),
                     command: cmd.clone(),
-                    target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    target: device,
                     allow_when_busy: false, // strict idle-only managed lease
                     max_compute_seconds: plan.timeout_secs,
                     activity_type: Some("research.bench".to_string()),
                     namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
                     study_id: args.study.clone(),
                     zoo_family: args.family.clone(),
-                    eval_slot: Some(eval_slot(&scope, require_managed(&args)?)),
+                    eval_slot: Some(EvalLease {
+                        id: eval_slot(&scope, require_managed(&args)?),
+                        peak_gib,
+                    }),
                     idempotency_key: Some(format!("model-eval-{dispatch_id}")),
                     wait: plan.watch && !plan.detach,
                     wait_timeout_seconds: plan.timeout_secs,
@@ -754,6 +773,7 @@ mod tests {
         for key in [
             "--live-gpu",
             "--require-science",
+            "--require-idle-lease",
             "--expect-org",
             "--expect-project",
             "--expect-model",
