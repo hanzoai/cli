@@ -74,7 +74,7 @@ pub async fn run(cfg: &mut Config, args: ZooArgs) -> Result<()> {
     let org = args.zoo_org.clone();
     let mut stdout = std::io::stdout().lock();
     execute(
-        || build_client(&seam, org.as_deref(), cfg.org.as_deref()),
+        || build_client(&seam, org.as_deref(), seam.org.as_deref()),
         args,
         &mut stdout,
     )

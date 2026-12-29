@@ -590,7 +590,7 @@ fn render_report(report: &Value) -> String {
 }
 
 use crate::commands::{
-    product::{HttpStatusError, Seam, SIGNED_OUT_HINT},
+    product::{http_status_error, Seam, SIGNED_OUT_HINT},
     science::{ledger_runs, RunListArgs},
     zoo::build_client,
 };
@@ -612,7 +612,7 @@ async fn read_controllers(seam: &Seam, org: Option<&str>, all: bool) -> Result<P
         .await
     {
         Ok(body) => Presence::read(body, org, Utc::now()),
-        Err(e) => match e.downcast_ref::<HttpStatusError>().map(|v| v.status) {
+        Err(e) => match http_status_error(&e).map(|v| v.status) {
             Some(404 | 405 | 501) => Ok(Presence::unavailable("unsupported")),
             Some(429 | 500..=599) => Ok(Presence::unavailable("unavailable")),
             None if e.to_string().ends_with(SIGNED_OUT_HINT) => anyhow::bail!(SIGNED_OUT_HINT),
@@ -657,7 +657,7 @@ async fn managed(seam: &Seam, org: Option<&str>, presence: &Presence, all: bool)
 
 pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<()> {
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let org = cfg.org.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let org = seam.org.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let presence = read_controllers(&seam, org, args.all).await?;
     let pages = managed(&seam, org, &presence, args.all).await?;
     let runs = if let Some(project) = presence.ledger_project() {
@@ -670,8 +670,7 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
         match ledger_runs::list(&seam, &opts).await {
             Ok(data) => Some(data),
             Err(e)
-                if e.downcast_ref::<HttpStatusError>()
-                    .is_some_and(|v| matches!(v.status, 401 | 403))
+                if http_status_error(&e).is_some_and(|v| matches!(v.status, 401 | 403))
                     || e.to_string().ends_with(SIGNED_OUT_HINT) =>
             {
                 anyhow::bail!("Hanzo IAM authorization changed while reading the ledger")
