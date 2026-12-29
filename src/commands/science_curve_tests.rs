@@ -65,7 +65,9 @@ where
                 );
                 let body: Value = serde_json::from_slice(&raw[end..raw.len().min(end + cl)])
                     .unwrap_or(Value::Null);
-                let (st, ct, payload) = h(&m, &path, &body);
+                // Match the route path. Keep the complete target in the request log.
+                let route = path.split_once('?').map_or(path.as_str(), |(p, _)| p);
+                let (st, ct, payload) = h(&m, route, &body);
                 log_bg.lock().unwrap().push((m, path, body));
                 let resp = format!(
                     "HTTP/1.1 {st} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -102,7 +104,7 @@ fn gateway_alias_refusal_and_registry() {
 
 #[tokio::test]
 async fn identity_sha_mismatch_refusal() {
-    let (url, _) = spawn_http(|_, path, _| match path {
+    let (url, log) = spawn_http(|_, path, _| match path {
         "/v1/learning/identity" => (
             200,
             "application/json",
@@ -112,18 +114,23 @@ async fn identity_sha_mismatch_refusal() {
         _ => (404, "application/json", "{}".into()),
     })
     .await;
-    assert!(verify_engine_identity(&url, SHA_B, None)
+    assert!(verify_engine_identity(&url, "zen7_10k", SHA_B)
         .await
         .unwrap_err()
         .to_string()
         .contains("SHA mismatch"));
     assert_eq!(
-        verify_engine_identity(&url, SHA_A, None)
+        verify_engine_identity(&url, "zen7_10k", SHA_A)
             .await
             .unwrap()
             .base_model_sha256,
         SHA_A
     );
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|(_, path, _)| path == "/v1/learning/identity?model=zen7_10k"));
 }
 
 #[test]
@@ -242,10 +249,10 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             json!({"base_model_sha256": SHA_A, "engine_build": "1.7.116", "model_id": "zen7_10k"})
                 .to_string(),
         ),
-        ("POST", "/v1/chat/completions") => (
+        ("POST", "/v1/chat/completions") if body["passes"] == 1 && body["drafter"] == "serial" && body["adaptive_recovery"]["enabled"] == false => (
             200,
             "text/event-stream",
-            "data: {\"id\":\"req-1\",\"choices\":[{\"delta\":{\"content\":\"42\"}}]}\n\ndata: {\"usage\":{\"completion_tokens\":2},\"choices\":[]}\n\ndata: [DONE]\n\n"
+            "data: {\"id\":\"req-1\",\"choices\":[{\"delta\":{\"content\":\"42\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"usage\":{\"completion_tokens\":2},\"choices\":[]}\n\ndata: [DONE]\n\n"
                 .to_string(),
         ),
         ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities") => (
@@ -271,7 +278,7 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
                 .map(|s| format!("event: activity.completed\ndata: {{\"namespace\":\"runs\",\"workflow_id\":\"s1-rung1-10k-eval-{s}\"}}\n\n"))
                 .collect(),
         ),
-        ("POST", "/v1/science/runs") => (503, "application/json", json!({"error": "transient"}).to_string()),
+        ("POST", "/v1/research/artifacts") => (503, "application/json", json!({"error": "transient"}).to_string()),
         _ => (404, "application/json", "{}".into()),
     })
     .await;
@@ -338,8 +345,17 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
     .await
     .unwrap();
     assert_eq!(eval_out["filed"], json!(false));
+    assert_eq!(eval_out["report_filed"], json!(false));
+    assert_eq!(eval_out["run"]["mode"], json!("exploratory"));
+    assert_eq!(eval_out["run"]["execution_evidence_complete"], json!(false));
+    assert_eq!(eval_out["run"]["publishable"], json!(false));
     assert_eq!(eval_out["run"]["passed"], json!(1));
-    assert_eq!(eval_out["run"]["samples"][0]["request_id"], json!("req-1"));
+    assert!(eval_out["run"].get("samples").is_none());
+    assert!(!eval_out.to_string().contains("req-1"));
+    let private: Value =
+        serde_json::from_slice(&std::fs::read(eval_out["local_file"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(private["samples"][0]["request_id"], json!("req-1"));
     assert!(Path::new(eval_out["spooled_wal"].as_str().unwrap()).is_file());
 }
 

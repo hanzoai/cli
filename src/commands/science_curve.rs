@@ -484,14 +484,21 @@ pub async fn run(seam: &Seam, args: CurveArgs, default_json: bool) -> Result<()>
         }
         CurveCommand::Eval(opts) => {
             let wal = dirs::home_dir()
-                .unwrap_or_else(std::env::temp_dir)
+                .ok_or_else(|| anyhow::anyhow!("no private home directory for curve evidence"))?
                 .join(".hanzo/research/wal");
             let out = eval_curve(seam, &opts, &wal).await?;
             let msg = format!(
-                "{}/{} passed ({}/{}, filed={})",
-                opts.checkpoint, opts.suite, out["run"]["passed"], out["run"]["n"], out["filed"]
+                "{}/{} local diagnostic {}/{} passed. {}. Cloud Eval required for qualification. Evidence {}",
+                opts.checkpoint, opts.suite, out["run"]["passed"], out["run"]["n"],
+                if out["report_filed"] == true { "Private report verified" }
+                else { out["error"].as_str().unwrap_or("Report delivery unconfirmed") },
+                out["local_file"].as_str().unwrap_or_default()
             );
-            emit(&out, opts.json || as_json, msg)
+            emit(&out, opts.json || as_json, msg)?;
+            if out["report_filed"] != true {
+                bail!("private curve report delivery unverified. Local evidence retained");
+            }
+            Ok(())
         }
         CurveCommand::ResumeRung1(opts) => {
             let out = resume_rung1(seam, &opts).await?;
