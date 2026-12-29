@@ -25,13 +25,6 @@ pub const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
 pub const DEFAULT_JOBS_NAMESPACE: &str = "runs";
 const QWEN4_REF: &str = "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8";
 
-const TERMINAL_SSE: &[&str] = &[
-    "activity.completed",
-    "activity.failed",
-    "activity.canceled",
-    "activity.timedout",
-];
-
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct CurveCheckpoint {
     pub id: &'static str,
@@ -164,9 +157,9 @@ pub struct CurveArgs {
 pub enum CurveCommand {
     /// Show 6-checkpoint curve registry, active jobs, and 10K -> 100K promotion gate
     Status(CurveStatusArgs),
-    /// Run a fail-closed matched 4-suite benchmark directly against a serving engine
+    /// Measure one diagnostic panel on an authorized Engine and file a private report
     Eval(Box<CurveEvalArgs>),
-    /// Skip active/completed Rung-1 10K jobs, dispatch missing ones, and stream SSE until done
+    /// Reconcile Rung-1 against Science and follow existing assignments to completion
     ResumeRung1(Box<ResumeRung1Args>),
     #[command(external_subcommand)]
     Other(Vec<String>),
@@ -200,86 +193,18 @@ pub struct ResumeRung1Args {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowSseEvent {
-    pub event: String,
-    pub id: Option<String>,
-    pub data: String,
-    pub kind: String,
-    pub namespace: String,
-    pub workflow_id: String,
-    pub run_id: String,
-}
-
-impl WorkflowSseEvent {
-    pub fn is_terminal(&self) -> bool {
-        TERMINAL_SSE.contains(&self.kind.as_str())
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-pub struct SseEventParser {
-    event: String,
-    id: Option<String>,
-    data_lines: Vec<String>,
-}
-
-#[cfg(test)]
-impl SseEventParser {
-    pub fn feed_line(&mut self, line: &str) -> Option<WorkflowSseEvent> {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with(':') {
-            return None;
-        }
-        if line.is_empty() {
-            return self.flush();
-        }
-        if let Some(v) = line.strip_prefix("event:") {
-            self.event = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("id:") {
-            self.id = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("data:") {
-            self.data_lines
-                .push(v.strip_prefix(' ').unwrap_or(v).to_string());
-        }
-        None
-    }
-
-    pub fn flush(&mut self) -> Option<WorkflowSseEvent> {
-        if self.data_lines.is_empty() {
-            self.event.clear();
-            self.id = None;
-            return None;
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
-        let event = std::mem::take(&mut self.event);
-        let id = self.id.take();
-        let v: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-        let k = jstr(&v, &["kind", "type"]);
-        Some(WorkflowSseEvent {
-            kind: if k.is_empty() {
-                event.clone()
-            } else {
-                k.to_string()
-            },
-            event,
-            id,
-            data,
-            namespace: jstr(&v, &["namespace"]).to_string(),
-            workflow_id: jstr(&v, &["workflow_id", "activityId", "id"]).to_string(),
-            run_id: jstr(&v, &["run_id", "runId"]).to_string(),
-        })
-    }
-}
-
 async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     let gate = fetch_promotion_gate(seam, &args.study, None).await?;
     let mut active = 0usize;
     let namespaces = pages::read_namespaces(&args.namespace);
     for ns in &namespaces {
         jobs::scan_queue(seam, ns, |row| {
-            if pages::lifecycle(pages::status(&row)).1 {
+            pages::verify_status(&row)?;
+            let (label, is_active) = pages::lifecycle(pages::status(&row));
+            if label == "Unknown" {
+                bail!("unknown activity state in curve queue");
+            }
+            if is_active {
                 active += 1;
             }
             Ok(())
@@ -298,164 +223,131 @@ async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     }))
 }
 
-/// Pure event-driven workflow event stream over native binary ZAP v2 (`/v1/ws`),
-/// with loopback-only local dev daemon fallback — zero polling, zero sleep.
-pub(crate) async fn watch_sse_events(
-    seam: &Seam,
-    namespace: &str,
-    tracked: &HashSet<String>,
-    timeout: Duration,
-    mut on_event: impl FnMut(&WorkflowSseEvent),
-) -> Result<Vec<WorkflowSseEvent>> {
-    let mut seen = Vec::new();
-    let _ = stream_flow_events_zap(
-        seam,
-        jobs::workflow_namespace(namespace),
-        tracked,
-        timeout,
-        FlowStreamOptions {
-            topic: None,
-            cursor: None,
-            replay_once: false,
-            persist_cursor: false,
-        },
-        |ev| {
-            let mapped = WorkflowSseEvent {
-                event: ev.event.clone(),
-                id: ev.id.clone(),
-                data: ev.data.clone(),
-                kind: ev.kind.clone(),
-                namespace: ev.namespace.clone(),
-                workflow_id: ev.workflow_id.clone(),
-                run_id: ev.run_id.clone(),
-            };
-            on_event(&mapped);
-            seen.push(mapped);
-        },
-    )
-    .await?;
-    Ok(seen)
-}
-
+// Rung names identify work to follow. They do not specify a worker lease,
+// model revision, evaluator panel, or prerequisites for creating new work.
 pub(crate) async fn resume_rung1(seam: &Seam, args: &ResumeRung1Args) -> Result<Value> {
-    let ns = args.namespace.trim();
-    let mut states = BTreeMap::new();
-    let prefix = format!("{}-rung1-10k-", args.study);
-    jobs::scan_queue(seam, ns, |raw| {
-        let (job, run) = pages::execution(&raw)?;
-        if job.starts_with(&prefix) {
-            if states
-                .insert(
-                    job.to_owned(),
-                    (run.to_owned(), pages::lifecycle(pages::status(&raw))),
-                )
-                .is_some()
-            {
-                bail!("multiple runs for {job}. Reconcile the exact executions before resuming")
-            }
-        }
-        Ok(())
-    })
-    .await?;
-    let queue = match args
+    let study = args.study.trim();
+    if study.is_empty()
+        || study != args.study
+        || study.contains(['/', '\\'])
+        || study.chars().any(char::is_control)
+    {
+        bail!("expected one study ID");
+    }
+    let target = args
         .target
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any"))
-    {
-        Some(t) if t.starts_with("gpu:") => t.to_string(),
-        Some(t) => format!("gpu:{t}"),
-        None => DEFAULT_JOBS_NAMESPACE.to_string(),
-    };
-    let mut specs = vec![(
-        format!("{}-rung1-10k-train", args.study),
-        format!(
-            "hanzo model train --checkpoint zen7_10k --steps 10000 --exclusion-manifest {EXCLUSION_MANIFEST}"
-        ),
-        true,
-    )];
-    for s in CURVE_SUITES {
-        specs.push((
-            format!("{}-rung1-10k-eval-{s}", args.study),
-            format!(
-                "hanzo science curve eval --study {} --checkpoint zen7_10k --suite {s}",
-                args.study
-            ),
-            false,
-        ));
-    }
-    let (mut skipped_completed, mut skipped_active, mut dispatched, mut tracked) =
-        (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
-    for (job_id, cmd, is_train) in specs {
-        if let Some((run, (label, active))) = states.get(&job_id) {
-            if *label == "Completed" {
-                skipped_completed.push(job_id);
-                continue;
+        .map(|s| pages::queue_target(s).ok_or_else(|| anyhow::anyhow!("invalid curve target")))
+        .transpose()?;
+    let prefix = format!("{study}-rung1-10k-");
+    let planned: Vec<_> = std::iter::once(format!("{prefix}train"))
+        .chain(CURVE_SUITES.iter().map(|s| format!("{prefix}eval-{s}")))
+        .collect();
+    let mut states = BTreeMap::new();
+    for ns in pages::read_namespaces(&args.namespace) {
+        jobs::scan_queue(seam, ns, |row| {
+            let (job, run) = pages::execution(&row)?;
+            if !planned.iter().any(|id| id == job) {
+                return Ok(());
             }
-            if *active {
-                if run != &job_id && !args.no_wait && !args.dry_run {
-                    bail!(
-                        "cannot follow a different execution for {job_id} without its exact run ID"
-                    )
+            pages::verify_status(&row)?;
+            if let Some(wanted) = target {
+                let queue = jstr(&row, &["taskQueue", "task_queue", "queue"]);
+                if pages::queue_target(queue) != Some(wanted) {
+                    bail!("cannot establish the requested worker assignment for {job}");
                 }
-                skipped_active.push(job_id.clone());
-                tracked.insert(job_id);
-                continue;
+            }
+            let state = pages::lifecycle(pages::status(&row));
+            if state.0 == "Unknown"
+                || states
+                    .insert(job.to_owned(), (ns.to_owned(), run.to_owned(), state))
+                    .is_some()
+            {
+                bail!("unknown or ambiguous execution for {job}. Reconcile the exact run ID");
+            }
+            Ok(())
+        })
+        .await?;
+    }
+
+    let (mut completed, mut active, mut missing, mut failed) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut pending = BTreeMap::<String, HashSet<String>>::new();
+    for job in &planned {
+        match states.get(job) {
+            None => missing.push(job),
+            Some((_, _, ("Completed", false))) => completed.push(job),
+            Some((ns, run, (_, true))) => {
+                if !pending.entry(ns.clone()).or_default().insert(run.clone()) {
+                    bail!("ambiguous curve run ID");
+                }
+                active.push(job);
+            }
+            Some((_, _, (state, false))) => failed.push(json!({"job":job,"state":state})),
+        }
+    }
+    let blocked = !missing.is_empty() || !failed.is_empty();
+    let mut verified = Vec::new();
+    let mut events = Vec::new();
+    if !args.dry_run && !blocked && !args.no_wait && !active.is_empty() {
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(args.timeout_secs))
+            .ok_or_else(|| anyhow::anyhow!("timeout exceeds the clock range"))?;
+        for (namespace, runs) in pending {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out before observing all curve runs")
+            }
+            // A stream can end early or replay a terminal event for an older
+            // execution. Check the exact job and run against the queue.
+            let seen = stream_flow_events_zap(
+                seam,
+                &namespace,
+                &runs,
+                remaining,
+                FlowStreamOptions::default(),
+                |_| {},
+            )
+            .await?;
+            let mut reported = HashSet::new();
+            for ev in seen.into_iter().filter(|e| e.is_terminal()) {
+                if states
+                    .get(&ev.workflow_id)
+                    .is_some_and(|(ns, id, _)| ns == &namespace && id == &ev.run_id)
+                    && runs.contains(&ev.run_id)
+                    && (ev.namespace.is_empty() || ev.namespace == namespace)
+                    && reported.insert(ev.run_id.clone())
+                {
+                    events.push(
+                        json!({"workflow_id":ev.workflow_id,"run_id":ev.run_id,"kind":ev.kind}),
+                    );
+                }
             }
         }
-        if !args.dry_run {
-            let kind = if is_train {
-                "research.train"
-            } else {
-                "research.bench"
-            };
-            let body = json!({
-                "id": job_id,
-                "activityId": job_id,
-                "runId": job_id,
-                "requestId":job_id,
-                "type": kind,
-                "activityType": { "name": kind },
-                "taskQueue": queue,
-                "input": {
-                    "command": cmd,
-                    "study_id": args.study,
-                    "checkpoint": "zen7_10k",
-                    "exclusion_manifest": EXCLUSION_MANIFEST,
-                    "sealed_benchmarks_excluded": CURVE_SUITES,
-                    "trainable": is_train,
-                },
-            });
-            let submitted = jobs::submit_activity(seam, ns, body).await?;
-            jobs::record_activity(&submitted, ns, pages::queue_target(&queue), kind)?;
-            tracked.insert(job_id.clone());
+        for job in &active {
+            let (ns, run, _) = &states[*job];
+            let row = jobs::describe_activity(seam, ns, job, run).await?;
+            let status = pages::lifecycle(pages::status(&row)).0;
+            if status != "Completed" {
+                bail!("curve job {job} did not complete successfully ({status})")
+            }
+            verified.push(json!({"workflow_id":job,"run_id":run,"state":status}));
         }
-        dispatched.push(job_id);
     }
-    let terminal_events: Vec<Value> = if !args.dry_run && !args.no_wait && !tracked.is_empty() {
-        watch_sse_events(
-            seam,
-            ns,
-            &tracked,
-            Duration::from_secs(args.timeout_secs.max(1)),
-            |_| {},
-        )
-        .await?
-        .into_iter()
-        .filter(WorkflowSseEvent::is_terminal)
-        .map(|e| json!({ "workflow_id": e.workflow_id, "kind": e.kind }))
-        .collect()
-    } else {
-        Vec::new()
-    };
     Ok(json!({
-        "study": args.study,
-        "namespace": ns,
-        "exclusion_manifest": EXCLUSION_MANIFEST,
-        "skipped_completed": skipped_completed,
-        "skipped_active": skipped_active,
-        "dispatched": dispatched,
-        "terminal_events": terminal_events,
+        "study": study,
+        "namespace": args.namespace,
+        "exclusion_manifest":EXCLUSION_MANIFEST,
+        "skipped_completed":completed,
+        "skipped_active":active,
+        "missing":missing,
+        "failed":failed,
+        "blocked":blocked,
+        "dispatched":[],
+        "terminal_events":events,
+        "verified_completed":verified,
     }))
 }
 
@@ -503,13 +395,15 @@ pub async fn run(seam: &Seam, args: CurveArgs, default_json: bool) -> Result<()>
         CurveCommand::ResumeRung1(opts) => {
             let out = resume_rung1(seam, &opts).await?;
             let msg = format!(
-                "Rung-1 {}: dispatched={}, skipped_active={}, skipped_completed={}",
-                opts.study,
-                jrows(&out, &["dispatched"]).len(),
-                jrows(&out, &["skipped_active"]).len(),
-                jrows(&out, &["skipped_completed"]).len(),
+                "Rung-1 {}: completed={}, active at scan={}, missing={}, failed={}, verified after scan={}",
+                opts.study, jrows(&out,&["skipped_completed"]).len(), jrows(&out,&["skipped_active"]).len(),
+                jrows(&out,&["missing"]).len(), jrows(&out,&["failed"]).len(),jrows(&out,&["verified_completed"]).len(),
             );
-            emit(&out, opts.json || as_json, msg)
+            emit(&out, opts.json || as_json, msg)?;
+            if !opts.dry_run && out["blocked"] == true {
+                bail!("rung incomplete. Reconcile failed attempts and schedule missing work through managed Science with a pinned checkpoint, panel and resource budget");
+            }
+            Ok(())
         }
         CurveCommand::Other(words) => {
             let w = words.first().map(String::as_str).unwrap_or_default();

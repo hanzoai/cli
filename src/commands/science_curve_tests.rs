@@ -232,7 +232,7 @@ fn wilson_ci_and_exact_mcnemar_math() {
 
 #[tokio::test]
 async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
-    let mut p = SseEventParser::default();
+    let mut p = crate::runtime::flow_stream::SseEventParser::default();
     assert!(p.feed_line(": keepalive").is_none());
     assert!(p.feed_line("event: activity.completed").is_none());
     assert!(p.feed_line("id: 7").is_none());
@@ -264,20 +264,6 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             ]})
             .to_string(),
         ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            (200, "application/json", json!({
-                "execution":{"workflowId": body["activityId"],"runId":body["runId"]},
-                "status":"ACTIVITY_TASK_STATE_SCHEDULED"
-            }).to_string())
-        }
-        ("GET", p) if p.starts_with("/v1/flow/events") => (
-            200,
-            "text/event-stream",
-            CURVE_SUITES
-                .iter()
-                .map(|s| format!("event: activity.completed\ndata: {{\"namespace\":\"runs\",\"workflow_id\":\"s1-rung1-10k-eval-{s}\"}}\n\n"))
-                .collect(),
-        ),
         ("POST", "/v1/research/artifacts") => (503, "application/json", json!({"error": "transient"}).to_string()),
         _ => (404, "application/json", "{}".into()),
     })
@@ -287,9 +273,9 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
     let out = resume_rung1(
         &seam,
         &ResumeRung1Args {
-            namespace: DEFAULT_JOBS_NAMESPACE.into(),
+            namespace: "gpu-jobs".into(),
             study: "s1".into(),
-            target: Some("dgx".into()),
+            target: None,
             timeout_secs: 5,
             dry_run: false,
             no_wait: false,
@@ -303,14 +289,16 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
         out["skipped_active"],
         json!(["s1-rung1-10k-eval-aime_2025"])
     );
-    assert_eq!(out["dispatched"].as_array().unwrap().len(), 3);
-    assert_eq!(out["terminal_events"].as_array().unwrap().len(), 4);
+    assert_eq!(out["dispatched"], json!([]));
+    assert_eq!(out["blocked"], json!(true));
+    assert_eq!(out["missing"].as_array().unwrap().len(), 3);
+    assert_eq!(out["terminal_events"], json!([]));
+    assert_eq!(out["verified_completed"], json!([]));
     assert!(reqs
         .lock()
         .unwrap()
         .iter()
-        .filter(|(m, p, _)| m == "POST" && p.ends_with("/activities"))
-        .all(|(_, _, b)| b["input"]["exclusion_manifest"] == json!(EXCLUSION_MANIFEST)));
+        .all(|(method, _, _)| method == "GET"));
 
     // Streaming SSE eval + WAL spool fallback (never touches $HOME).
     let tmp = tempfile::tempdir().unwrap();
