@@ -120,7 +120,7 @@ fn safe_identifier(s: &str) -> bool {
         .any(|prefix| {
             lower.starts_with(prefix)
                 || lower
-                    .match_indices(|c| matches!(c, '.' | '_' | '-' | ':'))
+                    .match_indices(['.', '_', '-', ':'])
                     .any(|(i, _)| lower[i + 1..].starts_with(prefix))
         })
 }
