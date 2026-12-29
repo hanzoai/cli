@@ -34,18 +34,18 @@ use crate::runtime::{self, PlacementMode};
 #[cfg(test)]
 pub use engine::parse_engine_eval_receipt;
 pub use integrity::{
-    detect_hardware, is_valid_sha256_digest, sample_mean_interval, sha256_file,
+    detect_hardware, grade_item, is_valid_sha256_digest, sample_mean_interval, sha256_file,
     sha256_weights_path, validate_loopback_url, wilson_interval,
 };
 #[cfg(test)]
-pub use integrity::{grade_item, has_verified_provenance, last_choice};
+pub use integrity::{has_verified_provenance, last_choice};
 pub use submit::{format_report, resolve_submit_token};
 pub use types::{
     EvalArgs, EvalMetrics, EvalProvenance, EvalReport, EvalSample, EvalSubcommand,
-    HardwareProvenance, HarnessManifest, RunParams, StudySpec, RECEIPT_SCHEMA_VERSION,
+    HardwareProvenance, HarnessItem, HarnessManifest, RunParams, StudySpec, RECEIPT_SCHEMA_VERSION,
 };
 #[cfg(test)]
-pub use types::{EvalConsent, HarnessItem, CANONICAL_RECEIPT_SCHEMA};
+pub use types::{EvalConsent, CANONICAL_RECEIPT_SCHEMA};
 
 const DEFAULT_LOOPBACK_ENGINE_URL: &str = "http://127.0.0.1:36900";
 const DEFAULT_HANZOD_URL: &str = "http://127.0.0.1:3690";

@@ -8,13 +8,20 @@ use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{find_checkpoint, validate_suite, PromotionGate, CURVE_SUITES, EXCLUSION_MANIFEST};
 use crate::commands::product::{enc, Seam};
+
+#[path = "science_curve_panel.rs"]
+mod panel;
+#[path = "science_curve_report.rs"]
+mod report;
+#[path = "science_curve_stream.rs"]
+mod stream;
 
 const GATEWAY_HOSTS: &[&str] = &[
     "api.hanzo.ai",
@@ -42,6 +49,7 @@ pub struct CurveEvalArgs {
     pub model: String,
     #[arg(long, default_value = "zen-sota-curve")]
     pub study: String,
+    /// JSONL panel. Defaults to exact final text. Numeric and choice_last must be explicit.
     #[arg(long)]
     pub items: PathBuf,
     #[arg(long = "baseline-results")]
@@ -58,6 +66,7 @@ pub struct CurveEvalArgs {
     pub seed: u64,
     #[arg(long = "timeout-secs", default_value_t = 120)]
     pub timeout_secs: u64,
+    /// New private file for full evidence. Only the aggregate is sent to Research.
     #[arg(long)]
     pub out: Option<PathBuf>,
     #[arg(long)]
@@ -108,8 +117,21 @@ impl MatchedArmSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineIdentity {
     pub base_model_sha256: String,
+    #[serde(alias = "engine_version", alias = "build")]
     pub engine_build: String,
     pub model_id: String,
+    pub identity_sha256: Option<String>,
+    pub weights_sha256: Option<String>,
+    pub tokenizer_sha256: Option<String>,
+    pub chat_template_sha256: Option<String>,
+    pub adapter_sha256: Option<String>,
+    pub binary_sha256: Option<String>,
+    pub quantization: Option<String>,
+    pub runtime_state: Option<Vec<String>>,
+}
+
+fn exact() -> String {
+    "exact".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +139,8 @@ pub struct EvalItem {
     pub id: String,
     pub prompt: String,
     pub expected: String,
+    #[serde(default = "exact")]
+    pub grader: String,
     #[serde(default)]
     pub tools: Option<Value>,
 }
@@ -130,6 +154,8 @@ pub struct SampleMeasurement {
     pub wall_ms: f64,
     pub tokens: u64,
     pub request_id: String,
+    pub identity_sha256: Option<String>,
+    execution: Option<stream::Execution>,
     pub output: String,
 }
 
@@ -192,8 +218,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn normalize_sha256_64(raw: &str, field: &str) -> Result<String> {
     let hex = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("{field} must be a 64-hex SHA-256 digest (got {raw:?})");
+    if !crate::commands::eval::is_valid_sha256_digest(&format!(
+        "sha256:{}",
+        hex.to_ascii_lowercase()
+    )) {
+        bail!("{field} must be a 64-hex SHA-256 digest");
     }
     Ok(hex.to_ascii_lowercase())
 }
@@ -201,24 +230,24 @@ pub fn normalize_sha256_64(raw: &str, field: &str) -> Result<String> {
 /// Fail-closed DirectEngineOnly check: refuses `api.hanzo.ai`, gateway hosts, and model aliases.
 pub fn validate_direct_engine_target(engine_url: &str, model: &str) -> Result<String> {
     let base = engine_url.trim().trim_end_matches('/');
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"));
-    let Some(rest) = rest else {
-        bail!("DirectEngineOnly: invalid URL {engine_url:?}");
-    };
-    let hp = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("");
-    let host = match hp.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => hp.split(':').next().unwrap_or(""),
+    let url =
+        reqwest::Url::parse(base).map_err(|_| anyhow::anyhow!("invalid direct engine URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        bail!(
+            "expected the direct engine origin without user information, query, path or fragment"
+        );
     }
-    .to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty()
         || GATEWAY_HOSTS.contains(&host.as_str())
         || host.ends_with(".api.hanzo.ai")
@@ -237,8 +266,12 @@ fn direct_client(base: &str, timeout: Duration) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
-    let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
-    if local.iter().any(|p| base.starts_with(p)) {
+    let url = reqwest::Url::parse(base)?;
+    if url.host_str().is_some_and(|s| {
+        matches!(s, "localhost" | "[::1]" | "::1")
+            || s.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }) {
         b = b.no_proxy();
     }
     b.build().context("building direct engine HTTP client")
@@ -247,16 +280,15 @@ fn direct_client(base: &str, timeout: Duration) -> Result<reqwest::Client> {
 /// Pre-flight `GET {engine_url}/v1/learning/identity` 64-hex `base_model_sha256` verification.
 pub async fn verify_engine_identity(
     engine_url: &str,
+    model: &str,
     expected_sha256: &str,
-    bearer: Option<&str>,
 ) -> Result<EngineIdentity> {
-    let base = validate_direct_engine_target(engine_url, "pinned-checkpoint")?;
+    let base = validate_direct_engine_target(engine_url, model)?;
     let expected = normalize_sha256_64(expected_sha256, "expected_sha256")?;
     let url = format!("{base}/v1/learning/identity");
-    let mut req = direct_client(&base, Duration::from_secs(15))?.get(&url);
-    if let Some(t) = bearer.filter(|t| !t.is_empty()) {
-        req = req.bearer_auth(t);
-    }
+    let req = direct_client(&base, Duration::from_secs(15))?
+        .get(&url)
+        .query(&[("model", model)]);
     let resp = req
         .send()
         .await
@@ -278,11 +310,13 @@ pub async fn verify_engine_identity(
     if got != expected {
         bail!("checkpoint SHA mismatch at {url}: expected {expected}, got {got}");
     }
-    Ok(EngineIdentity {
-        base_model_sha256: got,
-        engine_build: jstr(&body, &["engine_build", "build"]).to_string(),
-        model_id: jstr(&body, &["model_id", "model"]).to_string(),
-    })
+    let mut identity: EngineIdentity =
+        serde_json::from_value(body).context("invalid learning identity")?;
+    if identity.model_id != model || identity.engine_build.trim().is_empty() {
+        bail!("missing engine build or unexpected served model");
+    }
+    identity.base_model_sha256 = got;
+    Ok(identity)
 }
 
 /// Exact Wilson score 95% confidence interval (`z = 1.959963984540054`).
@@ -314,32 +348,9 @@ pub fn mcnemar_exact_p(n10: usize, n01: usize) -> f64 {
     (2.0 * tail).min(1.0)
 }
 
-fn parse_delta(line: &str) -> Option<(Option<String>, Option<u64>, String)> {
-    let data = line.strip_prefix("data:").map(str::trim)?;
-    if data.is_empty() || data == "[DONE]" {
-        return None;
-    }
-    let v: Value = serde_json::from_str(data).ok()?;
-    let id = v.get("id").and_then(Value::as_str).map(str::to_string);
-    let usage = v
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64);
-    let ptrs = [
-        "/choices/0/delta/content",
-        "/choices/0/delta/reasoning_content",
-        "/choices/0/text",
-    ];
-    let text = ptrs
-        .into_iter()
-        .find_map(|p| v.pointer(p).and_then(Value::as_str))
-        .unwrap_or("");
-    Some((id, usage, text.to_string()))
-}
-
 async fn stream_chat_completion(
     client: &reqwest::Client,
     base: &str,
-    bearer: Option<&str>,
     model: &str,
     item: &EvalItem,
     spec: &MatchedArmSpec,
@@ -347,6 +358,9 @@ async fn stream_chat_completion(
     let mut body = json!({
         "model": model,
         "stream": true,
+        "passes": 1,
+        "drafter": "serial",
+        "adaptive_recovery": {"enabled": false},
         "stream_options": { "include_usage": true },
         "max_tokens": spec.max_tokens,
         "temperature": spec.temperature,
@@ -358,12 +372,9 @@ async fn stream_chat_completion(
         body["tools"] = tools.clone();
     }
     let start = Instant::now();
-    let mut req = client
+    let req = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&body);
-    if let Some(t) = bearer.filter(|t| !t.is_empty()) {
-        req = req.bearer_auth(t);
-    }
     let mut resp = req.send().await.context("sending streaming completion")?;
     if resp.status().is_redirection() {
         bail!(
@@ -374,190 +385,195 @@ async fn stream_chat_completion(
     if !resp.status().is_success() {
         bail!("engine completion returned HTTP {}", resp.status().as_u16());
     }
-    let mut req_id = resp
+    let header_id = resp
         .headers()
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let (mut buf, mut out, mut ttft, mut toks, mut usage) =
-        (String::new(), String::new(), None, 0u64, None);
-    let deadline = start + Duration::from_secs(spec.timeout_secs.max(1));
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let mut response = stream::Completion::default();
+    let mut ttft = None;
+    let deadline = start
+        .checked_add(Duration::from_secs(spec.timeout_secs))
+        .context("timeout exceeds the clock range")?;
     while let Some(chunk) = tokio::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
         resp.chunk(),
     )
     .await??
     {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim_end_matches('\r').to_string();
-            buf.drain(..=nl);
-            if let Some((id, u, text)) = parse_delta(&line) {
-                if let Some(i) = id.filter(|_| req_id.is_empty()) {
-                    req_id = i;
-                }
-                usage = u.or(usage);
-                if !text.is_empty() {
-                    ttft.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
-                    toks += 1;
-                    out.push_str(&text);
-                }
-            }
+        response.push(&chunk)?;
+        if !response.answer.is_empty() && ttft.is_none() {
+            ttft = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
     }
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let tokens = usage.unwrap_or(toks);
-    let exp = item.expected.trim();
-    if exp.is_empty() {
-        bail!("curve eval item `{}` has empty expected answer", item.id);
+    let tokens = response.finish()?;
+    if wall_ms <= 0.0 {
+        bail!("no measurable response duration");
     }
-    let Some(measured_ttft_ms) = ttft else {
-        bail!(
-            "curve eval item `{}` produced zero streamed tokens (refusing to fabricate TTFT)",
-            item.id
-        );
-    };
     Ok(SampleMeasurement {
         id: item.id.clone(),
-        passed: !out.trim().is_empty() && (out.trim() == exp || out.contains(exp)),
-        ttft_ms: measured_ttft_ms,
-        throughput_tok_s: if wall_ms > 0.0 && tokens > 0 {
-            tokens as f64 / (wall_ms / 1000.0)
-        } else {
-            0.0
-        },
+        passed: item.grade(&response.answer)?,
+        ttft_ms: ttft.context("missing time to first answer token")?,
+        throughput_tok_s: tokens as f64 / (wall_ms / 1000.0),
         wall_ms,
         tokens,
-        request_id: req_id,
-        output: out,
+        request_id: response
+            .id
+            .or(header_id)
+            .context("missing engine request ID")?,
+        identity_sha256: response.identity,
+        execution: response.execution,
+        output: response.answer,
     })
 }
 
-pub(crate) async fn file_run_or_spool(
+// POST /v1/science/runs registers planned work. It cannot attest a local
+// score. Attach a private report under Research and read its bytes back.
+async fn file_report(
     seam: &Seam,
-    run_id: &str,
     payload: &Value,
+    out: Option<&Path>,
     wal_dir: &Path,
 ) -> Result<Value> {
-    let res = seam
+    let bytes = serde_json::to_vec_pretty(payload)?;
+    let local_digest = sha256_hex(&bytes);
+    let file = out
+        .map(Path::to_owned)
+        .unwrap_or_else(|| wal_dir.join("curve").join(format!("{local_digest}.json")));
+    report::save_private(&file, &bytes)?;
+    let report = report::Report::new(payload, &bytes)?;
+    let write = seam
         .send_json(
             Method::POST,
-            "/v1/science/runs",
+            "/v1/research/artifacts",
             &[],
-            Some(payload.clone()),
-            "file curve run",
+            Some(report.request.clone()),
+            "file private curve report",
         )
         .await;
-    match res {
-        Ok(resp) => Ok(json!({ "filed": true, "response": resp, "run": payload })),
-        Err(err) => {
-            let is_4xx = crate::commands::product::http_status_error(&err)
-                .is_some_and(|h| (400..500).contains(&h.status));
-            if is_4xx {
-                return Err(err);
+    let mut result = json!({
+        "filed": false, "report_filed": false, "report_sha256": report.digest,
+        "local_file": file, "sha256": local_digest, "run": payload,
+    });
+    let problem = match write {
+        Ok(ack) if report.verify_ack(&ack).is_ok() => {
+            match crate::commands::science::fetch_artifact(seam, &report.digest).await {
+                Ok(read) if read == report.bytes => {
+                    result["report_filed"] = json!(true);
+                    result["report_ref"] = ack["ref"].clone();
+                    return Ok(result);
+                }
+                _ => "Research report readback failed".to_string(),
             }
-            std::fs::create_dir_all(wal_dir)?;
-            let path = wal_dir.join(format!("curve-{run_id}.json"));
-            let bytes = serde_json::to_vec_pretty(payload)?;
-            std::fs::write(&path, &bytes)?;
-            Ok(json!({
-                "filed": false,
-                "spooled_wal": path.display().to_string(),
-                "sha256": sha256_hex(&bytes),
-                "error": err.to_string(),
-                "run": payload,
-            }))
         }
-    }
+        Ok(_) => "Research report acknowledgment did not match".to_string(),
+        Err(err) => match crate::commands::product::http_status_error(&err) {
+            Some(h) => format!("Research report request returned HTTP {}", h.status),
+            None => "Research report delivery unconfirmed".to_string(),
+        },
+    };
+    let spool = wal_dir.join(format!("curve-report-{}.json", report.digest));
+    report::save_private(&spool, &serde_json::to_vec(&report.request)?)?;
+    result["spooled_wal"] = json!(spool);
+    result["error"] = json!(problem);
+    Ok(result)
 }
 
 pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path) -> Result<Value> {
     let target = find_checkpoint(&args.checkpoint)?;
+    if let Some(out) = &args.out {
+        if out.try_exists()? || out.is_symlink() {
+            bail!("choose a new path for private curve evidence");
+        }
+    }
     let suite = validate_suite(&args.suite)?;
     let base = validate_direct_engine_target(&args.engine_url, &args.model)?;
+    if args.study.trim().is_empty()
+        || args.study.trim() != args.study
+        || args.study.contains(['/', '\\'])
+        || args.seed > i64::MAX as u64
+        || args.max_tokens == 0
+        || args.timeout_secs == 0
+        || Instant::now()
+            .checked_add(Duration::from_secs(args.timeout_secs))
+            .is_none()
+        || !args.temperature.is_finite()
+        || args.temperature < 0.0
+        || !(args.top_p > 0.0 && args.top_p <= 1.0)
+    {
+        bail!("invalid study or decoding budget");
+    }
+    let panel = panel::Panel::parse(&std::fs::read_to_string(&args.items)?)?;
+    let arm_spec = MatchedArmSpec {
+        prompt_digest: panel.prompts.clone(),
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        top_p: args.top_p,
+        seed: args.seed,
+        tools_digest: panel.tools.clone(),
+        timeout_secs: args.timeout_secs,
+    };
+    let baseline = args
+        .baseline_results
+        .as_ref()
+        .map(|path| {
+            panel::Baseline::read(&std::fs::read(path)?, &args.study, suite, &panel, &arm_spec)
+        })
+        .transpose()?;
     if target.gated_by_10k {
         fetch_promotion_gate(seam, &args.study, args.canary_drift_pp)
             .await?
             .check(target.id)?;
     }
-    let bearer = seam.current_token().ok();
-    let identity = verify_engine_identity(&base, &args.expected_sha256, bearer.as_deref()).await?;
-    let raw = std::fs::read_to_string(&args.items)?;
-    let (mut items, mut p_acc, mut t_acc) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, line) in raw
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-    {
-        let item: EvalItem =
-            serde_json::from_str(line.trim()).with_context(|| format!("line {}", i + 1))?;
-        if item.expected.trim().is_empty() {
-            bail!(
-                "line {}: curve eval item `{}` has empty expected answer",
-                i + 1,
-                item.id
-            );
-        }
-        p_acc.extend_from_slice(item.id.as_bytes());
-        p_acc.extend_from_slice(item.prompt.as_bytes());
-        if let Some(t) = &item.tools {
-            t_acc.extend_from_slice(t.to_string().as_bytes());
-        }
-        items.push(item);
+    // Direct Engine URLs are caller-selected. Hanzo IAM credentials stay on
+    // the authenticated Science and Research transport.
+    let identity = verify_engine_identity(&base, &args.model, &args.expected_sha256).await?;
+    if let Some(previous) = &baseline {
+        previous.check_engine(&identity)?;
     }
-    if items.is_empty() {
-        bail!("items file '{}' is empty", args.items.display());
-    }
-    let arm_spec = MatchedArmSpec {
-        prompt_digest: sha256_hex(&p_acc),
-        max_tokens: args.max_tokens,
-        temperature: args.temperature,
-        top_p: args.top_p,
-        seed: args.seed,
-        tools_digest: sha256_hex(&t_acc),
-        timeout_secs: args.timeout_secs,
-    };
-    let baseline: Option<BTreeMap<String, bool>> = match &args.baseline_results {
-        Some(path) => {
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-            arm_spec.verify_matched(&serde_json::from_value(v["arm_spec"].clone())?)?;
-            let pairs = jrows(&v, &["samples"])
-                .iter()
-                .filter_map(|s| Some((s.get("id")?.as_str()?.into(), s.get("passed")?.as_bool()?)));
-            Some(pairs.collect())
-        }
-        None => None,
-    };
     let client = direct_client(&base, Duration::from_secs(args.timeout_secs.max(5)))?;
-    let mut samples = Vec::with_capacity(items.len());
-    for item in &items {
-        samples.push(
-            stream_chat_completion(
-                &client,
-                &base,
-                bearer.as_deref(),
-                &args.model,
-                item,
-                &arm_spec,
-            )
-            .await?,
-        );
+    let mut samples = Vec::with_capacity(panel.items.len());
+    let mut problem = None;
+    let mut requests = HashSet::new();
+    for item in &panel.items {
+        let sample =
+            match stream_chat_completion(&client, &base, &args.model, item, &arm_spec).await {
+                Ok(sample) => sample,
+                Err(err) => {
+                    problem = Some(("incomplete_response", err));
+                    break;
+                }
+            };
+        if sample.identity_sha256.is_some() && sample.identity_sha256 != identity.identity_sha256 {
+            problem = Some((
+                "checkpoint_changed",
+                anyhow::anyhow!("served checkpoint changed"),
+            ));
+            break;
+        }
+        if baseline.is_some()
+            && (sample.execution.is_none() || !requests.insert(sample.request_id.clone()))
+        {
+            problem = Some((
+                "invalid_execution",
+                anyhow::anyhow!("missing execution evidence or duplicate request"),
+            ));
+            break;
+        }
+        samples.push(sample);
     }
-    let (n, passed) = (samples.len(), samples.iter().filter(|s| s.passed).count());
-    let (ci_lo, ci_hi) = wilson_ci_95(passed, n);
-    let mcnemar = baseline.map(|bm| {
-        let (n10, n01) = samples
-            .iter()
-            .fold((0, 0), |(a, b), s| match (bm.get(&s.id), s.passed) {
-                (Some(false), true) => (a + 1, b),
-                (Some(true), false) => (a, b + 1),
-                _ => (a, b),
-            });
-        json!({ "n10": n10, "n01": n01, "p_value": mcnemar_exact_p(n10, n01) })
-    });
-    let mut ttfts: Vec<f64> = samples.iter().map(|s| s.ttft_ms).collect();
-    ttfts.sort_by(f64::total_cmp);
+    let n = samples.len();
+    let measured = panel.measure(&samples, &identity, &arm_spec);
+    let execution_evidence_complete = measured.is_ok();
+    let mut mcnemar = None;
+    if let Some(b) = baseline.filter(|_| problem.is_none()) {
+        match measured.and_then(|m| b.compare(m, &identity)) {
+            Ok(result) => mcnemar = Some(result),
+            Err(err) => problem = Some(("incomparable_pair", err)),
+        }
+    }
     let run_id = format!(
         "{}-{}-{}-{}",
         args.study,
@@ -565,28 +581,51 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
         suite,
         Utc::now().timestamp_millis()
     );
-    let receipt = json!({
+    let mut receipt = json!({
+        "schema": panel::SCHEMA,
+        "grading_digest": panel.grading,
+        "completion": if problem.is_none() { "complete" } else { "failed" },
+        "planned": panel.items.len(),
         "run_id": run_id,
         "study_id": args.study,
         "benchmark_id": suite,
         "candidate_id": target.id,
-        "mode": "confirmatory",
+        "mode": "exploratory",
+        "qualification_status": "unverified_exploratory",
+        "execution_evidence_complete": execution_evidence_complete,
+        "publishable": false,
         "trainable": false,
         "exclusion_manifest": EXCLUSION_MANIFEST,
         "engine_identity": identity,
         "arm_spec": arm_spec,
         "n": n,
-        "passed": passed,
-        "pass_rate": passed as f64 / n as f64,
-        "wilson_95_ci": [ci_lo, ci_hi],
-        "mcnemar": mcnemar,
-        "ttft_ms_p50": ttfts[ttfts.len() / 2],
-        "throughput_tok_s_mean": samples.iter().map(|s| s.throughput_tok_s).sum::<f64>() / n as f64,
-        "wall_ms_total": samples.iter().map(|s| s.wall_ms).sum::<f64>(),
         "samples": samples,
     });
-    if let Some(out_path) = &args.out {
-        std::fs::write(out_path, serde_json::to_vec_pretty(&receipt)?)?;
+    if let Some((reason, err)) = problem {
+        // A partial panel has no score. Keep the successful responses for
+        // diagnosis and file only the failure category, never the raw error.
+        receipt["failure"] = json!(reason);
+        let saved = file_report(seam, &receipt, args.out.as_deref(), wal_dir).await?;
+        return Err(err).with_context(|| {
+            format!(
+                "curve stopped after {n} of {} responses. Private evidence {}. Report verified: {}",
+                panel.items.len(),
+                saved["local_file"],
+                saved["report_filed"]
+            )
+        });
     }
-    file_run_or_spool(seam, &run_id, &receipt, wal_dir).await
+    let passed = samples.iter().filter(|s| s.passed).count();
+    let mut ttfts: Vec<f64> = samples.iter().map(|s| s.ttft_ms).collect();
+    ttfts.sort_by(f64::total_cmp);
+    let upper = ttfts.len() / 2;
+    receipt["passed"] = json!(passed);
+    receipt["pass_rate"] = json!(passed as f64 / n as f64);
+    receipt["wilson_95_ci"] = json!(wilson_ci_95(passed, n));
+    receipt["mcnemar"] = json!(mcnemar);
+    receipt["ttft_ms_p50"] = json!((ttfts[upper] + ttfts[(n - 1) / 2]) / 2.0);
+    receipt["throughput_tok_s_mean"] =
+        json!(samples.iter().map(|s| s.throughput_tok_s).sum::<f64>() / n as f64);
+    receipt["wall_ms_total"] = json!(samples.iter().map(|s| s.wall_ms).sum::<f64>());
+    file_report(seam, &receipt, args.out.as_deref(), wal_dir).await
 }
