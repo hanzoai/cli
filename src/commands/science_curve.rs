@@ -34,6 +34,15 @@ pub struct CurveCheckpoint {
     pub gated_by_10k: bool,
 }
 
+impl CurveCheckpoint {
+    fn verify_model(&self, model: &str) -> Result<()> {
+        if model != self.model_ref && model != self.id {
+            bail!("served model does not match checkpoint {}", self.id);
+        }
+        Ok(())
+    }
+}
+
 macro_rules! cp {
     ($id:expr, $m:expr, $r:expr, $o:expr, $g:expr) => {
         CurveCheckpoint {
@@ -111,7 +120,7 @@ impl PromotionGate {
         }
         if !self.zen7_10k_evaluated {
             bail!(
-                "promotion gate blocked for {}: zen7_10k not evaluated",
+                "promotion gate blocked for {}: no qualified zen7_10k evaluation",
                 target.id
             );
         }
@@ -129,7 +138,7 @@ impl PromotionGate {
         }
         let Some(drift) = self.protected_canary_drift_pp else {
             bail!(
-                "promotion gate blocked for {}: canary drift not measured",
+                "promotion gate blocked for {}: Science has not verified protected canary drift for the evaluated checkpoint",
                 target.id
             );
         };

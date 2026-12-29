@@ -91,6 +91,19 @@ impl EngineIdentity {
             "missing served model or engine version"
         );
         normalize_sha256_64(&self.base_model_sha256, "base_model_sha256")?;
+        ensure!(
+            matches!(
+                self.weights_scheme.as_deref(),
+                Some("file" | "sharded-manifest")
+            ),
+            "missing or unsupported weights digest scheme"
+        );
+        for hash in [&self.config_sha256, &self.chat_template_sha256]
+            .into_iter()
+            .flatten()
+        {
+            normalize_sha256_64(hash, "model metadata")?;
+        }
         for (name, field) in [
             ("weights_sha256", &self.weights_sha256),
             ("binary_sha256", &self.binary_sha256),
@@ -110,6 +123,7 @@ impl EngineIdentity {
 }
 
 struct Score {
+    request: String,
     passed: bool,
     inputs: String,
     sampling: String,
@@ -143,7 +157,9 @@ impl Panel {
                 "missing, reordered or unexpected item"
             );
             ensure!(
-                !sample.request_id.trim().is_empty() && requests.insert(&sample.request_id),
+                !sample.request_id.is_empty()
+                    && sample.request_id == sample.request_id.trim()
+                    && requests.insert(&sample.request_id),
                 "missing or duplicate engine request ID"
             );
             let e = sample
@@ -197,9 +213,13 @@ impl Panel {
             ensure!(
                 sample.wall_ms.is_finite()
                     && sample.wall_ms > 0.0
+                    && sample.wall_ms <= arm.timeout_secs as f64 * 1000.0
                     && (0.0..=sample.wall_ms).contains(&sample.first_answer_ms)
                     && sample.throughput_tok_s.is_finite()
-                    && sample.throughput_tok_s > 0.0,
+                    && sample.throughput_tok_s > 0.0
+                    && (sample.throughput_tok_s * (sample.wall_ms / 1000.0) - sample.tokens as f64)
+                        .abs()
+                        <= sample.tokens as f64 * 1e-9,
                 "invalid sample timing"
             );
             ensure!(
@@ -209,6 +229,7 @@ impl Panel {
             scores.insert(
                 item.id.clone(),
                 Score {
+                    request: sample.request_id.clone(),
                     passed: sample.passed,
                     inputs: run.input_ids_sha256.clone(),
                     sampling: run.sampling_sha256.clone(),
@@ -225,6 +246,7 @@ impl Panel {
 
 pub(super) struct Baseline {
     run_id: String,
+    checkpoint: &'static str,
     digest: String,
     identity: EngineIdentity,
     scores: BTreeMap<String, Score>,
@@ -274,6 +296,12 @@ impl Baseline {
             .context("missing baseline run ID")?;
         arm.verify_matched(&serde_json::from_value(r["arm_spec"].clone())?)?;
         let identity: EngineIdentity = serde_json::from_value(r["engine_identity"].clone())?;
+        let checkpoint = super::find_checkpoint(
+            r["candidate_id"]
+                .as_str()
+                .context("missing baseline checkpoint")?,
+        )?;
+        checkpoint.verify_model(&identity.model_id)?;
         let samples: Vec<SampleMeasurement> = serde_json::from_value(r["samples"].clone())?;
         let n = panel.items.len();
         ensure!(
@@ -291,6 +319,7 @@ impl Baseline {
         );
         Ok(Self {
             run_id: run_id.to_owned(),
+            checkpoint: checkpoint.id,
             digest: sha256_hex(raw),
             identity,
             scores,
@@ -302,11 +331,29 @@ impl Baseline {
         ensure!(
             self.identity.binary_sha256 == current.binary_sha256
                 && self.identity.engine_build == current.engine_build
+                && self.identity.weights_scheme == current.weights_scheme
+                && self.identity.config_sha256 == current.config_sha256
                 && self.identity.quantization == current.quantization
                 && self.identity.tokenizer_sha256 == current.tokenizer_sha256
                 && self.identity.chat_template_sha256 == current.chat_template_sha256,
             "paired arms require matching engine, tokenizer, template and quantization metadata"
         );
+        if self.identity.weights_sha256 == current.weights_sha256 {
+            super::find_checkpoint(self.checkpoint)?
+                .verify_model(&current.model_id)
+                .context("identical weights cannot establish a cross-checkpoint comparison")?;
+            ensure!(
+                self.identity.base_model_sha256 == current.base_model_sha256
+                    && self.identity.identity_sha256 == current.identity_sha256,
+                "inconsistent identity for repeated weights"
+            );
+        } else {
+            ensure!(
+                self.identity.base_model_sha256 != current.base_model_sha256
+                    && self.identity.identity_sha256 != current.identity_sha256,
+                "different weights share a checkpoint or served identity"
+            );
+        }
         Ok(())
     }
 
@@ -319,6 +366,13 @@ impl Baseline {
         ensure!(
             !samples.is_empty() && samples.len() == self.scores.len(),
             "candidate count mismatch"
+        );
+        let requests: HashSet<_> = self.scores.values().map(|s| s.request.as_str()).collect();
+        ensure!(
+            samples
+                .values()
+                .all(|s| !requests.contains(s.request.as_str())),
+            "both arms contain a shared request"
         );
         let (mut n10, mut n01) = (0, 0);
         for (id, s) in &samples {
@@ -344,6 +398,8 @@ impl Baseline {
         ensure!(self.scores.is_empty(), "missing candidate items");
         Ok(
             json!({"baseline_run_id":self.run_id, "baseline_sha256":self.digest,
+           "baseline_candidate_id":self.checkpoint, "baseline_weights_sha256":self.identity.weights_sha256,
+           "same_weights_digest":self.identity.weights_sha256 == current.weights_sha256,
            "n":samples.len(), "n10":n10, "n01":n01, "ties":samples.len()-n10-n01,
            "p_value":mcnemar_exact_p(n10,n01)}),
         )
@@ -360,6 +416,10 @@ mod tests {
 
     #[test]
     fn reference_and_id_validation_precedes_scoring() -> Result<()> {
+        let official = A.replace("\"expected\"", "\"expected_answer\"");
+        assert_eq!(Panel::parse(A)?.grading, Panel::parse(&official)?.grading);
+        let conflict = official.replacen('{', "{\"expected\":\"different\",", 1);
+        assert!(Panel::parse(&conflict).is_err());
         let panel = Panel::parse(&format!("{A}\n{B}"))?;
         assert!(panel.items[0].grade(" 42\n")?);
         assert!(!panel.items[0].grade("142")?);
@@ -410,8 +470,8 @@ mod tests {
     fn comparison_uses_every_item_once_and_never_imputes_a_tie() -> Result<()> {
         let digest = |v: &str| sha256_hex(v.as_bytes());
         let engine: EngineIdentity = serde_json::from_value(json!({
-            "model_id": "base", "engine_version": env!("CARGO_PKG_VERSION"),
-            "base_model_sha256": digest(A), "weights_sha256": digest(B),
+            "model_id": "zen7_current", "engine_version": env!("CARGO_PKG_VERSION"),
+            "base_model_sha256": digest(A), "weights_sha256": digest(B), "weights_scheme":"file",
             "binary_sha256": digest(env!("CARGO_PKG_VERSION")), "runtime_state": [],
             "identity_sha256": digest(concat!(file!(),":engine")),
             "tokenizer_sha256": digest("tokenizer")
@@ -445,7 +505,7 @@ mod tests {
             sample(&panel.items[0], "142"),
             sample(&panel.items[1], "ANSWER: A"),
         ];
-        let raw = json!({"schema":SCHEMA, "run_id":"r", "mode":"exploratory","study_id":"study","execution_evidence_complete":true,
+        let raw = json!({"schema":SCHEMA, "run_id":"r", "candidate_id":"zen7_current", "mode":"exploratory","study_id":"study","execution_evidence_complete":true,
           "qualification_status":"unverified_exploratory","publishable":false,
             "benchmark_id":"suite","exclusion_manifest":EXCLUSION_MANIFEST,"trainable":false,
             "completion":"complete","planned":2,"n":2,"passed":1,"pass_rate":0.5,"engine_identity":engine,
@@ -456,10 +516,21 @@ mod tests {
             let xs: Vec<SampleMeasurement> = serde_json::from_value(v)?;
             read(&raw)?.compare(panel.measure(&xs, &engine, &spec)?, &engine)
         };
-        let tally = compare(json!([
+        let mut replay = json!([
             sample(&panel.items[0], "42"),
             sample(&panel.items[1], "ANSWER: B")
-        ]))?;
+        ]);
+        assert!(compare(replay.clone()).is_err());
+        for (i, s) in replay.as_array_mut().unwrap().iter_mut().enumerate() {
+            s["request_id"] = json!(digest(&format!("repeat-{i}")));
+        }
+        let tally = compare(replay.clone())?;
+        assert_eq!(tally["same_weights_digest"], true);
+        let mut wrong = engine.clone();
+        wrong.model_id = "zen7_10k".into();
+        assert!(read(&raw)?.check_engine(&wrong).is_err());
+        wrong.weights_sha256 = Some(digest("another checkpoint"));
+        assert!(read(&raw)?.check_engine(&wrong).is_err());
         assert_eq!(
             (
                 tally["n10"].as_u64(),
@@ -482,6 +553,10 @@ mod tests {
         }
         for (pointer, change) in [
             ("/study_id", json!("other")),
+            ("/candidate_id", json!("zen7_10k")),
+            ("/engine_identity/model_id", json!("zen7_10k")),
+            ("/samples/0/wall_ms", json!(10001.0)),
+            ("/samples/0/throughput_tok_s", json!(5000.0)),
             ("/mode", json!("confirmatory")),
             ("/publishable", json!(true)),
             ("/execution_evidence_complete", json!(false)),
@@ -512,14 +587,14 @@ mod tests {
             *edited.pointer_mut(pointer).unwrap() = change;
             assert!(read(&edited).is_err(), "accepted mutation at {pointer}");
         }
-        let mut different = json!(samples);
+        let mut different = replay.clone();
         different[0]["execution"]["reasoning_budget"] = json!(0);
         assert!(compare(different).is_err());
-        let mut unknown = json!(samples);
+        let mut unknown = replay.clone();
         unknown[0]["execution"]["controls"]["backend"] = json!("unknown");
         assert!(compare(unknown).is_err());
         for field in ["input_ids_sha256", "sampling_sha256"] {
-            let mut other = json!(samples);
+            let mut other = replay.clone();
             other[0]["execution"]["run"][field] = json!(digest("different"));
             assert!(compare(other).is_err());
         }

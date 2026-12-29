@@ -30,6 +30,10 @@ impl Report {
             "trainable": false,
             "checkpoint_sha256": measurement["engine_identity"]["base_model_sha256"],
             "identity_sha256": measurement["engine_identity"]["identity_sha256"],
+            "weights_sha256": measurement["engine_identity"]["weights_sha256"],
+            "weights_scheme": measurement["engine_identity"]["weights_scheme"],
+            "binary_sha256": measurement["engine_identity"]["binary_sha256"],
+            "tokenizer_sha256": measurement["engine_identity"]["tokenizer_sha256"],
             "protocol_sha256": sha256_hex(&serde_json::to_vec(&(
                 &measurement["schema"], &measurement["grading_digest"],
                 &measurement["arm_spec"], &measurement["exclusion_manifest"]
@@ -50,6 +54,9 @@ impl Report {
                 "n": p.get("n"), "n10": p.get("n10"), "n01": p.get("n01"),
                 "ties": p.get("ties"), "p_value": p.get("p_value"),
                 "baseline_sha256": p.get("baseline_sha256"),
+                "baseline_candidate_id": p.get("baseline_candidate_id"),
+                "baseline_weights_sha256": p.get("baseline_weights_sha256"),
+                "same_weights_digest": p.get("same_weights_digest"),
             })),
         });
         let bytes = serde_json::to_vec(&summary)?;

@@ -55,6 +55,7 @@ pub struct CurveEvalArgs {
     #[arg(long = "baseline-results")]
     pub baseline_results: Option<PathBuf>,
     /// Raise the drift estimate conservatively. Cannot replace missing evidence.
+    /// Local drift can block promotion. Only Science evidence can establish a pass.
     #[arg(long = "canary-drift-pp")]
     pub canary_drift_pp: Option<f64>,
     #[arg(long = "max-tokens", default_value_t = 1024)]
@@ -123,6 +124,8 @@ pub struct EngineIdentity {
     pub model_id: String,
     pub identity_sha256: Option<String>,
     pub weights_sha256: Option<String>,
+    pub weights_scheme: Option<String>,
+    pub config_sha256: Option<String>,
     pub tokenizer_sha256: Option<String>,
     pub chat_template_sha256: Option<String>,
     pub adapter_sha256: Option<String>,
@@ -139,6 +142,7 @@ fn exact() -> String {
 pub struct EvalItem {
     pub id: String,
     pub prompt: String,
+    #[serde(alias = "expected_answer")]
     pub expected: String,
     #[serde(default = "exact")]
     pub grader: String,
@@ -382,6 +386,12 @@ async fn stream_chat_completion(
     }
     let wall_ms = elapsed.as_secs_f64() * 1000.0;
     let tokens = response.finish()?;
+    if response.model.as_deref().is_some_and(|id| id != model) {
+        bail!("completion came from a different model");
+    }
+    if tokens > u64::from(spec.max_tokens) {
+        bail!("response exceeded the recorded token budget");
+    }
     if wall_ms <= 0.0 {
         bail!("no measurable response duration");
     }
@@ -456,6 +466,7 @@ async fn file_report(
 
 pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path) -> Result<Value> {
     let target = find_checkpoint(&args.checkpoint)?;
+    target.verify_model(&args.model)?;
     if let Some(out) = &args.out {
         if out.try_exists()? || out.is_symlink() {
             bail!("choose a new path for private curve evidence");
@@ -463,7 +474,8 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
     }
     let suite = validate_suite(&args.suite)?;
     let base = validate_direct_engine_target(&args.engine_url, &args.model)?;
-    if args.study.trim().is_empty()
+    if args.study.chars().any(char::is_control)
+        || args.study.trim().is_empty()
         || args.study.trim() != args.study
         || args.study.contains(['/', '\\'])
         || args.seed > i64::MAX as u64
@@ -526,8 +538,10 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
             ));
             break;
         }
-        if baseline.is_some()
-            && (sample.execution.is_none() || !requests.insert(sample.request_id.clone()))
+        if sample.request_id.is_empty()
+            || sample.request_id.trim() != sample.request_id
+            || !requests.insert(sample.request_id.clone())
+            || (baseline.is_some() && sample.execution.is_none())
         {
             problem = Some((
                 "invalid_execution",
@@ -538,13 +552,22 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
         samples.push(sample);
     }
     let n = samples.len();
-    let measured = panel.measure(&samples, &identity, &arm_spec);
-    let execution_evidence_complete = measured.is_ok();
+    let mut execution_evidence_complete = false;
     let mut mcnemar = None;
-    if let Some(b) = baseline.filter(|_| problem.is_none()) {
-        match measured.and_then(|m| b.compare(m, &identity)) {
-            Ok(result) => mcnemar = Some(result),
-            Err(err) => problem = Some(("incomparable_pair", err)),
+    // A legacy text-only stream can support an exploratory diagnostic. Never
+    // downgrade a partial or contradictory execution record to a text-only run.
+    if problem.is_none() && (baseline.is_some() || samples.iter().any(|s| s.execution.is_some())) {
+        match panel.measure(&samples, &identity, &arm_spec) {
+            Err(err) => problem = Some(("invalid_execution", err)),
+            Ok(measured) => {
+                execution_evidence_complete = true;
+                if let Some(b) = baseline {
+                    match b.compare(measured, &identity) {
+                        Ok(result) => mcnemar = Some(result),
+                        Err(err) => problem = Some(("incomparable_pair", err)),
+                    }
+                }
+            }
         }
     }
     let run_id = format!(

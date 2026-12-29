@@ -85,6 +85,7 @@ impl Execution {
 pub(super) struct Completion {
     pending: Vec<u8>,
     pub id: Option<String>,
+    pub model: Option<String>,
     pub answer: String,
     pub usage: Option<u64>,
     pub execution: Option<Execution>,
@@ -118,7 +119,22 @@ impl Completion {
                 chunk.is_object() && chunk["error"].is_null(),
                 "engine stream returned an error"
             );
-            if let Some(id) = chunk["id"].as_str().filter(|s| !s.trim().is_empty()) {
+            if !chunk["model"].is_null() {
+                let model = chunk["model"]
+                    .as_str()
+                    .filter(|m| !m.trim().is_empty())
+                    .context("invalid served model")?;
+                ensure!(
+                    self.model.as_deref().is_none_or(|m| m == model),
+                    "mixed served models"
+                );
+                self.model.get_or_insert_with(|| model.to_owned());
+            }
+            if !chunk["id"].is_null() {
+                let id = chunk["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && *s == s.trim())
+                    .context("invalid engine request ID")?;
                 ensure!(
                     self.id.as_deref().is_none_or(|old| old == id),
                     "mixed response IDs in engine stream"
@@ -136,15 +152,21 @@ impl Completion {
                     chunk["choices"].as_array().is_some_and(Vec::is_empty),
                     "usage must be a separate terminal chunk"
                 );
-                self.execution = if self.stopped && !self.missing_id {
-                    Execution::read(&chunk)
-                } else {
-                    None
-                };
-                let run = &chunk["usage"]["run"];
-                if !run.is_null() {
-                    ensure!(run.is_object(), "invalid execution record");
-                    self.identity = run["identity_sha256"].as_str().map(str::to_owned);
+                // Text-only streams carry a usage count. If the engine
+                // supplied execution evidence, require the full record.
+                if !chunk["usage"]["run"].is_null()
+                    || !chunk["usage"]["execution"].is_null()
+                    || !chunk["served_identity"].is_null()
+                    || !chunk["x_hanzo_memory_usage"].is_null()
+                {
+                    ensure!(
+                        self.stopped && !self.missing_id,
+                        "missing request binding for engine usage"
+                    );
+                    let evidence = Execution::read(&chunk)
+                        .context("incomplete or inconsistent execution evidence")?;
+                    self.identity = Some(evidence.run.identity_sha256.clone());
+                    self.execution = Some(evidence);
                 }
             }
             let choices = &chunk["choices"];
@@ -160,6 +182,8 @@ impl Completion {
             ensure!(!self.stopped, "choice after generation finished");
             ensure!(
                 choice.is_object()
+                    && choice["text"].is_null()
+                    && choice["delta"].is_object()
                     && choice["delta"]["tool_calls"].is_null()
                     && choice["delta"]["function_call"].is_null(),
                 "unexpected non-text choice"
@@ -169,12 +193,7 @@ impl Completion {
             }
             self.stopped = choice["finish_reason"] == "stop";
             // Never give credit for a draft answer in reasoning_content.
-            let content = &choice["delta"]["content"];
-            let text = if content.is_null() {
-                &choice["text"]
-            } else {
-                content
-            };
+            let text = &choice["delta"]["content"];
             if !text.is_null() {
                 self.answer
                     .push_str(text.as_str().context("non-text engine delta")?);
@@ -237,7 +256,13 @@ mod tests {
             }
             response.finish()
         };
+        const STOP: &str =
+            "data: {\"id\":\"one\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        const BAD_USAGE: &str = "data: {\"id\":\"one\",\"choices\":[],\"usage\":{\"completion_tokens\":1,\"run\":{\"output_tokens\":2}}}\n\n";
+        const TEXT: &str = "data: {\"id\":\"one\",\"choices\":[{\"text\":\"7\",\"delta\":{\"content\":null}}]}\n\n";
         for parts in [
+            vec![FIRST, STOP, BAD_USAGE, END],
+            vec![TEXT, STOP, USAGE, END],
             vec![FIRST, USAGE, END],
             vec![FIRST, USAGE],
             vec![FIRST, END],

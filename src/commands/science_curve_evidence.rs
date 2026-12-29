@@ -1,8 +1,8 @@
 //! Only an enriched Science page can attest a curve suite. The underlying
 //! Research listing also contains proposals, interrupted work and baselines.
 use super::{find_checkpoint, normalize_sha256_64, Method, PromotionGate, Seam, CURVE_SUITES};
+use crate::commands::science::target;
 use crate::commands::science_highlevel::run_has_verified_provenance;
-use crate::commands::{product::enc, science::target};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
@@ -19,7 +19,6 @@ struct Evidence {
     suites: BTreeSet<String>,
     receipts: HashSet<String>,
     checkpoint: Option<String>,
-    canary_drift_pp: Option<f64>,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -125,19 +124,6 @@ impl Evidence {
                 target::checkpoint(row) == Some(checkpoint.as_str()),
                 "inconsistent checkpoint identity"
             );
-            for m in row["measures"]
-                .as_array()
-                .context("missing suite measurements")?
-            {
-                if m["metric"] == "protected_canary_drift_pp" {
-                    let d = m["value"]
-                        .as_f64()
-                        .filter(|v| v.is_finite() && v.abs() <= 100.)
-                        .context("invalid protected canary drift")?;
-                    self.canary_drift_pp =
-                        Some(self.canary_drift_pp.unwrap_or_default().max(d.abs()));
-                }
-            }
             let receipt = normalize_sha256_64(text(row, "receipt_sha256")?, "receipt")?;
             ensure!(
                 normalize_sha256_64(text(row, "version")?, "version")? == checkpoint
@@ -164,18 +150,24 @@ pub(crate) async fn fetch_promotion_gate(
         !study.trim().is_empty() && study.trim() == study,
         "expected one study ID"
     );
-    // Only measurements on qualified, checkpoint-bound suites can establish drift.
-    ensure!(drift.is_none_or(|v| v.is_finite()), "invalid canary drift");
+    // A local observation may veto promotion. Only independently verified
+    // checkpoint evidence may establish the protected canary result.
+    if let Some(v) = drift {
+        ensure!(
+            v.is_finite() && v.abs() <= super::super::MAX_CANARY_DRIFT_PP,
+            "local canary drift is invalid or exceeds the promotion limit"
+        );
+    }
     let mut evidence = Evidence::default();
     let mut cursor = None::<String>;
     for _ in 0..MAX_PAGES {
         let mut query = vec![
-            format!("study={}", enc(study)),
+            format!("study={study}"),
             "project=default".into(),
             format!("limit={PAGE}"),
         ];
         if let Some(ref c) = cursor {
-            query.push(format!("cursor={}", enc(c)));
+            query.push(format!("cursor={c}"));
         }
         let result = seam
             .send_json(
@@ -191,9 +183,9 @@ pub(crate) async fn fetch_promotion_gate(
             return Ok(PromotionGate {
                 zen7_10k_evaluated: !evidence.suites.is_empty(),
                 evaluated_suites: evidence.suites.into_iter().collect(),
-                protected_canary_drift_pp: evidence
-                    .canary_drift_pp
-                    .map(|d| d.max(drift.unwrap_or_default().abs())),
+                // Science attests regression counts on training runs. Eval
+                // measures do not attest checkpoint-bound drift in points.
+                protected_canary_drift_pp: None,
             });
         }
     }
