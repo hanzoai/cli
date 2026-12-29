@@ -503,7 +503,7 @@ pub struct QuasarServiceLease {
     pub service: String,
     #[serde(default)]
     pub epoch: u64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(skip_deserializing)]
     pub owner_id: String,
 }
 
@@ -543,31 +543,9 @@ pub struct QuasarState {
     pub sql: Option<QuasarServiceLease>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PoAIAnchor {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub kind: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub artifact_sha256: String,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "null_as_default"
-    )]
-    pub study: String,
-    #[serde(default)]
-    pub chain_id: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub anchor_status: String,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "null_as_default"
-    )]
-    pub recorded_at: String,
-}
+#[path = "zoo_chain.rs"]
+mod chain;
+pub use chain::{ChainOut, CreditWindowStatus, PoAIAnchor};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GovernanceLinks {
@@ -577,38 +555,6 @@ pub struct GovernanceLinks {
     pub network_url: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub key_zips: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChainOut {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub status: String,
-    #[serde(default)]
-    pub cached: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "null_as_default"
-    )]
-    pub fetched_at: String,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "null_as_default"
-    )]
-    pub detail: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoo_mainnet: Option<ChainNetworkState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hanzo_mainnet: Option<ChainNetworkState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qchain: Option<QChainState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quasar: Option<QuasarState>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub poai_anchors: Vec<PoAIAnchor>,
-    #[serde(default)]
-    pub governance: GovernanceLinks,
 }
 
 // ── Shared Memory Banks & Open Network Social Commons ────────────────────────

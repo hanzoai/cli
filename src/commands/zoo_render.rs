@@ -697,6 +697,9 @@ pub fn render_federated(fed: &FederatedOut) -> String {
     out
 }
 
+#[path = "zoo_credits.rs"]
+mod credits;
+
 pub fn render_chain(chain: &ChainOut) -> String {
     let status = match chain.status.as_str() {
         "live" | "degraded" => chain.status.as_str(),
@@ -738,9 +741,7 @@ pub fn render_chain(chain: &ChainOut) -> String {
     } else {
         out.push_str("  Quasar: unavailable\n");
     }
-    if !chain.poai_anchors.is_empty() {
-        out.push_str(&format!("  PoAI Anchors: {}\n", chain.poai_anchors.len()));
-    }
+    credits::render(&mut out, chain);
     out
 }
 
