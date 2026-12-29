@@ -28,11 +28,11 @@ impl Probe {
         if status != 200 && !degraded {
             return json!({"error": format!("CD request failed (HTTP {status})")});
         }
-        let Some(body) = payload(body) else {
+        let Some(body) = payload(&body) else {
             return json!({"error":format!("CD report is unavailable (HTTP {status})")});
         };
         match self {
-            Self::Health => health_read(status, &body),
+            Self::Health => health_read(status, body),
             Self::Plane => inventory(body),
         }
     }
@@ -67,8 +67,8 @@ fn health_read(status: u16, body: &Value) -> Value {
 
 // Accept the raw resource or a successful Cloud envelope. A diagnostic can
 // contain cluster details, so failures return only client-owned messages.
-fn payload(mut body: Value) -> Option<Value> {
-    let obj = body.as_object_mut()?;
+fn payload(mut body: &Value) -> Option<&Value> {
+    let obj = body.as_object()?;
     if obj.contains_key("data") {
         if obj
             .keys()
@@ -77,9 +77,9 @@ fn payload(mut body: Value) -> Option<Value> {
         {
             return None;
         }
-        body = body["data"].take();
+        body = &body["data"];
     }
-    (body.is_object() && !partial(&body)).then_some(body)
+    (body.is_object() && !partial(body)).then_some(body)
 }
 
 fn partial(body: &Value) -> bool {
@@ -170,21 +170,21 @@ fn release_error(rows: &Value) -> bool {
 
 pub(super) fn release_history(data: Value, name: &str) -> Result<Value> {
     let invalid = || anyhow!("Invalid or unavailable CD release history");
-    let Some(mut data) = payload(data) else {
+    let Some(data) = payload(&data) else {
         return Err(invalid());
     };
     if data.get("status").is_some() || data["name"] != name || release_error(&data["releases"]) {
         return Err(invalid());
     }
     let mut rows: Vec<Release> =
-        serde_json::from_value(data["releases"].take()).map_err(|_| invalid())?;
+        Vec::<Release>::deserialize(&data["releases"]).map_err(|_| invalid())?;
     if !check_history(&mut rows, None) {
         return Err(invalid());
     }
     Ok(json!({"name":name, "releases":rows}))
 }
 
-fn inventory(mut data: Value) -> Value {
+fn inventory(data: &Value) -> Value {
     if data.get("installed") == Some(&Value::Bool(false)) {
         return json!({"error":"Hanzo CD is not installed"});
     }
@@ -198,15 +198,16 @@ fn inventory(mut data: Value) -> Value {
     {
         return json!({"error":"Inconsistent CD inventory"});
     }
-    let Ok(mut apps) = serde_json::from_value::<Vec<Application>>(data["applications"].take())
-    else {
+    let Ok(mut apps) = Vec::<Application>::deserialize(&data["applications"]) else {
         return json!({"error":"Invalid CD inventory"});
     };
     let mut names = HashSet::new();
     for app in &mut apps {
         // Sync targets are names, even when the caller can see several namespaces.
         if !names.insert(&app.name)
-            || app.release < 1
+            // store.upsert records 0 before the first release goes live.
+            || app.release < 0
+            || (app.release == 0 && app.releases.is_empty())
             || [&app.name, &app.namespace]
                 .iter()
                 .any(|s| s.trim() != s.as_str() || validate_app_name(s).is_err())
@@ -228,12 +229,152 @@ fn inventory(mut data: Value) -> Value {
     json!({"applications": apps})
 }
 
-pub(super) fn application_names(plane: &Value) -> Result<Vec<&str>> {
+// A successful HTTP exchange alone cannot confirm a state change. Do not retry
+// a write whose response is incomplete. The SQL transaction may have committed.
+#[derive(Deserialize)]
+pub(super) struct Deployment {
+    pub app: String,
+    pub namespace: String,
+    pub kind: String,
+    pub release: i64,
+    pub state: String,
+    pub objects: i64,
+}
+
+// The SQL name is assigned by resolveDeployTarget, not necessarily the slug.
+// Mirror sdk/kube.Owner and apps/deploy/adapt.go:tenantCDAppName, including
+// long names. The IAM scope and namespace are still chosen by Cloud.
+fn target_app(ns: &str, slug: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let owner = ns.strip_prefix("tenant-").or_else(|| {
+        let rest = ns.strip_prefix("ml-")?;
+        match rest.split_once("--") {
+            Some((_, "")) => None,
+            Some((org, _)) => Some(org),
+            None => Some(rest),
+        }
+    });
+    let Some(org) = owner.filter(|s| !s.is_empty()) else {
+        return slug.to_owned();
+    };
+    let candidate = format!("{org}-{slug}");
+    if validate_app_name(&candidate).is_ok() {
+        return candidate;
+    }
+    let digest = Sha256::digest(format!("{org}/{slug}"));
+    let prefix = candidate[..candidate.len().min(63 - 9)].trim_end_matches('-');
+    let prefix = if prefix.is_empty() { "app" } else { prefix };
+    format!(
+        "{prefix}-{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+pub(super) fn deployment(
+    body: &Value,
+    slug: &str,
+    namespace: Option<&str>,
+    kind: &str,
+) -> Result<Deployment> {
+    let invalid = || anyhow!("Deployment unconfirmed. Check CD releases before retrying.");
+    let value = payload(body).ok_or_else(invalid)?;
+    let receipt = Deployment::deserialize(value).map_err(|_| invalid())?;
+    let ns = receipt.namespace.as_str();
+    if value.get("status").is_some()
+        || value.get("reason").is_some()
+        || receipt.state != "pending"
+        || receipt.release <= 0
+        || receipt.objects <= 0
+        || receipt.kind != kind.trim().to_ascii_lowercase()
+        || validate_app_name(slug).is_err()
+        || ns.trim() != ns
+        || validate_app_name(ns).is_err()
+        || namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| s != ns)
+        || receipt.app != target_app(ns, slug.trim())
+    {
+        return Err(invalid());
+    }
+    Ok(receipt)
+}
+
+// Adoption records an already live release. Re-adoption can advance its number.
+pub(super) fn adopted(body: &Value) -> Result<i64> {
+    let invalid = || anyhow!("Adoption unconfirmed. Check CD releases before retrying.");
+    let value = payload(body).ok_or_else(invalid)?;
+    let row = Release::deserialize(value).map_err(|_| invalid())?;
+    if value.get("status").is_some()
+        || row.number < 1
+        || !row.current
+        || row.state != "live"
+        || !row.reason.is_empty()
+        || row.created_at.trim().is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(row.number)
+}
+
+// A sync/rollback returns the current application projection. The reported
+// revision can still be the previous release while the new one is pending.
+pub(super) fn sync_report<'a>(
+    body: &'a Value,
+    name: &str,
+    namespace: Option<&str>,
+) -> Result<(&'a str, &'a str, &'a str)> {
+    let invalid = || anyhow!("Sync unconfirmed. Check CD status before retrying.");
+    let app = payload(body).ok_or_else(invalid)?;
+    let metadata = &app["metadata"];
+    let status = &app["status"];
+    let sync = &status["sync"];
+    let health = &status["health"];
+    if app["apiVersion"] != "argoproj.io/v1alpha1"
+        || app["kind"] != "Application"
+        || metadata["name"] != name.trim()
+        || metadata["namespace"]
+            .as_str()
+            .is_none_or(|ns| ns.trim().is_empty() || ns.chars().any(char::is_control))
+        || namespace.is_some_and(|ns| metadata["namespace"] != ns)
+        || [metadata, status, sync, health].into_iter().any(partial)
+    {
+        return Err(invalid());
+    }
+    let sync_status = sync["status"].as_str().ok_or_else(invalid)?;
+    let health_status = health["status"].as_str().ok_or_else(invalid)?;
+    let revision = match sync.get("revision") {
+        None => "",
+        Some(Value::String(s)) if !s.chars().any(char::is_control) => s,
+        _ => return Err(invalid()),
+    };
+    // Batch reconciliation starts from SQL inventory only. An App CR of
+    // the same name also answers sync, but carries its own labels and UID.
+    if namespace.is_some()
+        && (metadata.get("uid").is_some()
+            || metadata.get("labels").is_some()
+            || !revision.parse::<i64>().is_ok_and(|n| n >= 0))
+    {
+        return Err(invalid());
+    }
+    if !matches!(sync_status, "Synced" | "OutOfSync" | "Unknown")
+        || !matches!(
+            health_status,
+            "Healthy" | "Progressing" | "Degraded" | "Missing" | "Suspended" | "Unknown"
+        )
+    {
+        return Err(invalid());
+    }
+    Ok((sync_status, revision, health_status))
+}
+
+pub(super) fn application_targets(plane: &Value) -> Result<Vec<(&str, &str)>> {
     plane["applications"]
         .as_array()
         .and_then(|apps| {
             apps.iter()
-                .map(|a| a["name"].as_str())
+                .map(|a| Some((a["name"].as_str()?, a["namespace"].as_str()?)))
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or_else(|| anyhow!("Missing CD application inventory"))
@@ -283,6 +424,143 @@ mod tests {
     }
 
     #[test]
+    fn first_release_has_no_current_number_until_it_goes_live() {
+        // apps/deploy/store.go upsert creates current=0. It stays zero on failure.
+        let mut plane = inventory();
+        let app = &mut plane["applications"][0];
+        app["release"] = json!(0);
+        app["sync"] = json!("Unknown");
+        app["health"] = json!("Unknown");
+        app["releases"] = json!([{
+            "number":1,"current":false,"state":"pending","author":"operator",
+            "images":[],"createdAt":"2026-12-28T17:00:00Z"
+        }]);
+        for state in ["pending", "rolling", "failed"] {
+            plane["applications"][0]["releases"][0]["state"] = json!(state);
+            let report = Probe::Plane.parse(200, plane.clone());
+            assert_eq!(report["applications"][0]["release"], 0);
+            assert_eq!(application_targets(&report).unwrap(), [("cloud", "hanzo")]);
+            assert!(render_gitops_lines(&report)[1].contains("none"));
+        }
+        plane["applications"][0]["releases"][0]["current"] = json!(true);
+        assert!(Probe::Plane
+            .parse(200, plane.clone())
+            .get("error")
+            .is_some());
+        plane["applications"][0]["releases"] = json!([]);
+        assert!(Probe::Plane.parse(200, plane).get("error").is_some());
+    }
+
+    #[test]
+    fn deploy_reply_binds_the_compiled_target_kind_and_sql_release() {
+        // Contract from apps/deploy/adapt_test.go, client.DeployApplyOut.
+        let image = json!({
+            "app":"acme-api", "namespace":"tenant-acme", "kind":"image",
+            "state":"pending", "release":1, "objects":4
+        });
+        let check = |body: &Value| deployment(body, "api", Some("tenant-acme"), "image");
+        assert_eq!(check(&image).unwrap().objects, 4);
+        assert!(check(&json!({"status":"ok","data":image})).is_ok());
+        assert!(check(&json!({})).is_err());
+        assert!(check(&json!({"status":"failed","data":image})).is_err());
+        for (field, bad) in [
+            ("release", json!(0)),
+            ("objects", json!(0)),
+            ("kind", json!("fn")),
+            ("app", json!("acme-other")),
+            ("namespace", json!("tenant-other")),
+            ("state", json!("failed")),
+            ("partial", json!(true)),
+        ] {
+            let mut row = image.clone();
+            row[field] = bad;
+            assert!(check(&row).is_err());
+        }
+        assert_eq!(target_app("ml-acme--research", "api"), "acme-api");
+        assert_eq!(target_app("hanzo", "api"), "api");
+        let long = "a".repeat(63);
+        assert_eq!(
+            target_app("tenant-acme", &long),
+            "acme-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-eb6e6d31"
+        );
+        let mut mismatch = image.clone();
+        mismatch["app"] = json!("other-api");
+        mismatch["namespace"] = json!("tenant-other");
+        assert!(check(&mismatch).is_err());
+    }
+
+    #[test]
+    fn adoption_needs_a_current_live_release_and_can_advance_its_number() {
+        let release = json!({"number":2, "state":"live", "current":true,
+            "author":"operator","createdAt":"2026-12-28T17:00:00Z","images":[]});
+        assert_eq!(adopted(&release).unwrap(), 2);
+        assert!(adopted(&json!({})).is_err());
+        for (key, bad) in [
+            ("current", json!(false)),
+            ("number", json!(0)),
+            ("state", json!("pending")),
+        ] {
+            let mut invalid = release.clone();
+            invalid[key] = bad;
+            assert!(adopted(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn batch_targets_only_sql_applications_in_the_inventory_namespace() {
+        let mut app = json!({
+            "apiVersion":"argoproj.io/v1alpha1","kind":"Application",
+            "metadata":{"name":"cloud","namespace":"hanzo"},
+            "status":{"sync":{"status":"Unknown","revision":"0"},
+                      "health":{"status":"Unknown"}}
+        });
+        let matches = |v: &Value| sync_report(v, "cloud", Some("hanzo")).is_ok();
+        assert!(matches(&app));
+        let meta = app["metadata"].clone();
+        for (key, value) in [
+            ("uid", json!("u1")),
+            ("labels", json!({"hanzo.ai/site":"cloud"})),
+            ("namespace", json!("other")),
+            ("name", json!("other")),
+        ] {
+            app["metadata"] = meta.clone();
+            app["metadata"][key] = value;
+            assert!(!matches(&app));
+        }
+        app["metadata"] = meta;
+        for revision in [json!("v1"), json!("-1"), json!(null)] {
+            app["status"]["sync"]["revision"] = revision;
+            assert!(!matches(&app));
+        }
+    }
+
+    #[test]
+    fn sync_identifies_the_returned_application_without_asserting_completion() {
+        let mut app = json!({
+            "apiVersion":"argoproj.io/v1alpha1","kind":"Application",
+            "metadata":{"name":"cloud","namespace":"hanzo"},
+            "status":{"sync":{"status":"OutOfSync","revision":"1"},
+                      "health":{"status":"Degraded"},"resources":[]}
+        });
+        let check =
+            |v: &Value| sync_report(v, "cloud", Some("hanzo")).map(|(s, _, _)| s.to_owned());
+        assert_eq!(check(&app).unwrap(), "OutOfSync");
+        assert!(check(&json!({})).is_err());
+        assert!(sync_report(&app, "other", None).is_err());
+        assert!(sync_report(&app, "cloud", Some("other")).is_err());
+        app["metadata"]["labels"] = json!({"hanzo.ai/instance":"cloud"});
+        assert!(check(&app).is_err());
+        app["status"]["sync"] = json!({"status":"Unknown"});
+        // A direct App CR sync can have no observed revision.
+        assert_eq!(
+            sync_report(&app, "cloud", None).unwrap(),
+            ("Unknown", "", "Degraded")
+        );
+        app["status"]["sync"] = Value::Null;
+        assert!(sync_report(&app, "cloud", None).is_err());
+    }
+
+    #[test]
     fn supports_raw_and_enveloped_sql_inventory() {
         let h = Probe::Health.parse(200, json!({"status":"ok","data":healthy()}));
         let g = Probe::Plane.parse(200, inventory());
@@ -290,10 +568,10 @@ mod tests {
         assert_eq!(h, healthy());
         assert_eq!(health_line(&h), "cd health: ok (k8s=true crd=true)");
         assert!(require_reads(&[(Probe::Health, &h), (Probe::Plane, &g)]).is_ok());
-        assert_eq!(application_names(&g).unwrap(), ["cloud"]);
+        assert_eq!(application_targets(&g).unwrap(), [("cloud", "hanzo")]);
         let empty = Probe::Plane.parse(200, json!({"status":"success","data":{"applications":[]}}));
         assert_eq!(empty, json!({"applications":[]}));
-        assert!(application_names(&empty).unwrap().is_empty());
+        assert!(application_targets(&empty).unwrap().is_empty());
         assert_eq!(short_rev("12345678é1"), "12345678é");
     }
 
@@ -365,7 +643,7 @@ mod tests {
         ] {
             let g = Probe::Plane.parse(200, data);
             assert!(require_reads(&[(Probe::Plane, &g)]).is_err());
-            assert!(application_names(&g).is_err());
+            assert!(application_targets(&g).is_err());
             assert!(!g.to_string().contains("private diagnostic"));
         }
         for key in [
@@ -379,7 +657,7 @@ mod tests {
         ] {
             let mut data = inventory();
             data["applications"][0].as_object_mut().unwrap().remove(key);
-            assert!(application_names(&Probe::Plane.parse(200, data)).is_err());
+            assert!(application_targets(&Probe::Plane.parse(200, data)).is_err());
         }
     }
 
@@ -389,7 +667,7 @@ mod tests {
         let mut app = doc["applications"][0].clone();
         app["namespace"] = json!("other");
         doc["applications"].as_array_mut().unwrap().push(app);
-        assert!(application_names(&Probe::Plane.parse(200, doc)).is_err());
+        assert!(application_targets(&Probe::Plane.parse(200, doc)).is_err());
     }
 
     #[test]
@@ -404,11 +682,11 @@ mod tests {
         let mut doc = inventory();
         doc["applications"][0]["releases"] = history["releases"].clone();
         // The store sets current by matching the application's release number.
-        assert!(application_names(&Probe::Plane.parse(200, doc.clone())).is_err());
+        assert!(application_targets(&Probe::Plane.parse(200, doc.clone())).is_err());
         doc["applications"][0]["release"] = json!(2);
         assert_eq!(Probe::Plane.parse(200, doc.clone()), doc);
         doc["applications"][0]["releases"][0]["current"] = Value::Null;
-        assert!(application_names(&Probe::Plane.parse(200, doc)).is_err());
+        assert!(application_targets(&Probe::Plane.parse(200, doc)).is_err());
     }
 
     #[test]

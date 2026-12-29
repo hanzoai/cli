@@ -143,11 +143,12 @@ pub(crate) fn validate_revision(raw: &str) -> Result<&str> {
     Ok(rev)
 }
 
+fn application_path(name: &str) -> Result<String> {
+    Ok(format!("/v1/cd/applications/{}", validate_app_name(name)?))
+}
+
 fn sync_path(name: &str) -> Result<String> {
-    Ok(format!(
-        "/v1/cd/applications/{}/sync",
-        validate_app_name(name)?
-    ))
+    Ok(format!("{}/sync", application_path(name)?))
 }
 
 fn releases_path(name: &str) -> Result<String> {
@@ -426,7 +427,13 @@ fn render_gitops_lines(plane: &Value) -> Vec<String> {
         let release = app
             .get("release")
             .and_then(Value::as_i64)
-            .map(|n| format!("r{n}"))
+            .map(|n| {
+                if n == 0 {
+                    "none".to_owned()
+                } else {
+                    format!("r{n}")
+                }
+            })
             .unwrap_or_else(|| short_rev(s("revision")).to_string());
         let sync = match s("sync") {
             "" => "-",
@@ -545,24 +552,17 @@ pub async fn deploy(cfg: &mut Config, args: DeployArgs) -> Result<()> {
     let data = call(&seam, Method::POST, DEPLOY_ROUTE, &[], Some(body))
         .await
         .map_err(|e| anyhow!("POST {DEPLOY_ROUTE}: {e}"))?;
+    let read::Deployment {
+        app,
+        namespace: ns,
+        kind,
+        release: rel,
+        state,
+        objects: objs,
+    } = read::deployment(&data, &args.name, args.namespace.as_deref(), &args.kind)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&data)?);
     } else {
-        let app = data
-            .get("app")
-            .and_then(Value::as_str)
-            .unwrap_or(&args.name);
-        let ns = data.get("namespace").and_then(Value::as_str).unwrap_or("-");
-        let kind = data
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or(&args.kind);
-        let rel = data.get("release").and_then(Value::as_i64).unwrap_or(0);
-        let state = data
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("pending");
-        let objs = data.get("objects").and_then(Value::as_i64).unwrap_or(0);
         println!(
             "queued release r{rel} for {app} in {ns} (kind={kind} state={state} objects={objs})"
         );
@@ -610,12 +610,11 @@ pub async fn adopt(cfg: &mut Config, args: AdoptArgs) -> Result<()> {
     let data = call(&seam, Method::POST, &path, &[], Some(body))
         .await
         .map_err(|e| anyhow!("POST {path}: {e}"))?;
+    let num = read::adopted(&data)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&data)?);
     } else {
-        let num = data.get("number").and_then(Value::as_i64).unwrap_or(1);
-        let state = data.get("state").and_then(Value::as_str).unwrap_or("live");
-        println!("adopted {} in {ns} as release r{num} ({state})", args.name);
+        println!("adopted {} in {ns} as release r{num} (live)", args.name);
     }
     Ok(())
 }
@@ -636,21 +635,10 @@ pub async fn sync(
     let data = call(&seam, Method::POST, &path, &[], Some(body))
         .await
         .map_err(|e| anyhow!("POST {path}: {e}"))?;
+    let (sync_status, rev, health) = read::sync_report(&data, name, None)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&data)?);
     } else {
-        let sync_status = data
-            .pointer("/status/sync/status")
-            .and_then(Value::as_str)
-            .unwrap_or("queued");
-        let rev = data
-            .pointer("/status/sync/revision")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let health = data
-            .pointer("/status/health/status")
-            .and_then(Value::as_str)
-            .unwrap_or("-");
         println!(
             "sync requested: {name} (sync={sync_status} health={health} rev={})",
             short_rev(rev)
@@ -673,7 +661,7 @@ pub async fn reconcile(cfg: &mut Config, source: Option<&str>, json_out: bool) -
     let seam = open(cfg).await?;
     let plane = Probe::Plane.read(&seam).await;
     require_reads(&[(Probe::Plane, &plane)])?;
-    let apps = read::application_names(&plane)?;
+    let apps = read::application_targets(&plane)?;
     if apps.is_empty() {
         if json_out {
             println!(
@@ -685,13 +673,28 @@ pub async fn reconcile(cfg: &mut Config, source: Option<&str>, json_out: bool) -
         }
         return Ok(());
     }
+    // Name resolution prefers an App CR over a CD record. Check the whole
+    // inventory before the first write, then bind each write to its CD target.
+    for &(app, ns) in &apps {
+        let path = application_path(app)?;
+        let detail = call(&seam, Method::GET, &path, &[], None)
+            .await
+            .map_err(|e| anyhow!("GET {path}: {e}. No sync requested."))?;
+        read::sync_report(&detail, app, Some(ns))
+            .map_err(|_| anyhow!("Cannot confirm CD application {ns}/{app}. No sync requested."))?;
+    }
     let mut results = Vec::with_capacity(apps.len());
-    for app in &apps {
+    for &(app, ns) in &apps {
         let path = sync_path(app)?;
-        match call(&seam, Method::POST, &path, &[], Some(json!({}))).await {
-            Ok(v) => results.push(json!({ "app": app, "ok": true, "status": v.pointer("/status/sync/status").unwrap_or(&Value::Null) })),
-            Err(e) => results.push(json!({ "app": app, "ok": false, "error": e })),
-        }
+        let body = json!({ "expectedCDNamespace": ns });
+        let result = call(&seam, Method::POST, &path, &[], Some(body))
+            .await
+            .and_then(|v| {
+                read::sync_report(&v, app, Some(ns))
+                    .map(|(status, _, _)| json!({ "app": app, "ok": true, "status": status }))
+                    .map_err(|err| err.to_string())
+            });
+        results.push(result.unwrap_or_else(|e| json!({ "app": app, "ok": false, "error": e })));
     }
     let failed = results.iter().any(|r| r["ok"] != true);
     if json_out {
@@ -771,6 +774,11 @@ mod tests {
 
     #[test]
     fn paths_format_cleanly() {
+        assert_eq!(
+            application_path("cloud").unwrap(),
+            "/v1/cd/applications/cloud"
+        );
+        assert!(application_path("cloud/sync").is_err());
         assert_eq!(
             sync_path("universe-cd").unwrap(),
             "/v1/cd/applications/universe-cd/sync"
