@@ -399,6 +399,8 @@ pub enum ScienceCommand {
     },
     /// 6-checkpoint improvement curve, matched 4-suite evaluator, and pure SSE orchestration
     Curve(crate::commands::science_curve::CurveArgs),
+    /// Model Zoo historical family inventory, lineage DAGs, certification matrix, and shared science goals (`hanzo science zoo`)
+    Zoo(crate::commands::science_zoo::ZooArgs),
     /// Recorded research artifacts (`artifacts get <sha256>`)
     Artifacts {
         #[command(subcommand)]
@@ -4269,6 +4271,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         }
         Some(ScienceCommand::Curve(opts)) => {
             crate::commands::science_curve::run(&seam, opts, default_json).await
+        }
+        Some(ScienceCommand::Zoo(opts)) => {
+            crate::commands::science_zoo::run(&seam, opts, default_json).await
         }
         Some(ScienceCommand::Artifacts {
             command: ArtifactsCommand::Get { sha256, out },

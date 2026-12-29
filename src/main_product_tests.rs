@@ -49,15 +49,15 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
             "/v1/git/repos",
         ),
         (["hanzo", "git", "keys", "list"].as_slice(), "/v1/git/keys"),
-        (["hanzo", "ci", "runs"].as_slice(), "/v1/ci/runs"),
+        (["hanzo", "ci", "runs", "list"].as_slice(), "/v1/ci/runs"),
         (
             ["hanzo", "cd", "applications", "list"].as_slice(),
-            "/v1/deploy/applications",
+            "/v1/cd/applications",
         ),
-        (["hanzo", "cd", "live"].as_slice(), "/v1/deploy/live"),
+        (["hanzo", "cd", "live"].as_slice(), "/v1/cd/live"),
         (
             ["hanzo", "cd", "clusters"].as_slice(),
-            "/v1/deploy/clusters",
+            "/v1/cd/clusters",
         ),
     ] {
         let m = merged
@@ -115,6 +115,8 @@ fn generated_cloud_products_resolve_under_cloud_and_absorbed_canonical_nouns() {
             ["hanzo", "cloud", "eval", "datasets", "list"].as_slice(),
             "/v1/eval/datasets",
         ),
+        (["hanzo", "cloud", "zoo", "families", "list"].as_slice(), "/v1/zoo/families"),
+        (["hanzo", "cloud", "zoo", "certification"].as_slice(), "/v1/zoo/certification"),
     ] {
         let m = merged
             .clone()
