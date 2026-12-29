@@ -139,11 +139,22 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             target,
             last,
             follow,
+            cursor,
+            replay_once,
             namespace,
             json,
         } => {
-            commands::lifecycle_verbs::logs(&mut config, target, last, follow, namespace, json)
-                .await?
+            commands::lifecycle_verbs::logs(
+                &mut config,
+                target,
+                last,
+                follow,
+                cursor,
+                replay_once,
+                namespace,
+                json,
+            )
+            .await?
         }
         Commands::Watch(args) => commands::watch::run(&mut config, args).await?,
         Commands::Stop {
@@ -301,6 +312,9 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
     match command {
         CdCommands::Status { json } => commands::cd::status(config, json).await,
         CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
+        CdCommands::Deploy(args) => commands::cd::deploy(config, args).await,
+        CdCommands::Releases { name, json } => commands::cd::releases(config, &name, json).await,
+        CdCommands::Adopt(args) => commands::cd::adopt(config, args).await,
         CdCommands::Sync {
             name,
             revision,
@@ -872,6 +886,9 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Plugins(args) => commands::cloud_os::run_plugins(config, args).await,
         CloudCommands::Sync(args) => commands::cloud_os::run_sync(config, args).await,
         CloudCommands::Autopilot(args) => commands::cloud_os::run_autopilot(config, args).await,
+        CloudCommands::NetworkReconcile(args) => {
+            commands::network_reconcile::run(config, args).await
+        }
     }
 }
 

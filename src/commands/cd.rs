@@ -1,25 +1,112 @@
-//! `hanzo cd` — production Hanzo CD operations over `/v1/cd/*` (and `/v1/platform/apps/{app}/diff`).
+//! `hanzo cd` (alias `hanzo deploy`) — production Hanzo CD operations over `/v1/cd/*`.
 //!
-//! Covers the operator CD operations (`status`, `gitops`, `sync`, `rollback`, `reconcile`, `diff`)
-//! alongside the generated `/v1/cd/*` read commands absorbed onto `hanzo cd`
-//! (`applications`, `clusters`, `health`, `live`, `projects`, `release`).
+//! Covers the SQL-backed `/v1/cd` release engine (`status`, `gitops`, `deploy`, `releases`,
+//! `adopt`, `sync`, `rollback`, `reconcile`, `diff`) alongside the generated `/v1/cd/*`
+//! read commands absorbed onto `hanzo cd` (`applications`, `clusters`, `health`, `live`,
+//! `projects`, `release`).
 //!
 //! Every request goes through `product::Seam` against `api.hanzo.ai` using the caller's IAM
 //! identity (e.g. `--as admin`) — zero direct kubeconfig or `:6443` access.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use clap::Args;
 use hanzo_client::{Method, Reply};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::commands::product::{envelope_error, Seam};
-use crate::commands::status::reason;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
+mod read;
+use read::{health_line, require_reads, Probe};
+
 const HEALTH_ROUTE: &str = "/v1/cd/health";
-const GITOPS_ROUTE: &str = "/v1/cd";
-const RECONCILE_ROUTE: &str = "/v1/cd/reconcile";
+const PLANE_ROUTE: &str = "/v1/cd";
+const DEPLOY_ROUTE: &str = "/v1/cd/deploy";
+
+/// Arguments for `hanzo cd deploy` (`POST /v1/cd/deploy`).
+#[derive(Args, Debug, Clone)]
+pub(crate) struct DeployArgs {
+    /// Application slug (DNS-1123 label, e.g. `api`, `web`)
+    pub name: String,
+    /// Front-door workload kind: `image`, `fn`, `compose`, `chart`, or `k8s`
+    #[arg(long, default_value = "image")]
+    pub kind: String,
+    /// OCI container image reference (required for `image` and `fn`)
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Container HTTP port
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Desired replica count
+    #[arg(long)]
+    pub replicas: Option<u32>,
+    /// Minimum replica floor for autoscaling
+    #[arg(long)]
+    pub min_scale: Option<u32>,
+    /// Maximum replica ceiling for autoscaling (>0 enables HPA)
+    #[arg(long)]
+    pub max_scale: Option<u32>,
+    /// Active ingress hostname (repeatable)
+    #[arg(long = "host")]
+    pub hosts: Vec<String>,
+    /// Plain environment variable `KEY=VALUE` (repeatable)
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// File path: compose YAML (`compose`), Helm values YAML or `.tgz` archive (`chart`), or K8s YAML (`k8s`)
+    #[arg(long, short = 'f')]
+    pub file: Option<String>,
+    /// Optional Helm override values YAML file when `--file` is a `.tgz` chart archive
+    #[arg(long)]
+    pub values: Option<String>,
+    /// Function runtime label (for `--kind fn`)
+    #[arg(long)]
+    pub runtime: Option<String>,
+    /// Function handler name (for `--kind fn`)
+    #[arg(long)]
+    pub handler: Option<String>,
+    /// Function HTTP route path (for `--kind fn`)
+    #[arg(long)]
+    pub route: Option<String>,
+    /// Target namespace (platform SuperAdmin only; tenants always target `tenant-<org>`)
+    #[arg(long)]
+    pub namespace: Option<String>,
+    /// IAM project slug (defaults to `default`)
+    #[arg(long)]
+    pub project: Option<String>,
+    /// HTTP/HTTPS health probe URL watched during rollout (repeatable)
+    #[arg(long = "probe")]
+    pub probes: Vec<String>,
+    /// Human-readable release note
+    #[arg(long)]
+    pub note: Option<String>,
+    /// Source Git commit SHA
+    #[arg(long)]
+    pub commit: Option<String>,
+    /// Print as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `hanzo cd adopt` (`POST /v1/cd/applications/{name}/adopt`).
+#[derive(Args, Debug, Clone)]
+pub(crate) struct AdoptArgs {
+    /// Application name (DNS-1123 label, e.g. `cloud`)
+    pub name: String,
+    /// Kubernetes namespace where the live objects run
+    #[arg(long)]
+    pub namespace: String,
+    /// Live object ref as `apiVersion:Kind:Name` (repeatable, e.g. `apps/v1:Deployment:cloud`)
+    #[arg(long = "object", required = true)]
+    pub objects: Vec<String>,
+    /// HTTP/HTTPS health probe URL watched during future rollouts (repeatable)
+    #[arg(long = "probe")]
+    pub probes: Vec<String>,
+    /// Print as JSON
+    #[arg(long)]
+    pub json: bool,
+}
 
 /// Validate a Kubernetes DNS-1123 application label (matches cloud's `appNameRE`).
 pub(crate) fn validate_app_name(raw: &str) -> Result<&str> {
@@ -38,7 +125,7 @@ pub(crate) fn validate_app_name(raw: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// Validate a revision string (commit SHA / release id) before sending.
+/// Validate a revision string (release number / commit SHA) before sending.
 pub(crate) fn validate_revision(raw: &str) -> Result<&str> {
     let rev = raw.trim();
     if rev.is_empty() || rev.len() > 128 {
@@ -63,11 +150,213 @@ fn sync_path(name: &str) -> Result<String> {
     ))
 }
 
+fn releases_path(name: &str) -> Result<String> {
+    Ok(format!(
+        "/v1/cd/applications/{}/releases",
+        validate_app_name(name)?
+    ))
+}
+
+fn adopt_path(name: &str) -> Result<String> {
+    Ok(format!(
+        "/v1/cd/applications/{}/adopt",
+        validate_app_name(name)?
+    ))
+}
+
 fn diff_path(app: &str) -> Result<String> {
     Ok(format!(
         "/v1/platform/apps/{}/diff",
         validate_app_name(app)?
     ))
+}
+
+fn parse_object_ref(raw: &str) -> Result<Value> {
+    let parts: Vec<&str> = raw.split(':').map(str::trim).collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        bail!("invalid --object `{raw}`: expected `apiVersion:Kind:Name` (e.g. `apps/v1:Deployment:cloud`)");
+    }
+    Ok(json!({
+        "apiVersion": parts[0],
+        "kind": parts[1],
+        "name": validate_app_name(parts[2])?,
+    }))
+}
+
+fn parse_env_pairs(pairs: &[String]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for raw in pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            bail!("invalid --env `{raw}`: expected `KEY=VALUE`");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("invalid --env `{raw}`: empty key");
+        }
+        out.push(json!({ "name": key, "value": v }));
+    }
+    Ok(out)
+}
+
+fn build_deploy_payload(args: &DeployArgs) -> Result<Value> {
+    let name = validate_app_name(&args.name)?;
+    let kind = args.kind.trim().to_ascii_lowercase();
+    let mut body = json!({
+        "app": name,
+        "kind": kind,
+    });
+    let obj = body.as_object_mut().expect("json object");
+    if let Some(ns) = args
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("namespace".into(), json!(validate_app_name(ns)?));
+    }
+    if let Some(proj) = args
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("project".into(), json!(proj));
+    }
+    if !args.probes.is_empty() {
+        obj.insert("probe".into(), json!(args.probes));
+    }
+    if let Some(note) = args
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("note".into(), json!(note));
+    }
+    if let Some(commit) = args
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("commit".into(), json!(commit));
+    }
+
+    match kind.as_str() {
+        "image" => {
+            let image = args
+                .image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("--image is required for --kind image"))?;
+            let mut spec = json!({ "image": image });
+            let sm = spec.as_object_mut().expect("object");
+            if let Some(p) = args.port {
+                sm.insert("port".into(), json!(p));
+            }
+            if let Some(r) = args.replicas {
+                sm.insert("replicas".into(), json!(r));
+            }
+            if let Some(min_s) = args.min_scale {
+                sm.insert("minScale".into(), json!(min_s));
+            }
+            if let Some(max_s) = args.max_scale {
+                sm.insert("maxScale".into(), json!(max_s));
+            }
+            if !args.hosts.is_empty() {
+                sm.insert("hosts".into(), json!(args.hosts));
+            }
+            if !args.env.is_empty() {
+                sm.insert("env".into(), json!(parse_env_pairs(&args.env)?));
+            }
+            obj.insert("image".into(), spec);
+        }
+        "fn" => {
+            let image = args
+                .image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("--image is required for --kind fn"))?;
+            let mut spec = json!({ "image": image });
+            let sm = spec.as_object_mut().expect("object");
+            if let Some(p) = args.port {
+                sm.insert("port".into(), json!(p));
+            }
+            if let Some(min_s) = args.min_scale {
+                sm.insert("minScale".into(), json!(min_s));
+            }
+            if let Some(max_s) = args.max_scale {
+                sm.insert("maxScale".into(), json!(max_s));
+            }
+            if let Some(rt) = &args.runtime {
+                sm.insert("runtime".into(), json!(rt));
+            }
+            if let Some(h) = &args.handler {
+                sm.insert("handler".into(), json!(h));
+            }
+            if let Some(r) = &args.route {
+                sm.insert("route".into(), json!(r));
+            }
+            if !args.hosts.is_empty() {
+                sm.insert("hosts".into(), json!(args.hosts));
+            }
+            if !args.env.is_empty() {
+                sm.insert("env".into(), json!(parse_env_pairs(&args.env)?));
+            }
+            obj.insert("fn".into(), spec);
+        }
+        "compose" => {
+            let path = args
+                .file
+                .as_deref()
+                .ok_or_else(|| anyhow!("--file <compose.yml> is required for --kind compose"))?;
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("read compose file `{path}`"))?;
+            obj.insert("compose".into(), json!(raw));
+        }
+        "chart" => {
+            let mut chart = serde_json::Map::new();
+            if let Some(path) = args.file.as_deref() {
+                if path.ends_with(".tgz") || path.ends_with(".tar.gz") {
+                    let bytes = std::fs::read(path)
+                        .with_context(|| format!("read chart archive `{path}`"))?;
+                    chart.insert(
+                        "archive".into(),
+                        json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    );
+                } else {
+                    let raw = std::fs::read_to_string(path)
+                        .with_context(|| format!("read chart values `{path}`"))?;
+                    chart.insert("values".into(), json!(raw));
+                }
+            }
+            if let Some(vpath) = args.values.as_deref() {
+                let raw = std::fs::read_to_string(vpath)
+                    .with_context(|| format!("read override values `{vpath}`"))?;
+                chart.insert("values".into(), json!(raw));
+            }
+            if chart.is_empty() {
+                bail!("--file <values.yaml|chart.tgz> or --values <values.yaml> is required for --kind chart");
+            }
+            obj.insert("chart".into(), Value::Object(chart));
+        }
+        "k8s" => {
+            let path = args
+                .file
+                .as_deref()
+                .ok_or_else(|| anyhow!("--file <manifest.yaml> is required for --kind k8s"))?;
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("read Kubernetes manifest `{path}`"))?;
+            obj.insert("manifests".into(), json!(raw));
+        }
+        other => {
+            bail!("unsupported --kind `{other}`: expected one of image, fn, compose, chart, k8s")
+        }
+    }
+
+    Ok(body)
 }
 
 async fn open(cfg: &mut Config) -> Result<Seam> {
@@ -90,225 +379,14 @@ async fn call(
     let Reply { status, body } = seam
         .send(method, path, query, body)
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|_| "CD request failed before a response was received".to_owned())?;
     if !(200..300).contains(&status) {
-        return Err(reason(status, &body));
+        return Err(format!("CD request failed (HTTP {status})"));
     }
     match envelope_error(&body) {
-        Some(msg) => Err(msg),
+        Some(_) => Err("CD request was refused".to_owned()),
         None => Ok(body),
     }
-}
-
-// The health endpoint probes the tenant App CRD. The independently scoped
-// GitOps endpoint observes CD Applications (or the embedded reconciler).
-// Neither result establishes what the other endpoint would have returned.
-#[derive(Clone, Copy)]
-enum Probe {
-    Health,
-    GitOps,
-}
-
-impl Probe {
-    fn route(self) -> &'static str {
-        match self {
-            Self::Health => HEALTH_ROUTE,
-            Self::GitOps => GITOPS_ROUTE,
-        }
-    }
-
-    async fn read(self, seam: &Seam) -> Value {
-        match seam.send(Method::GET, self.route(), &[], None).await {
-            Ok(Reply { status, body }) => self.parse(status, body),
-            Err(_) => json!({"error": "CD request failed before a response was received"}),
-        }
-    }
-
-    fn parse(self, status: u16, mut body: Value) -> Value {
-        let degraded = matches!(self, Self::Health) && status == 503;
-        if status != 200 && !degraded {
-            return json!({"error": format!("CD request failed (HTTP {status})")});
-        }
-        // A raw response and a successful /v1 envelope are both supported.
-        // Never pass through an upstream diagnostic, even with HTTP 200.
-        if let Some(obj) = body.as_object_mut() {
-            if obj.contains_key("data") {
-                if obj
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "status" | "data" | "msg" | "code"))
-                    || !matches!(
-                        obj.get("status").and_then(Value::as_str),
-                        Some("ok" | "success")
-                    )
-                {
-                    return json!({"error": "CD response envelope was not successful"});
-                }
-                body = body["data"].take();
-            }
-        }
-        if ["error", "fault", "sourceErr", "unavailable"]
-            .iter()
-            .any(|key| body.get(*key).is_some())
-            || body.get("stale").is_some_and(|v| v != false)
-        {
-            return json!({"error": format!("CD report is unavailable (HTTP {status})")});
-        }
-        match self {
-            Self::Health => health_read(status, &body),
-            Self::GitOps => gitops_read(body),
-        }
-    }
-}
-
-fn health_read(status: u16, body: &Value) -> Value {
-    // See apps/deploy/deploy.go. An unreachable Kubernetes API leaves the
-    // CRD observation absent. A known missing CRD explicitly sends false.
-    if body["service"] == "deploy" {
-        match (
-            status,
-            body["status"].as_str(),
-            body["k8s"].as_bool(),
-            body.get("crd"),
-        ) {
-            (200, Some("ok"), Some(true), Some(Value::Bool(true))) => {
-                return json!({"service":"deploy", "status":"ok", "k8s":true, "crd":true})
-            }
-            (503, Some("degraded"), Some(false), None) => {
-                return json!({"service":"deploy", "status":"degraded", "k8s":false,
-                    "error":"Kubernetes is unavailable (HTTP 503)"})
-            }
-            (503, Some("degraded"), Some(true), Some(Value::Bool(false))) => {
-                return json!({"service":"deploy", "status":"degraded", "k8s":true, "crd":false,
-                    "error":"App CRD could not be read (HTTP 503)"})
-            }
-            _ => {}
-        }
-    }
-    json!({"error": format!("Invalid CD health response (HTTP {status})")})
-}
-
-// Mirror apps/deploy/gitops.go. The application list and each history are
-// always arrays, including for newly registered applications. A missing
-// automation flag is not evidence of a manual deployment policy.
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Application {
-    name: String,
-    namespace: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    project: String,
-    #[serde(default, rename = "repoURL", skip_serializing_if = "String::is_empty")]
-    repo_url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    target_revision: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    revision: String,
-    sync: String,
-    health: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    reconciled_at: String,
-    automated: bool,
-    self_heal: bool,
-    resources: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation: Option<Operation>,
-    history: Vec<Deployment>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Operation {
-    phase: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    message: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    started_at: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    finished_at: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    revision: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Deployment {
-    id: i64,
-    revision: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    started_at: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    deployed_at: String,
-    automated: bool,
-}
-
-#[derive(Deserialize)]
-struct Inventory {
-    installed: bool,
-    #[serde(default)]
-    reason: String,
-    applications: Vec<Application>,
-}
-
-fn gitops_read(body: Value) -> Value {
-    if body.get("status").is_some() {
-        return json!({"error": "Unexpected CD inventory status"});
-    }
-    let Ok(mut inventory) = serde_json::from_value::<Inventory>(body) else {
-        return json!({"error":"Invalid CD inventory"});
-    };
-    if !inventory.installed {
-        if inventory.applications.is_empty() && !inventory.reason.trim().is_empty() {
-            return json!({"installed":false, "applications":[], "error":"Hanzo CD is not installed"});
-        }
-        return json!({"error":"Inconsistent CD installation report"});
-    }
-    if !inventory.reason.is_empty() {
-        return json!({"error":"Inconsistent CD installation report"});
-    }
-    let mut identities = std::collections::HashSet::new();
-    for app in &mut inventory.applications {
-        if app.name.trim().is_empty()
-            || !identities.insert((&app.namespace, &app.name))
-            || [
-                &app.name,
-                &app.namespace,
-                &app.project,
-                &app.sync,
-                &app.health,
-                &app.revision,
-                &app.reconciled_at,
-            ]
-            .iter()
-            .any(|v| v.chars().any(char::is_control))
-        {
-            return json!({"error":"Invalid or duplicate CD application"});
-        }
-        // A server message can include a failed remote request. Its phase and
-        // revision remain independently useful to an operator.
-        if let Some(op) = &mut app.operation {
-            if op.phase.trim().is_empty() {
-                return json!({"error":"Missing CD operation phase"});
-            }
-            if op.phase != "Succeeded" {
-                op.message.clear();
-            }
-        }
-        let address = app
-            .repo_url
-            .split_once("://")
-            .map_or(app.repo_url.as_str(), |(_, s)| s);
-        if app.repo_url.contains(['?', '#'])
-            || app.repo_url.chars().any(char::is_control)
-            || address
-                .rsplit_once('@')
-                .is_some_and(|(user, _)| user != "git")
-        {
-            app.repo_url.clear();
-        }
-    }
-    json!({"installed":true,"applications":inventory.applications})
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -321,32 +399,35 @@ fn short_rev(rev: &str) -> &str {
     }
 }
 
-fn render_gitops_lines(gitops: &Value) -> Vec<String> {
-    if let Some(issue) = gitops["error"].as_str() {
+fn render_gitops_lines(plane: &Value) -> Vec<String> {
+    if let Some(issue) = plane["error"].as_str() {
         return vec![format!("CD inventory unavailable ({issue})")];
     }
-    let Some(apps) = gitops["applications"]
-        .as_array()
-        .filter(|_| gitops["installed"] == true)
-    else {
-        return vec!["CD inventory unavailable".to_string()];
+    let Some(apps) = plane["applications"].as_array() else {
+        return vec!["CD inventory unavailable".to_owned()];
     };
     if apps.is_empty() {
-        return vec!["No Hanzo CD Applications found.".to_string()];
+        return vec!["No Hanzo CD applications registered.".to_string()];
     }
     let mut lines = Vec::with_capacity(apps.len() + 1);
     lines.push(format!(
-        "{:<20} {:<16} {:<10} {:<10} {:<6} {:<10} {:<20} {}",
-        "NAME", "PROJECT", "SYNC", "HEALTH", "AUTO", "REVISION", "RECONCILED", "REPO"
+        "{:<24} {:<18} {:<8} {:<10} {:<12} {:<20} {}",
+        "NAME", "NAMESPACE", "RELEASE", "SYNC", "HEALTH", "CHECKED", "REASON"
     ));
     for app in apps {
         let s = |k: &str| app.get(k).and_then(Value::as_str).unwrap_or("");
-        let auto = match (app["automated"].as_bool(), app["selfHeal"].as_bool()) {
-            (Some(true), Some(true)) => "auto+h",
-            (Some(true), Some(false)) => "auto",
-            (Some(false), Some(_)) => "manual",
-            _ => "?",
+        let ns = match s("namespace") {
+            "" => match s("project") {
+                "" => "-",
+                v => v,
+            },
+            v => v,
         };
+        let release = app
+            .get("release")
+            .and_then(Value::as_i64)
+            .map(|n| format!("r{n}"))
+            .unwrap_or_else(|| short_rev(s("revision")).to_string());
         let sync = match s("sync") {
             "" => "-",
             v => v,
@@ -355,73 +436,98 @@ fn render_gitops_lines(gitops: &Value) -> Vec<String> {
             "" => "-",
             v => v,
         };
-        let reconciled = match s("reconciledAt") {
-            "" => "-",
+        let checked = match s("checkedAt") {
+            "" => match s("reconciledAt") {
+                "" => "-",
+                v => v,
+            },
             v => v,
         };
+        let reason_str = s("reason");
         lines.push(format!(
-            "{:<20} {:<16} {:<10} {:<10} {:<6} {:<10} {:<20} {}",
+            "{:<24} {:<18} {:<8} {:<10} {:<12} {:<20} {}",
             s("name"),
-            s("project"),
+            ns,
+            release,
             sync,
             health,
-            auto,
-            short_rev(s("revision")),
-            reconciled,
-            s("repoURL"),
+            checked,
+            reason_str,
         ));
     }
     lines
 }
 
-fn health_line(health: &Value) -> String {
-    if let Some(issue) = health["error"].as_str() {
-        format!("deploy health: unavailable ({issue})")
-    } else {
-        format!(
-            "deploy health: {} (k8s={} crd={})",
-            health["status"].as_str().unwrap_or("unknown"),
-            health["k8s"],
-            health["crd"]
-        )
+fn render_releases_lines(doc: &Value) -> Vec<String> {
+    let releases = doc
+        .get("releases")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if releases.is_empty() {
+        return vec!["No releases recorded.".to_string()];
     }
+    let mut lines = Vec::with_capacity(releases.len() + 1);
+    lines.push(format!(
+        "{:<8} {:<11} {:<8} {:<14} {:<10} {:<20} {}",
+        "RELEASE", "STATE", "CURRENT", "AUTHOR", "COMMIT", "CREATED", "NOTE"
+    ));
+    for rel in &releases {
+        let s = |k: &str| rel.get(k).and_then(Value::as_str).unwrap_or("");
+        let num = rel.get("number").and_then(Value::as_i64).unwrap_or(0);
+        let cur = if rel.get("current").and_then(Value::as_bool).unwrap_or(false) {
+            "*"
+        } else {
+            ""
+        };
+        let note = match (s("note"), s("reason")) {
+            (n, "") => n.to_string(),
+            ("", r) => r.to_string(),
+            (n, r) => format!("{n} ({r})"),
+        };
+        lines.push(format!(
+            "{:<8} {:<11} {:<8} {:<14} {:<10} {:<20} {}",
+            format!("r{num}"),
+            s("state"),
+            cur,
+            s("author"),
+            short_rev(s("commit")),
+            s("createdAt"),
+            note,
+        ));
+    }
+    lines
 }
 
-/// Rendering and exit status use the same checked responses in both modes.
-/// Preserve a successful half for diagnosis when its peer is unavailable.
-fn require_reads(reads: &[(Probe, &Value)]) -> Result<()> {
-    let mut problems = Vec::new();
-    for (probe, data) in reads {
-        if let Some(issue) = data["error"].as_str() {
-            problems.push(format!("GET {}: {issue}", probe.route()));
+impl Probe {
+    async fn read(self, seam: &Seam) -> Value {
+        match seam.send(Method::GET, self.route(), &[], None).await {
+            Ok(Reply { status, body }) => self.parse(status, body),
+            Err(_) => json!({"error": "CD request failed before a response was received"}),
         }
     }
-    if !problems.is_empty() {
-        bail!("{}", problems.join(" · "));
-    }
-    Ok(())
 }
 
-/// `hanzo cd status [--json]` — delivery plane health + GitOps Application inventory.
+/// `hanzo cd status [--json]` — delivery plane health + SQL-backed application inventory.
 pub async fn status(cfg: &mut Config, json_out: bool) -> Result<()> {
     let seam = open(cfg).await?;
-    let (health, gitops) = tokio::join!(Probe::Health.read(&seam), Probe::GitOps.read(&seam),);
+    let (health, plane) = tokio::join!(Probe::Health.read(&seam), Probe::Plane.read(&seam),);
     if json_out {
-        let doc = json!({"health":health,"gitops":gitops});
+        let doc = json!({"health":health,"cd":plane});
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         println!("{}", health_line(&health));
-        for line in render_gitops_lines(&gitops) {
+        for line in render_gitops_lines(&plane) {
             println!("{line}");
         }
     }
-    require_reads(&[(Probe::Health, &health), (Probe::GitOps, &gitops)])
+    require_reads(&[(Probe::Health, &health), (Probe::Plane, &plane)])
 }
 
 /// `hanzo cd gitops [--json]` — list Hanzo CD Applications from `GET /v1/cd`.
 pub async fn gitops(cfg: &mut Config, json_out: bool) -> Result<()> {
     let seam = open(cfg).await?;
-    let data = Probe::GitOps.read(&seam).await;
+    let data = Probe::Plane.read(&seam).await;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&data)?);
     } else {
@@ -429,7 +535,89 @@ pub async fn gitops(cfg: &mut Config, json_out: bool) -> Result<()> {
             println!("{line}");
         }
     }
-    require_reads(&[(Probe::GitOps, &data)])
+    require_reads(&[(Probe::Plane, &data)])
+}
+
+/// `hanzo cd deploy <name> ...` — compile and queue a release via `POST /v1/cd/deploy`.
+pub async fn deploy(cfg: &mut Config, args: DeployArgs) -> Result<()> {
+    let body = build_deploy_payload(&args)?;
+    let seam = open(cfg).await?;
+    let data = call(&seam, Method::POST, DEPLOY_ROUTE, &[], Some(body))
+        .await
+        .map_err(|e| anyhow!("POST {DEPLOY_ROUTE}: {e}"))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    } else {
+        let app = data
+            .get("app")
+            .and_then(Value::as_str)
+            .unwrap_or(&args.name);
+        let ns = data.get("namespace").and_then(Value::as_str).unwrap_or("-");
+        let kind = data
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or(&args.kind);
+        let rel = data.get("release").and_then(Value::as_i64).unwrap_or(0);
+        let state = data
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        let objs = data.get("objects").and_then(Value::as_i64).unwrap_or(0);
+        println!(
+            "queued release r{rel} for {app} in {ns} (kind={kind} state={state} objects={objs})"
+        );
+    }
+    Ok(())
+}
+
+/// `hanzo cd releases <name> [--json]` — list release history from `GET /v1/cd/applications/{name}/releases`.
+pub async fn releases(cfg: &mut Config, name: &str, json_out: bool) -> Result<()> {
+    let path = releases_path(name)?;
+    let seam = open(cfg).await?;
+    let data = call(&seam, Method::GET, &path, &[], None)
+        .await
+        .map_err(|e| anyhow!("GET {path}: {e}"))?;
+    let data = read::release_history(data, name.trim())?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    } else {
+        for line in render_releases_lines(&data) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+/// `hanzo cd adopt <name> --namespace <ns> --object <apiVersion:Kind:Name>...` — adopt live objects into `/v1/cd`.
+pub async fn adopt(cfg: &mut Config, args: AdoptArgs) -> Result<()> {
+    let path = adopt_path(&args.name)?;
+    let ns = validate_app_name(&args.namespace)?;
+    let objects: Vec<Value> = args
+        .objects
+        .iter()
+        .map(|s| parse_object_ref(s))
+        .collect::<Result<_>>()?;
+    let mut body = json!({
+        "namespace": ns,
+        "objects": objects,
+    });
+    if !args.probes.is_empty() {
+        body.as_object_mut()
+            .expect("object")
+            .insert("probe".into(), json!(args.probes));
+    }
+    let seam = open(cfg).await?;
+    let data = call(&seam, Method::POST, &path, &[], Some(body))
+        .await
+        .map_err(|e| anyhow!("POST {path}: {e}"))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    } else {
+        let num = data.get("number").and_then(Value::as_i64).unwrap_or(1);
+        let state = data.get("state").and_then(Value::as_str).unwrap_or("live");
+        println!("adopted {} in {ns} as release r{num} ({state})", args.name);
+    }
+    Ok(())
 }
 
 /// `hanzo cd sync <name> [--revision <rev>] [--json]` — trigger a sync (or rollback when `--revision` is set).
@@ -477,36 +665,52 @@ pub async fn rollback(cfg: &mut Config, name: &str, revision: &str, json_out: bo
     sync(cfg, name, Some(rev), json_out).await
 }
 
-/// `hanzo cd reconcile [--source <name>] [--json]` — run the embedded GitOps reconciler.
+/// `hanzo cd reconcile [--source <name>] [--json]` — nudge `/v1/cd` reconciliation via `POST /v1/cd/applications/{name}/sync`.
 pub async fn reconcile(cfg: &mut Config, source: Option<&str>, json_out: bool) -> Result<()> {
-    let mut query = Vec::new();
-    let body = match source {
-        Some(s) => {
-            let valid = validate_app_name(s)?;
-            query.push(format!("source={valid}"));
-            json!({ "source": valid })
-        }
-        None => json!({}),
-    };
+    if let Some(name) = source {
+        return sync(cfg, name, None, json_out).await;
+    }
     let seam = open(cfg).await?;
-    let data = call(&seam, Method::POST, RECONCILE_ROUTE, &query, Some(body))
-        .await
-        .map_err(|e| anyhow!("POST {RECONCILE_ROUTE}: {e}"))?;
+    let plane = Probe::Plane.read(&seam).await;
+    require_reads(&[(Probe::Plane, &plane)])?;
+    let apps = read::application_names(&plane)?;
+    if apps.is_empty() {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "reconciled": [] }))?
+            );
+        } else {
+            println!("No Hanzo CD applications to reconcile.");
+        }
+        return Ok(());
+    }
+    let mut results = Vec::with_capacity(apps.len());
+    for app in &apps {
+        let path = sync_path(app)?;
+        match call(&seam, Method::POST, &path, &[], Some(json!({}))).await {
+            Ok(v) => results.push(json!({ "app": app, "ok": true, "status": v.pointer("/status/sync/status").unwrap_or(&Value::Null) })),
+            Err(e) => results.push(json!({ "app": app, "ok": false, "error": e })),
+        }
+    }
+    let failed = results.iter().any(|r| r["ok"] != true);
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&data)?);
-    } else {
-        let instance = data
-            .get("instance")
-            .and_then(Value::as_str)
-            .unwrap_or("hanzo-cd");
-        let rev = data.get("revision").and_then(Value::as_str).unwrap_or("");
-        let synced = data.get("synced").and_then(Value::as_i64).unwrap_or(0);
-        let pruned = data.get("pruned").and_then(Value::as_i64).unwrap_or(0);
-        let failed = data.get("failed").and_then(Value::as_i64).unwrap_or(0);
         println!(
-            "reconciled {instance} rev={} synced={synced} pruned={pruned} failed={failed}",
-            short_rev(rev)
+            "{}",
+            serde_json::to_string_pretty(&json!({ "reconciled": results }))?
         );
+    } else {
+        let ok = results
+            .iter()
+            .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+            .count();
+        println!(
+            "nudged /v1/cd leader for {ok}/{} application(s)",
+            apps.len()
+        );
+    }
+    if failed {
+        bail!("one or more CD applications could not be reconciled");
     }
     Ok(())
 }
@@ -556,6 +760,7 @@ mod tests {
             validate_revision("e8137ffb902c3df217864d251cb8cf2e8aff43a0").unwrap(),
             "e8137ffb902c3df217864d251cb8cf2e8aff43a0"
         );
+        assert_eq!(validate_revision("3").unwrap(), "3");
         for bad in ["", "a/b", "..", "rev?x=1", "rev#1", "a b"] {
             assert!(
                 validate_revision(bad).is_err(),
@@ -570,202 +775,173 @@ mod tests {
             sync_path("universe-cd").unwrap(),
             "/v1/cd/applications/universe-cd/sync"
         );
+        assert_eq!(
+            releases_path("cloud").unwrap(),
+            "/v1/cd/applications/cloud/releases"
+        );
+        assert_eq!(
+            adopt_path("cloud").unwrap(),
+            "/v1/cd/applications/cloud/adopt"
+        );
         assert_eq!(diff_path("cloud").unwrap(), "/v1/platform/apps/cloud/diff");
     }
 
-    fn inventory() -> Value {
-        json!({
-            "installed": true,
+    #[test]
+    fn render_gitops_formats_sql_cd_plane_and_empty() {
+        // Real SQL-backed GET /v1/cd empty plane must NOT claim "CD not installed".
+        let empty = render_gitops_lines(&json!({ "applications": [] }));
+        assert_eq!(empty, vec!["No Hanzo CD applications registered."]);
+
+        // Legacy explicit uninstalled shape still handled cleanly.
+        let uninstalled = render_gitops_lines(&Probe::Plane.parse(
+            200,
+            json!({ "installed": false, "reason": "no CRD", "applications": [] }),
+        ));
+        assert_eq!(
+            uninstalled,
+            vec!["CD inventory unavailable (Hanzo CD is not installed)"]
+        );
+
+        // Real SQL-backed GET /v1/cd CDPlane rows.
+        let rows = render_gitops_lines(&json!({
             "applications": [{
-                "name": "example",
-                "namespace": "cd",
-                "project": "research",
+                "name": "cloud",
+                "namespace": "hanzo",
+                "release": 4,
                 "sync": "Synced",
                 "health": "Healthy",
-                "automated": true,
-                "selfHeal": true,
-                "revision": "d1e0071ba999999999",
-                "reconciledAt": "2026-12-24T16:00:00Z",
-                "repoURL": "ssh://git@example.org/research/example.git",
-                "resources": 1,
-                "history": [{"id":1,"revision":"d1e0071ba999999999","automated":true}]
+                "checkedAt": "2026-12-28T17:00:00Z",
+                "probe": ["https://api.hanzo.ai/health"],
+                "releases": []
             }]
-        })
-    }
-
-    fn healthy() -> Value {
-        json!({"service":"deploy","status":"ok","k8s":true,"crd":true})
-    }
-
-    #[test]
-    fn raw_and_enveloped_success_keep_the_application_and_probe() {
-        let h = Probe::Health.parse(200, healthy());
-        let g = Probe::GitOps.parse(200, json!({"status":"ok","data":inventory()}));
-        assert_eq!(h, healthy());
-        assert_eq!(g, inventory());
-        assert!(require_reads(&[(Probe::Health, &h), (Probe::GitOps, &g)]).is_ok());
-        assert!(require_reads(&[(Probe::GitOps, &g)]).is_ok());
-        assert_eq!(health_line(&h), "deploy health: ok (k8s=true crd=true)");
-        let rows = render_gitops_lines(&g);
+        }));
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].contains("NAME") && rows[0].contains("REVISION"));
         assert!(
-            rows[1].contains("example")
-                && rows[1].contains("auto+h")
-                && rows[1].contains("d1e0071ba")
+            rows[0].contains("NAME")
+                && rows[0].contains("NAMESPACE")
+                && rows[0].contains("RELEASE")
         );
-        let empty = Probe::GitOps.parse(200, json!({"installed":true,"applications":[]}));
-        assert!(require_reads(&[(Probe::GitOps, &empty)]).is_ok());
-        assert_eq!(empty["applications"], json!([]));
-    }
-
-    #[test]
-    fn preserve_both_deploy_probe_failure_shapes_without_inventing_a_crd_observation() {
-        let h = Probe::Health.parse(
-            503,
-            json!({"service":"deploy","status":"degraded","k8s":false}),
+        assert!(
+            rows[1].contains("cloud")
+                && rows[1].contains("hanzo")
+                && rows[1].contains("r4")
+                && rows[1].contains("Synced")
         );
-        assert_eq!(h["k8s"], false);
-        assert!(h.get("crd").is_none());
-        assert!(require_reads(&[(Probe::Health, &h)]).is_err());
-        let h = Probe::Health.parse(
-            503,
-            json!({"service":"deploy","status":"degraded","k8s":true,"crd":false}),
+    }
+
+    #[test]
+    fn render_releases_formats_history() {
+        let rows = render_releases_lines(&json!({
+            "name": "cloud",
+            "releases": [{
+                "number": 2,
+                "state": "live",
+                "current": true,
+                "author": "z",
+                "commit": "44cefd58b9abcdef",
+                "createdAt": "2026-12-28T17:00:00Z",
+                "note": "deploy (image)"
+            }]
+        }));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("RELEASE") && rows[0].contains("STATE"));
+        assert!(
+            rows[1].contains("r2")
+                && rows[1].contains("live")
+                && rows[1].contains('*')
+                && rows[1].contains("44cefd58b")
         );
-        assert_eq!(h["k8s"], true);
-        assert_eq!(h["crd"], false);
-        assert!(require_reads(&[(Probe::Health, &h)]).is_err());
     }
 
     #[test]
-    fn either_failed_read_fails_status_without_suppressing_the_other_result() {
-        for (health_status, gitops_status) in [(503, 200), (200, 403), (401, 503)] {
-            let h = Probe::Health.parse(health_status, healthy());
-            let g = Probe::GitOps.parse(gitops_status, inventory());
-            let e = require_reads(&[(Probe::Health, &h), (Probe::GitOps, &g)]).unwrap_err();
-            assert_eq!(h == healthy(), health_status == 200);
-            assert_eq!(g == inventory(), gitops_status == 200);
-            assert_eq!(
-                health_line(&h).contains("unavailable"),
-                health_status != 200
-            );
-            assert_eq!(
-                render_gitops_lines(&g)[0].contains("unavailable"),
-                gitops_status != 200
-            );
-            assert_eq!(e.to_string().contains(HEALTH_ROUTE), health_status != 200);
-        }
+    fn build_deploy_payload_handles_image_and_fn_and_rejects_bad_kind() {
+        let img = build_deploy_payload(&DeployArgs {
+            name: "api".into(),
+            kind: "image".into(),
+            image: Some("ghcr.io/acme/api:v1".into()),
+            port: Some(8080),
+            replicas: Some(2),
+            min_scale: None,
+            max_scale: None,
+            hosts: vec!["api.acme.dev".into()],
+            env: vec!["LOG_LEVEL=info".into()],
+            file: None,
+            values: None,
+            runtime: None,
+            handler: None,
+            route: None,
+            namespace: None,
+            project: Some("web".into()),
+            probes: vec!["https://api.acme.dev/health".into()],
+            note: Some("release v1".into()),
+            commit: Some("deadbeef".into()),
+            json: false,
+        })
+        .unwrap();
+        assert_eq!(img["app"], "api");
+        assert_eq!(img["kind"], "image");
+        assert_eq!(img["image"]["image"], "ghcr.io/acme/api:v1");
+        assert_eq!(img["image"]["port"], 8080);
+        assert_eq!(img["image"]["env"][0]["name"], "LOG_LEVEL");
+
+        let fn_doc = build_deploy_payload(&DeployArgs {
+            name: "hello".into(),
+            kind: "fn".into(),
+            image: Some("ghcr.io/acme/hello:v1".into()),
+            port: Some(8080),
+            replicas: None,
+            min_scale: Some(1),
+            max_scale: Some(5),
+            hosts: vec![],
+            env: vec![],
+            file: None,
+            values: None,
+            runtime: Some("go".into()),
+            handler: Some("Handle".into()),
+            route: Some("/v1/functions/hello/invoke".into()),
+            namespace: None,
+            project: None,
+            probes: vec![],
+            note: None,
+            commit: None,
+            json: false,
+        })
+        .unwrap();
+        assert_eq!(fn_doc["kind"], "fn");
+        assert_eq!(fn_doc["fn"]["handler"], "Handle");
+
+        assert!(build_deploy_payload(&DeployArgs {
+            name: "bad".into(),
+            kind: "nomad".into(),
+            image: None,
+            port: None,
+            replicas: None,
+            min_scale: None,
+            max_scale: None,
+            hosts: vec![],
+            env: vec![],
+            file: None,
+            values: None,
+            runtime: None,
+            handler: None,
+            route: None,
+            namespace: None,
+            project: None,
+            probes: vec![],
+            note: None,
+            commit: None,
+            json: false,
+        })
+        .is_err());
     }
 
     #[test]
-    fn invalid_or_contradictory_health_never_passes() {
-        for body in [
-            Value::Null,
-            json!({}),
-            json!({"status":"error","data":healthy()}),
-            json!({"service":"deploy","status":"ok","k8s":true}),
-            json!({"service":"deploy","status":"ok","k8s":true,"crd":false}),
-            json!({"service":"deploy","status":"ok","k8s":"true","crd":true}),
-            json!({"service":"deploy","status":"degraded","k8s":true,"crd":true}),
-            json!({"service":"other","status":"ok","k8s":true,"crd":true}),
-        ] {
-            let h = Probe::Health.parse(200, body);
-            assert!(require_reads(&[(Probe::Health, &h)]).is_err());
-        }
-    }
-
-    #[test]
-    fn malformed_or_absent_inventory_fails_the_standalone_read() {
-        for body in [
-            json!({}),
-            json!({"installed":true}),
-            json!({"applications":[]}),
-            json!({"installed":false,"applications":[],"reason":"private diagnostic"}),
-            json!({"installed":false,"applications":[{}]}),
-            json!({"installed":true,"applications":null}),
-            json!({"installed":true,"reason":"private diagnostic","applications":[]}),
-            json!({"status":"failed","data":inventory()}),
-            json!({"installed":true,"applications":[null]}),
-        ] {
-            let g = Probe::GitOps.parse(200, body);
-            assert!(require_reads(&[(Probe::GitOps, &g)]).is_err());
-            assert!(!g.to_string().contains("private diagnostic"));
-        }
-        for key in [
-            "name",
-            "namespace",
-            "automated",
-            "selfHeal",
-            "resources",
-            "history",
-            "sync",
-            "health",
-        ] {
-            let mut body = inventory();
-            body["applications"][0].as_object_mut().unwrap().remove(key);
-            let g = Probe::GitOps.parse(200, body);
-            assert!(require_reads(&[(Probe::GitOps, &g)]).is_err());
-        }
-    }
-
-    #[test]
-    fn application_observations_do_not_authorize_an_implicit_release() {
-        let mut body = inventory();
-        body["applications"][0]["operation"] =
-            json!({"phase":"Failed","message":"private diagnostic"});
-        body["applications"][0]["sync"] = json!("OutOfSync");
-        body["applications"][0]["health"] = json!("Degraded");
-        body["applications"][0]["repoURL"] = json!("https://example.org/?private diagnostic");
-        let g = Probe::GitOps.parse(200, body);
-        assert!(!g.to_string().contains("private diagnostic"));
-        assert_eq!(g["applications"][0]["operation"]["phase"], "Failed");
-        let table = render_gitops_lines(&g).join("\n");
-        assert!(table.contains("OutOfSync") && table.contains("Degraded"));
-        assert_eq!(short_rev("12345678é1"), "12345678é");
-    }
-
-    #[test]
-    fn a_refusal_cannot_copy_the_upstream_response_into_any_diagnostic() {
-        for endpoint in [Probe::Health, Probe::GitOps] {
-            for status in [200, 401, 403, 502, 503] {
-                let value =
-                    endpoint.parse(status, json!({"status":"error","msg":"private diagnostic"}));
-                let e = require_reads(&[(endpoint, &value)]).unwrap_err();
-                assert!(!value.to_string().contains("private diagnostic"));
-                assert!(!e.to_string().contains("private diagnostic"));
-            }
-        }
-    }
-
-    #[test]
-    fn a_successful_transport_cannot_hide_partial_sources() {
-        for (probe, report) in [(Probe::Health, healthy()), (Probe::GitOps, inventory())] {
-            for key in ["error", "fault", "sourceErr", "unavailable", "stale"] {
-                let mut body = report.clone();
-                body[key] = if key == "stale" {
-                    json!(true)
-                } else {
-                    json!("private diagnostic")
-                };
-                let parsed = probe.parse(200, body);
-                assert!(require_reads(&[(probe, &parsed)]).is_err());
-                assert!(!parsed.to_string().contains("private diagnostic"));
-            }
-        }
-    }
-
-    #[test]
-    fn duplicate_application_identity_or_invalid_history_refuses_the_inventory() {
-        let mut body = inventory();
-        let app = body["applications"][0].clone();
-        body["applications"].as_array_mut().unwrap().push(app);
-        let duplicate = Probe::GitOps.parse(200, body.clone());
-        assert!(require_reads(&[(Probe::GitOps, &duplicate)]).is_err());
-        body["applications"][1]["namespace"] = json!("other");
-        let distinct = Probe::GitOps.parse(200, body.clone());
-        assert!(require_reads(&[(Probe::GitOps, &distinct)]).is_ok());
-        body["applications"][0]["history"][0]["automated"] = Value::Null;
-        let invalid = Probe::GitOps.parse(200, body);
-        assert!(require_reads(&[(Probe::GitOps, &invalid)]).is_err());
+    fn parse_object_ref_validates_triple() {
+        let obj = parse_object_ref("apps/v1:Deployment:cloud").unwrap();
+        assert_eq!(obj["apiVersion"], "apps/v1");
+        assert_eq!(obj["kind"], "Deployment");
+        assert_eq!(obj["name"], "cloud");
+        assert!(parse_object_ref("bad").is_err());
+        assert!(parse_object_ref("apps/v1:Deployment:Bad_Name").is_err());
     }
 }

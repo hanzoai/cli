@@ -13,6 +13,33 @@ pub(super) fn timestamp(value: &Value) -> Option<DateTime<FixedOffset>> {
     (stamp != Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0).single()?).then_some(stamp)
 }
 
+// Factory assigns IDs when jobs are submitted. A delayed start does not
+// reorder the queue, and a pending job can still have a zero timestamp.
+pub(super) fn stamp(run: &Value) -> (i64, Option<DateTime<FixedOffset>>) {
+    (
+        run["id"].as_i64().unwrap_or_default(),
+        timestamp(&run["startedAt"]),
+    )
+}
+
+// Retain the CLI's existing JSON summary using the same validated evidence
+// as the text view. Missing or contradictory evidence cannot imply freshness.
+pub(super) fn attach_snapshot(doc: &mut Value) {
+    let refresh_error = match doc["freshness"].as_str() {
+        Some("unavailable") => Some("Factory refresh failed"),
+        Some("current" | "stale") => None,
+        _ => Some("Factory refresh unverified"),
+    };
+    doc["runSnapshot"] = json!({
+        "stale": !current(doc),
+        "fetchedAt": doc["fetchedAt"],
+        "refreshError": refresh_error,
+    });
+    if !current(doc) {
+        eprintln!("{}", heading(doc));
+    }
+}
+
 /// Only pass a bounded diagnostic to the caller. Forge error strings can
 /// contain internal URLs, response bodies and authentication details.
 pub(super) fn fault(value: &Value) -> bool {
@@ -59,7 +86,7 @@ pub(super) fn report(
                 return Err("CI returned a different repository".to_string());
             }
         }
-        if selected.len() < limit {
+        {
             // Only the documented scalar fields of ci.Execution belong in a
             // shared run report. Never copy embedded diagnostics or headers.
             let mut run = json!({"id":row["id"],"org":org,"repo":name});
@@ -86,6 +113,9 @@ pub(super) fn report(
             selected.push(run);
         }
     }
+
+    selected.sort_by_key(|v| std::cmp::Reverse(stamp(v)));
+    selected.truncate(limit);
 
     // A qualified request can fall back to the org's cached window. Its
     // absence of rows cannot establish that the repository had no runs.
@@ -141,6 +171,39 @@ mod tests {
             "repos": 1, "orgs": ["hanzoai"], "runs": [],
             "fetchedAt": "2020-01-01T00:00:00Z", "stale": false, "sourceErr": ""
         })
+    }
+
+    #[test]
+    fn stale_snapshot_retains_age_without_leaking_upstream_body() {
+        let mut input = empty();
+        input["sourceErr"] = json!("internal endpoint: 401 Unauthorized");
+        let mut doc = report(&input, None, 20).unwrap();
+        attach_snapshot(&mut doc);
+        let meta = &doc["runSnapshot"];
+        assert_eq!(meta["stale"], true);
+        assert_eq!(meta["fetchedAt"], input["fetchedAt"]);
+        assert!(!doc.to_string().contains("internal endpoint"));
+        input["sourceErr"] = json!("");
+        input["stale"] = json!(true);
+        let mut stale = report(&input, None, 20).unwrap();
+        attach_snapshot(&mut stale);
+        assert_eq!(stale["runSnapshot"]["stale"], true);
+    }
+
+    #[test]
+    fn late_start_cannot_displace_newer_submission_at_the_limit() {
+        let mut input = empty();
+        input["runs"] = json!([
+            {"org":"hanzoai","repo":"ci","id":1,"startedAt":"2020-01-01T00:04:00Z"},
+            {"org":"hanzoai","repo":"ci","id":2,"startedAt":"2020-01-01T00:02:00Z"}
+        ]);
+        let rows = input["runs"].as_array().unwrap();
+        assert_eq!(latest(rows)[0]["id"], 2);
+        let mut doc = report(&input, None, 1).unwrap();
+        attach_snapshot(&mut doc);
+        assert_eq!(doc["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["runs"][0]["id"], 2);
+        assert_eq!(doc["runSnapshot"]["stale"], false);
     }
 
     #[test]
@@ -216,7 +279,7 @@ mod tests {
         ] {
             assert_eq!(latest(&runs), vec![queued.clone()]);
         }
-        assert!(run_line(&queued, true).contains("time unknown"));
+        assert!(run_line(&queued, true).contains("awaiting runner"));
     }
 
     #[test]

@@ -599,12 +599,14 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["logs"],
-            "View or stream live SSE logs for a local application or flow run",
+            "View or follow logs for a local application or run over native binary ZAP v2 (/v1/ws, POST /v1/zap)",
             obj_schema(
                 json!({
                     "target": { "type": "string" },
                     "last": { "type": "boolean" },
                     "follow": { "type": "boolean" },
+                    "cursor": { "type": "integer" },
+                    "replay_once": { "type": "boolean" },
                     "namespace": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
@@ -616,12 +618,15 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["watch"],
-            "Stream live SSE notifications for runs without polling",
+            "Stream live native binary ZAP v2 notifications over /v1/ws or replay via POST /v1/zap (zero polling)",
             obj_schema(
                 json!({
                     "id": { "type": "string" },
                     "last": { "type": "boolean" },
                     "namespace": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "cursor": { "type": "integer" },
+                    "replay_once": { "type": "boolean" },
                     "json": { "type": "boolean" }
                 }),
                 &[],
@@ -936,11 +941,57 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["cd", "gitops"],
-            "List Hanzo CD GitOps applications and applied revisions",
+            "List Hanzo CD applications and active releases",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["cd:read"],
             false,
             false,
+        ),
+        builtin(
+            &["cd", "deploy"],
+            "Deploy an image, function, Compose file, Helm v3 chart, or K8s YAML via /v1/cd/deploy",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "image": { "type": "string" },
+                    "file": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["cd", "releases"],
+            "List release history for a Hanzo CD application",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:read"],
+            false,
+            false,
+        ),
+        builtin(
+            &["cd", "adopt"],
+            "Adopt live Kubernetes objects into /v1/cd as release 1",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name", "namespace"],
+            ),
+            &["cd:write"],
+            false,
+            true,
         ),
         builtin(
             &["cd", "sync"],

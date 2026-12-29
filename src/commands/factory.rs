@@ -11,6 +11,7 @@
 //! | `cancel` | `POST /v1/git/runs/{id}/cancel`                         |
 //! | `rerun`  | `POST /v1/git/runs/{id}/rerun`                          |
 //! | `build`  | `POST /v1/build`, then `GET /v1/build/{id}` to its end  |
+//! | `watch`  | `GET /v1/build/{id}` until the accepted build finishes |
 //!
 //! `status` counts visible queue rows by requested labels. Unlabelled rows
 //! can include parent workflows. A runner can match several label sets,
@@ -60,6 +61,14 @@ pub enum FactoryCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Resume tracking an accepted image build without submitting another build
+    Watch {
+        /// Build job ID printed by factory build
+        id: String,
+        /// Print the finished build as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop a run that has not finished
     Cancel {
         /// The repository, owner/name
@@ -91,7 +100,7 @@ pub enum FactoryCommands {
         /// The image to push, registry/repository:tag
         #[arg(short = 't', long = "tag", value_name = "REF")]
         tag: String,
-        /// Target platforms, e.g. linux/amd64,linux/arm64 [default: every architecture the fleet has]
+        /// Target platform such as linux/amd64. Multiple platforms require a supported Factory lane.
         #[arg(long, value_delimiter = ',')]
         platform: Vec<String>,
         /// Print the finished build as JSON
@@ -102,6 +111,10 @@ pub enum FactoryCommands {
 
 pub async fn run(cmd: FactoryCommands, cfg: &mut Config) -> Result<()> {
     match cmd {
+        FactoryCommands::Watch { id, json } => {
+            validate_build_id(&id)?;
+            watch(&open(cfg).await?, &id, None, json).await
+        }
         FactoryCommands::Status { json } => status(cfg, json).await,
         FactoryCommands::Runs { repo, limit, json } => {
             runs(cfg, repo.as_deref(), limit, json).await
@@ -129,19 +142,35 @@ async fn open(cfg: &mut Config) -> Result<Seam> {
     Ok(seam)
 }
 
+fn transient(status: u16) -> bool {
+    matches!(status, 408 | 502 | 503 | 504)
+}
+
 /// Keep upstream diagnostics out of shared CI snapshots and stderr.
 async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<Value, String> {
     let protected = path == RUNS_ROUTE || path.starts_with("/v1/git/");
-    let Reply { status, mut body } =
-        seam.send(Method::GET, path, query, None)
-            .await
-            .map_err(|e| {
-                if protected {
-                    "Factory read failed".to_owned()
-                } else {
-                    format!("{e:#}")
-                }
-            })?;
+    // Only reads can be replayed. A lost POST response may already have queued work.
+    let mut retries = 0;
+    let Reply { status, mut body } = loop {
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            seam.send(Method::GET, path, query, None),
+        )
+        .await;
+        let failure = match response {
+            Ok(Ok(reply)) if !transient(reply.status) || retries == 2 => break reply,
+            Ok(Ok(reply)) => format!("HTTP {}", reply.status),
+            Ok(Err(_)) if protected => "Factory read failed".to_owned(),
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "request timed out".into(),
+        };
+        if retries == 2 {
+            return Err(failure);
+        }
+        retries += 1;
+        eprintln!("Factory GET {path} failed ({failure}). Retrying {retries}/2");
+        tokio::time::sleep(Duration::from_millis(500 * retries)).await;
+    };
     if !(200..300).contains(&status) {
         return Err(if protected {
             format!("Factory read failed (HTTP {status})")
@@ -183,10 +212,11 @@ fn redact_faults(body: &mut Value) {
 pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let (runners, runs) = tokio::join!(get(&seam, RUNNERS_ROUTE, &[]), get(&seam, RUNS_ROUTE, &[]));
-    let doc = compose(
+    let mut doc = compose(
         runners.and_then(|b| pools(&b)),
         runs.and_then(|b| history::report(&b, None, usize::MAX)),
     );
+    history::attach_snapshot(&mut doc);
     if json {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
@@ -305,19 +335,6 @@ fn verdict_of(run: &Value) -> &str {
 
 /// The newest run of each repository, broken ones first.
 fn latest(runs: &[Value]) -> Vec<Value> {
-    let newer = |candidate: &Value, previous: &Value| {
-        // A queued run can have no start time. Never rank that as year one
-        // behind a finished older run for the same repository.
-        if let (Some(a), Some(b)) = (
-            history::timestamp(&candidate["startedAt"]),
-            history::timestamp(&previous["startedAt"]),
-        ) {
-            if a != b {
-                return a > b;
-            }
-        }
-        candidate["id"].as_i64() > previous["id"].as_i64()
-    };
     let mut index: std::collections::HashMap<(&str, &str), usize> =
         std::collections::HashMap::with_capacity(runs.len().min(64));
     let mut newest: Vec<&Value> = Vec::new();
@@ -328,7 +345,7 @@ fn latest(runs: &[Value]) -> Vec<Value> {
         );
         match index.get(&key).copied() {
             Some(pos) => {
-                if newer(r, newest[pos]) {
+                if history::stamp(r) > history::stamp(newest[pos]) {
                     newest[pos] = r;
                 }
             }
@@ -461,7 +478,10 @@ fn run_line(run: &Value, current: bool) -> String {
                 .format("%Y-%m-%d %H:%M UTC")
                 .to_string()
         })
-        .unwrap_or_else(|| "time unknown".to_string());
+        .unwrap_or_else(|| match verdict {
+            "queued" | "waiting" => "awaiting runner".to_owned(),
+            _ => "time unknown".to_owned(),
+        });
     format!(
         "{:<32} {:<11} #{:<7} {:<10} {:<8} {}  {}",
         repo_of(run),
@@ -472,7 +492,7 @@ fn run_line(run: &Value, current: bool) -> String {
         s("branch"),
         sha,
         when,
-        s("title")
+        format_args!("{}  {}", s("workflow"), s("title"))
     )
 }
 
@@ -484,15 +504,16 @@ async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) ->
     }
     let repo = repo.map(owner_name).transpose()?;
     let seam = open(cfg).await?;
-    let mut query = vec![format!("limit={limit}")];
+    let mut query = vec![format!("limit={}", limit.clamp(20, 200))];
     if let Some((owner, name)) = &repo {
         query.push(format!("repo={owner}/{name}"));
     }
     let body = get(&seam, RUNS_ROUTE, &query)
         .await
         .map_err(|e| anyhow!("{RUNS_ROUTE}: {e}"))?;
-    let doc =
+    let mut doc =
         history::report(&body, repo.as_ref(), limit).map_err(|e| anyhow!("{RUNS_ROUTE}: {e}"))?;
+    history::attach_snapshot(&mut doc);
     if json {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else if let Some(list) = doc["runs"].as_array() {
@@ -582,11 +603,10 @@ fn standing(body: &Value) -> Result<Standing> {
     let p = payload(body);
     let status = p.get("status").and_then(Value::as_str).unwrap_or("");
     match status {
-        "succeeded" => match p
-            .get("digest")
-            .and_then(Value::as_str)
-            .filter(|d| d.starts_with("sha256:"))
-        {
+        "succeeded" => match p.get("digest").and_then(Value::as_str).filter(|d| {
+            d.strip_prefix("sha256:")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        }) {
             Some(d) => Ok(Standing::Done(d.to_string())),
             None => bail!("the build succeeded but the door reported no digest"),
         },
@@ -686,8 +706,11 @@ pub(crate) async fn build(
         body: accepted,
     } = seam
         .send(Method::POST, BUILD_ROUTE, &[], Some(body))
-        .await?;
+        .await.with_context(||format!("Factory lost the submission response for {tag}. Check the build queue before resubmitting"))?;
     if !(200..300).contains(&status) {
+        if transient(status) || status >= 500 {
+            bail!("Factory returned HTTP {status} for {tag}. Submission is unconfirmed. Check the build queue before resubmitting");
+        }
         bail!("{BUILD_ROUTE}: {}", reason(status, &accepted));
     }
     let id = payload(&accepted)
@@ -696,37 +719,65 @@ pub(crate) async fn build(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow!("{BUILD_ROUTE} accepted the build and named no id"))?
         .to_string();
-    eprintln!("build {id} queued for {tag}");
+    validate_build_id(&id)?;
+    eprintln!("build {id} queued for {tag}. Resume with `hanzo factory watch {id}`");
+    watch(&seam, &id, Some((tag, &accepted)), json).await
+}
 
+fn validate_build_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        bail!("invalid Factory build ID")
+    }
+    Ok(())
+}
+
+async fn watch(seam: &Seam, id: &str, submitted: Option<(&str, &Value)>, json: bool) -> Result<()> {
     let mut last = String::new();
-    let digest = loop {
-        tokio::time::sleep(POLL).await;
-        let path = format!("{BUILD_ROUTE}/{id}");
-        let answer = get(&seam, &path, &[])
-            .await
-            .map_err(|e| anyhow!("{path}: {e}"))?;
+    let path = format!("{BUILD_ROUTE}/{id}");
+    let mut interval = POLL;
+    loop {
+        let answer = get(seam, &path, &[]).await.map_err(|e| {
+            anyhow!("Could not read build {id} ({e}). Resume with `hanzo factory watch {id}`")
+        })?;
         match standing(&answer).with_context(|| format!("build {id}"))? {
             Standing::Going(s) => {
                 if s != last {
                     eprintln!("build {id} {s}");
                     last = s;
+                    interval = POLL;
                 }
+                tokio::time::sleep(interval).await;
+                interval = (interval * 2).min(Duration::from_secs(15));
             }
-            Standing::Done(d) => break d,
-            Standing::Failed(why) => bail!("build {id} failed: {why}"),
+            Standing::Done(digest) => {
+                let (tag, record) = submitted
+                    .unwrap_or_else(|| (payload(&answer)["image"].as_str().unwrap_or(""), &answer));
+                if tag.is_empty() {
+                    bail!("build {id} returned no image name");
+                }
+                let repo = tag
+                    .rsplit_once(':')
+                    .filter(|(_, suffix)| !suffix.contains('/'))
+                    .map_or(tag, |(r, _)| r);
+                let pushed = format!("{repo}@{digest}");
+                if json {
+                    let mut done = payload(record).clone();
+                    done["status"] = json!("succeeded");
+                    done["digest"] = json!(digest);
+                    done["pushed"] = json!(pushed);
+                    println!("{}", serde_json::to_string_pretty(&done)?);
+                } else {
+                    println!("{pushed}");
+                }
+                return Ok(());
+            }
+            Standing::Failed(why) => bail!("build {id} failed: {why} (GET {path}/logs)"),
         }
-    };
-    let pushed = format!("{}@{digest}", tag.rsplit_once(':').map_or(tag, |(r, _)| r));
-    if json {
-        let mut done = payload(&accepted).clone();
-        done["status"] = json!("succeeded");
-        done["digest"] = json!(digest);
-        done["pushed"] = json!(pushed);
-        println!("{}", serde_json::to_string_pretty(&done)?);
-    } else {
-        println!("{pushed}");
     }
-    Ok(())
 }
 
 /// Read a Factory Git/CI JSON surface (`GET /v1/git/runners`, `/v1/git/pools`, `/v1/git/workflows`).
@@ -747,243 +798,4 @@ pub(crate) async fn fetch_surface(cfg: &mut Config, path: &str, as_json: bool) -
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run(org: &str, repo: &str, id: i64, started: &str, status: &str, conclusion: &str) -> Value {
-        json!({"org": org, "repo": repo, "id": id, "startedAt": started, "status": status,
-               "conclusion": conclusion, "branch": "main", "sha": "90389d7aaaa", "title": "t"})
-    }
-
-    fn pool(name: &str, runners: i64, online: i64, busy: i64, queued: i64) -> Value {
-        json!({"pool": name, "runners": runners, "online": online, "busy": busy, "queued": queued})
-    }
-
-    #[test]
-    fn zero_online_is_an_observation_for_on_demand_pools() {
-        let body = json!({"data": [], "pools": [pool("linux-amd64", 2, 0, 0, 3), pool("linux-arm64", 1, 1, 0, 0)]});
-        let p = pools(&body).unwrap();
-        assert_eq!(p["pools"][0]["online"], 0);
-        assert_eq!(p["pools"][1]["online"], 1);
-        assert!(p["pools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p.get("dead").is_none()));
-        assert!(p["fault"].is_null());
-        let text = render(&compose(Ok(p), Err("unavailable".into()))).join("\n");
-        assert!(text.contains("On-demand runners"));
-        assert!(!text.contains("✗"));
-    }
-
-    /// The forge that could not be read is not a fleet of none: the fault is carried.
-    #[test]
-    fn a_forge_that_could_not_be_read_carries_its_fault_and_never_reads_as_zero_runners() {
-        let body =
-            json!({"data": [], "pools": [], "fault": "the forge's runners could not be read"});
-        let doc = compose(pools(&body), Err("unavailable".into()));
-        assert_eq!(doc["runners"]["fault"], json!("Factory source unavailable"));
-        assert!(doc["runners"]["queued"].is_null());
-        assert!(!doc
-            .to_string()
-            .contains("the forge's runners could not be read"));
-        let text = render(&doc).join("\n");
-        assert!(text.contains("forge runners unreadable"), "{text}");
-        assert!(!text.contains("none registered"), "{text}");
-        assert!(!text.contains("queue: 0"), "{text}");
-    }
-
-    /// An answer with no pools list is unreadable, not empty.
-    #[test]
-    fn an_answer_with_no_pools_is_unreadable_not_empty() {
-        assert!(pools(&json!({"data": []}))
-            .unwrap_err()
-            .contains("no `pools` list"));
-        assert!(history::report(&json!({"orgs": []}), None, 20)
-            .unwrap_err()
-            .contains("no `runs` list"));
-    }
-
-    #[test]
-    fn the_envelope_data_object_is_read_through() {
-        let body = json!({"status": "ok", "data": {"pools": [pool("p", 1, 1, 1, 0)], "fault": ""}});
-        assert_eq!(pools(&body).unwrap()["pools"][0]["busy"], json!(1));
-    }
-
-    #[test]
-    fn each_repository_shows_its_newest_run_and_broken_ones_lead() {
-        let runs = vec![
-            run(
-                "hanzoai",
-                "cli",
-                3,
-                "2026-12-20T06:08:00Z",
-                "completed",
-                "success",
-            ),
-            run(
-                "hanzoai",
-                "cli",
-                2,
-                "2026-12-20T05:00:00Z",
-                "completed",
-                "failure",
-            ),
-            run(
-                "hanzoai",
-                "dns",
-                9,
-                "2026-12-20T06:03:00Z",
-                "completed",
-                "failure",
-            ),
-            run(
-                "hanzoai",
-                "static",
-                7,
-                "2026-12-20T06:06:00Z",
-                "in_progress",
-                "",
-            ),
-        ];
-        let l = latest(&runs);
-        let names: Vec<String> = l.iter().map(repo_of).collect();
-        assert_eq!(names, ["hanzoai/dns", "hanzoai/static", "hanzoai/cli"]);
-        assert_eq!(
-            l[2]["id"],
-            json!(3),
-            "an older failure does not outrank the newest run"
-        );
-    }
-
-    #[test]
-    fn a_run_reads_as_its_conclusion_once_finished_and_its_status_before() {
-        assert_eq!(
-            verdict_of(&run("o", "r", 1, "", "completed", "failure")),
-            "failure"
-        );
-        assert_eq!(verdict_of(&run("o", "r", 1, "", "queued", "")), "queued");
-        assert_eq!(verdict_of(&json!({})), "unknown");
-    }
-
-    #[test]
-    fn a_surface_that_did_not_answer_is_unavailable_with_its_reason() {
-        let doc = compose(
-            Err("403 the forge refused this read for you".into()),
-            Err("401 x".into()),
-        );
-        let text = render(&doc).join("\n");
-        assert!(
-            text.contains("the forge refused this read for you"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("no runs in this snapshot") && !text.contains("queue: 0"),
-            "{text}"
-        );
-        assert!(doc["repos"]["unavailable"].is_string());
-    }
-
-    #[test]
-    fn the_visible_queue_counts_each_labelled_job_once() {
-        let body = json!({"pools": [pool("a", 1, 1, 0, 2), pool("b", 0, 0, 0, 1)]});
-        let doc = compose(pools(&body), Err("unavailable".into()));
-        assert_eq!(doc["runners"]["queued"], json!(3));
-        assert!(render(&doc)
-            .join("\n")
-            .contains("queue: 3 visible job rows · 3 labelled · 0 unlabelled"));
-    }
-
-    #[test]
-    fn a_repository_is_owner_slash_name() {
-        assert_eq!(
-            owner_name("hanzoai/cli").unwrap(),
-            ("hanzoai".into(), "cli".into())
-        );
-        assert_eq!(owner_name("hanzoai/cli.git").unwrap().1, "cli");
-        for bad in [
-            "cli",
-            "/cli",
-            "hanzoai/",
-            "a/b/c",
-            "a b/c",
-            "../cli",
-            "hanzoai/..",
-            "hanzoai/.git",
-            "hanzoai/cli.git.git",
-            "hanzoai/a..b",
-            "hanzoai/cli&repo=other",
-            "hanzoai/cli%2Fother",
-        ] {
-            assert!(owner_name(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_build_is_done_only_with_a_digest() {
-        let digest = format!("sha256:{}", "ab".repeat(32));
-        assert_eq!(
-            standing(&json!({"status": "succeeded", "digest": digest})).unwrap(),
-            Standing::Done(digest.clone())
-        );
-        assert!(standing(&json!({"status": "succeeded"}))
-            .unwrap_err()
-            .to_string()
-            .contains("no digest"));
-        assert!(standing(&json!({"status": "succeeded", "digest": "latest"})).is_err());
-        assert_eq!(
-            standing(&json!({"status": "failed", "reason": "error: failed to solve"})).unwrap(),
-            Standing::Failed("error: failed to solve".into())
-        );
-        assert_eq!(
-            standing(&json!({"status": "queued"})).unwrap(),
-            Standing::Going("queued".into())
-        );
-        assert_eq!(
-            standing(&json!({"status": "building"})).unwrap(),
-            Standing::Going("building".into())
-        );
-        assert!(
-            standing(&json!({"status": "done"})).is_err(),
-            "an unknown status is not a pass"
-        );
-    }
-
-    #[test]
-    fn a_remote_becomes_its_https_clone_url_without_credentials() {
-        for (remote, want) in [
-            (
-                "git@github.com:hanzoai/cli.git",
-                "https://github.com/hanzoai/cli",
-            ),
-            (
-                "ssh://git@git.hanzo.ai/hanzoai/cloud.git",
-                "https://git.hanzo.ai/hanzoai/cloud",
-            ),
-            (
-                "ssh://git@git.hanzo.ai:2222/hanzoai/cloud.git",
-                "https://git.hanzo.ai/hanzoai/cloud",
-            ),
-            (
-                "https://git.hanzo.ai/hanzoai/cloud.git",
-                "https://git.hanzo.ai/hanzoai/cloud",
-            ),
-            (
-                "https://u:tok@git.hanzo.ai/hanzoai/cloud",
-                "https://git.hanzo.ai/hanzoai/cloud",
-            ),
-        ] {
-            assert_eq!(clone_url(remote).unwrap(), want, "{remote}");
-        }
-        for bad in [
-            "/tmp/repo",
-            "file:///x/y",
-            "https://host",
-            "https://host/a/../b",
-        ] {
-            assert!(clone_url(bad).is_err(), "{bad}");
-        }
-        let err = clone_url("https://u:tok@host").unwrap_err().to_string();
-        assert!(!err.contains("tok"), "{err}");
-    }
-}
+mod tests;
