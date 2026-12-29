@@ -500,7 +500,11 @@ pub async fn run(seam: &Seam, args: CurveArgs, default_json: bool) -> Result<()>
                 else { out["error"].as_str().unwrap_or("Report delivery unconfirmed") },
                 out["local_file"].as_str().unwrap_or_default()
             );
-            emit(&out, opts.json || as_json, msg)
+            emit(&out, opts.json || as_json, msg)?;
+            if out["report_filed"] != true {
+                bail!("private curve report delivery unverified. Local evidence retained");
+            }
+            Ok(())
         }
         CurveCommand::ResumeRung1(opts) => {
             let out = resume_rung1(seam, &opts).await?;

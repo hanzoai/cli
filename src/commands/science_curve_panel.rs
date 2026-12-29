@@ -197,7 +197,7 @@ impl Panel {
             ensure!(
                 sample.wall_ms.is_finite()
                     && sample.wall_ms > 0.0
-                    && (0.0..=sample.wall_ms).contains(&sample.ttft_ms)
+                    && (0.0..=sample.wall_ms).contains(&sample.first_answer_ms)
                     && sample.throughput_tok_s.is_finite()
                     && sample.throughput_tok_s > 0.0,
                 "invalid sample timing"
@@ -429,7 +429,7 @@ mod tests {
         let sample = |item: &EvalItem, text: &str| {
             json!({"id":item.id,"passed":item.grade(text).unwrap(),"output":text,
             "identity_sha256":engine.identity_sha256,"request_id":digest(&item.id),
-            "ttft_ms":1.0,"wall_ms":2.0,"throughput_tok_s":500.0,"tokens":1,
+            "first_answer_ms":1.0,"wall_ms":2.0,"throughput_tok_s":500.0,"tokens":1,
             "execution":{
                 "engine":{"checkpoint_sha256":engine.base_model_sha256,"binary_sha256":engine.binary_sha256},
                 "draft_tokens":0,

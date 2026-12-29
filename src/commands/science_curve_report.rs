@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::{io::Write, path::Path};
 
 pub(super) struct Report {
+    pub summary: Value,
     pub bytes: Vec<u8>,
     pub digest: String,
     pub request: Value,
@@ -41,7 +42,7 @@ impl Report {
             "passed": measurement["passed"],
             "pass_rate": measurement["pass_rate"],
             "wilson_95_ci": measurement["wilson_95_ci"],
-            "ttft_ms_p50": measurement["ttft_ms_p50"],
+            "first_answer_ms_p50": measurement["first_answer_ms_p50"],
             "throughput_tok_s_mean": measurement["throughput_tok_s_mean"],
             "wall_ms_total": measurement["wall_ms_total"],
             "execution_evidence_complete": measurement["execution_evidence_complete"],
@@ -63,6 +64,7 @@ impl Report {
             "sha256": digest,
         });
         Ok(Self {
+            summary,
             bytes,
             digest,
             request,
@@ -117,6 +119,7 @@ mod tests {
         assert_eq!(stored, local);
         let content = STANDARD.decode(report.request["content"].as_str().unwrap())?;
         let summary: Value = serde_json::from_slice(&content)?;
+        assert_eq!(summary, report.summary);
         assert_eq!(summary["local_sha256"], sha256_hex(&stored));
         assert_eq!(sha256_hex(&content), report.digest);
         assert!(summary.get("samples").is_none());

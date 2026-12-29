@@ -186,7 +186,7 @@ impl Completion {
 
     pub fn finish(&self) -> Result<u64> {
         ensure!(
-            self.done && self.pending.iter().all(u8::is_ascii_whitespace),
+            self.stopped && self.done && self.pending.iter().all(u8::is_ascii_whitespace),
             "incomplete engine event stream"
         );
         ensure!(
@@ -238,6 +238,7 @@ mod tests {
             response.finish()
         };
         for parts in [
+            vec![FIRST, USAGE, END],
             vec![FIRST, USAGE],
             vec![FIRST, END],
             vec![FIRST, USAGE, END, "data: "],

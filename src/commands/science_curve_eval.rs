@@ -54,6 +54,7 @@ pub struct CurveEvalArgs {
     pub items: PathBuf,
     #[arg(long = "baseline-results")]
     pub baseline_results: Option<PathBuf>,
+    /// Informational only. A caller-supplied value cannot authorize a protected rung.
     #[arg(long = "canary-drift-pp")]
     pub canary_drift_pp: Option<f64>,
     #[arg(long = "max-tokens", default_value_t = 1024)]
@@ -149,7 +150,7 @@ pub struct EvalItem {
 pub struct SampleMeasurement {
     pub id: String,
     pub passed: bool,
-    pub ttft_ms: f64,
+    pub first_answer_ms: f64,
     pub throughput_tok_s: f64,
     pub wall_ms: f64,
     pub tokens: u64,
@@ -172,41 +173,9 @@ pub(crate) fn jrows<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
-pub(crate) async fn fetch_promotion_gate(
-    seam: &Seam,
-    study: &str,
-    drift: Option<f64>,
-) -> Result<PromotionGate> {
-    let q = [format!("study={}", enc(study)), "candidate=zen7_10k".into()];
-    let resp = seam
-        .send_json(
-            Method::GET,
-            "/v1/science/runs",
-            &q,
-            None,
-            "fetch zen7_10k runs",
-        )
-        .await
-        .unwrap_or_default();
-    let (mut suites, mut measured) = (HashSet::new(), drift);
-    for r in jrows(&resp, &["data", "runs"]) {
-        if jstr(r, &["candidate_id", "candidate"]) == "zen7_10k" {
-            let b = jstr(r, &["benchmark_id", "benchmark"]);
-            if CURVE_SUITES.contains(&b) {
-                suites.insert(b.to_string());
-            }
-            measured =
-                measured.or_else(|| r.get("protected_canary_drift_pp").and_then(Value::as_f64));
-        }
-    }
-    let mut evaluated_suites: Vec<String> = suites.into_iter().collect();
-    evaluated_suites.sort();
-    Ok(PromotionGate {
-        zen7_10k_evaluated: !evaluated_suites.is_empty(),
-        evaluated_suites,
-        protected_canary_drift_pp: measured,
-    })
-}
+#[path = "science_curve_evidence.rs"]
+mod evidence;
+pub(crate) use evidence::fetch_promotion_gate;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
@@ -392,7 +361,7 @@ async fn stream_chat_completion(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
     let mut response = stream::Completion::default();
-    let mut ttft = None;
+    let mut first_answer = None;
     let deadline = start
         .checked_add(Duration::from_secs(spec.timeout_secs))
         .context("timeout exceeds the clock range")?;
@@ -403,11 +372,15 @@ async fn stream_chat_completion(
     .await??
     {
         response.push(&chunk)?;
-        if !response.answer.is_empty() && ttft.is_none() {
-            ttft = Some(start.elapsed().as_secs_f64() * 1000.0);
+        if !response.answer.is_empty() && first_answer.is_none() {
+            first_answer = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
     }
-    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let elapsed = start.elapsed();
+    if elapsed > Duration::from_secs(spec.timeout_secs) {
+        bail!("response exceeded the recorded time budget");
+    }
+    let wall_ms = elapsed.as_secs_f64() * 1000.0;
     let tokens = response.finish()?;
     if wall_ms <= 0.0 {
         bail!("no measurable response duration");
@@ -415,7 +388,7 @@ async fn stream_chat_completion(
     Ok(SampleMeasurement {
         id: item.id.clone(),
         passed: item.grade(&response.answer)?,
-        ttft_ms: ttft.context("missing time to first answer token")?,
+        first_answer_ms: first_answer.context("missing time to first answer text")?,
         throughput_tok_s: tokens as f64 / (wall_ms / 1000.0),
         wall_ms,
         tokens,
@@ -455,7 +428,7 @@ async fn file_report(
         .await;
     let mut result = json!({
         "filed": false, "report_filed": false, "report_sha256": report.digest,
-        "local_file": file, "sha256": local_digest, "run": payload,
+        "local_file": file, "sha256": local_digest, "run": report.summary,
     });
     let problem = match write {
         Ok(ack) if report.verify_ack(&ack).is_ok() => {
@@ -533,7 +506,7 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
     if let Some(previous) = &baseline {
         previous.check_engine(&identity)?;
     }
-    let client = direct_client(&base, Duration::from_secs(args.timeout_secs.max(5)))?;
+    let client = direct_client(&base, Duration::from_secs(args.timeout_secs))?;
     let mut samples = Vec::with_capacity(panel.items.len());
     let mut problem = None;
     let mut requests = HashSet::new();
@@ -616,14 +589,14 @@ pub(crate) async fn eval_curve(seam: &Seam, args: &CurveEvalArgs, wal_dir: &Path
         });
     }
     let passed = samples.iter().filter(|s| s.passed).count();
-    let mut ttfts: Vec<f64> = samples.iter().map(|s| s.ttft_ms).collect();
-    ttfts.sort_by(f64::total_cmp);
-    let upper = ttfts.len() / 2;
+    let mut latencies: Vec<f64> = samples.iter().map(|s| s.first_answer_ms).collect();
+    latencies.sort_by(f64::total_cmp);
+    let upper = latencies.len() / 2;
     receipt["passed"] = json!(passed);
     receipt["pass_rate"] = json!(passed as f64 / n as f64);
     receipt["wilson_95_ci"] = json!(wilson_ci_95(passed, n));
     receipt["mcnemar"] = json!(mcnemar);
-    receipt["ttft_ms_p50"] = json!((ttfts[upper] + ttfts[(n - 1) / 2]) / 2.0);
+    receipt["first_answer_ms_p50"] = json!((latencies[upper] + latencies[(n - 1) / 2]) / 2.0);
     receipt["throughput_tok_s_mean"] =
         json!(samples.iter().map(|s| s.throughput_tok_s).sum::<f64>() / n as f64);
     receipt["wall_ms_total"] = json!(samples.iter().map(|s| s.wall_ms).sum::<f64>());
