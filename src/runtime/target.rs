@@ -661,28 +661,12 @@ pub struct RunReceipt {
     pub details: Option<Value>,
 }
 
+mod dispatch;
+
 /// Build a sanitized `RunReceipt` from a `/v1/flow` dispatch response without
 /// leaking internal queue names or device IDs.
 pub fn receipt_from_dispatch(plan: &PlacementPlan, raw: &Value) -> RunReceipt {
-    let run_id = raw
-        .get("id")
-        .or_else(|| raw.get("activityId"))
-        .or_else(|| raw.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("queued")
-        .to_string();
-    let status = raw
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("queued")
-        .to_string();
-    let deduplicated = raw
-        .get("deduplicated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let details = deduplicated.then(|| serde_json::json!({ "deduplicated": true }));
+    let (run_id, status, details) = dispatch::fields(raw);
     RunReceipt {
         run_id,
         operation: plan.operation.clone(),
@@ -1395,8 +1379,8 @@ pub fn emit_receipt(receipt: &RunReceipt, as_json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(receipt)?);
     } else {
         println!(
-            "Run {} [{}] status={} target={} ({}, backend={})",
-            receipt.run_id,
+            "{} [{}] status={} target={} ({}, backend={})",
+            dispatch::label(&receipt.run_id, receipt.details.as_ref()),
             receipt.operation,
             receipt.status,
             receipt.display_target,
