@@ -46,6 +46,59 @@ fn required<'a>(row: &'a Value, paths: &[&str]) -> Result<&'a str> {
         .context("empty prior activity field")
 }
 
+fn execution(row: &Value) -> Result<(&str, &str)> {
+    let id = required(
+        row,
+        &[
+            "/execution/workflowId",
+            "/activityId",
+            "/id",
+            "/activity_id",
+        ],
+    )?;
+    let run = required(row, &["/execution/runId", "/runId", "/run_id"])?;
+    Ok((id, run))
+}
+
+fn validate_state(row: &Value) -> Result<()> {
+    let status = required(row, &["/status", "/state"])?;
+    ensure!(
+        is_terminal_activity(row)
+            || matches!(
+                status,
+                "ACTIVITY_TASK_STATE_SCHEDULED"
+                    | "ACTIVITY_TASK_STATE_STARTED"
+                    | "ACTIVITY_TASK_STATE_PAUSED"
+                    | "ACTIVITY_TASK_STATE_RUNNING"
+            ),
+        "unknown prior activity status"
+    );
+    ensure!(
+        row["attempt"].as_u64().is_some_and(|n| n > 0),
+        "unknown prior activity attempt"
+    );
+    Ok(())
+}
+
+pub(super) fn checked_status(raw: &Value, ns: &str, activity: &str, run: &str) -> Result<Value> {
+    ensure!(
+        execution(raw)? == (activity, run),
+        "the activity response identifies another execution"
+    );
+    if let Some(namespace) = raw.get("namespace") {
+        ensure!(
+            namespace.as_str().is_some_and(
+                |v| !v.trim().is_empty() && workflow_namespace(v) == workflow_namespace(ns)
+            ),
+            "the activity response has a different namespace"
+        );
+    }
+    validate_state(raw)?;
+    let mut row = normalize_job_row(raw).context("invalid workflow activity")?;
+    row["state"] = row["status"].clone();
+    Ok(row)
+}
+
 type Execution = (String, String);
 
 struct Lookup<'a> {
@@ -122,16 +175,7 @@ impl<'a> Lookup<'a> {
     }
 
     fn matching(&self, row: &Value) -> Result<Option<Value>> {
-        let id = required(
-            row,
-            &[
-                "/execution/workflowId",
-                "/activityId",
-                "/id",
-                "/activity_id",
-            ],
-        )?;
-        let run = required(row, &["/execution/runId", "/runId", "/run_id"])?;
+        let (id, run) = execution(row)?;
         let queue = required(row, &["/taskQueue", "/task_queue"])?;
         let kind = if row["type"].is_string() {
             required(row, &["/type", "/activityType/name"])?
@@ -181,22 +225,7 @@ impl<'a> Lookup<'a> {
         } else if !keyed && compute_dedup_key(self.ns, queue, kind, payload, None) != self.primary {
             return Ok(None);
         }
-        let status = required(row, &["/status", "/state"])?;
-        ensure!(
-            is_terminal_activity(row)
-                || matches!(
-                    status,
-                    "ACTIVITY_TASK_STATE_SCHEDULED"
-                        | "ACTIVITY_TASK_STATE_STARTED"
-                        | "ACTIVITY_TASK_STATE_PAUSED"
-                        | "ACTIVITY_TASK_STATE_RUNNING"
-                ),
-            "unknown prior activity status"
-        );
-        ensure!(
-            row["attempt"].as_u64().is_some_and(|n| n > 0),
-            "unknown prior activity attempt"
-        );
+        validate_state(row)?;
         Ok(Some(
             normalize_job_row(row).context("invalid prior activity")?,
         ))
@@ -813,5 +842,34 @@ mod tests {
             ("job-1", "run-1")
         )
         .is_ok());
+    }
+
+    #[test]
+    fn explicit_status_requires_the_exact_execution() {
+        let primary = digest(DEFAULT_FLOW_NAMESPACE);
+        let mut row = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
+        let id = row["execution"]["workflowId"].as_str().unwrap().to_owned();
+        row["execution"]["runId"] = json!("second-execution");
+        let check =
+            |r: &Value| checked_status(r, DEFAULT_WORKFLOW_NAMESPACE, &id, "second-execution");
+        let normalized = check(&row).unwrap();
+        assert_eq!(normalized["id"], id);
+        assert_eq!(normalized["runId"], "second-execution");
+        assert_eq!(normalized["state"], row["status"]);
+        for field in ["attempt", "execution", "status"] {
+            let mut incomplete = row.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(check(&incomplete).is_err());
+        }
+        for (field, value) in [
+            ("activity_id", "different-activity"),
+            ("run_id", "different-run"),
+            ("namespace", "different-namespace"),
+        ] {
+            let mut conflict = row.clone();
+            conflict[field] = json!(value);
+            assert!(check(&conflict).is_err());
+        }
+        assert!(checked_status(&row, DEFAULT_FLOW_NAMESPACE, &id, &id).is_err());
     }
 }

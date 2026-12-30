@@ -279,7 +279,7 @@ pub struct JobsArgs {
 pub struct StatusArgs {
     /// Run, study, or workflow job ID (omit to show live fleet & scientist status)
     pub id: Option<String>,
-    /// Optional workflow run ID when resolving a job
+    /// Read this exact workflow execution without looking up a research run or study
     #[arg(long = "run-id")]
     pub run_id: Option<String>,
     /// Workflow namespace when resolving a job (defaults to `runs`)
@@ -2727,23 +2727,10 @@ fn is_terminal_activity(val: &Value) -> bool {
 
 async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
     let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, run_id);
-    let mut val = seam
+    let raw = seam
         .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
         .await?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.entry("id".to_string()).or_insert_with(|| json!(job_id));
-        let st = obj
-            .get("status")
-            .or_else(|| obj.get("state"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_default();
-        if !st.is_empty() {
-            obj.entry("status".to_string()).or_insert_with(|| json!(st));
-            obj.entry("state".to_string()).or_insert_with(|| json!(st));
-        }
-    }
-    Ok(val)
+    idempotency::checked_status(&raw, ns, job_id, run_id)
 }
 
 struct DedupAttachmentMeta<'a> {
@@ -3394,16 +3381,13 @@ async fn wait_gpu_job(
             }
         }
 
-        if let Some(ev_kind) = terminal_event {
-            let mut final_snap = describe_activity(seam, ns, job_id, run_id).await?;
-            if let Some(obj) = final_snap.as_object_mut() {
-                obj.insert("terminal_event".into(), json!(ev_kind));
-            }
-            return Ok(final_snap);
-        }
-
-        let snap = describe_activity(seam, ns, job_id, run_id).await?;
+        // A delivery from an earlier attempt can arrive after a retry. Only
+        // the current activity record determines whether the wait has ended.
+        let mut snap = describe_activity(seam, ns, job_id, run_id).await?;
         if is_terminal_activity(&snap) {
+            if let Some(kind) = terminal_event {
+                snap["terminal_event"] = json!(kind);
+            }
             return Ok(snap);
         }
 
@@ -3720,6 +3704,12 @@ pub(crate) async fn lookup_status(
         bail!("status requires a non-empty id");
     }
 
+    if let Some(run) = run_id {
+        let activity = validate_dispatch_id(id)?;
+        let run = validate_dispatch_id(run)?;
+        let data = describe_activity(seam, namespace, activity, run).await?;
+        return Ok(json!({ "kind": "job", "id": activity, "data": data }));
+    }
     if let Some(found) = lookup_item_with_research_fallback(
         seam,
         "/v1/science/runs",
@@ -6483,6 +6473,7 @@ mod tests {
                                         "id": jid,
                                         "activityId": jid,
                                         "runId": jid,
+                                        "attempt": 1,
                                         "status": "ACTIVITY_TASK_STATE_COMPLETED",
                                         "result": {"pass_rate": 0.94}
                                     }),
@@ -6494,6 +6485,7 @@ mod tests {
                                         "id": jid,
                                         "activityId": jid,
                                         "runId": jid,
+                                        "attempt": 1,
                                         "status": "ACTIVITY_TASK_STATE_RUNNING"
                                     }),
                                 )
