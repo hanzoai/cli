@@ -137,7 +137,7 @@ pub fn is_retracted_run(run: &Value) -> bool {
     if run.get("retracted").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    for k in ["status", "state", "visibility", "qualification_tier"] {
+    for k in ["revision", "status", "state", "visibility", "qualification_tier"] {
         if let Some(s) = run.get(k).and_then(Value::as_str) {
             if s.trim().eq_ignore_ascii_case("retracted") {
                 return true;
@@ -282,6 +282,27 @@ pub async fn run_frontier(seam: &Seam, args: FrontierArgs, default_json: bool) -
 
 // ── 3. `hanzo science radar <model>` ─────────────────────────────────────────
 
+fn arm_label(value: &Value) -> String {
+    let role = match value["baseline"].as_bool() {
+        Some(true) => "baseline",
+        Some(false) => "evaluated",
+        None => "role unknown",
+    };
+    let field = |k: &str| {
+        value[k]
+            .as_str()
+            .unwrap_or("unknown")
+            .escape_debug()
+            .to_string()
+    };
+    format!(
+        "{} ({role}, study {}, split {})",
+        field("subject"),
+        field("study"),
+        field("split")
+    )
+}
+
 pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Result<()> {
     let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
     let radar = build_radar_report(args.model.trim(), &runs);
@@ -300,7 +321,7 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
     let covered = radar["covered_dimensions"].as_u64().unwrap_or(0);
     let total = radar["total_dimensions"].as_u64().unwrap_or(0);
     println!(
-        "Diagnostic radar: {} (coverage {}/{}, {:.0}%)",
+        "Diagnostic radar for {} ({}/{} observed dimensions with one measured run, {:.0}%)",
         args.model.trim(),
         covered,
         total,
@@ -309,7 +330,7 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
     for d in dims {
         let name = d["dimension"].as_str().unwrap_or("-");
         let track = d["track"].as_str().unwrap_or("unspecified");
-        let name = format!("{name} ({track})");
+        let name = format!("{}  {name} ({track})", arm_label(&d));
         if d["measured"].as_bool() == Some(true) {
             let score = d["score"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
             let filled = (score * 20.0).round() as usize;
@@ -328,9 +349,15 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
                 }
                 _ => String::new(),
             };
-            println!("  {name:<22} [{bar}] {:>5.1}%  (n={n}{ci_txt})", score * 100.0);
+            println!(
+                "  {name:<22} [{bar}] {:>5.1}%  (n={n}{ci_txt})",
+                score * 100.0
+            );
+        } else if d["status"] == "multiple_runs" {
+            let n = d["matches"].as_u64().unwrap_or(0);
+            println!("  {name}  {n} runs. Select a run in the report.");
         } else {
-            println!("  {name:<22} [····················]   unmeasured");
+            println!("  {name}  Insufficient evidence for a score.");
         }
     }
     Ok(())
@@ -357,12 +384,17 @@ pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Re
         for r in arr {
             let bm = r["benchmark"].as_str().unwrap_or("-");
             let track = r["track"].as_str().unwrap_or("unspecified");
-            let bm = format!("{bm} ({track})");
+            let id = r["run_id"].as_str().unwrap_or("unknown").escape_debug();
+            let state = r["completion"].as_str().unwrap_or("unknown").escape_debug();
+            let bm = format!("{}  {bm} ({track})  run {id}  {state}", arm_label(r));
             let score = r["score"]
                 .as_f64()
                 .map(|s| format!("{:.1}%", s * 100.0))
                 .unwrap_or_else(|| "n/a".into());
-            let n = r["n"].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "unknown".into());
+            let n = r["n"]
+                .as_u64()
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "unknown".into());
             let ci_txt = match (
                 r.pointer("/wilson_ci_95/lo").and_then(Value::as_f64),
                 r.pointer("/wilson_ci_95/hi").and_then(Value::as_f64),
@@ -373,6 +405,14 @@ pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Re
                 _ => String::new(),
             };
             println!("  - {bm:<22} {score:>6} (n={n}{ci_txt})");
+            if let Some(missing) = r["missing_or_invalid"].as_array().filter(|m| !m.is_empty()) {
+                let reasons = missing
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("    Missing or invalid evidence — {reasons}");
+            }
         }
     }
     Ok(())

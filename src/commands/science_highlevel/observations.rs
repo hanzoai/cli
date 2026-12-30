@@ -40,12 +40,21 @@ fn run_matches_model(r: &Value, model: &str) -> bool {
 fn run_benchmark(run: &Value) -> Option<&str> {
     str_path(run, &["benchmark", "benchmark_id", "suite"])
 }
+fn selected(r: &Value, query: &str) -> bool {
+    let q = query.trim();
+    !q.is_empty() && (run_matches_model(r, q) || r["candidate"] == q || r["candidate_id"] == q)
+}
+fn retracted_row(r: &Value) -> bool {
+    is_retracted_run(r) || is_retracted_run(&r["provenance"])
+}
 fn inactive(r: &Value) -> bool {
-    is_retracted_run(r)
-        || is_retracted_run(&r["provenance"])
-        || [r, &r["provenance"]]
-            .iter()
-            .any(|v| v.get("canonical").is_some_and(|flag| flag != true))
+    retracted_row(r)
+        || [r, &r["provenance"]].iter().any(|v| {
+            v.get("canonical").is_some_and(|flag| flag != true)
+                || v["revision"]
+                    .as_str()
+                    .is_some_and(|revision| revision.trim().eq_ignore_ascii_case("superseded"))
+        })
 }
 
 fn number(run: &Value, keys: &[&str]) -> Option<usize> {
@@ -383,15 +392,18 @@ fn metrics(r: &Value) -> Vec<Value> {
 pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
     let mut entries = Vec::new();
     let mut retracted_ids = Vec::new();
+    let mut other_excluded = Vec::new();
     let mut checkpoints = BTreeSet::new();
     let mut datasets = BTreeSet::new();
     let mut commits = BTreeSet::new();
     let mut all_bound = true;
-    for r in runs.iter().filter(|r| {
-        run_matches_model(r, model) || (!model.trim().is_empty() && r["candidate"] == model.trim())
-    }) {
+    for r in runs.iter().filter(|r| selected(r, model)) {
         if inactive(r) {
-            retracted_ids.push(r["id"].clone());
+            if retracted_row(r) {
+                retracted_ids.push(r["id"].clone());
+            } else {
+                other_excluded.push(r["id"].clone());
+            }
             continue;
         }
         let pinned = pins(r);
@@ -414,6 +426,7 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
         let mut entry = counts(r);
         let mut meta = json!({
             "run_id":r["id"],"study":r["study"],"subject":subject(r),
+            "baseline":r["baseline"].as_bool(),"split":r["split"].as_str(),"candidate":r["candidate"].as_str(),"revision":r["revision"].as_str(),
             "benchmark":run_benchmark(r),"mode":r["mode"].as_str(),"track":track(r),
             "complete":complete,"completion":r["completion"].as_str(),"answered":r["answered"].as_u64(),
             "infra_errors":r["infra_errors"].as_u64(),"measures":metrics(r),
@@ -435,6 +448,7 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
     json!({"model":model,"generated_at":Utc::now().to_rfc3339(),"source":"/v1/research/runs",
         "qualification_tier":tier,"diagnostic_only":true,"provenance_verified":false,
         "retracted_excluded":retracted_ids.len(),"retracted_run_ids":retracted_ids,
+        "other_excluded":other_excluded.len(),"other_excluded_run_ids":other_excluded,
         "provenance_pins":{"model_sha256":checkpoints,"dataset_sha256":datasets,"harness_commit":commits},
         "run_count":entries.len(),"runs":entries})
 }
@@ -443,9 +457,14 @@ pub fn build_frontier_report(model: &str, runs: &[Value]) -> Value {
     let mut groups: BTreeMap<String, Vec<(&Value, Accuracy)>> = BTreeMap::new();
     let mut retracted = 0;
     let mut withheld = 0;
+    let mut other_excluded = 0;
     for r in runs {
         if inactive(r) {
-            retracted += 1;
+            if retracted_row(r) {
+                retracted += 1
+            } else {
+                other_excluded += 1
+            }
             continue;
         }
         if let (Some(key), Some(score), Some(_)) = (conditions(r), accuracy(r), subject(r)) {
@@ -483,48 +502,80 @@ pub fn build_frontier_report(model: &str, runs: &[Value]) -> Value {
         );
     }
     json!({"model":model,"source":"/v1/research/runs","diagnostic_only":true,
-        "retracted_excluded":retracted,"withheld":withheld,"benchmarks":rows})
+        "retracted_excluded":retracted,"other_excluded":other_excluded,"withheld":withheld,"benchmarks":rows})
 }
 
+/// A dimension belongs to one observed arm. Coverage is over that selection
+/// only. Repeated runs are retained for inspection, never averaged or ranked.
 pub fn build_radar_report(model: &str, runs: &[Value]) -> Value {
     let mut dimensions = Vec::new();
     let mut covered = 0;
     let mut retracted = 0;
-    let mut groups: BTreeMap<(&str, Option<&str>), Vec<&Value>> = BTreeMap::new();
-    for r in runs {
+    let mut other_excluded = 0;
+    let mut no_identity = 0;
+    let mut repeated = 0;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Arm<'a> {
+        name: &'a str,
+        baseline: Option<bool>,
+        study: Option<&'a str>,
+        benchmark: &'a str,
+        split: Option<&'a str>,
+        track: Option<&'a str>,
+    }
+    let mut groups: BTreeMap<Arm<'_>, Vec<&Value>> = BTreeMap::new();
+    for r in runs.iter().filter(|r| selected(r, model)) {
         if inactive(r) {
-            retracted += 1;
+            if retracted_row(r) {
+                retracted += 1
+            } else {
+                other_excluded += 1
+            }
             continue;
         }
-        if let Some(bm) = run_benchmark(r) {
-            let list = groups.entry((bm, track(r))).or_default();
-            if run_matches_model(r, model) {
-                list.push(r)
-            }
-        }
+        let (Some(name), Some(benchmark)) = (subject(r), run_benchmark(r)) else {
+            no_identity += 1;
+            continue;
+        };
+        let key = Arm {
+            name,
+            baseline: r["baseline"].as_bool(),
+            study: r["study"].as_str(),
+            benchmark,
+            split: r["split"].as_str(),
+            track: track(r),
+        };
+        groups.entry(key).or_default().push(r);
     }
-    for ((bm, track), candidates) in &groups {
-        let measured = match candidates.as_slice() {
-            [r] => accuracy(r).map(|s| (*r, s)),
+    for (arm, candidates) in &groups {
+        let single = match candidates.as_slice() {
+            [r] => Some(*r),
             _ => None,
         };
-        let id = measured.map(|(r, _)| &r["id"]);
-        let result = measured.map(|(_, score)| score);
+        let result = single.and_then(accuracy);
+        let status = match (single, result) {
+            (None, _) => {
+                repeated += 1;
+                "multiple_runs"
+            }
+            (Some(_), None) => "insufficient_evidence",
+            (Some(_), Some(_)) => "measured",
+        };
         let ci = result.and_then(Accuracy::interval);
         covered += usize::from(result.is_some());
+        let ids: Vec<_> = candidates.iter().map(|c| &c["id"]).collect();
         dimensions.push(
-            json!({"dimension":bm,"track":track,"matches":candidates.len(),
-            "measured":result.is_some(),"run_id":id,"score":result.map(|a|a.score),
+            json!({"dimension":arm.benchmark,"subject":arm.name,"baseline":arm.baseline,"study":arm.study,"split":arm.split,
+            "track":arm.track,"matches":candidates.len(),"status":status,"run_ids":ids,
+            "measured":result.is_some(),"run_id":single.map(|r|&r["id"]),"score":result.map(|a|a.score),
             "passed":result.and_then(|a|a.passed),"n":result.map(|a|a.n),"wilson_ci_95":ci}),
         );
     }
     let total = groups.len();
-    let coverage = if total == 0 {
-        0.0
-    } else {
-        covered as f64 / total as f64
-    };
+    let coverage = (total > 0).then(|| covered as f64 / total as f64);
     json!({"model":model,"source":"/v1/research/runs","diagnostic_only":true,
-        "retracted_excluded":retracted,"covered_dimensions":covered,"total_dimensions":total,
+        "scope":"observed subject, role, study, benchmark, split and track",
+        "retracted_excluded":retracted,"other_excluded":other_excluded,"missing_identity":no_identity,
+        "repeated_dimensions":repeated,"covered_dimensions":covered,"total_dimensions":total,
         "coverage":coverage,"dimensions":dimensions})
 }
