@@ -409,10 +409,12 @@ fn micros(ms: &Value) -> Option<u64> {
 }
 
 fn rate(reported: Option<f64>, tokens: Option<u64>, elapsed_us: Option<u64>) -> Option<f64> {
-    let value = reported.or_else(|| {
-        let elapsed = elapsed_us.filter(|us| *us > 0)?;
-        Some(tokens? as f64 * 1e6 / elapsed as f64)
-    })?;
+    // Engine timings() emits a zero rate for a phase with no elapsed time.
+    // Keep the raw counters, but exclude this phase from throughput statistics.
+    if elapsed_us == Some(0) {
+        return None;
+    }
+    let value = reported.or_else(|| Some(tokens? as f64 * 1e6 / elapsed_us? as f64))?;
     Some((value * 10.0).round() / 10.0)
 }
 
@@ -878,14 +880,27 @@ mod tests {
         assert_eq!(usage.decode_per_second(), Some(0.0));
         let mut idle = Usage::default();
         idle.observe(&json!({"usage":{"prompt_tokens":0,"completion_tokens":0},
-            "timings":{"prompt_ms":0,"predicted_ms":0,"cache_n":0}}));
+            "timings":{"prompt_n":0,"predicted_n":0,"cache_n":0,
+                "prompt_ms":0.0,"predicted_ms":0.0,
+                "prompt_per_second":0.0,"predicted_per_second":0.0}}));
         assert_eq!(
             (idle.prompt, idle.completion, idle.cached),
             (Some(0), Some(0), Some(0))
         );
         assert_eq!((idle.prefill_us, idle.decode_us), (Some(0), Some(0)));
+        assert_eq!((idle.processed, idle.predicted), (Some(0), Some(0)));
         assert_eq!(idle.prefill_per_second(), None);
         assert_eq!(idle.decode_per_second(), None);
+
+        // A full prefix-cache hit can still have a measured decode phase.
+        idle.observe(&json!({"usage":{"prompt_tokens":60,"completion_tokens":20},
+            "timings":{"prompt_n":0,"predicted_n":20,"cache_n":60,
+                "prompt_ms":0.0,"predicted_ms":2000.0,
+                "prompt_per_second":0.0,"predicted_per_second":10.0}}));
+        assert_eq!(idle.prefill_per_second(), None);
+        assert_eq!(idle.decode_per_second(), Some(10.0));
+        assert_eq!(rate(Some(0.0), Some(0), Some(1)), Some(0.0));
+        assert_eq!(rate(Some(10.0), Some(1), Some(0)), None);
     }
 
     #[test]
