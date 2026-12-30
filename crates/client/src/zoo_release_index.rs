@@ -7,7 +7,63 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+fn nonzero_hex(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_hexdigit()) && value.bytes().any(|b| b != b'0')
+}
+
 impl ReleaseAuditRecord {
+    // The public index serves the repository root or a tree at this exact pin.
+    fn canonical_hub_link(&self) -> bool {
+        let Some((owner, name)) = self.hf_repo.split_once('/') else {
+            return false;
+        };
+        if ![owner, name].iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        }) {
+            return false;
+        }
+        let Some(path) = self
+            .hf_url
+            .strip_prefix("https://huggingface.co/")
+            .and_then(|path| path.strip_prefix(self.hf_repo.as_str()))
+        else {
+            return false;
+        };
+        path.is_empty()
+            || (self.generation != "zen8"
+                && path.strip_prefix("/tree/") == Some(self.hf_revision.as_str())
+                && self.pinned_revision())
+    }
+
+    fn pinned_revision(&self) -> bool {
+        let rev = &self.hf_revision;
+        matches!(rev.len(), 40 | 64) && nonzero_hex(rev)
+    }
+
+    // Bind exceptional public beta visibility to the catalog's exact format key.
+    fn public_identity(&self) -> bool {
+        let [bf16, mlx] = super::ZEN8_PUBLIC_REPOS;
+        let slug = if self.hf_repo == bf16 {
+            "bf16"
+        } else if self.hf_repo == mlx {
+            "mlx-4-bit"
+        } else {
+            return ![&self.generation, &self.artifact, &self.hf_repo]
+                .iter()
+                .any(|value| zen8_reference(value));
+        };
+        self.generation == "zen8"
+            && self.artifact.split_once(':') == Some((slug, self.hf_repo.as_str()))
+            && (self.format.is_empty()
+                || self.format.to_ascii_lowercase().replace(' ', "-") == slug)
+    }
+
     // Public Cloud responses may include sanitized reviewer fields. Retain
     // the audit outcome and checks without redistributing names or URLs.
     fn omit_review_details(&mut self) {
@@ -22,17 +78,11 @@ impl ReleaseAuditRecord {
     /// Compare the two recorded digests only for a pinned repository revision.
     /// A readiness flag alone cannot establish a match or a mismatch.
     pub fn hf_digest_agreement(&self) -> Option<bool> {
-        fn hex(value: &str) -> bool {
-            value.bytes().all(|b| b.is_ascii_hexdigit()) && value.bytes().any(|b| b != b'0')
-        }
         fn digest(value: &str) -> Option<&str> {
             let value = value.strip_prefix("sha256:").unwrap_or(value);
-            (value.len() == 64 && hex(value)).then_some(value)
+            (value.len() == 64 && nonzero_hex(value)).then_some(value)
         }
-        if self.hf_repo.is_empty()
-            || !matches!(self.hf_revision.len(), 40 | 64)
-            || !hex(&self.hf_revision)
-        {
+        if self.hf_repo.is_empty() || !self.pinned_revision() {
             return None;
         }
         Some(digest(&self.sha256)?.eq_ignore_ascii_case(digest(&self.hf_sha256)?))
@@ -147,11 +197,10 @@ impl ReleaseIndexEntry {
         // Older servers sent the audit directly. Only carry over its own metadata.
         let mut audit: ReleaseAuditRecord =
             serde_json::from_value(row).map_err(|_| "invalid release audit")?;
-        if public {
-            // Older flat responses scoped the entire document.
-            if audit.visibility.is_empty() {
-                audit.visibility = "public".into();
-            }
+        // Older flat responses scoped the entire document. The Zen 8 beta
+        // requires an explicit public record even on this legacy surface.
+        if public && audit.visibility.is_empty() && !zen8_reference(&audit.generation) {
+            audit.visibility = "public".into();
         }
         Ok(Self {
             family: audit.family.clone(),
@@ -196,20 +245,10 @@ impl ReleaseIndexEntry {
         let a = &self.audit;
         // Approval to list beta weights never authorizes private research data.
         let generation = self.generation.trim();
-        let beta = generation.eq_ignore_ascii_case("zen8")
-            && super::ZEN8_PUBLIC_REPOS.contains(&a.hf_repo.as_str());
-        // Cloud constructs catalog keys as <format>:<repo>. An unrelated
-        // private track cannot borrow a public beta repository's approval.
-        let key = a.artifact.trim();
-        let beta_key = key == a.hf_repo
-            || key
-                .split_once(':')
-                .is_some_and(|(format, repo)| !zen8_reference(format) && repo == a.hf_repo);
         self.visibility == "public"
             && a.visibility == "public"
             && !self.stage.trim().eq_ignore_ascii_case("private")
-            && (beta || (!zen8_reference(generation) && !zen8_reference(&a.hf_repo)))
-            && (!zen8_reference(key) || (beta && beta_key))
+            && a.public_identity()
             && !generation.eq_ignore_ascii_case("ttt")
             && self.lease.is_none()
             && self.leases.is_empty()
@@ -240,6 +279,9 @@ impl TryFrom<IndexDocument> for ReleaseIndexOut {
                 .flat_map(|group| &mut group.entries);
             for row in data.iter_mut().chain(grouped) {
                 row.audit.omit_review_details();
+                if !row.public() || !row.audit.canonical_hub_link() {
+                    row.audit.hf_url.clear();
+                }
             }
         }
         if doc.total.is_some_and(|n| n != data.len()) {
@@ -612,21 +654,99 @@ mod tests {
         doc.as_object_mut().unwrap().remove("by_lineage");
         doc["data"][0]["generation"] = json!("zen8");
         doc["data"][0]["audit"]["generation"] = json!("zen8");
-        for repo in super::super::ZEN8_PUBLIC_REPOS {
+        let [bf16, mlx] = super::super::ZEN8_PUBLIC_REPOS;
+        for (repo, slug, name) in [(bf16, "bf16", "BF16"), (mlx, "mlx-4-bit", "MLX 4-bit")] {
+            let url = format!("https://huggingface.co/{repo}");
             doc["data"][0]["audit"]["hf_repo"] = json!(repo);
-            doc["data"][0]["audit"]["artifact_key"] = json!(format!("format:{repo}"));
+            doc["data"][0]["audit"]["hf_url"] = json!(url);
+            doc["data"][0]["audit"]["format"] = json!(name);
+            doc["data"][0]["audit"]["artifact_key"] = json!(format!("{slug}:{repo}"));
             let index: ReleaseIndexOut = serde_json::from_value(doc.clone()).unwrap();
             assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_ok());
+            assert_eq!(index.data[0].hf_url, url);
             assert_eq!(index.summary.confirmed, 0);
+            let mut ambiguous = doc.clone();
+            ambiguous["data"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("visibility");
+            let index: ReleaseIndexOut = serde_json::from_value(ambiguous).unwrap();
+            assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
+            assert!(index.data[0].hf_url.is_empty());
+            let mut flat = doc["data"][0]["audit"].clone();
+            flat.as_object_mut().unwrap().remove("visibility");
+            let index: ReleaseIndexOut = serde_json::from_value(json!({
+                "visibility":"public", "data":[flat]
+            }))
+            .unwrap();
+            assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
+            assert!(index.data[0].hf_url.is_empty());
             let mut restricted = doc.clone();
             restricted["data"][0]["audit"]["reported"] = json!({});
             let index: ReleaseIndexOut = serde_json::from_value(restricted).unwrap();
             assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
-            let mut conflict = doc.clone();
-            conflict["data"][0]["audit"]["artifact_key"] =
-                json!(format!("format:{repo}-candidate"));
-            let index: ReleaseIndexOut = serde_json::from_value(conflict).unwrap();
-            assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
+            for (field, value) in [
+                ("artifact_key", "a".into()),
+                ("artifact_key", repo.to_owned()),
+                ("artifact_key", format!("format:{repo}")),
+                ("artifact_key", format!("{slug}:{repo}-candidate")),
+                ("artifact_key", format!("{slug}:{repo} ")),
+                ("hf_repo", format!("{repo}-candidate")),
+                ("format", "unlisted".into()),
+                ("generation", "Zen 8".into()),
+                ("visibility", String::new()),
+            ] {
+                let mut conflict = doc.clone();
+                conflict["data"][0]["audit"][field] = json!(value);
+                if field == "generation" {
+                    conflict["data"][0][field] = json!(value);
+                }
+                let index: ReleaseIndexOut = serde_json::from_value(conflict).unwrap();
+                assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
+                assert!(index.data[0].hf_url.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn public_hub_links_require_exact_repository_and_pin_in_both_views() {
+        let repo = "zenlm/zen7-35b-a3b";
+        let rev = "eeab14fd78bc2cfdfc75cfa75a5dfb4b583bd165";
+        let url = format!("https://huggingface.co/{repo}");
+        for (id, link, keep) in [
+            (repo, url.clone(), true),
+            (repo, format!("{url}/tree/{rev}"), true),
+            (repo, format!("{url}/tree/main"), false),
+            (repo, format!("{url}/tree/{}", "1".repeat(40)), false),
+            (repo, format!("{url}-other"), false),
+            (repo, format!("{url}?query"), false),
+            (repo, format!("{url}#fragment"), false),
+            (repo, "https://example.invalid/".into(), false),
+            ("zenlm/..", "https://huggingface.co/zenlm/..".into(), false),
+            (
+                "zenlm/extra/path",
+                "https://huggingface.co/zenlm/extra/path".into(),
+                false,
+            ),
+        ] {
+            let mut doc = pending();
+            for pointer in ["/data/0/audit", "/by_lineage/0/entries/0/audit"] {
+                let audit = doc.pointer_mut(pointer).unwrap();
+                audit["hf_repo"] = json!(id);
+                audit["hf_revision"] = json!(rev);
+                audit["hf_url"] = json!(link);
+            }
+            let index: ReleaseIndexOut = serde_json::from_value(doc.clone()).unwrap();
+            index.validate_scope(&ReleaseIndexQuery::default()).unwrap();
+            let projected = serde_json::to_value(index).unwrap();
+            assert_eq!(projected["data"], projected["by_lineage"][0]["entries"]);
+            assert_eq!(
+                projected["data"][0]["audit"].get("hf_url"),
+                keep.then_some(&json!(link))
+            );
+            doc["visibility"] = json!("private_included");
+            let authorized: ReleaseIndexOut = serde_json::from_value(doc).unwrap();
+            assert_eq!(authorized.data[0].hf_url, link);
         }
     }
 
