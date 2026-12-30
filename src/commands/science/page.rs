@@ -34,6 +34,12 @@ impl super::RunListArgs {
                     !v.is_empty() && v.trim() == v && !v.contains(char::is_control),
                     "invalid {name}"
                 );
+                if matches!(name, "agent_model" | "agent_harness") {
+                    ensure!(
+                        v.split(',').any(|s| !s.trim().is_empty()),
+                        "empty {name} filter"
+                    );
+                }
                 query.push((name.to_owned(), v.clone()));
             }
         }
@@ -123,8 +129,11 @@ pub(super) fn validate_page(response: &Value, filters: &[(String, String)]) -> R
                         .any(|b| !b.is_empty() && row["benchmark"].as_str() == Some(b)),
                     "Research ignored the benchmark filter"
                 ),
-                "id" | "study" | "candidate" | "agent_model" | "agent_harness" | "mcp_client"
-                | "experiment_group" => ensure!(
+                "agent_model" | "agent_harness" => ensure!(
+                    matches_agent(row, name, expected),
+                    "Research ignored the {name} filter"
+                ),
+                "id" | "study" | "candidate" | "mcp_client" | "experiment_group" => ensure!(
                     row.get(name).and_then(Value::as_str) == Some(expected.as_str()),
                     "Research ignored the {name} filter"
                 ),
@@ -137,4 +146,257 @@ pub(super) fn validate_page(response: &Value, filters: &[(String, String)]) -> R
         }
     }
     Ok(())
+}
+
+// Research's runFilter.keeps compares each requested agent field independently
+// against normalized attribution. Keep the original row and query intact.
+fn clean(s: &str) -> &str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "unknown" | "unattributed" | "none" | "n/a" | "null" | "default" | "-" => "",
+        _ => s.trim(),
+    }
+}
+
+// Mirrors the closed alias sets in apps/research/scientist.go. Punctuation in
+// an unrecognized model name is significant.
+fn model(raw: &str) -> String {
+    let s = clean(raw);
+    if s.len() > 96
+        || s.starts_with('-')
+        || s.contains(" -")
+        || s.contains(|c| "\t\r\n;|&$<>\"'\x60".contains(c))
+    {
+        return String::new();
+    }
+    let lower = s.to_lowercase();
+    let s = lower
+        .strip_prefix("family:")
+        .filter(|v| !v.is_empty())
+        .map(clean)
+        .unwrap_or(&lower);
+    let key = s
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let tail = key
+        .strip_prefix("gemini-4-")
+        .or_else(|| key.strip_prefix("gemini-"))
+        .unwrap_or(&key);
+    if matches!(
+        tail.split_once('-'),
+        Some(
+            (
+                "neon" | "helium" | "hydrogen",
+                "high" | "xhigh" | "medium" | "low"
+            ) | ("carbon", "high" | "medium" | "low")
+        )
+    ) {
+        return format!("gemini-{tail}");
+    }
+    if let Some((prefix, minor)) = s.split_once('.') {
+        if let Some((family, major)) = prefix.rsplit_once('-') {
+            if matches!(family, "claude-opus" | "claude-sonnet" | "claude-haiku")
+                && !major.is_empty()
+                && major.bytes().all(|b| b.is_ascii_digit())
+                && minor.starts_with(|c: char| c.is_ascii_digit())
+            {
+                return format!("{prefix}-{minor}");
+            }
+        }
+    }
+    s.to_owned()
+}
+
+fn known_harness(s: &str) -> Option<&str> {
+    Some(match s {
+        "antigravity" | "google-antigravity" | "google_antigravity" | "antigravity-cli" | "agy" => {
+            "antigravity"
+        }
+        "codex" | "codex-cli" | "codex_cli" | "openai-codex" => "codex",
+        "claude-code" | "claude_code" | "claudecode" | "claude-cli" => "claude-code",
+        "hanzo-dev" | "hanzo_dev" | "hanzo-code" | "hanzo_code" | "hanzodev" => "hanzo-dev",
+        "gemini-cli" | "gemini_cli" => "gemini-cli",
+        "cursor" | "aider" | "opencode" | "windsurf" | "gen" | "eval" | "hanzod" | "cli" => s,
+        _ => return None,
+    })
+}
+
+fn harness(raw: &str) -> String {
+    let s = clean(raw);
+    if s.len() > 48
+        || s.starts_with('-')
+        || s.contains(|c| " \t\r\n;|&$=/\\<>\"'\x60{}[]()".contains(c))
+    {
+        return "cli".into();
+    }
+    let lower = s.to_lowercase();
+    let base = lower
+        .split_once('@')
+        .map(|(v, _)| v)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&lower);
+    known_harness(base).unwrap_or(base).to_owned()
+}
+
+fn first<'a>(values: impl IntoIterator<Item = &'a str>) -> &'a str {
+    values
+        .into_iter()
+        .map(clean)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+// Older records can carry a scientist envelope or a recognized harness label
+// in by. An arbitrary submitter name supplies no model or harness.
+fn legacy_agent(by: &str) -> (String, String, String) {
+    let raw = by.trim();
+    if raw.starts_with('{') {
+        let Ok(doc) = serde_json::from_str::<Value>(raw) else {
+            return Default::default();
+        };
+        let field = |key: &str| doc[key].as_str().unwrap_or_default();
+        let rev = field("model_revision");
+        return (
+            first([field("model"), field("agent_model"), rev]).into(),
+            first([field("harness"), field("agent_harness"), field("agent_id")]).into(),
+            rev.into(),
+        );
+    }
+    if raw.contains(|c| " \t\r\n[]{}\"'".contains(c)) {
+        return Default::default();
+    }
+    let lower = raw.to_lowercase();
+    let (m, h) = if let Some((base, _)) = lower.split_once('@') {
+        ("", known_harness(base))
+    } else if let Some((left, right)) = lower.split_once('/').filter(|(_, r)| !r.contains('/')) {
+        if let Some(h) = known_harness(left) {
+            (right, Some(h))
+        } else {
+            (left, known_harness(right))
+        }
+    } else {
+        ("", known_harness(&lower))
+    };
+    h.map(|h| (m.into(), h.into(), String::new()))
+        .unwrap_or_default()
+}
+
+fn matches_agent(row: &Value, name: &str, expected: &str) -> bool {
+    let want_model = name == "agent_model";
+    let explicit = match &row[name] {
+        Value::String(value) => value.as_str(),
+        Value::Null => "",
+        _ => return false,
+    };
+    let sci = &row["scientist"];
+    let field = |key: &str| sci[key].as_str().unwrap_or_default();
+    let (old_model, old_harness, old_revision) =
+        legacy_agent(row["by"].as_str().unwrap_or_default());
+    let mut m = model(first([
+        if want_model { explicit } else { "" },
+        field("model"),
+        &old_model,
+    ]));
+    if m.is_empty() {
+        m = model(first([field("model_revision"), &old_revision]));
+    }
+    let mut h = harness(first([
+        if want_model { "" } else { explicit },
+        field("harness"),
+        &old_harness,
+    ]));
+    if h.is_empty() {
+        if let Some(alias) = known_harness(&m).filter(|s| !matches!(*s, "gen" | "eval")) {
+            h = alias.into();
+            m.clear();
+        }
+    } else if m == h || known_harness(&m) == Some(h.as_str()) {
+        m.clear();
+    }
+    let got = if want_model { m } else { h };
+    expected.split(',').map(str::trim).any(|item| {
+        if got.is_empty() {
+            item.eq_ignore_ascii_case("unattributed")
+        } else {
+            got == if want_model {
+                model(item)
+            } else {
+                harness(item)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RunListArgs;
+    use super::{matches_agent, validate_page};
+    use serde_json::json;
+
+    #[test]
+    fn research_runs_match_normalized_filter_sets_and_exact_scope() {
+        // Attribution cases from apps/research/scientist_test.go's runs query.
+        let page = json!({"total":2,"data":[
+            {"id":"c-gpt-1","project":"science","study":"norm-study","agent_model":"family:gpt-6","agent_harness":"codex-cli"},
+            {"id":"c-gpt-2","project":"science","study":"norm-study","agent_model":"gpt-6","agent_harness":"codex"}
+        ]});
+        let mut args = RunListArgs {
+            agent_model: Some("family:gpt-6".into()),
+            agent_harness: Some("codex-cli".into()),
+            project: Some("science".into()),
+            study: Some("norm-study".into()),
+            ..Default::default()
+        };
+        validate_page(&page, &args.page_query().unwrap()).unwrap();
+        args.agent_model = Some("neon-high, GPT-6".into());
+        args.agent_harness = Some("agy, openai-codex".into());
+        let wrapped = json!({"upstream":page});
+        validate_page(&wrapped, &args.page_query().unwrap()).unwrap();
+        for (key, value) in [
+            ("agent_model", "neon-high"),
+            ("agent_harness", "agy"),
+            ("project", "Science"),
+            ("study", "Norm-Study"),
+            ("id", "c-gpt-1"),
+        ] {
+            assert!(validate_page(&wrapped, &[(key.into(), value.into())]).is_err());
+        }
+        args.agent_model = Some(", ,".into());
+        assert!(args.page_query().is_err());
+    }
+
+    #[test]
+    fn nested_attribution_respects_aliases_and_unknowns() {
+        let row = json!({"scientist":{"model":"gemini-4-neon-high","harness":"agy"}});
+        assert!(matches_agent(&row, "agent_model", "Gemini Neon (High)"));
+        assert!(matches_agent(&row, "agent_harness", "Google-Antigravity@1"));
+        let claude = json!({"agent_model":"claude-opus-5-5","agent_harness":"claude-code"});
+        assert!(matches_agent(&claude, "agent_model", "claude-opus-5.5"));
+        assert!(matches_agent(&claude, "agent_harness", "claude_code"));
+        let bogus = json!({"agent_model":"antigravity","agent_harness":"antigravity"});
+        assert!(matches_agent(&bogus, "agent_model", "unattributed"));
+        assert!(!matches_agent(&bogus, "agent_model", "unknown"));
+        assert!(!matches_agent(&bogus, "agent_model", "antigravity"));
+        assert!(!matches_agent(
+            &json!({"agent_model":"zen-7"}),
+            "agent_model",
+            "zen_7"
+        ));
+    }
+
+    #[test]
+    fn historical_envelope_only_supplies_missing_attribution() {
+        // apps/research/correlate_test.go, partial explicit model.
+        let row = json!({"agent_model":"zen7","agent_harness":"unknown",
+            "by":r#"{"schema":"scientist/v1","agent_id":"hanzo-dev","model":"ignored","harness":"hanzo_dev"}"#});
+        assert!(matches_agent(&row, "agent_model", "zen7"));
+        assert!(matches_agent(&row, "agent_harness", "hanzo-dev"));
+        assert!(!matches_agent(&row, "agent_model", "ignored"));
+        assert!(!matches_agent(
+            &json!({"by":"zen7", "system":"zen7"}),
+            "agent_model",
+            "zen7"
+        ));
+    }
 }
