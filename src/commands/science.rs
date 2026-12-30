@@ -22,6 +22,13 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
+#[cfg(test)]
+use crate::runtime::jobs::activity::TERMINAL_ACTIVITY_STATES;
+use crate::runtime::jobs::{
+    self,
+    activity::{activity_state, is_terminal_activity},
+    describe_activity,
+};
 mod idempotency;
 
 mod listing;
@@ -143,12 +150,6 @@ const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
 const WORKFLOW_EVENTS_PATH: &str = "/v1/workflow/events";
 const ACTIVITY_RECHECK: Duration = Duration::from_secs(15);
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
-const TERMINAL_ACTIVITY_STATES: &[&str] = &[
-    "ACTIVITY_TASK_STATE_COMPLETED",
-    "ACTIVITY_TASK_STATE_FAILED",
-    "ACTIVITY_TASK_STATE_CANCELED",
-    "ACTIVITY_TASK_STATE_TIMED_OUT",
-];
 const VOLATILE_DEDUP_KEYS: &[&str] = &[
     "_attempt",
     "_dedup_key",
@@ -2345,42 +2346,6 @@ fn job_matches_target(task_queue: &str, target: &str) -> bool {
         || task_queue.starts_with(&format!("queue:{clean}."))
 }
 
-fn normalize_job_row(raw: &Value) -> Option<Value> {
-    let mut obj = raw.as_object()?.clone();
-    let exec_ref = obj.get("execution").and_then(Value::as_object);
-    let aid = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| obj.get("activityId"))
-        .or_else(|| obj.get("activity_id"))
-        .or_else(|| obj.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let rid = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| obj.get("runId"))
-        .or_else(|| obj.get("run_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| aid.clone());
-    let status = obj
-        .get("status")
-        .or_else(|| obj.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    obj.entry("id".to_string()).or_insert_with(|| json!(aid));
-    obj.entry("activityId".to_string())
-        .or_insert_with(|| json!(aid));
-    obj.entry("runId".to_string()).or_insert_with(|| json!(rid));
-    if !status.is_empty() {
-        obj.entry("status".to_string())
-            .or_insert_with(|| json!(status));
-    }
-    Some(Value::Object(obj))
-}
-
 async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
     let ns = args.namespace.trim();
     let ns = if ns.is_empty() {
@@ -2389,74 +2354,28 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
         ns
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let mut results: Vec<Value> = Vec::new();
-    let mut cursor = String::new();
-    let mut seen_cursors = std::collections::HashSet::new();
-
-    for _ in 0..50 {
-        let mut q = vec![("pageSize".to_string(), "100".to_string())];
-        if !cursor.is_empty() {
-            q.push(("cursor".to_string(), cursor.clone()));
-        }
-        let resp = seam
-            .send_json(
-                Method::GET,
-                &path,
-                &encode_query(&q),
-                None,
-                "list science jobs",
-            )
-            .await?;
-        for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-            let Some(row) = normalize_job_row(raw) else {
-                continue;
-            };
-            let st = row.get("status").and_then(Value::as_str).unwrap_or("");
-            if args.active && TERMINAL_ACTIVITY_STATES.contains(&st) {
-                continue;
-            }
-            if let Some(ref target) = args.target {
-                let tq = row
-                    .get("taskQueue")
-                    .or_else(|| row.get("task_queue"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !job_matches_target(tq, target) {
-                    continue;
-                }
-            }
-            results.push(row);
-            if results.len() >= cap {
-                break;
-            }
-        }
-        if results.len() >= cap {
-            break;
-        }
-        let next = resp
-            .get("nextCursor")
-            .or_else(|| resp.get("nextPageToken"))
+    let mut results = Vec::new();
+    let complete = jobs::scan_activities(seam, ns, |row| {
+        let queue = row
+            .get("taskQueue")
+            .or_else(|| row.get("task_queue"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if next.is_empty() || !seen_cursors.insert(next.clone()) {
-            break;
+            .unwrap_or("");
+        if (!args.active || !is_terminal_activity(&row))
+            && args
+                .target
+                .as_deref()
+                .is_none_or(|target| job_matches_target(queue, target))
+        {
+            results.push(row);
         }
-        cursor = next;
-    }
-
+        Ok(results.len() < cap)
+    })
+    .await?;
     annotate_waiting_jobs(seam, &mut results).await;
     Ok(json!({
-        "namespace": ns,
-        "count": results.len(),
-        "data": results,
+        "namespace":ns,"count":results.len(),"data":results,"truncated":!complete
     }))
-}
-
-async fn resolve_job_run_id(seam: &Seam, ns: &str, job_id: &str, explicit: Option<&str>) -> String {
-    crate::runtime::jobs::resolve_workflow_run_id(seam, ns, job_id, explicit).await
 }
 
 async fn get_job(
@@ -2472,7 +2391,7 @@ async fn get_job(
     } else {
         ns
     };
-    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
+    let rid = jobs::resolve_workflow_run_id(seam, ns, job_id, run_id).await?;
     let mut val = describe_activity(seam, ns, job_id, &rid).await?;
     if is_scheduled_job(&val) {
         let mut slice = [val];
@@ -2496,20 +2415,11 @@ async fn cancel_job(
     } else {
         ns
     };
-    let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = crate::runtime::jobs::workflow_activity_cancel_path(ns, job_id, &rid);
     let reason = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("cancelled via hanzo cli");
-    seam.send_json(
-        Method::POST,
-        &path,
-        &[],
-        Some(json!({ "reason": reason })),
-        "cancel science job",
-    )
-    .await
+    jobs::control_activity(seam, ns, job_id, run_id, jobs::Control::Cancel, reason).await
 }
 
 /// Parse single or comma-separated target names (e.g. `"evo,dgx"` -> `["evo", "dgx"]`).
@@ -2686,25 +2596,6 @@ pub fn compute_dedup_key(
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
-}
-
-fn activity_state(val: &Value) -> &str {
-    val.get("status")
-        .or_else(|| val.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-}
-
-fn is_terminal_activity(val: &Value) -> bool {
-    TERMINAL_ACTIVITY_STATES.contains(&activity_state(val))
-}
-
-async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) -> Result<Value> {
-    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, run_id);
-    let raw = seam
-        .send_json(Method::GET, &path, &[], None, "describe gpu queue activity")
-        .await?;
-    idempotency::checked_status(&raw, ns, job_id, run_id)
 }
 
 struct DedupAttachmentMeta<'a> {
@@ -5796,6 +5687,11 @@ mod tests {
 
     #[tokio::test]
     async fn machines_jobs_and_status_hit_canonical_endpoints_and_order() {
+        const FIRST: &str = "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100";
+        const NEXT: &str =
+            "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100&cursor=job-0%7Crun-0";
+        const JOB: &str = "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1";
+        const CANCEL: &str = "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel";
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
@@ -5810,29 +5706,29 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
+                // A filtered Tasks page can have a continuation and no visible activities.
+                ("GET", FIRST) => (
                     200,
-                    json!({
-                        "activities": [
-                            {"activityId": "job-1", "runId": "run-sched-1", "status": "ACTIVITY_TASK_STATE_SCHEDULED", "taskQueue": "gpu:evo"},
-                            {"activityId": "job-2", "runId": "job-2", "status": "ACTIVITY_TASK_STATE_COMPLETED", "taskQueue": "gpu:dgx"},
-                            {"activityId": "job-3", "runId": "job-3", "status": "ACTIVITY_TASK_STATE_RUNNING", "taskQueue": "gpu:dgx"}
-                        ]
-                    }),
+                    json!({"activities": [], "nextCursor": "job-0|run-0"}),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
+                ("GET", NEXT) => (
+                    200,
+                    json!({"nextCursor": "", "activities": [
+                        {"execution":{"workflowId":"job-1","runId":"run-sched-1"}, "attempt":1, "status":"ACTIVITY_TASK_STATE_SCHEDULED", "taskQueue":"gpu:evo", "type":{"name":"research.bench"}},
+                        {"execution":{"workflowId":"job-2","runId":"job-2"}, "attempt":1, "status":"ACTIVITY_TASK_STATE_COMPLETED", "taskQueue":"gpu:dgx", "type":{"name":"research.bench"}},
+                        {"execution":{"workflowId":"job-3","runId":"job-3"}, "attempt":1, "status":"ACTIVITY_TASK_STATE_STARTED", "taskQueue":"gpu:dgx", "type":{"name":"research.bench"}}
+                    ]}),
+                ),
+                ("GET", JOB)
+                | ("POST", CANCEL) => (
                     200,
                     json!({
-                        "activityId": "job-1",
-                        "runId": "run-sched-1",
+                        "execution": {"workflowId": "job-1", "runId": "run-sched-1"},
+                        "type": {"name":"research.bench"},
                         "attempt": 1,
-                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                        "status": if req.method == "POST" { "ACTIVITY_TASK_STATE_CANCELED" } else { "ACTIVITY_TASK_STATE_SCHEDULED" },
                         "taskQueue": "gpu:evo"
                     }),
-                ),
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
-                    200,
-                    json!({"activityId": "job-1", "runId": "run-sched-1", "canceled": true}),
                 ),
                 ("GET", "/v1/science/runs?id=run-hit") => (
                     200,
@@ -5879,6 +5775,7 @@ mod tests {
         .unwrap();
         let rows = jobs["data"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
+        assert_eq!(jobs["truncated"], true);
         assert_eq!(rows[0]["id"], json!("job-1"));
         assert!(
             rows[0]["waiting_on"]
@@ -5889,13 +5786,9 @@ mod tests {
             rows[0]
         );
 
-        // 3. jobs get and cancel resolve runId from the queue
+        // 3. jobs get resolves runId from the queue
         let got = get_job(&seam, "runs", "job-1", None).await.unwrap();
         assert_eq!(got["runId"], json!("run-sched-1"));
-        let cancelled = cancel_job(&seam, "runs", "job-1", None, Some("stop"))
-            .await
-            .unwrap();
-        assert_eq!(cancelled["canceled"], json!(true));
 
         // 4. status resolves run (including upstream-wrapped science envelope) -> study (with research fallback) -> job
         reqs.lock().unwrap().clear();
@@ -5939,6 +5832,27 @@ mod tests {
         assert!(
             err.to_string().contains("unable to confirm workflow status"),
             "{err}"
+        );
+
+        // 5. Resolve both pages, confirm the execution, then cancel it once.
+        reqs.lock().unwrap().clear();
+        let cancelled = cancel_job(&seam, "runs", "job-1", None, Some("stop"))
+            .await
+            .unwrap();
+        assert_eq!(cancelled["status"], "ACTIVITY_TASK_STATE_CANCELED");
+        assert_eq!(cancelled["runId"], "run-sched-1");
+        assert_eq!(cancelled["attempt"], 1);
+        let log = reqs.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .map(|r| (r.method.as_str(), r.path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("GET", FIRST),
+                ("GET", NEXT),
+                ("GET", JOB),
+                ("POST", CANCEL)
+            ]
         );
     }
 

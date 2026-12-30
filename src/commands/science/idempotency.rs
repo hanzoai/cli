@@ -1,7 +1,8 @@
 //! An explicit key names one attempt in a workflow namespace, queue and activity type.
 //! Only the Tasks "activity not found" response establishes absence at an exact slot.
-use super::{activity_state, compute_dedup_key, is_terminal_activity, normalize_job_row};
+use super::{activity_state, compute_dedup_key, is_terminal_activity};
 use crate::commands::product::http_status_error;
+use crate::runtime::jobs::activity::{checked_status, execution, required, Pages, PAGE_LIMIT};
 use crate::runtime::jobs::{
     workflow_activities_path, workflow_activity_path, workflow_namespace, DEFAULT_FLOW_NAMESPACE,
     DEFAULT_WORKFLOW_NAMESPACE,
@@ -33,72 +34,6 @@ pub(super) fn reason(row: &Value) -> &'static str {
     }
 }
 
-fn required<'a>(row: &'a Value, paths: &[&str]) -> Result<&'a str> {
-    let mut fields = paths.iter().filter_map(|p| row.pointer(p));
-    let value = fields.next().context("missing prior activity field")?;
-    ensure!(
-        fields.all(|v| v == value),
-        "conflicting prior activity fields"
-    );
-    value
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .context("empty prior activity field")
-}
-
-fn execution(row: &Value) -> Result<(&str, &str)> {
-    let id = required(
-        row,
-        &[
-            "/execution/workflowId",
-            "/activityId",
-            "/id",
-            "/activity_id",
-        ],
-    )?;
-    let run = required(row, &["/execution/runId", "/runId", "/run_id"])?;
-    Ok((id, run))
-}
-
-fn validate_state(row: &Value) -> Result<()> {
-    let status = required(row, &["/status", "/state"])?;
-    ensure!(
-        is_terminal_activity(row)
-            || matches!(
-                status,
-                "ACTIVITY_TASK_STATE_SCHEDULED"
-                    | "ACTIVITY_TASK_STATE_STARTED"
-                    | "ACTIVITY_TASK_STATE_PAUSED"
-                    | "ACTIVITY_TASK_STATE_RUNNING"
-            ),
-        "unknown prior activity status"
-    );
-    ensure!(
-        row["attempt"].as_u64().is_some_and(|n| n > 0),
-        "unknown prior activity attempt"
-    );
-    Ok(())
-}
-
-pub(super) fn checked_status(raw: &Value, ns: &str, activity: &str, run: &str) -> Result<Value> {
-    ensure!(
-        execution(raw)? == (activity, run),
-        "the activity response identifies another execution"
-    );
-    if let Some(namespace) = raw.get("namespace") {
-        ensure!(
-            namespace.as_str().is_some_and(
-                |v| !v.trim().is_empty() && workflow_namespace(v) == workflow_namespace(ns)
-            ),
-            "the activity response has a different namespace"
-        );
-    }
-    validate_state(raw)?;
-    let mut row = normalize_job_row(raw).context("invalid workflow activity")?;
-    row["state"] = row["status"].clone();
-    Ok(row)
-}
-
 type Execution = (String, String);
 
 struct Lookup<'a> {
@@ -109,7 +44,7 @@ struct Lookup<'a> {
     primary: &'a str,
     alternate: Option<String>,
     listed: std::collections::HashMap<Execution, Value>,
-    cursors: std::collections::HashSet<String>,
+    pages: Pages,
 }
 
 fn same_attempt(left: &Value, right: &Value) -> bool {
@@ -170,7 +105,7 @@ impl<'a> Lookup<'a> {
             primary,
             alternate,
             listed: Default::default(),
-            cursors: Default::default(),
+            pages: Pages::default(),
         }
     }
 
@@ -241,17 +176,11 @@ impl<'a> Lookup<'a> {
         {
             return Ok(None);
         }
-        validate_state(row)?;
-        Ok(Some(
-            normalize_job_row(row).context("invalid prior activity")?,
-        ))
+        Ok(Some(checked_status(row, self.ns, id, run)?))
     }
 
     fn page<'p>(&mut self, page: &'p Value) -> Result<&'p str> {
-        let rows = page["activities"]
-            .as_array()
-            .context("missing workflow activity list")?;
-        ensure!(rows.len() <= 100, "oversized workflow activity page");
+        let (rows, cursor) = self.pages.read(page)?;
         for raw in rows {
             let Some(row) = self.matching(raw)? else {
                 continue;
@@ -269,14 +198,6 @@ impl<'a> Lookup<'a> {
                 }
             }
         }
-        let cursor = page["nextCursor"]
-            .as_str()
-            .context("missing workflow activity cursor")?;
-        ensure!(
-            cursor.is_empty()
-                || (!cursor.trim().is_empty() && self.cursors.insert(cursor.to_owned())),
-            "invalid or repeated workflow activity cursor"
-        );
         Ok(cursor)
     }
 
@@ -416,7 +337,7 @@ pub(super) async fn prior(
     let mut lookup = Lookup::new(ns, queue, kind, key, primary).with_legacy_input(input);
     let path = workflow_activities_path(ns);
     let mut query = vec!["pageSize=100".to_string()];
-    for _ in 0..50 {
+    for _ in 0..PAGE_LIMIT {
         let page = seam
             .send_json(
                 super::Method::GET,

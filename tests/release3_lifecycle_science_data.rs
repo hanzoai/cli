@@ -154,7 +154,7 @@ fn assert_no_internal_leaks(text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     let home = tempfile::tempdir().unwrap();
-    let submitted = Mutex::new(std::collections::HashMap::new());
+    let submitted = Mutex::new(std::collections::BTreeMap::<String, Value>::new());
     let (api_url, reqs) = spawn_mock_api(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/devices") => Resp::Json(
             200,
@@ -170,29 +170,15 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             }),
         ),
         ("GET", "/v1/agent/targets") => Resp::Json(200, json!({"targets": []})),
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => Resp::Json(
-            200,
-            json!({
-                "nextCursor": "",
-                "activities": [
-                    {
-                        "activityId": "run-live-1",
-                        "runId": "run-live-1",
-                        "status": "ACTIVITY_TASK_STATE_RUNNING",
-                        "taskQueue": "queue:dgx.hanzod.run",
-                        "device_id": "dev_dgx_999",
-                        "activityType": {"name": "research.bench"}
-                    },
-                    {
-                        "activityId": "run-done-0",
-                        "runId": "run-done-0",
-                        "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                        "taskQueue": "queue:evo.hanzod.run",
-                        "activityType": {"name": "research.train"}
-                    }
-                ]
-            }),
-        ),
+        ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100") => {
+            let mut rows = submitted.lock().unwrap().values().cloned().collect::<Vec<_>>();
+            rows.push(json!({
+                "execution": {"workflowId": "run-done-0", "runId": "run-done-0"},
+                "status": "ACTIVITY_TASK_STATE_COMPLETED", "attempt": 1,
+                "taskQueue": "queue:evo.hanzod.run", "type": {"name": "research.train"}
+            }));
+            Resp::Json(200, json!({"nextCursor": "", "activities": rows}))
+        }
         ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
             let id = req.body["activityId"].as_str().unwrap();
             let run = req.body["runId"].as_str().unwrap();
@@ -204,7 +190,10 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 "attempt": 1,
                 "input": req.body["input"]
             });
-            submitted.lock().unwrap().insert(format!("{id}/{run}"), activity.clone());
+            // The operator paused the submitted activity before the first listing.
+            let mut paused = activity.clone();
+            paused["status"] = json!("ACTIVITY_TASK_STATE_PAUSED");
+            submitted.lock().unwrap().insert(format!("{id}/{run}"), paused);
             Resp::Json(200, activity)
         }
         ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
@@ -214,20 +203,30 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 None => Resp::Json(404, json!({"error": "activity not found", "code": 404})),
             }
         }
-        ("POST", p) if p.ends_with("/cancel") => Resp::Json(
-            200,
-            json!({
-                "canceled": true,
-                "status": "ACTIVITY_TASK_STATE_CANCELED"
-            }),
-        ),
+        ("POST", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+            let path = p.trim_start_matches("/v1/workflow/namespaces/gpu-jobs/activities/");
+            let (key, action) = path.rsplit_once('/').unwrap();
+            let mut rows = submitted.lock().unwrap();
+            let row = rows.get_mut(key).unwrap();
+            let (status, attempt) = match (action, row["status"].as_str()) {
+                ("resume", Some("ACTIVITY_TASK_STATE_PAUSED")) => ("SCHEDULED", 1),
+                ("cancel", Some("ACTIVITY_TASK_STATE_SCHEDULED")) => ("CANCELED", 1),
+                ("retry", Some("ACTIVITY_TASK_STATE_CANCELED")) => ("SCHEDULED", 2),
+                _ => return Resp::Json(409, json!({"code":409,"error":"activity conflict"})),
+            };
+            row["status"] = json!(format!("ACTIVITY_TASK_STATE_{status}"));
+            row["attempt"] = json!(attempt);
+            Resp::Json(200, row.clone())
+        }
         ("GET", p) if p.starts_with("/v1/flow/events") => {
-            // Determine tracked run_id from query
             let run_id = p
                 .split("run_id=")
                 .nth(1)
-                .map(|s| s.split('&').next().unwrap_or("run-live-1"))
-                .unwrap_or("run-live-1");
+                .map(|s| s.split('&').next().unwrap())
+                .unwrap();
+            if let Some(row) = submitted.lock().unwrap().get_mut(&format!("{run_id}/{run_id}")) {
+                row["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
+            }
             let next_id = if req.last_event_id.as_deref() == Some("evt-100") {
                 "evt-101"
             } else {
@@ -246,13 +245,16 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     .await;
 
     // 1. `hanzo run zen7 --on dgx --detach --json` records `~/.hanzo/state/last-run.json`
-    let run_out = run_in(
-        home.path(),
-        home.path(),
-        &["run", "zen7", "--on", "dgx", "--detach", "--json"],
-        Some(&api_url),
-        Some("tok-r3"),
-    );
+    let cli = |args: &[&str]| {
+        run_in(
+            home.path(),
+            home.path(),
+            args,
+            Some(&api_url),
+            Some("tok-r3"),
+        )
+    };
+    let run_out = cli(&["run", "zen7", "--on", "dgx", "--detach", "--json"]);
     let run_stdout = String::from_utf8_lossy(&run_out.stdout);
     assert!(
         run_out.status.success(),
@@ -268,41 +270,63 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     assert!(!recorded_id.is_empty());
 
     // 2. `hanzo ps --json` (active only) vs `hanzo ps --all --json` (includes completed), zero leaks
-    let ps_active = run_in(
-        home.path(),
-        home.path(),
-        &["ps", "--json"],
-        Some(&api_url),
-        Some("tok-r3"),
-    );
+    let ps_active = cli(&["ps", "--json"]);
     let ps_active_out = String::from_utf8_lossy(&ps_active.stdout);
     assert!(ps_active.status.success(), "{ps_active_out}");
     assert_no_internal_leaks(&ps_active_out);
     let ps_active_json: Value = serde_json::from_str(&ps_active_out).unwrap();
+    assert_eq!(ps_active_json["remote"], "complete");
     assert_eq!(ps_active_json["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(ps_active_json["runs"][0]["id"], recorded_id);
+    assert_eq!(ps_active_json["runs"][0]["status"], "Paused");
     assert_eq!(ps_active_json["runs"][0]["target"], json!("dgx"));
 
-    let ps_all = run_in(
-        home.path(),
-        home.path(),
-        &["ps", "--all", "--json"],
-        Some(&api_url),
-        Some("tok-r3"),
-    );
+    let ps_all = cli(&["ps", "--all", "--json"]);
     let ps_all_out = String::from_utf8_lossy(&ps_all.stdout);
     assert!(ps_all.status.success(), "{ps_all_out}");
     assert_no_internal_leaks(&ps_all_out);
     let ps_all_json: Value = serde_json::from_str(&ps_all_out).unwrap();
     assert_eq!(ps_all_json["runs"].as_array().unwrap().len(), 2);
 
-    // 3. `hanzo watch --last --json` streams SSE, persists cursor in sse-cursor, exits cleanly on terminal event
-    let watch_out = run_in(
-        home.path(),
-        home.path(),
-        &["watch", "--last", "--json"],
-        Some(&api_url),
-        Some("tok-r3"),
-    );
+    // 3. Control one execution. Only retry may advance the attempt.
+    for (verb, expected, attempt) in [
+        ("resume", "SCHEDULED", 1),
+        ("stop", "CANCELED", 1),
+        ("resume", "", 1),
+        ("retry", "SCHEDULED", 2),
+        ("inspect", "SCHEDULED", 2),
+    ] {
+        let res = cli(&[verb, "--last", "--json"]);
+        let out = String::from_utf8_lossy(&res.stdout);
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert_no_internal_leaks(&out);
+        if expected.is_empty() {
+            assert!(
+                !res.status.success() && err.contains("ineligible for resume"),
+                "{err}"
+            );
+            continue;
+        }
+        assert!(res.status.success(), "{verb}: {err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let row = if verb == "inspect" { &v["data"] } else { &v };
+        assert_eq!(row["activityId"], recorded_id);
+        assert_eq!(row["runId"], recorded_id);
+        assert_eq!(row["attempt"], attempt);
+        assert_eq!(row["status"], format!("ACTIVITY_TASK_STATE_{expected}"));
+    }
+    {
+        let log = reqs.lock().unwrap();
+        let posts: Vec<_> = log
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/workflow/"))
+            .map(|r| r.path.rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(posts, ["activities", "resume", "cancel", "retry"]);
+    }
+
+    // 4. `hanzo watch --last --json` streams SSE, persists cursor in sse-cursor, exits cleanly on terminal event
+    let watch_out = cli(&["watch", "--last", "--json"]);
     let watch_stdout = String::from_utf8_lossy(&watch_out.stdout);
     assert!(
         watch_out.status.success(),
@@ -319,14 +343,8 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         "evt-100"
     );
 
-    // 4. `hanzo logs --last --follow --json` sends `Last-Event-ID: evt-100` and advances cursor to `evt-101`!
-    let logs_out = run_in(
-        home.path(),
-        home.path(),
-        &["logs", "--last", "--follow", "--json"],
-        Some(&api_url),
-        Some("tok-r3"),
-    );
+    // 5. `hanzo logs --last --follow --json` sends `Last-Event-ID: evt-100` and advances cursor to `evt-101`!
+    let logs_out = cli(&["logs", "--last", "--follow", "--json"]);
     let logs_stdout = String::from_utf8_lossy(&logs_out.stdout);
     assert!(
         logs_out.status.success(),
@@ -350,34 +368,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             "expected 1 SSE for watch + 1 SSE for logs --follow"
         );
         assert_eq!(sse_reqs[1].last_event_id.as_deref(), Some("evt-100"));
-    }
-
-    // 5. `hanzo stop --last --json`, `hanzo resume --last --json`, `hanzo retry --last --json`, `hanzo inspect --last --json`
-    for verb in ["stop", "resume", "retry", "inspect"] {
-        let res = run_in(
-            home.path(),
-            home.path(),
-            &[verb, "--last", "--json"],
-            Some(&api_url),
-            Some("tok-r3"),
-        );
-        let out = String::from_utf8_lossy(&res.stdout);
-        let err = String::from_utf8_lossy(&res.stderr);
-        assert!(
-            res.status.success(),
-            "`hanzo {verb} --last` failed:\nstdout={out}\nstderr={err}"
-        );
-        assert_no_internal_leaks(&out);
-        if verb == "retry" {
-            let v: Value = serde_json::from_str(&out).unwrap();
-            assert!(
-                v["idempotency_key"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with("retry-"),
-                "retry must attach fresh idempotency key: {v}"
-            );
-        }
+        assert!(sse_reqs.iter().all(|r| r.path.ends_with(&recorded_id)));
     }
 }
 

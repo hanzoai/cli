@@ -2,7 +2,7 @@
 //! unifying local runtime workloads, `/v1/workflow` runs over native binary ZAP v2
 //! (`/v1/ws` + `POST /v1/zap`), and `/v1/science` runs.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use colored::*;
 use serde_json::json;
 use std::path::Path;
@@ -26,10 +26,12 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
         .unwrap_or_default();
 
     let mut flow_runs = Vec::new();
+    let mut remote = "unavailable";
     if let Ok(seam) = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await {
         if seam.current_token().ok().is_some_and(|t| !t.trim().is_empty()) {
             if let Ok(runs) = jobs::list_flow_runs(&seam, DEFAULT_FLOW_NAMESPACE, all).await {
                 flow_runs = runs;
+                remote = "complete";
             }
         }
     }
@@ -56,11 +58,15 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
         let out = json!({
             "rows": rows,
             "runs": flow_runs,
+            "remote": remote,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
+    if remote != "complete" {
+        eprintln!("Workflow listing unavailable. Showing local rows only.");
+    }
     println!(
         "{:<24} {:<16} {:<12} DETAIL",
         "COMPONENT", "LAYER", "STATUS"
@@ -138,76 +144,107 @@ fn is_registered_local_app(name: &str) -> bool {
         .is_some_and(|st| st.apps.contains_key(name))
 }
 
-/// `hanzo stop [ID] [--last] [--namespace NS] [--json]`
+/// `hanzo stop [ID] [--last] [--namespace NS] [--run-id RUN] [--json]`
 ///
-/// Without a target (and without `--last`), gracefully drains and stops the local
-/// Hanzo runtime. With an ID or `--last`, cancels the matching `/v1/flow` run cleanly.
+/// With no selector flags or target, gracefully drain and stop the local
+/// Hanzo runtime. With an ID or `--last`, cancel one verified workflow activity.
 pub async fn stop(
     cfg: &mut Config,
     target: Option<String>,
     last: bool,
     namespace: Option<String>,
+    run_id: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    if !last
-        && target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-    {
+    if !last && target.is_none() && run_id.is_none() && namespace.is_none() {
         return lifecycle::runtime_stop(cfg).await;
     }
     let (id, ns) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = jobs::cancel_flow_run(&seam, &ns, &id).await?;
+    let val = jobs::control_activity(
+        &seam,
+        &ns,
+        &id,
+        run_id.as_deref(),
+        jobs::Control::Cancel,
+        "hanzo stop",
+    )
+    .await?;
+    let val = jobs::sanitize_flow_value(&val);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
-        println!("Stopped {id} (namespace={ns})");
+        println!(
+            "Canceled {id} (namespace={ns}, run={}, attempt={})",
+            val["runId"].as_str().context("missing confirmed run")?,
+            val["attempt"]
+        );
     }
     Ok(())
 }
 
-/// `hanzo resume [ID] [--last] [--namespace NS] [--json]`
+/// `hanzo resume [ID] [--last] [--namespace NS] [--run-id RUN] [--json]`
 pub async fn resume(
     cfg: &mut Config,
     id: Option<String>,
     last: bool,
     namespace: Option<String>,
+    run_id: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = jobs::resume_flow_run(&seam, &ns, &resolved_id).await?;
+    let val = jobs::control_activity(
+        &seam,
+        &ns,
+        &resolved_id,
+        run_id.as_deref(),
+        jobs::Control::Resume,
+        "hanzo resume",
+    )
+    .await?;
+    let val = jobs::sanitize_flow_value(&val);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
-        println!("Resumed {resolved_id} on namespace {ns}");
+        println!(
+            "Resumed {resolved_id} (namespace={ns}, run={}, attempt={})",
+            val["runId"].as_str().context("missing confirmed run")?,
+            val["attempt"]
+        );
     }
     Ok(())
 }
 
-/// `hanzo retry [ID] [--last] [--namespace NS] [--json]`
+/// `hanzo retry [ID] [--last] [--namespace NS] [--run-id RUN] [--json]`
 pub async fn retry(
     cfg: &mut Config,
     id: Option<String>,
     last: bool,
     namespace: Option<String>,
+    run_id: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = jobs::retry_flow_run(&seam, &ns, &resolved_id).await?;
+    let val = jobs::control_activity(
+        &seam,
+        &ns,
+        &resolved_id,
+        run_id.as_deref(),
+        jobs::Control::Retry,
+        "hanzo retry",
+    )
+    .await?;
+    let val = jobs::sanitize_flow_value(&val);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
-        let new_id = val
-            .get("activityId")
-            .or_else(|| val.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&resolved_id);
-        println!("Retried {resolved_id} as {new_id} (namespace={ns})");
+        println!(
+            "Retried {resolved_id} (namespace={ns}, run={}, attempt={})",
+            val["runId"].as_str().context("missing confirmed run")?,
+            val["attempt"]
+        );
     }
     Ok(())
 }

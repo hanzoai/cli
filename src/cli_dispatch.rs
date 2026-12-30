@@ -191,20 +191,31 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             target,
             last,
             namespace,
+            run_id,
             json,
-        } => commands::lifecycle_verbs::stop(&mut config, target, last, namespace, json).await?,
+        } => {
+            commands::lifecycle_verbs::stop(&mut config, target, last, namespace, run_id, json)
+                .await?
+        }
         Commands::Resume {
             id,
             last,
             namespace,
+            run_id,
             json,
-        } => commands::lifecycle_verbs::resume(&mut config, id, last, namespace, json).await?,
+        } => {
+            commands::lifecycle_verbs::resume(&mut config, id, last, namespace, run_id, json)
+                .await?
+        }
         Commands::Retry {
             id,
             last,
             namespace,
+            run_id,
             json,
-        } => commands::lifecycle_verbs::retry(&mut config, id, last, namespace, json).await?,
+        } => {
+            commands::lifecycle_verbs::retry(&mut config, id, last, namespace, run_id, json).await?
+        }
         Commands::Inspect {
             id,
             last,

@@ -229,7 +229,7 @@ enum Commands {
 
     /// Stop a running flow run or gracefully drain and stop the local runtime
     Stop {
-        /// Optional run / dispatch ID (omitted without `--last` stops local runtime)
+        /// Workflow activity ID. With no selection flags or target, stop the local runtime.
         target: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
@@ -237,6 +237,9 @@ enum Commands {
         /// Flow namespace when stopping a remote run (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
+        /// Exact execution ID. Required when the activity has multiple executions.
+        #[arg(long)]
+        run_id: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
@@ -252,12 +255,15 @@ enum Commands {
         /// Flow namespace (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
+        /// Exact execution ID. Required when the activity has multiple executions.
+        #[arg(long)]
+        run_id: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Retry a failed flow run with a fresh idempotency key
+    /// Retry a failed or canceled activity on the same execution and queue
     Retry {
         /// Run ID to retry (omit when passing `--last`)
         id: Option<String>,
@@ -267,6 +273,9 @@ enum Commands {
         /// Flow namespace (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
+        /// Exact execution ID. Required when the activity has multiple executions.
+        #[arg(long)]
+        run_id: Option<String>,
         /// Emit structured JSON
         #[arg(long)]
         json: bool,
