@@ -862,6 +862,10 @@ pub struct DispatchJobArgs {
     /// Minimum machine memory in GiB for busy-aware GPU selection
     #[arg(long = "min-memory-gb", value_parser = parse_positive_f64)]
     pub min_memory_gb: Option<f64>,
+    /// Peak job memory to reserve, including unified memory, rounded up to whole GiB.
+    /// Distinct from the minimum capacity of the machine. Required with --max-gpu-util-pct.
+    #[arg(long = "peak-memory-gb", value_parser = clap::value_parser!(u64).range(1..))]
+    pub peak_memory_gb: Option<u64>,
     /// Fan out across all matching online cluster machines
     #[arg(long)]
     pub fanout: bool,
@@ -910,6 +914,7 @@ pub struct GpuQueueDispatchOptions {
     pub target: Option<String>,
     pub backend: Option<String>,
     pub min_memory_gb: Option<f64>,
+    pub peak_memory_gb: Option<u64>,
     pub fanout: bool,
     pub allow_when_busy: bool,
     pub max_gpu_util_pct: Option<f64>,
@@ -1010,6 +1015,7 @@ impl DispatchJobArgs {
         let has_queue_flags = self.target.is_some()
             || self.backend.is_some()
             || self.min_memory_gb.is_some()
+            || self.peak_memory_gb.is_some()
             || self.fanout
             || self.allow_when_busy
             || self.max_gpu_util_pct.is_some()
@@ -1035,6 +1041,10 @@ impl DispatchJobArgs {
             .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
             .to_string();
         let min_memory_gb = match self.min_memory_gb {
+            Some(gb) if self.peak_memory_gb.is_some() => {
+                utilization::capacity(gb)?;
+                Some(gb.max(self.exec.vram_gib()?.unwrap_or(0) as f64))
+            }
             Some(gb) => Some(gb),
             None => self.exec.vram_gib()?.map(|v| v as f64),
         };
@@ -1071,6 +1081,7 @@ impl DispatchJobArgs {
             target,
             backend,
             min_memory_gb,
+            peak_memory_gb: self.peak_memory_gb,
             fanout: self.fanout,
             allow_when_busy: self.allow_when_busy,
             max_gpu_util_pct: self.max_gpu_util_pct,
@@ -1097,8 +1108,8 @@ impl DispatchJobArgs {
     }
 
     pub fn into_request(self) -> Result<ResearchDispatchRequest> {
-        if self.max_gpu_util_pct.is_some() {
-            bail!("--max-gpu-util-pct requires GPU queue dispatch");
+        if self.max_gpu_util_pct.is_some() || self.peak_memory_gb.is_some() {
+            bail!("GPU admission options require GPU queue dispatch");
         }
         let kind = self
             .kind
@@ -2715,9 +2726,6 @@ async fn dispatch_single_gpu_activity(
             enriched_input.insert("required_backend".into(), json!(upper));
         }
     }
-    if let Some(min_gb) = opts.min_memory_gb {
-        enriched_input.insert("min_memory_gb".into(), json!(min_gb));
-    }
     if let Some(ref study) = opts.study_id {
         if !study.trim().is_empty() {
             enriched_input.insert("study_id".into(), json!(study.trim()));
@@ -2841,7 +2849,7 @@ async fn dispatch_single_gpu_activity(
         )
         .await?;
         if let Some(existing_job) = existing {
-            utilization::verify(opts.max_gpu_util_pct, existing_job.get("input"))?;
+            utilization::verify(opts, existing_job.get("input"))?;
             let reason = idempotency::reason(&existing_job);
             let dedup_key = existing_job
                 .pointer("/input/_dedup_key")
@@ -2947,8 +2955,8 @@ async fn dispatch_single_gpu_activity(
     .with_context(|| {
         format!("dispatch outcome unknown for activity {jid}. Reconcile its status before retrying")
     })?;
-    utilization::verify(opts.max_gpu_util_pct, out.get("input")).with_context(|| {
-        format!("utilization policy unconfirmed for activity {jid}. Reconcile before retrying")
+    utilization::verify(opts, out.get("input")).with_context(|| {
+        format!("GPU admission policy unconfirmed for activity {jid}. Reconcile before retrying")
     })?;
     out.entry("machine".to_string())
         .or_insert_with(|| json!(machine_name));
@@ -3413,7 +3421,7 @@ pub(crate) async fn dispatch_gpu_queue(
             Err(err) if is_science_unavailable_error(&err) => Vec::new(),
             Err(err) => return Err(err),
         };
-        if let Some(min_gb) = opts.min_memory_gb {
+        if let Some(min_gb) = utilization::min_capacity(opts)? {
             machines.retain(|m| {
                 let mem = machine_memory_gb(m);
                 mem <= 0.0 || mem >= min_gb
@@ -3534,7 +3542,8 @@ async fn dispatch_science_command(
     default_json: bool,
 ) -> Result<()> {
     let as_json = args.exec.json || default_json;
-    let placement_preview = args.exec.dry_run && args.max_gpu_util_pct.is_none();
+    let placement_preview =
+        args.exec.dry_run && args.max_gpu_util_pct.is_none() && args.peak_memory_gb.is_none();
     if placement_preview && args.target.is_none() && args.command.is_none() {
         let req = args.exec.to_request("science.dispatch", None, false)?;
         let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
