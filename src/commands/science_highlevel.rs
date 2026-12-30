@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::commands::eval::wilson_interval;
 use crate::commands::product::Seam;
 use crate::commands::science::{
-    dispatch_gpu_queue, reconcile_runs_locally, send_with_fallback, should_fallback_science_error,
+    dispatch_gpu_queue, review, send_with_fallback, should_fallback_science_error,
     GpuQueueDispatchOptions, STUDY_MODES,
 };
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
@@ -74,10 +74,10 @@ pub struct ReproduceArgs {
 pub struct PromoteArgs {
     /// Candidate model or checkpoint ID to evaluate for promotion
     pub candidate: String,
-    /// Optional study ID scoping the qualification review
+    /// Study ID scoping the qualification review
     #[arg(long)]
     pub study: Option<String>,
-    /// Optional required benchmark IDs (comma-separated)
+    /// Required benchmark IDs (comma-separated)
     #[arg(long = "benchmarks", value_delimiter = ',')]
     pub benchmarks: Vec<String>,
     /// Protected dimensions that must show zero regression (comma-separated)
@@ -1098,7 +1098,7 @@ pub async fn run_reproduce(
 // ── 6. `hanzo science promote <candidate>` (STRICTLY FAIL-CLOSED) ────────────
 
 /// Evaluate qualification review / runs and **FAIL CLOSED** unless:
-/// 1. `qualification_tier == "qualified_verified"` (and `passed == true`)
+/// 1. `qualification_status == "qualified_verified"` (and `passed == true`)
 /// 2. `provenance_verified == true`
 /// 3. Zero regression on all protected dimensions.
 pub fn enforce_promotion_gates(
@@ -1111,15 +1111,28 @@ pub fn enforce_promotion_gates(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let tier = verdict
-        .get("qualification_tier")
+        .get("qualification_status")
         .and_then(Value::as_str)
         .unwrap_or("unverified");
-    let prov = verdict
-        .get("provenance_verified")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
+    let outcome = &verdict["action_response"];
+    let prov = outcome["provenance_clean"] == true
+        && outcome["holdout_blind"] == true
+        && outcome["holdout_influenced_selection"] != true
+        && outcome["was_qualified"] == true
+        && outcome["artifact_digest"]
+            .as_str()
+            .is_some_and(is_valid_hex_sha256)
+        && outcome["content_hash"]
+            .as_str()
+            .is_some_and(is_valid_hex_sha256);
     let mut reasons = Vec::new();
+    if verdict["action_applied"] != "promote"
+        || verdict["candidate_id"] != candidate
+        || outcome["candidate_id"] != candidate
+        || outcome["status"] != "promoted"
+    {
+        reasons.push("Science did not acknowledge this candidate's promotion".to_owned());
+    }
     if !passed || tier != "qualified_verified" {
         reasons.push(format!(
             "qualification gate failed: tier={tier:?}, passed={passed} (requires `qualified_verified` and passed=true)"
@@ -1160,17 +1173,17 @@ pub fn enforce_promotion_gates(
                 }
             }
         }
-        for req_dim in protected_dims {
-            if let Some(d) = deltas.get(req_dim).and_then(Value::as_f64) {
-                if d < 0.0 {
-                    reasons.push(format!(
-                        "protected dimension {req_dim:?} regressed (delta={d:+.4})"
-                    ));
-                }
-            }
-        }
     }
 
+    for dim in protected_dims {
+        if !verdict["protected_deltas"]
+            .get(dim)
+            .and_then(Value::as_f64)
+            .is_some_and(|d| d >= 0.0)
+        {
+            reasons.push(format!("missing or regressed protected dimension {dim:?}"));
+        }
+    }
     if !reasons.is_empty() {
         bail!(
             "promotion REFUSED (fail-closed) for candidate {candidate:?}: {}",
@@ -1199,18 +1212,21 @@ pub async fn run_promote(seam: &Seam, args: PromoteArgs, default_json: bool) -> 
         .map(|d| validate_dim_name(d, "--protect"))
         .collect::<Result<Vec<_>>>()?;
 
+    let study = args.study.as_deref().map(str::trim).unwrap_or_default();
+    review::validate_request(study, candidate, "qualification", &args.benchmarks)?;
+    // The live ReviewIn has no protected_dimensions or baseline fields.
+    // Sending such an action would apply it before we could check regressions.
+    if !clean_protect.is_empty() || args.baseline.is_some() {
+        bail!("this Science review contract cannot enforce baseline or dimension protection before promotion");
+    }
     let body = json!({
         "candidate_id": candidate,
-        "study_id": args.study,
+        "study_id": study,
         "expected_benchmarks": args.benchmarks,
-        "protected_dimensions": clean_protect,
-        "baseline": args.baseline,
         "required_mode": "qualification",
         "action": "promote",
     });
-
-    let live_token = seam.current_token().unwrap_or_default();
-    let verdict = match seam
+    let verdict = seam
         .send_json(
             Method::POST,
             "/v1/science/review",
@@ -1218,62 +1234,15 @@ pub async fn run_promote(seam: &Seam, args: PromoteArgs, default_json: bool) -> 
             Some(body),
             "qualification gate for promotion",
         )
-        .await
-    {
-        Ok(v) => v,
-        Err(e) if should_fallback_science_error(&live_token, &e) => {
-            // Fail-closed local reconciliation over `/v1/research/runs`
-            let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
-            let report = build_scientific_report(candidate, &runs);
-            let mut protected_deltas = serde_json::Map::new();
-            let mut regressions = Vec::new();
-
-            if let Some(base) = args.baseline.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let mut cand_scores = BTreeMap::new();
-                let mut base_scores = BTreeMap::new();
-                for r in runs.iter().filter(|r| !is_retracted_run(r)) {
-                    let Some(bm) = run_benchmark(r) else { continue };
-                    let Some(sc) = run_score(r) else { continue };
-                    let bm_l = bm.to_ascii_lowercase();
-                    if run_matches_model(r, candidate) {
-                        cand_scores.insert(bm_l.clone(), sc);
-                    }
-                    if run_matches_model(r, base) {
-                        base_scores.insert(bm_l, sc);
-                    }
-                }
-                for dim in &clean_protect {
-                    if let (Some(&cs), Some(&bs)) = (cand_scores.get(dim), base_scores.get(dim)) {
-                        let d = cs - bs;
-                        protected_deltas.insert(dim.clone(), json!(d));
-                        if d < 0.0 {
-                            regressions.push(json!({"dimension": dim, "delta": d, "regressed": true}));
-                        }
-                    } else {
-                        regressions.push(json!({"dimension": dim, "delta": -1.0, "regressed": true, "reason": "missing_measurement"}));
-                    }
-                }
-            }
-
-            let passed = if let (Some(st), false) = (args.study.as_deref(), args.benchmarks.is_empty()) {
-                let local = reconcile_runs_locally(st, candidate, "qualification", &args.benchmarks, &runs)?;
-                local.passed && report["qualification_tier"] == json!("qualified_verified")
-            } else {
-                report["qualification_tier"] == json!("qualified_verified")
-            };
-
-            json!({
-                "passed": passed,
-                "qualification_tier": report["qualification_tier"],
-                "provenance_verified": report["provenance_verified"],
-                "protected_deltas": protected_deltas,
-                "regressions": regressions,
-                "report": report,
-            })
-        }
-        Err(e) => return Err(e),
-    };
-
+        .await?;
+    review::applied(
+        &verdict,
+        study,
+        candidate,
+        "qualification",
+        &args.benchmarks,
+        "promote",
+    )?;
     let promoted = enforce_promotion_gates(candidate, &verdict, &clean_protect)?;
     if args.json || default_json {
         println!("{}", serde_json::to_string_pretty(&promoted)?);
@@ -1418,8 +1387,8 @@ mod tests {
         )
         .is_err());
 
-        // Qualified + verified + zero regression -> promoted
-        let ok = enforce_promotion_gates(
+        // Locally computed values are not an acknowledgement from Science.
+        let local = enforce_promotion_gates(
             "cand-1",
             &json!({
                 "passed": true,
@@ -1427,10 +1396,9 @@ mod tests {
                 "provenance_verified": true,
                 "protected_deltas": { "safety": 0.01 }
             }),
-            &["safety".into()]
-        )
-        .unwrap();
-        assert_eq!(ok["promoted"], json!(true));
+            &["safety".into()],
+        );
+        assert!(local.is_err());
     }
 
     #[test]

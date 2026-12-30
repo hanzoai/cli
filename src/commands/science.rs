@@ -23,6 +23,8 @@ use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 mod listing;
+pub(crate) mod review;
+pub use review::reconcile_runs_locally;
 
 pub(crate) async fn read_run_listing(
     seam: &Seam,
@@ -1296,105 +1298,23 @@ pub(crate) fn should_fallback_science_error(token: &str, err: &anyhow::Error) ->
         || (!token.trim().is_empty() && is_science_upstream_proxy_auth_error(err))
 }
 
-/// Fail-closed local reconciliation used when falling back from `/v1/science/review`
-/// to raw `GET /v1/research/runs`.
-pub fn reconcile_runs_locally(
-    study_id: &str,
-    candidate_id: &str,
-    required_mode: &str,
-    expected_benchmarks: &[String],
-    runs: &[Value],
-) -> Result<LocalReviewVerdict> {
-    if expected_benchmarks.is_empty() {
-        bail!("expected_benchmarks must be non-empty (fail-closed reconciliation)");
+async fn diagnostic_review(
+    seam: &Seam,
+    study: &str,
+    candidate: &str,
+    mode: &str,
+    benchmarks: &[String],
+    action: Option<&str>,
+) -> Result<Value> {
+    if action.is_some() {
+        bail!("candidate changes require Science review. Check candidate status before retrying");
     }
-    if !STUDY_MODES.contains(&required_mode.trim()) {
-        bail!("invalid required_mode {required_mode:?}");
-    }
-    let mut matched = Vec::new();
-    let mut issues = Vec::new();
-    for raw_b in expected_benchmarks {
-        let b = raw_b.trim();
-        if b.is_empty() || b == study_id.trim() {
-            issues.push(LocalReviewIssue {
-                benchmark_id: b.to_string(),
-                code: "invalid_benchmark_identity".to_string(),
-                detail: format!("benchmark_id {b:?} must be non-empty and distinct from study_id"),
-            });
-            continue;
-        }
-        let found = runs.iter().find(|r| {
-            r.get("study").and_then(Value::as_str) == Some(study_id)
-                && r.get("benchmark").and_then(Value::as_str) == Some(b)
-                && r.get("candidate").and_then(Value::as_str) == Some(candidate_id)
-        });
-        let Some(run) = found else {
-            issues.push(LocalReviewIssue {
-                benchmark_id: b.to_string(),
-                code: "missing_run".to_string(),
-                detail: format!(
-                    "expected run for benchmark {b:?} and candidate {candidate_id:?} not found"
-                ),
-            });
-            continue;
-        };
-        let run_id = run
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mode_str = run
-            .get("mode")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let notes = run
-                    .get("notes")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                for m in STUDY_MODES {
-                    if notes.contains(&format!("mode={m}")) {
-                        return (*m).to_string();
-                    }
-                }
-                String::new()
-            });
-        if mode_satisfies_confirmatory(required_mode) && !mode_satisfies_confirmatory(&mode_str) {
-            issues.push(LocalReviewIssue {
-                benchmark_id: b.to_string(),
-                code: "mode_violation".to_string(),
-                detail: format!(
-                    "run {run_id:?} has mode {mode_str:?} which cannot satisfy {required_mode:?}"
-                ),
-            });
-            continue;
-        }
-        let completion = run.get("completion").and_then(Value::as_str).unwrap_or("");
-        let questions = run.get("questions").and_then(Value::as_i64).unwrap_or(0);
-        let answered = run.get("answered").and_then(Value::as_i64).unwrap_or(0);
-        if completion != "complete" || questions <= 0 || answered < questions {
-            issues.push(LocalReviewIssue {
-                benchmark_id: b.to_string(),
-                code: "incomplete_run".to_string(),
-                detail: format!(
-                    "run {run_id:?} is incomplete (completion={completion:?} answered={answered}/{questions})"
-                ),
-            });
-            continue;
-        }
-        matched.push(run_id);
-    }
-    let passed = issues.is_empty() && matched.len() == expected_benchmarks.len();
-    Ok(LocalReviewVerdict {
-        study_id: study_id.to_string(),
-        candidate_id: candidate_id.to_string(),
-        required_mode: required_mode.to_string(),
-        passed,
-        matched_runs: matched,
-        issues,
-    })
+    let runs = read_run_listing(seam, Some(study), None).await?;
+    let mut coverage = serde_json::to_value(reconcile_runs_locally(
+        study, candidate, mode, benchmarks, &runs,
+    )?)?;
+    coverage["diagnostic_only"] = json!(true);
+    Ok(coverage)
 }
 
 fn canonical_programs_json() -> Value {
@@ -4994,68 +4914,47 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             action,
             json,
         }) => {
-            if benchmarks.is_empty() {
-                bail!("--benchmarks must list at least one expected benchmark ID");
+            let (study, candidate, mode) = (study.trim(), candidate.trim(), mode.trim());
+            review::validate_request(study, candidate, mode, &benchmarks)?;
+            let action = action.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(op) = action {
+                if !matches!(op, "qualify" | "promote") || !mode_satisfies_confirmatory(mode) {
+                    bail!("candidate changes require qualify or promote and confirmatory evidence");
+                }
             }
-            for b in &benchmarks {
-                validate_run_identity(&study, b, &mode)?;
-            }
-            let body = json!({
-                "study_id": study,
-                "candidate_id": candidate,
-                "required_mode": mode,
-                "expected_benchmarks": benchmarks,
-                "action": action,
-            });
             let live_token = seam.current_token()?;
+            let diagnostic =
+                || diagnostic_review(&seam, study, candidate, mode, &benchmarks, action);
             let val = if confined_science_route(&live_token, "/v1/research/runs") {
-                let raw = seam
-                    .send_json(
-                        Method::GET,
-                        "/v1/research/runs",
-                        &[format!("study={}", enc(&study))],
-                        None,
-                        "fetch study runs for local fail-closed reconciliation",
-                    )
-                    .await?;
-                let runs = raw
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let verdict =
-                    reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
-                serde_json::to_value(verdict)?
+                diagnostic().await?
             } else {
+                let body = json!({
+                    "study_id": study,
+                    "candidate_id": candidate,
+                    "required_mode": mode,
+                    "expected_benchmarks": benchmarks,
+                    "action": action,
+                });
                 match seam
                     .send_json(
                         Method::POST,
                         "/v1/science/review",
                         &[],
                         Some(body),
-                        "run fail-closed science qualification review",
+                        "review Science evidence",
                     )
                     .await
                 {
-                    Ok(v) => v,
-                    Err(e) if should_fallback_science_error(&live_token, &e) => {
-                        let raw = seam
-                            .send_json(
-                                Method::GET,
-                                "/v1/research/runs",
-                                &[format!("study={}", enc(&study))],
-                                None,
-                                "fetch study runs for local fail-closed reconciliation",
-                            )
-                            .await?;
-                        let runs = raw
-                            .get("data")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let verdict =
-                            reconcile_runs_locally(&study, &candidate, &mode, &benchmarks, &runs)?;
-                        serde_json::to_value(verdict)?
+                    Ok(v) => {
+                        if let Some(op) = action {
+                            review::applied(&v, study, candidate, mode, &benchmarks, op)?;
+                        }
+                        v
+                    }
+                    Err(e)
+                        if action.is_none() && should_fallback_science_error(&live_token, &e) =>
+                    {
+                        diagnostic().await?
                     }
                     Err(e) => return Err(e),
                 }
@@ -5318,9 +5217,9 @@ mod tests {
     #[test]
     fn local_fallback_reconciliation_fails_closed_on_missing_partial_and_exploratory() {
         let runs = vec![
-            json!({"id": "r-aime", "study": "s2", "benchmark": "zen.aime_2025", "candidate": "c1", "questions": 30, "answered": 30, "completion": "complete", "notes": "mode=qualification"}),
-            json!({"id": "r-gpqa", "study": "s2", "benchmark": "enso.gpqa_diamond", "candidate": "c1", "questions": 198, "answered": 88, "completion": "partial", "notes": "mode=qualification"}),
-            json!({"id": "r-prop", "study": "s2", "benchmark": "zen.propaganda_eval_803", "candidate": "c1", "questions": 803, "answered": 803, "completion": "complete", "notes": "mode=exploratory"}),
+            json!({"project":"default","canonical":true,"ended":"2026-12-20T23:05:19Z","id": "r-aime", "study": "s2", "benchmark": "zen.aime_2025", "candidate": "c1", "questions": 30, "answered": 30, "completion": "complete", "notes": "mode=qualification"}),
+            json!({"project":"default","canonical":true,"id": "r-gpqa", "study": "s2", "benchmark": "enso.gpqa_diamond", "candidate": "c1", "questions": 198, "answered": 88, "completion": "partial", "notes": "mode=qualification"}),
+            json!({"project":"default","canonical":true,"id": "r-prop", "study": "s2", "benchmark": "zen.propaganda_eval_803", "candidate": "c1", "questions": 803, "answered": 803, "completion": "complete", "notes": "mode=exploratory"}),
         ];
         let expected = vec![
             "zen.aime_2025".to_string(),
@@ -5331,11 +5230,45 @@ mod tests {
         let v = reconcile_runs_locally("s2", "c1", "qualification", &expected, &runs).unwrap();
         assert!(!v.passed);
         assert_eq!(v.matched_runs, vec!["r-aime"]);
-        assert_eq!(v.issues.len(), 3);
+        assert_eq!(v.issues.len(), 4);
         let codes: Vec<&str> = v.issues.iter().map(|i| i.code.as_str()).collect();
         assert!(codes.contains(&"incomplete_run"));
         assert!(codes.contains(&"mode_violation"));
+        assert!(codes.contains(&"server_review_required"));
         assert!(codes.contains(&"missing_run"));
+
+        // Even complete local coverage cannot authorize a state transition.
+        let single = &expected[..1];
+        let coverage = reconcile_runs_locally("s2", "c1", "qualification", single, &runs).unwrap();
+        assert!(!coverage.passed);
+        assert_eq!(coverage.issues.len(), 1);
+        assert!(review::applied(
+            &serde_json::to_value(&coverage).unwrap(),
+            "s2",
+            "c1",
+            "qualification",
+            single,
+            "promote",
+        )
+        .is_err());
+        let repeat = [single[0].clone(), single[0].clone()];
+        assert!(reconcile_runs_locally("s2", "c1", "qualification", &repeat, &runs).is_err());
+        for key in ["id", "project", "canonical", "ended", "answered"] {
+            let mut rows = runs.clone();
+            rows[0].as_object_mut().unwrap().remove(key);
+            let d = reconcile_runs_locally("s2", "c1", "qualification", single, &rows).unwrap();
+            assert!(d.matched_runs.is_empty());
+        }
+        let mut duplicate = runs.clone();
+        duplicate.push(runs[0].clone());
+        let ambiguous =
+            reconcile_runs_locally("s2", "c1", "qualification", single, &duplicate).unwrap();
+        assert_eq!(ambiguous.issues[0].code, "ambiguous_run");
+        duplicate.reverse();
+        assert_eq!(
+            ambiguous,
+            reconcile_runs_locally("s2", "c1", "qualification", single, &duplicate).unwrap()
+        );
     }
 
     #[test]
