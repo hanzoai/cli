@@ -15,13 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::commands::eval::wilson_interval;
 use crate::commands::product::Seam;
-use crate::commands::science::{
-    dispatch_gpu_queue, review, send_with_fallback, should_fallback_science_error,
-    GpuQueueDispatchOptions, STUDY_MODES,
-};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
+use crate::commands::science::{review, send_with_fallback, should_fallback_science_error, STUDY_MODES};
 use crate::config::Config;
-use crate::runtime::{self, ExecFlags};
+use crate::runtime::ExecFlags;
 
 // ── CLI Arg Structs ──────────────────────────────────────────────────────────
 
@@ -959,53 +955,135 @@ pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Re
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PinnedProvenance {
+    pub project: String,
     pub run_id: String,
     pub commit: String,
+    pub commit_role: String,
+    pub harness_commit: Option<String>,
+    pub harness_sha256: Option<String>,
+    /// The registered checkpoint only. The base can legitimately be the same.
     pub model_sha256: String,
+    pub base_model_sha256: Option<String>,
     pub dataset_sha256: String,
-    pub benchmark: Option<String>,
-    pub study: Option<String>,
-    pub model: Option<String>,
-    pub config: Value,
 }
 
 pub fn extract_pinned_provenance(run_id: &str, run: &Value) -> Result<PinnedProvenance> {
-    if is_retracted_run(run) {
-        bail!("cannot reproduce retracted run {run_id:?}");
+    fn text(v: &Value) -> Result<&str> {
+        v.as_str()
+            .filter(|s| !s.is_empty() && s.trim() == *s && !s.contains(char::is_control))
+            .ok_or_else(|| anyhow!("missing or invalid reproduction field"))
     }
-    let commit = str_path(run, &["harness_commit", "commit", "git_commit", "git_ref"])
-        .ok_or_else(|| anyhow!("run {run_id:?} is missing pinned commit / harness_commit — refusing unpinned reproduction"))?
-        .to_string();
-    let model_sha256 = str_path(
-        run,
-        &["model_sha256", "base_model_sha256", "checkpoint_sha256"],
-    )
-    .ok_or_else(|| anyhow!("run {run_id:?} is missing pinned model_sha256 — refusing unpinned reproduction"))?;
-    if !is_valid_hex_sha256(model_sha256) {
-        bail!("run {run_id:?} has invalid pinned model_sha256 {model_sha256:?}");
+    fn revision(v: &Value) -> Result<String> {
+        let s = text(v)?;
+        if s.len() != 40
+            || !s.bytes().all(|c| c.is_ascii_hexdigit())
+            || s.bytes().all(|c| c == b'0')
+        {
+            bail!("a full Git revision is required for reproduction metadata");
+        }
+        Ok(s.to_ascii_lowercase())
     }
-    let dataset_sha256 = str_path(run, &["dataset_sha256", "dataset_digest"])
-        .ok_or_else(|| anyhow!("run {run_id:?} is missing pinned dataset_sha256 — refusing unpinned reproduction"))?;
-    if !is_valid_hex_sha256(dataset_sha256) {
-        bail!("run {run_id:?} has invalid pinned dataset_sha256 {dataset_sha256:?}");
+    fn digest(v: &Value) -> Result<String> {
+        let s = text(v)?;
+        if !is_valid_hex_sha256(s) {
+            bail!("invalid reproduction SHA-256");
+        }
+        Ok(s.strip_prefix("sha256:").unwrap_or(s).to_ascii_lowercase())
+    }
+    fn agree(slot: &mut Option<String>, value: String) -> Result<()> {
+        if slot.as_ref().is_some_and(|s| s != &value) {
+            bail!("conflicting reproduction pins");
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+
+    if run["canonical"] != true || is_retracted_run(run) {
+        bail!("expected a canonical, unretracted Research run");
+    }
+    let project = text(&run["project"])?;
+    if text(&run["id"])? != run_id {
+        bail!("Research run ID mismatch");
+    }
+    // Only Research's explicit checkpoint identifies an engine arm. A candidate,
+    // base, inventory label or model name cannot supply a missing checkpoint.
+    let checkpoint = digest(&run["checkpoint_sha256"])
+        .map_err(|_| anyhow!("expected a pinned checkpoint_sha256"))?;
+    let commit = revision(&run["commit"])?;
+    let eval = run["kind"] == "eval";
+    let (mut base, mut dataset, mut harness, mut harness_sha) = (None, None, None, None);
+    for row in [run, &run["provenance"]] {
+        if row.is_null() {
+            continue;
+        }
+        if !row.is_object()
+            || row.get("canonical").is_some_and(|v| v != true)
+            || row.get("retracted").is_some_and(|v| v != false)
+            || is_retracted_run(row)
+            || ["id", "run_id"]
+                .iter()
+                .any(|k| row.get(*k).is_some_and(|v| v != run_id))
+            || row.get("project").is_some_and(|v| v != project)
+            || row.get("kind").is_some_and(|v| v != &run["kind"])
+            || row
+                .get("commit")
+                .map(revision)
+                .transpose()?
+                .is_some_and(|s| s != commit)
+        {
+            bail!("conflicting Research run provenance");
+        }
+        for key in ["checkpoint_sha256", "model_sha256"] {
+            if !row[key].is_null() && digest(&row[key])? != checkpoint {
+                bail!("conflicting checkpoint digests");
+            }
+        }
+        if eval && !row["version"].is_null() && digest(&row["version"])? != checkpoint {
+            bail!("Eval version differs from the registered checkpoint");
+        }
+        if !row["served_identity"].is_null()
+            && (!row["served_identity"]["engine"].is_object()
+                || row["served_identity"].get("provider").is_some())
+        {
+            bail!("expected an engine-served checkpoint");
+        }
+        for engine in [&row["served_engine"], &row["served_identity"]["engine"]] {
+            if !engine.is_null() && digest(&engine["checkpoint_sha256"])? != checkpoint {
+                bail!("served checkpoint differs from the registered checkpoint");
+            }
+        }
+        if !row["base_model_sha256"].is_null() {
+            agree(&mut base, digest(&row["base_model_sha256"])?)?;
+        }
+        for key in ["dataset_digest", "dataset_sha256"] {
+            if !row[key].is_null() {
+                agree(&mut dataset, digest(&row[key])?)?;
+            }
+        }
+        // Research records the grader commit for an Eval arm. Older Engine
+        // reports put a suite digest in harness_commit. Neither proves which
+        // source revision executed the harness.
+        for key in ["harness_sha256", "harness_digest", "harness_commit"] {
+            let v = &row[key];
+            if !v.is_null() {
+                if key == "harness_commit" && text(v)?.len() == 40 {
+                    agree(&mut harness, revision(v)?)?;
+                } else {
+                    agree(&mut harness_sha, digest(v)?)?;
+                }
+            }
+        }
     }
     Ok(PinnedProvenance {
-        run_id: str_path(run, &["id", "run_id"])
-            .unwrap_or(run_id)
-            .to_string(),
+        project: project.to_owned(),
+        run_id: run_id.to_owned(),
         commit,
-        model_sha256: model_sha256.to_string(),
-        dataset_sha256: dataset_sha256.to_string(),
-        benchmark: run_benchmark(run),
-        study: str_path(run, &["study", "study_id"]).map(str::to_string),
-        model: {
-            let m = run_model_label(run);
-            (!m.is_empty()).then_some(m)
-        },
-        config: run
-            .get("config")
-            .cloned()
-            .unwrap_or_else(|| json!({ "command": str_path(run, &["command"]) })),
+        commit_role: if eval { "grader" } else { "recorded" }.into(),
+        harness_commit: harness,
+        harness_sha256: harness_sha,
+        model_sha256: checkpoint,
+        base_model_sha256: base,
+        dataset_sha256: dataset.ok_or_else(|| anyhow!("missing pinned dataset digest"))?,
     })
 }
 
@@ -1018,80 +1096,43 @@ async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
 }
 
 pub async fn run_reproduce(
-    cfg: &mut Config,
+    _cfg: &mut Config,
     seam: &Seam,
     args: ReproduceArgs,
-    default_json: bool,
+    _default_json: bool,
 ) -> Result<()> {
-    let run_id = args.run_id.trim();
-    if run_id.is_empty() {
-        bail!("run ID is required for `hanzo science reproduce`");
+    let run_id = args.run_id.as_str();
+    if run_id.is_empty() || run_id.trim() != run_id || run_id.contains(char::is_control) {
+        bail!("an exact run ID is required for `hanzo science reproduce`");
     }
-    let as_json = args.exec.json || default_json;
+    // No worker enforces all three pins. Never enqueue this CLI verb again,
+    // execute a stored command or treat a placement as a replay receipt.
+    if !args.exec.dry_run {
+        bail!("managed pinned reproduction is unavailable. Use --dry-run to inspect the recorded metadata only");
+    }
+    if args.exec.model.is_some() {
+        bail!("omit --model when inspecting a recorded checkpoint");
+    }
+    args.exec
+        .to_request_with_project("science.reproduce", None, false, None, None)?;
     let raw = fetch_single_run(seam, run_id).await?;
     let pinned = extract_pinned_provenance(run_id, &raw)?;
-
-    let req = args
+    if args
         .exec
-        .to_request("science.reproduce", pinned.model.clone(), false)?;
-    let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
-
-    if args.exec.dry_run {
-        let out = json!({
-            "dry_run": true,
-            "operation": "science.reproduce",
-            "pinned": pinned,
-            "placement": plan,
-        });
-        println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(());
+        .project
+        .as_ref()
+        .is_some_and(|p| p != &pinned.project)
+    {
+        bail!("the recorded project differs from --project");
     }
-
-    let replay_cmd = format!(
-        "hanzo science reproduce {} --commit {} --model-sha256 {} --dataset-sha256 {}",
-        pinned.run_id, pinned.commit, pinned.model_sha256, pinned.dataset_sha256
-    );
-    let out = dispatch_gpu_queue(
-        seam,
-        &GpuQueueDispatchOptions {
-            command: replay_cmd,
-            target: plan.dispatch_target(),
-            min_memory_gb: plan.vram_gib.map(|v| v as f64),
-            max_compute_seconds: plan.timeout_secs,
-            activity_type: Some("research.reproduce".to_string()),
-            namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
-            study_id: pinned.study.clone(),
-            wait: plan.watch && !plan.detach,
-            wait_timeout_seconds: plan.timeout_secs,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let receipt = runtime::receipt_from_dispatch(&plan, &out);
-    let _ = runtime::jobs::record_last_run(
-        &receipt.run_id,
-        DEFAULT_FLOW_NAMESPACE,
-        Some(&plan.display_target),
-        "science.reproduce",
-    );
-    let reply = json!({
-        "reproduce_of": pinned.run_id,
+    let out = json!({
+        "dry_run": true,
+        "operation": "science.reproduce",
+        "status": "metadata_only",
+        "dispatch_supported": false,
         "pinned": pinned,
-        "receipt": receipt,
     });
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&reply)?);
-    } else {
-        println!(
-            "Reproducing {} as {} (commit={}, model_sha={}, dataset_sha={})",
-            pinned.run_id,
-            receipt.run_id,
-            pinned.commit,
-            &pinned.model_sha256[..16.min(pinned.model_sha256.len())],
-            &pinned.dataset_sha256[..16.min(pinned.dataset_sha256.len())]
-        );
-    }
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -1401,33 +1442,100 @@ mod tests {
         assert!(local.is_err());
     }
 
+    // Shape checks only. There is no job, measurement, score or receipt.
+    fn reproduction_metadata() -> Value {
+        json!({
+            "project": "default", "id": "r1", "canonical": true,
+            "commit": &VALID_SHA[..40], "checkpoint_sha256": VALID_SHA,
+            "dataset_digest": format!("sha256:{VALID_SHA}"),
+        })
+    }
+
     #[test]
-    fn reproduce_refuses_unpinned_or_retracted_runs() {
-        assert!(extract_pinned_provenance("r1", &json!({"id": "r1"})).is_err());
-        assert!(extract_pinned_provenance(
-            "r1",
-            &json!({
-                "id": "r1",
-                "status": "retracted",
-                "harness_commit": "abc",
-                "model_sha256": VALID_SHA,
-                "dataset_sha256": VALID_SHA
-            })
-        )
-        .is_err());
-        let p = extract_pinned_provenance(
-            "r1",
-            &json!({
-                "id": "r1",
-                "harness_commit": "abc1234",
-                "model_sha256": VALID_SHA,
-                "dataset_sha256": VALID_SHA,
-                "benchmark": "aime_2025",
-                "candidate": "zen7"
-            }),
-        )
-        .unwrap();
-        assert_eq!(p.commit, "abc1234");
+    fn reproduce_requires_a_canonical_project_run_and_checkpoint() {
+        for field in [
+            "id",
+            "project",
+            "canonical",
+            "commit",
+            "dataset_digest",
+            "checkpoint_sha256",
+        ] {
+            let mut row = reproduction_metadata();
+            row[field] = Value::Null;
+            row["base_model_sha256"] = json!(VALID_SHA);
+            row["model_sha256"] = json!(VALID_SHA);
+            row["harness_commit"] = json!(format!("sha256:{VALID_SHA}"));
+            assert!(extract_pinned_provenance("r1", &row).is_err(), "{field}");
+        }
+        for extra in [
+            json!({"id":"r2"}),
+            json!({"canonical":false}),
+            json!({"state":"retracted"}),
+            json!({"commit":"main"}),
+            json!({"commit":"abc1234"}),
+            json!({"commit":"0".repeat(40)}),
+            json!({"provenance":{"project":"other"}}),
+            json!({"provenance":{"canonical":false}}),
+            json!({"served_identity":{"provider":{}}}),
+            json!({"provenance":{"harness_commit":"abc1234"}}),
+            json!({"provenance":{"run_id":"r2"}}),
+        ] {
+            let mut row = reproduction_metadata();
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(extract_pinned_provenance("r1", &row).is_err());
+        }
+    }
+
+    #[test]
+    fn reproduce_refuses_conflicting_served_or_declared_pins() {
+        for path in [
+            "/model_sha256",
+            "/version",
+            "/provenance/checkpoint_sha256",
+            "/provenance/dataset_sha256",
+            "/provenance/served_engine/checkpoint_sha256",
+            "/served_identity/engine/checkpoint_sha256",
+        ] {
+            let mut row = reproduction_metadata();
+            row["kind"] = json!("eval");
+            row["provenance"] = json!({"served_engine":{"checkpoint_sha256":VALID_SHA}});
+            row["served_identity"] = json!({"engine":{"checkpoint_sha256":VALID_SHA}});
+            let other = VALID_SHA.chars().rev().collect::<String>();
+            let (key, leaf) = path.rsplit_once('/').unwrap();
+            row.pointer_mut(key).unwrap()[leaf] = json!(other);
+            assert!(extract_pinned_provenance("r1", &row).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn reproduce_does_not_infer_harness_identity_or_print_inputs() {
+        let mut row = reproduction_metadata();
+        row["kind"] = json!("eval");
+        row["version"] = json!(VALID_SHA);
+        row["base_model_sha256"] = json!(VALID_SHA);
+        row["provenance"] = json!({"harness_commit":format!("sha256:{VALID_SHA}")});
+        for key in ["config", "command", "agent_model", "candidate"] {
+            row[key] = json!("never-copy");
+        }
+        let p = extract_pinned_provenance("r1", &row).unwrap();
+        assert_eq!(p.commit_role, "grader");
+        assert_eq!(p.harness_commit, None);
+        assert_eq!(p.harness_sha256.as_deref(), Some(VALID_SHA));
+        assert_eq!(p.base_model_sha256.as_deref(), Some(VALID_SHA));
+        assert_eq!(p.model_sha256, VALID_SHA);
+        assert_eq!(p.dataset_sha256, VALID_SHA);
+        assert!(!serde_json::to_string(&p).unwrap().contains("never-copy"));
+        row["provenance"]["harness_commit"] = json!(&VALID_SHA[1..41]);
+        let p = extract_pinned_provenance("r1", &row).unwrap();
+        assert_eq!(p.harness_commit.as_deref(), Some(&VALID_SHA[1..41]));
+        assert_eq!(p.harness_sha256, None);
+        let other = VALID_SHA.chars().rev().collect::<String>();
+        row["base_model_sha256"] = json!(other);
+        let p = extract_pinned_provenance("r1", &row).unwrap();
+        assert_eq!(p.base_model_sha256.as_deref(), Some(other.as_str()));
         assert_eq!(p.model_sha256, VALID_SHA);
     }
 }
