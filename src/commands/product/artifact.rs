@@ -35,7 +35,13 @@ pub(super) fn supports(op: &Op) -> bool {
         })
 }
 
-pub(super) fn file_arg(op: &Op) -> Option<Arg> {
+pub(super) fn file_arg(op: &Op, skip: &std::collections::HashSet<String>) -> Option<Arg> {
+    if ["content", "content-file", "data"]
+        .iter()
+        .any(|flag| skip.contains(*flag))
+    {
+        return None;
+    }
     supports(op).then(|| {
         Arg::new(SOURCE)
             .long("content-file")
@@ -48,7 +54,7 @@ pub(super) fn file_arg(op: &Op) -> Option<Arg> {
 
 pub(super) fn body(op: &Op, matches: &ArgMatches, fields: Value) -> LeafBody {
     if supports(op) {
-        if let Some(path) = matches.get_one::<PathBuf>(SOURCE) {
+        if let Ok(Some(path)) = matches.try_get_one::<PathBuf>(SOURCE) {
             return LeafBody::ArtifactFile(fields, path.clone());
         }
     }
@@ -237,6 +243,19 @@ mod tests {
         let Resolved::Leaf { body, op, .. } = resolve(&hand, &m).expect("artifact create");
         assert!(supports(op));
         Ok(body)
+    }
+
+    #[test]
+    fn inherited_flags_do_not_create_missing_conflicts_or_duplicate_options() {
+        let op = OPS.iter().find(|op| supports(op)).unwrap();
+        for flag in ["content", "content-file", "data"] {
+            let globals = std::collections::HashSet::from([flag.to_owned()]);
+            let cmd = super::super::leaf_named_skipping("create", op, &globals);
+            cmd.clone().debug_assert();
+            assert!(cmd.get_arguments().all(|arg| arg.get_id() != SOURCE));
+            let matches = cmd.try_get_matches_from(["create"]).unwrap();
+            assert!(matches!(body(op, &matches, json!({})), LeafBody::Typed(_)));
+        }
     }
 
     #[test]

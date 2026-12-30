@@ -445,7 +445,7 @@ fn leaf_named_skipping(
         }
         c = c.arg(arg);
     }
-    if let Some(arg) = artifact::file_arg(op) {
+    if let Some(arg) = artifact::file_arg(op, skip_longs) {
         c = c.arg(arg);
     }
     let has_body = op.fields.iter().any(|f| !f.query);
