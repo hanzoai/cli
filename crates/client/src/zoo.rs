@@ -525,8 +525,16 @@ impl<T: Transport> ZooClient<T> {
         if query.include_private {
             pairs.push(("include_private", "true".to_string()));
         }
-        self.get_json("/v1/zoo/release-index", &pairs, query.org.as_deref())
-            .await
+        let index: ReleaseIndexOut = self
+            .get_json("/v1/zoo/release-index", &pairs, query.org.as_deref())
+            .await?;
+        index
+            .validate_scope(query)
+            .map_err(|reason| Error::Decode {
+                status: 0,
+                source: serde::de::Error::custom(reason),
+            })?;
+        Ok(index)
     }
 
     // ── Write / Management Endpoints (Bearer Auth) ───────────────────────────

@@ -24,6 +24,8 @@ pub struct GenerationLease {
         deserialize_with = "null_as_default"
     )]
     pub track: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub holder: String,
     #[serde(
@@ -141,6 +143,9 @@ pub struct LeaseOut {
 
 // ── Per-Weight Release Audit Matrix ──────────────────────────────────────────
 
+/// Open beta repositories approved for the public Zoo catalog.
+pub const ZEN8_PUBLIC_REPOS: [&str; 2] = ["zenlm/zen8", "zenlm/zen8-mlx-4bit"];
+
 /// Query filters for `GET /v1/zoo/release-index`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseIndexQuery {
@@ -154,7 +159,11 @@ pub struct ReleaseIndexQuery {
 /// One per-weight audit row in the Release Audit Matrix.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ReleaseAuditRecord {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub id: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub family: String,
@@ -162,13 +171,39 @@ pub struct ReleaseAuditRecord {
     pub species: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub generation: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        rename = "artifact_key",
+        alias = "artifact",
+        deserialize_with = "null_as_default"
+    )]
     pub artifact: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence_digest: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hf_revision: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub confirmed_sha256: String,
+    #[serde(default)]
+    pub sha_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Map<String, Value>>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub format: String,
     #[serde(default, alias = "repo", deserialize_with = "null_as_default")]
     pub hf_repo: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hf_url: String,
+    #[serde(
+        default,
+        rename = "weight_sha256",
+        alias = "sha256",
+        deserialize_with = "null_as_default"
+    )]
     pub sha256: String,
     #[serde(
         default,
@@ -177,7 +212,12 @@ pub struct ReleaseAuditRecord {
         deserialize_with = "null_as_default"
     )]
     pub hf_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "hf_sha256_match",
+        alias = "hf_match",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub hf_match: Option<bool>,
     #[serde(
         default,
@@ -191,6 +231,8 @@ pub struct ReleaseAuditRecord {
     pub gates_total: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_vram_gib: Option<f64>,
     #[serde(
@@ -231,6 +273,7 @@ pub struct ReleaseAuditRecord {
         skip_serializing_if = "String::is_empty",
         deserialize_with = "null_as_default"
     )]
+    #[serde(rename = "updated_by", alias = "actor")]
     pub actor: String,
     #[serde(
         default,
@@ -242,28 +285,33 @@ pub struct ReleaseAuditRecord {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseIndexSummary {
-    #[serde(default)]
+    #[serde(default, rename = "total_artifacts", alias = "total")]
     pub total: usize,
-    #[serde(default)]
+    #[serde(default, rename = "confirmed_artifacts", alias = "confirmed")]
     pub confirmed: usize,
+    #[serde(default)]
+    pub ready_artifacts: usize,
+    #[serde(default)]
+    pub failing_artifacts: usize,
+    #[serde(default)]
+    pub stale_artifacts: usize,
+    #[serde(default)]
+    pub pending_artifacts: usize,
+    #[serde(default)]
+    pub audited_artifacts: usize,
+    #[serde(default)]
+    pub active_leases: usize,
+    #[serde(default)]
+    pub branch_tracks: usize,
     #[serde(default)]
     pub unconfirmed: usize,
     #[serde(default)]
     pub hf_matched: usize,
 }
 
-/// Response returned by `GET /v1/zoo/release-index`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct ReleaseIndexOut {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub visibility: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub data: Vec<ReleaseAuditRecord>,
-    #[serde(default)]
-    pub total: usize,
-    #[serde(default)]
-    pub summary: ReleaseIndexSummary,
-}
+#[path = "zoo_release_index.rs"]
+mod release_index;
+pub use release_index::{ReleaseIndexEntry, ReleaseIndexGroup, ReleaseIndexOut};
 
 /// Request body for `POST /v1/zoo/families/{family}/generations/{gen}/audits`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
