@@ -1,5 +1,5 @@
 //! `hanzo science` — unified Hanzo Science CLI backed by `/v1/science`
-//! with graceful fallback to `/v1/research` and `/v1/benchmark`.
+//! with a scoped fallback to `/v1/research`.
 //!
 //! Enforces epistemic discipline client-side and server-side:
 //! - Distinct `study_id` and `benchmark_id` (never conflating both from study)
@@ -25,6 +25,7 @@ use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 mod idempotency;
 
 mod listing;
+mod page;
 pub(crate) mod review;
 pub use review::reconcile_runs_locally;
 
@@ -212,7 +213,19 @@ pub struct RunListArgs {
     pub mcp_client: Option<String>,
     #[arg(long = "experiment-group")]
     pub experiment_group: Option<String>,
-    /// Maximum number of runs to return (must be > 0)
+    /// Constrain the listing to the current IAM project
+    #[arg(long)]
+    pub project: Option<String>,
+    /// One exact Research run ID
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Science activity kind. The Research ledger records bench as eval and train as training.
+    #[arg(long, value_parser = ["build","test","bench","eval","train","serve","dataset","neural_edit"])]
+    pub kind: Option<String>,
+    /// Continue the same filtered listing with the previous page's opaque next value
+    #[arg(long)]
+    pub cursor: Option<String>,
+    /// Research page size, from 1 through 200
     #[arg(long, value_parser = parse_positive_usize)]
     pub limit: Option<usize>,
     /// Emit raw JSON output
@@ -321,7 +334,7 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List recorded benchmark runs (`GET /v1/science/runs`)
+    /// List one Research page. Science includes queue activity separately on the first page.
     Runs(RunListArgs),
     /// Discover linked compute machines (`/v1/devices`)
     Machines(MachinesArgs),
@@ -337,7 +350,7 @@ pub enum ScienceCommand {
     Dispatch(Box<DispatchJobArgs>),
     /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
-    /// Compare two models/runs with paired McNemar & Wilson 95% CI (`/v1/science/compare`)
+    /// Compare two exact runs or unique model arms within one scoped Science listing
     Compare {
         /// Baseline model or run ID
         a: Option<String>,
@@ -358,15 +371,15 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Render frontier gap vs SOTA across canonical benchmarks from `/v1/research/runs`
+    /// Show diagnostic gaps for complete comparisons with matching protocols
     Frontier(crate::commands::science_highlevel::FrontierArgs),
-    /// Render N-dimensional capability radar breakdown and dataset coverage from `/v1/research/runs`
+    /// Show unambiguous benchmark results and withheld dimensions for a model or candidate
     Radar(crate::commands::science_highlevel::RadarArgs),
-    /// Generate provenance-pinned scientific report with qualification tier, Wilson CI, and retracted exclusion
+    /// Inspect recorded subjects, completion, evidence gaps and available confidence intervals
     Report(crate::commands::science_highlevel::ReportArgs),
-    /// Fetch pinned provenance from `/v1/research/runs/{id}` and replay with exact verification
+    /// Inspect provenance pins for one run with --dry-run. This command does not submit a job.
     Reproduce(Box<crate::commands::science_highlevel::ReproduceArgs>),
-    /// Fail-closed candidate promotion gate (`qualified_verified`, provenance verified, zero protected regression)
+    /// Request a server-side candidate review using the supported qualification criteria
     Promote(crate::commands::science_highlevel::PromoteArgs),
     /// Correlate and rank agent models & harnesses head-to-head (`GET /v1/science/correlate`, fallback `/v1/research/correlate`)
     Correlate {
@@ -4082,31 +4095,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
         }
         Some(ScienceCommand::Runs(opts)) => {
-            let mut q = Vec::new();
-            if let Some(s) = opts.study {
-                q.push(("study".to_string(), s));
-            }
-            if let Some(b) = opts.benchmark {
-                q.push(("benchmark".to_string(), b));
-            }
-            if let Some(c) = opts.candidate {
-                q.push(("candidate".to_string(), c));
-            }
-            if let Some(v) = opts.agent_model {
-                q.push(("agent_model".to_string(), v));
-            }
-            if let Some(v) = opts.agent_harness {
-                q.push(("agent_harness".to_string(), v));
-            }
-            if let Some(v) = opts.mcp_client {
-                q.push(("mcp_client".to_string(), v));
-            }
-            if let Some(v) = opts.experiment_group {
-                q.push(("experiment_group".to_string(), v));
-            }
-            if let Some(limit) = opts.limit {
-                q.push(("limit".to_string(), limit.to_string()));
-            }
+            let q = opts.page_query()?;
+            let ledger = page::ledger_query(&q);
             let val = send_with_fallback(
                 &seam,
                 Method::GET,
@@ -4114,12 +4104,14 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 &q,
                 None,
                 "/v1/research/runs",
-                &q,
+                &ledger,
                 None,
                 "list science runs",
             )
             .await?;
-            emit(&apply_limit(val, opts.limit), opts.json || default_json)
+            // Never truncate a server page and retain a cursor beyond the last displayed row.
+            page::validate_page(&val, &ledger)?;
+            emit(&val, opts.json || default_json)
         }
         Some(ScienceCommand::Run(create_args)) => {
             let as_json = default_json;

@@ -16,11 +16,25 @@ pub(super) struct Listing {
     keys: HashSet<(String, String)>,
 }
 
-fn identity<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
+pub(super) fn identity<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
     row.get(field)
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .filter(|s| !s.is_empty() && s.trim() == *s && !s.contains(char::is_control))
         .with_context(|| format!("missing or invalid Research run {field}"))
+}
+
+pub(super) fn continuation(page: &Value) -> Result<&str> {
+    let next = match page.get("next") {
+        None => "",
+        Some(Value::String(v)) if v.trim() == v && !v.contains(char::is_control) => v,
+        _ => bail!("invalid continuation in Research listing"),
+    };
+    ensure!(
+        page.get("more")
+            .is_none_or(|m| m.as_bool() == Some(!next.is_empty())),
+        "inconsistent Research continuation"
+    );
+    Ok(next)
 }
 
 impl Listing {
@@ -85,18 +99,8 @@ impl Listing {
             );
             self.rows.push(row);
         }
-        let cursor = match envelope.get("next") {
-            None => "",
-            Some(Value::String(c)) if c.is_empty() || !c.trim().is_empty() => c,
-            _ => bail!("invalid continuation in Research listing"),
-        };
+        let cursor = continuation(&envelope)?;
         let more = !cursor.is_empty();
-        if let Some(flag) = envelope.get("more") {
-            ensure!(
-                flag.as_bool() == Some(more),
-                "inconsistent Research continuation"
-            );
-        }
         if more {
             ensure!(
                 (self.rows.len() as u64) < total,
