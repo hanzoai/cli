@@ -347,7 +347,7 @@ pub async fn resolve_workflow_run_id(
     for _ in 0..10 {
         let mut q = vec!["pageSize=100".to_string()];
         if !cursor.is_empty() {
-            q.push(format!("cursor={}", enc(&cursor)));
+            q.push(format!("cursor={cursor}"));
         }
         let Ok(resp) = seam
             .send_json(Method::GET, &path, &q, None, "resolve workflow run id")

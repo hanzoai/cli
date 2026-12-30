@@ -259,10 +259,9 @@ pub async fn inspect(
     }
 
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let val = match science::lookup_status(&seam, &resolved_id, None, &ns).await {
-        Ok(v) => jobs::sanitize_flow_value(&v),
-        Err(_) => jobs::fetch_flow_run(&seam, &ns, &resolved_id).await?,
-    };
+    // lookup_status already checks Tasks. A second lookup can hide a scope failure.
+    let state = science::lookup_status(&seam, &resolved_id, None, &ns).await?;
+    let val = jobs::sanitize_flow_value(&state);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {

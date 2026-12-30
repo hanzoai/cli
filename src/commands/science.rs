@@ -139,19 +139,14 @@ const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
 const MACHINES_PATH: &str = "/v1/devices";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
-const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
+const WORKFLOW_EVENTS_PATH: &str = "/v1/workflow/events";
+const ACTIVITY_RECHECK: Duration = Duration::from_secs(15);
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
 const TERMINAL_ACTIVITY_STATES: &[&str] = &[
     "ACTIVITY_TASK_STATE_COMPLETED",
     "ACTIVITY_TASK_STATE_FAILED",
     "ACTIVITY_TASK_STATE_CANCELED",
     "ACTIVITY_TASK_STATE_TIMED_OUT",
-];
-const TERMINAL_SSE_EVENTS: &[&str] = &[
-    "activity.completed",
-    "activity.failed",
-    "activity.canceled",
-    "activity.timedout",
 ];
 const VOLATILE_DEDUP_KEYS: &[&str] = &[
     "_attempt",
@@ -280,7 +275,7 @@ pub struct StatusArgs {
     /// Run, study, or workflow job ID (omit to show live fleet & scientist status)
     pub id: Option<String>,
     /// Read this exact workflow execution without looking up a research run or study
-    #[arg(long = "run-id")]
+    #[arg(long = "run-id", requires = "id")]
     pub run_id: Option<String>,
     /// Workflow namespace when resolving a job (defaults to `runs`)
     #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
@@ -1342,11 +1337,9 @@ fn emit(val: &Value, _as_json: bool) -> Result<()> {
     Ok(())
 }
 
+// The product client URL-encodes query pairs on both HTTP and ZAP.
 fn encode_query(pairs: &[(String, String)]) -> Vec<String> {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
-        .collect()
+    pairs.iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
 // The claim is an unverified routing hint only. Cloud verifies the actual bearer
@@ -1440,35 +1433,6 @@ fn apply_limit(mut val: Value, limit: Option<usize>) -> Value {
         }
     }
     val
-}
-
-fn item_matches_id(item: &Value, id: &str) -> bool {
-    ["id", "run_id", "study_id", "activityId", "activity_id"]
-        .iter()
-        .filter_map(|k| item.get(*k).and_then(Value::as_str))
-        .any(|v| v == id)
-}
-
-fn extract_matching_item(val: &Value, id: &str, keys: &[&str]) -> Option<Value> {
-    if let Some(arr) = val.as_array() {
-        return arr.iter().find(|item| item_matches_id(item, id)).cloned();
-    }
-    if let Some(obj) = val.as_object() {
-        if let Some(upstream) = obj.get("upstream") {
-            if let Some(found) = extract_matching_item(upstream, id, keys) {
-                return Some(found);
-            }
-        }
-        for key in keys {
-            if let Some(arr) = obj.get(*key).and_then(Value::as_array) {
-                return arr.iter().find(|item| item_matches_id(item, id)).cloned();
-            }
-        }
-        if item_matches_id(val, id) {
-            return Some(val.clone());
-        }
-    }
-    None
 }
 
 fn extract_busy(obj: &serde_json::Map<String, Value>) -> (bool, String) {
@@ -2496,10 +2460,7 @@ async fn get_job(
         ns
     };
     let rid = resolve_job_run_id(seam, ns, job_id, run_id).await;
-    let path = crate::runtime::jobs::workflow_activity_path(ns, job_id, &rid);
-    let mut val = seam
-        .send_json(Method::GET, &path, &[], None, "inspect science job")
-        .await?;
+    let mut val = describe_activity(seam, ns, job_id, &rid).await?;
     if is_scheduled_job(&val) {
         let mut slice = [val];
         annotate_waiting_jobs(seam, &mut slice).await;
@@ -3090,6 +3051,15 @@ async fn dispatch_single_gpu_activity(
     Ok(Value::Object(out))
 }
 
+// Check the absolute deadline even if a continuous stream is always ready.
+async fn read_before_recheck<F: std::future::Future>(at: Instant, read: F) -> Option<F::Output> {
+    let remaining = at.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(remaining, read).await.ok()
+}
+
 struct SseWaitState<'a> {
     ns: &'a str,
     job_id: &'a str,
@@ -3097,6 +3067,7 @@ struct SseWaitState<'a> {
     event_kind: String,
     data_lines: Vec<String>,
     seen_defers: i64,
+    recheck_at: Instant,
     deadline: Instant,
     hard_deadline: Instant,
     base_budget: Duration,
@@ -3158,77 +3129,48 @@ impl<'a> SseWaitState<'a> {
             .or_else(|| obj.get("runId"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let ns_ok = ev_ns.is_empty() || ev_ns == self.ns;
-        let run_ok = ev_run.is_empty() || ev_run == self.run_id;
-        if !(ns_ok && ev_wf == self.job_id && run_ok) {
+        if ev_ns.trim().is_empty()
+            || runtime::jobs::workflow_namespace(ev_ns) != self.ns
+            || ev_wf != self.job_id
+            || ev_run != self.run_id
+        {
             return None;
         }
-        if kind == "activity.deferred" {
-            let dc = obj
-                .get("data")
-                .and_then(Value::as_object)
-                .and_then(|d| d.get("deferCount"))
-                .and_then(Value::as_i64)
-                .unwrap_or(1);
-            self.note_defer(dc);
-            return None;
-        }
-        if TERMINAL_SSE_EVENTS.contains(&kind) {
-            return Some(kind.to_string());
-        }
-        None
+        terminal_status(kind).map(|_| kind.to_owned())
     }
-}
 
-/// Wait for a GPU queue activity via immediate status pre-check + live native
-/// binary ZAP v2 stream (`/v1/ws`), with loopback-only local dev fallback to
-/// `GET /v1/flow/events?namespace=<ns>`, then fetch final activity details.
-async fn wait_gpu_job(
-    seam: &Seam,
-    ns: &str,
-    job_id: &str,
-    run_id: &str,
-    timeout: Duration,
-) -> Result<Value> {
-    let base_budget = timeout.max(Duration::from_millis(50));
-    let start = Instant::now();
-    let mut state = SseWaitState {
-        ns,
-        job_id,
-        run_id,
-        event_kind: String::new(),
-        data_lines: Vec::new(),
-        seen_defers: 0,
-        deadline: start + base_budget,
-        hard_deadline: start
-            + std::cmp::max(
-                base_budget.saturating_mul(3),
-                base_budget + Duration::from_secs(120),
-            ),
-        base_budget,
-    };
-    let mut reconnect_attempt: u32 = 0;
-    let mut zap_cursor: u64 = 0;
-
-    loop {
-        let snap0 = describe_activity(seam, ns, job_id, run_id).await?;
-        if is_terminal_activity(&snap0) {
-            return Ok(snap0);
+    // Events are wake-ups only. Attempts, deferrals and terminal state come
+    // from the authenticated record for this exact execution.
+    async fn refresh(&mut self, seam: &Seam, hint: Option<&str>) -> Result<Option<Value>> {
+        let bound = ACTIVITY_RECHECK.min(self.base_budget);
+        let mut snap = tokio::time::timeout(
+            bound,
+            describe_activity(seam, self.ns, self.job_id, self.run_id),
+        )
+        .await
+        .context("workflow status request timed out, reconcile this execution before retrying")??;
+        if is_terminal_activity(&snap) {
+            if let Some(kind) =
+                hint.filter(|kind| terminal_status(kind) == Some(activity_state(&snap)))
+            {
+                snap["terminal_event"] = json!(kind);
+            }
+            return Ok(Some(snap));
         }
-        if let Some(dc) = snap0.get("deferCount").and_then(Value::as_i64) {
-            state.note_defer(dc);
+        if let Some(dc) = snap.get("deferCount").and_then(Value::as_i64) {
+            self.note_defer(dc);
         }
 
-        let remaining = state.deadline.saturating_duration_since(Instant::now());
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let mut slice = [snap0];
-            annotate_waiting_jobs(seam, &mut slice).await;
+            let mut slice = [snap];
+            let _ = tokio::time::timeout(bound, annotate_waiting_jobs(seam, &mut slice)).await;
             let last = &slice[0];
             let st = activity_state(last);
             let dc = last
                 .get("deferCount")
                 .and_then(Value::as_i64)
-                .unwrap_or(state.seen_defers);
+                .unwrap_or(self.seen_defers);
             let busy = last
                 .get("lastBusyReason")
                 .and_then(Value::as_str)
@@ -3241,55 +3183,128 @@ async fn wait_gpu_job(
             if !why.is_empty() {
                 suffix.push_str(&format!(", waiting_on={why:?}"));
             }
-            bail!("timed out waiting for gpu job {job_id:?} (last state: {st:?}{suffix})");
+            bail!(
+                "timed out waiting for gpu job {:?} (last state: {st:?}{suffix})",
+                self.job_id
+            );
         }
 
+        self.recheck_at = self.deadline.min(Instant::now() + ACTIVITY_RECHECK);
+        Ok(None)
+    }
+
+    // Continue reading the same connection across periodic status checks.
+    // A quiet stream and unrelated traffic must both allow a bounded recheck.
+    async fn read_or_refresh<F: std::future::Future>(
+        &mut self,
+        seam: &Seam,
+        read: F,
+    ) -> Result<std::ops::ControlFlow<Value, F::Output>> {
+        tokio::pin!(read);
+        loop {
+            if let Some(result) = read_before_recheck(self.recheck_at, &mut read).await {
+                return Ok(std::ops::ControlFlow::Continue(result));
+            }
+            if let Some(done) = self.refresh(seam, None).await? {
+                return Ok(std::ops::ControlFlow::Break(done));
+            }
+        }
+    }
+}
+
+fn terminal_status(event: &str) -> Option<&'static str> {
+    match event {
+        "activity.completed" => Some("ACTIVITY_TASK_STATE_COMPLETED"),
+        "activity.failed" => Some("ACTIVITY_TASK_STATE_FAILED"),
+        "activity.canceled" => Some("ACTIVITY_TASK_STATE_CANCELED"),
+        "activity.timedout" => Some("ACTIVITY_TASK_STATE_TIMED_OUT"),
+        _ => None,
+    }
+}
+
+/// Follow workflow events with guarded SSE only on unsupported loopback daemons.
+async fn wait_gpu_job(
+    seam: &Seam,
+    ns: &str,
+    job_id: &str,
+    run_id: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let ns = runtime::jobs::workflow_namespace(ns);
+    let base_budget = timeout.max(Duration::from_millis(50));
+    let start = Instant::now();
+    let mut state = SseWaitState {
+        ns,
+        job_id,
+        run_id,
+        event_kind: String::new(),
+        data_lines: Vec::new(),
+        seen_defers: 0,
+        recheck_at: start,
+        deadline: start + base_budget,
+        hard_deadline: start
+            + std::cmp::max(
+                base_budget.saturating_mul(3),
+                base_budget + Duration::from_secs(120),
+            ),
+        base_budget,
+    };
+    let mut reconnect_attempt: u32 = 0;
+    let mut zap_cursor: u64 = 0;
+
+    let mut terminal_event: Option<String> = None;
+    loop {
+        if let Some(done) = state
+            .refresh(seam, terminal_event.take().as_deref())
+            .await?
+        {
+            return Ok(done);
+        }
         let base = seam.http_base_url();
         let token_str = seam.current_token()?;
         let token = (!token_str.trim().is_empty()).then_some(token_str.as_str());
         let org = seam.org.as_deref();
-        let topic = hanzo_client::zap_stream::topic_for_namespace(org, ns);
-        let connect_timeout = remaining.min(Duration::from_secs(30));
-
-        let mut terminal_event: Option<String> = None;
+        // workflow.gpu carries binary worker wake-ups. Follow run events here.
+        let topic = hanzo_client::zap_stream::scoped_topic(
+            org,
+            hanzo_client::zap_stream::TOPIC_WORKFLOW_EVENTS,
+        );
+        let connect_timeout = state.recheck_at.saturating_duration_since(Instant::now());
         let mut use_local_sse_fallback = false;
 
-        match hanzo_client::zap_stream::ZapStream::connect(
+        let connect = hanzo_client::zap_stream::ZapStream::connect(
             &base,
             token,
             org,
             &topic,
             zap_cursor,
             connect_timeout,
-        )
-        .await
-        {
-            Ok(mut stream) => loop {
-                let rem = state.deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    let _ = stream.close().await;
-                    break;
-                }
-                match tokio::time::timeout(rem, stream.next_event()).await {
-                    Ok(Ok(Some(raw))) => {
-                        zap_cursor = zap_cursor.max(raw.seq);
-                        if let Some(ev) = state.handle_event(&raw.payload_str()) {
-                            terminal_event = Some(ev);
-                            let _ = stream.close().await;
-                            break;
+        );
+        let Some(connection) = read_before_recheck(state.recheck_at, connect).await else {
+            continue;
+        };
+        match connection {
+            Ok(mut stream) => {
+                loop {
+                    match state.read_or_refresh(seam, stream.next_event()).await? {
+                        Break(done) => {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(1), stream.close()).await;
+                            return Ok(done);
                         }
-                    }
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) => {
-                        reconnect_attempt = reconnect_attempt.saturating_add(1);
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = stream.close().await;
-                        break;
+                        Continue(Ok(Some(raw))) => {
+                            zap_cursor = zap_cursor.max(raw.seq);
+                            if let Some(ev) = state.handle_event(&raw.payload_str()) {
+                                terminal_event = Some(ev);
+                                break;
+                            }
+                        }
+                        Continue(Ok(None) | Err(_)) => break,
                     }
                 }
-            },
+                let _ = tokio::time::timeout(Duration::from_secs(1), stream.close()).await;
+            }
             Err(err) if crate::runtime::flow_stream::is_local_ws_unsupported(&base, &err) => {
                 use_local_sse_fallback = true;
             }
@@ -3320,10 +3335,12 @@ async fn wait_gpu_job(
 
         if use_local_sse_fallback {
             let query = vec![format!("namespace={ns}")];
-            let mut resp = match seam
-                .open_sse(FLOW_EVENTS_PATH, &query, connect_timeout)
-                .await
-            {
+            let remaining = state.recheck_at.saturating_duration_since(Instant::now());
+            let open = seam.open_sse(WORKFLOW_EVENTS_PATH, &query, remaining);
+            let Some(opened) = read_before_recheck(state.recheck_at, open).await else {
+                continue;
+            };
+            let mut resp = match opened {
                 Ok(r) => r,
                 Err(err) => {
                     if let Some(http) = err.downcast_ref::<HttpStatusError>() {
@@ -3344,14 +3361,13 @@ async fn wait_gpu_job(
                 }
             };
 
+            state.event_kind.clear();
+            state.data_lines.clear();
             let mut buf = String::new();
             loop {
-                let rem = state.deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(rem, resp.chunk()).await {
-                    Ok(Ok(Some(bytes))) => {
+                match state.read_or_refresh(seam, resp.chunk()).await? {
+                    Break(done) => return Ok(done),
+                    Continue(Ok(Some(bytes))) => {
                         buf.push_str(&String::from_utf8_lossy(&bytes));
                         while let Some(nl) = buf.find('\n') {
                             let line = buf[..nl].trim_end_matches('\r').to_string();
@@ -3365,7 +3381,7 @@ async fn wait_gpu_job(
                             break;
                         }
                     }
-                    Ok(Ok(None)) => {
+                    Continue(Ok(None)) => {
                         if !buf.is_empty() {
                             let line = buf.trim_end_matches('\r').to_string();
                             buf.clear();
@@ -3380,25 +3396,13 @@ async fn wait_gpu_job(
                         }
                         break;
                     }
-                    Ok(Err(_)) => {
-                        reconnect_attempt = reconnect_attempt.saturating_add(1);
-                        break;
-                    }
-                    Err(_) => break,
+                    Continue(Err(_)) => break,
                 }
             }
         }
-
-        // A delivery from an earlier attempt can arrive after a retry. Only
-        // the current activity record determines whether the wait has ended.
-        let mut snap = describe_activity(seam, ns, job_id, run_id).await?;
-        if is_terminal_activity(&snap) {
-            if let Some(kind) = terminal_event {
-                snap["terminal_event"] = json!(kind);
-            }
-            return Ok(snap);
+        if terminal_event.is_some() {
+            continue;
         }
-
         let rem = state.deadline.saturating_duration_since(Instant::now());
         if !rem.is_zero() {
             reconnect_attempt = reconnect_attempt.saturating_add(1);
@@ -3638,20 +3642,25 @@ async fn dispatch_science_command(
     }
 }
 
-async fn lookup_item_with_research_fallback(
+// The canonical runs and studies endpoints both narrow by exact ID. More
+// than one row for that ID is ambiguous across projects. Never retry a
+// successful empty project result against the organization-wide endpoint.
+fn exact_status_row(page: Value, id: &str) -> Result<Option<Value>> {
+    let mut listing = listing::Listing::default();
+    if listing.accept(page, None, Some(id))?.is_some() {
+        bail!("more than one record matches this ID, select a project");
+    }
+    Ok(listing.single_project()?.pop())
+}
+
+async fn lookup_status_row(
     seam: &Seam,
     science_path: &str,
     research_path: &str,
     id: &str,
-    keys: &[&str],
     label: &str,
 ) -> Result<Option<Value>> {
-    let q = vec![("id".to_string(), id.to_string())];
-    let confined = seam
-        .current_token()
-        .map(|tok| confined_science_route(&tok, research_path))
-        .unwrap_or(false);
-
+    let q = [("id".to_owned(), id.to_owned())];
     match send_with_fallback(
         seam,
         Method::GET,
@@ -3665,36 +3674,7 @@ async fn lookup_item_with_research_fallback(
     )
     .await
     {
-        Ok(val) => {
-            if let Some(found) = extract_matching_item(&val, id, keys) {
-                return Ok(Some(found));
-            }
-            // `/v1/science/*` may return HTTP 200 for a separate store (e.g.
-            // science studies vs research studies) or omit query filtering;
-            // query `/v1/research/*` directly when not already confined to it.
-            if !confined {
-                let fq = encode_query(&q);
-                match seam
-                    .send_json(
-                        Method::GET,
-                        research_path,
-                        &fq,
-                        None,
-                        &format!("{label} (research {research_path})"),
-                    )
-                    .await
-                {
-                    Ok(rval) => {
-                        if let Some(found) = extract_matching_item(&rval, id, keys) {
-                            return Ok(Some(found));
-                        }
-                    }
-                    Err(err) if is_science_unavailable_error(&err) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(None)
-        }
+        Ok(page) => exact_status_row(page, id),
         Err(err) if is_science_unavailable_error(&err) => Ok(None),
         Err(err) => Err(err),
     }
@@ -3718,12 +3698,11 @@ pub(crate) async fn lookup_status(
         let data = describe_activity(seam, namespace, activity, run).await?;
         return Ok(json!({ "kind": "job", "id": activity, "data": data }));
     }
-    if let Some(found) = lookup_item_with_research_fallback(
+    if let Some(found) = lookup_status_row(
         seam,
         "/v1/science/runs",
         "/v1/research/runs",
         id,
-        &["data", "runs"],
         "lookup science run status",
     )
     .await?
@@ -3731,12 +3710,11 @@ pub(crate) async fn lookup_status(
         return Ok(json!({ "kind": "run", "id": id, "data": found }));
     }
 
-    if let Some(found) = lookup_item_with_research_fallback(
+    if let Some(found) = lookup_status_row(
         seam,
         "/v1/science/studies",
         "/v1/research/studies",
         id,
-        &["data", "studies"],
         "lookup science study status",
     )
     .await?
@@ -3744,13 +3722,10 @@ pub(crate) async fn lookup_status(
         return Ok(json!({ "kind": "study", "id": id, "data": found }));
     }
 
-    match get_job(seam, namespace, id, run_id).await {
-        Ok(val) => Ok(json!({ "kind": "job", "id": id, "data": val })),
-        Err(err) if is_science_unavailable_error(&err) => {
-            bail!("no run, study, or job found with id {id:?}")
-        }
-        Err(err) => Err(err),
-    }
+    let val = get_job(seam, namespace, id, None)
+        .await
+        .context("unable to confirm workflow status")?;
+    Ok(json!({ "kind": "job", "id": id, "data": val }))
 }
 
 /// The 64 lowercase hex digits of a `sha256:<hex>` or bare hash.
@@ -4809,6 +4784,73 @@ mod tests {
         science: ScienceArgs,
     }
 
+    #[tokio::test]
+    async fn a_silent_or_busy_stream_cannot_postpone_a_due_status_read() {
+        use std::future::{pending, ready};
+        assert_eq!(read_before_recheck(Instant::now(), ready(())).await, None);
+        let at = Instant::now() + Duration::from_millis(5);
+        assert_eq!(read_before_recheck(at, pending::<()>()).await, None);
+        let at = Instant::now() + ACTIVITY_RECHECK;
+        assert_eq!(read_before_recheck(at, ready(())).await, Some(()));
+    }
+
+    #[test]
+    fn status_requires_activity_with_an_explicit_execution() {
+        let args = || StatusArgs::augment_args(clap::Command::new("status"));
+        let invalid = args()
+            .try_get_matches_from(["status", "--run-id", "run"])
+            .unwrap_err();
+        assert_eq!(
+            invalid.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(args().try_get_matches_from(["status"]).is_ok());
+        assert!(args()
+            .try_get_matches_from(["status", "job", "--run-id", "run"])
+            .is_ok());
+    }
+
+    #[test]
+    fn only_authoritative_empty_listings_allow_status_fallthrough() {
+        for empty in [
+            json!({"data":null,"total":0}),
+            json!({"upstream":{"data":[],"total":0}}),
+        ] {
+            assert!(exact_status_row(empty, "run").unwrap().is_none());
+        }
+        for incomplete in [
+            json!(null),
+            json!({}),
+            json!({"data":[]}),
+            json!({"data":null,"total":1}),
+        ] {
+            assert!(exact_status_row(incomplete, "run").is_err());
+        }
+    }
+
+    #[test]
+    fn native_cursor_reaches_product_encoder_unchanged() {
+        assert_eq!(
+            encode_query(&[("cursor".into(), "workflow|run".into())]),
+            ["cursor=workflow|run"]
+        );
+    }
+
+    #[test]
+    fn only_matching_terminal_hints_can_label_the_final_record() {
+        for (kind, expected) in [
+            ("activity.completed", "ACTIVITY_TASK_STATE_COMPLETED"),
+            ("activity.failed", "ACTIVITY_TASK_STATE_FAILED"),
+            ("activity.canceled", "ACTIVITY_TASK_STATE_CANCELED"),
+            ("activity.timedout", "ACTIVITY_TASK_STATE_TIMED_OUT"),
+        ] {
+            assert_eq!(terminal_status(kind), Some(expected));
+            assert!(TERMINAL_ACTIVITY_STATES.contains(&expected));
+        }
+        assert_eq!(terminal_status("activity.deferred"), None);
+        assert_eq!(terminal_status("activity.retrying"), None);
+    }
+
     #[test]
     fn parses_all_nine_science_subcommands() {
         let cases: &[&[&str]] = &[
@@ -5791,6 +5833,7 @@ mod tests {
                     json!({
                         "activityId": "job-1",
                         "runId": "run-sched-1",
+                        "attempt": 1,
                         "status": "ACTIVITY_TASK_STATE_SCHEDULED",
                         "taskQueue": "gpu:evo"
                     }),
@@ -5801,23 +5844,16 @@ mod tests {
                 ),
                 ("GET", "/v1/science/runs?id=run-hit") => (
                     200,
-                    json!({"source": "/v1/research/runs", "upstream": {"data": [{"id": "run-hit", "status": "complete"}]}}),
+                    json!({"source": "/v1/research/runs", "upstream": {"total":1,"data": [{"id": "run-hit", "project":"default", "status": "complete"}]}}),
                 ),
-                ("GET", "/v1/science/runs?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/research/runs?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=study-hit") => (200, json!({"data": []})),
+                ("GET", "/v1/science/studies?id=study-hit") => (404, json!({"error":"not found"})),
                 ("GET", "/v1/research/studies?id=study-hit") => (
                     200,
-                    json!({"data": [{"id": "study-hit", "title": "Study Hit"}]}),
+                    json!({"total":1,"data":[{"id":"study-hit","project":"default","title":"Study Hit"}]}),
                 ),
-                ("GET", "/v1/science/runs?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/research/runs?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/research/studies?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/science/runs?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/research/runs?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/research/studies?id=missing-id") => (200, json!({"data": []})),
+                ("GET", p) if p.starts_with("/v1/science/runs?id=")
+                    || p.starts_with("/v1/science/studies?id=") =>
+                    (200, json!({"upstream":{"data":[],"total":0}})),
                 _ => (404, json!({"error": "not found"})),
             }
         })
@@ -5880,19 +5916,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(st_study["kind"], json!("study"));
-        assert_eq!(reqs.lock().unwrap().len(), 4);
+        assert_eq!(
+            reqs.lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/v1/science/runs?id=study-hit",
+                "/v1/science/studies?id=study-hit",
+                "/v1/research/studies?id=study-hit"
+            ]
+        );
 
         reqs.lock().unwrap().clear();
         let st_job = lookup_status(&seam, "job-1", None, "runs").await.unwrap();
         assert_eq!(st_job["kind"], json!("job"));
         assert_eq!(st_job["data"]["runId"], json!("run-sched-1"));
 
-        // 5. status fails clearly when none of run/study/job matches
+        assert!(reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.path.starts_with("/v1/research/")));
+
+        // A route failure cannot establish that the execution never existed.
         let err = lookup_status(&seam, "missing-id", None, "runs")
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("no run, study, or job found"),
+            err.to_string().contains("unable to confirm workflow status"),
             "{err}"
         );
     }
@@ -6424,7 +6477,7 @@ mod tests {
                     )
                     .unwrap_or(Value::Null);
 
-                    if method == "GET" && path.starts_with("/v1/flow/events") {
+                    if method == "GET" && path.starts_with("/v1/workflow/events") {
                         sse_paths.lock().unwrap().push(path.to_string());
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(head.as_bytes()).await;
@@ -6433,7 +6486,7 @@ mod tests {
                         completed.store(true, Ordering::SeqCst);
                         let ev = json!({
                             "kind": "activity.completed",
-                            "namespace": "runs",
+                            "namespace": "gpu-jobs",
                             "workflow_id": jid,
                             "run_id": jid,
                         });
@@ -6527,7 +6580,7 @@ mod tests {
         assert_eq!(done["result"]["pass_rate"], json!(0.94));
         assert_eq!(
             sse_paths.lock().unwrap().as_slice(),
-            &["/v1/flow/events?namespace=runs".to_string()]
+            &["/v1/workflow/events?namespace=gpu-jobs".to_string()]
         );
     }
 

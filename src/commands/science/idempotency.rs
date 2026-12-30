@@ -450,7 +450,7 @@ pub(super) async fn prior(
         }
         // IAM filtering may leave an empty page with an opaque continuation.
         query.truncate(1);
-        query.push(format!("cursor={}", super::enc(cursor)));
+        query.push(format!("cursor={cursor}"));
     }
     bail!("prior activity scan incomplete, dispatch stopped")
 }
