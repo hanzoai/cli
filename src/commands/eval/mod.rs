@@ -159,7 +159,7 @@ pub async fn execute_eval(
                 model,
                 suite_id,
                 if args.study.is_some() { 256 } else { 128 },
-                consent.share_raw_samples,
+                args.include_outputs(),
             )
             .await?
             {
@@ -628,7 +628,7 @@ async fn finalize_report(
             &ended_at,
             questions,
             &samples,
-            consent.share_raw_samples,
+            args.include_outputs(),
         )
     });
 
@@ -673,12 +673,8 @@ async fn finalize_report(
 
     if args.submit {
         let dir = submit::output_dir(args)?;
-        let (path, digest) = submit::write_outputs(
-            &mut report,
-            &dir,
-            args.out.is_some() || consent.share_raw_samples,
-        )
-        .context("cannot preserve local measurements, nothing submitted")?;
+        let (path, digest) = submit::write_outputs(&mut report, &dir, args.include_outputs())
+            .context("cannot preserve local measurements, nothing submitted")?;
         let delivery = async {
             let base = api_base
                 .map(|s| s.trim_end_matches('/'))

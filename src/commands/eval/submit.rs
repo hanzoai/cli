@@ -285,13 +285,13 @@ pub(super) async fn submit_report(
     };
     if report.consent.share_raw_samples {
         // Once the summary is filed, retain its receipt even if raw upload fails.
+        let Ok(bytes) = upload_samples(&report.raw_samples) else {
+            receipt.raw_artifact_error =
+                Some("raw samples incomplete or unavailable, no raw upload attempted".into());
+            return Ok(receipt);
+        };
         let send = async {
-            let raw = Artifact::new(
-                &report.run_id,
-                "artifact",
-                "application/x-ndjson",
-                upload_samples(&report.raw_samples)?,
-            )?;
+            let raw = Artifact::new(&report.run_id, "artifact", "application/x-ndjson", bytes)?;
             let (code, _) = raw.upload(client, api_base, token).await?;
             anyhow::Ok((code, raw.digest))
         };
@@ -310,6 +310,10 @@ pub(super) async fn submit_report(
 /// Engine faults can include an HTTP body, URL or internal diagnostics.
 /// Retain the error locally but send only its occurrence with explicit raw consent.
 fn upload_samples(samples: &[EvalSample]) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        !samples.is_empty() && samples.iter().all(|s| s.response.is_some()),
+        "an output digest alone cannot supply raw samples"
+    );
     let mut bytes = Vec::new();
     for sample in samples {
         if sample.error.is_some() {
@@ -324,7 +328,7 @@ fn upload_samples(samples: &[EvalSample]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One JSON line per item: the response, the gold answer and the grade.
+/// One local JSON line per item with only the responses and answers observed.
 pub fn raw_jsonl(samples: &[EvalSample]) -> Result<String> {
     let mut out = String::new();
     for s in samples {
@@ -578,6 +582,47 @@ pub fn format_report(report: &EvalReport) -> String {
 mod tests {
     use super::*;
     use crate::commands::eval::tests::base_args;
+
+    #[test]
+    fn native_digest_only_items_cannot_be_shared_as_raw_outputs() -> Result<()> {
+        use crate::commands::eval::{engine::parse_engine_eval_receipt, tests::fixture};
+        let mut args = base_args();
+        assert!(!args.include_outputs());
+        let dir = tempfile::tempdir()?;
+        args.out = Some(dir.path().to_owned());
+        assert!(args.include_outputs());
+        assert!(!args.consent().share_raw_samples);
+        args.out = None;
+        args.submit = true;
+        assert!(!args.include_outputs());
+        args.share_raw = true;
+        assert!(args.include_outputs() && args.consent().share_raw_samples);
+
+        for name in ["p-graded.json", "p-ungraded.json", "p-outputs.json"] {
+            let doc = fixture(name);
+            let rec =
+                parse_engine_eval_receipt(&doc, doc["suite"]["id"].as_str().unwrap()).unwrap();
+            assert_eq!(rec.canonical_receipt.as_ref(), Some(&doc));
+            let local = raw_jsonl(&rec.samples)?;
+            let present = name == "p-outputs.json";
+            assert_eq!(local.lines().count(), rec.samples.len());
+            for (line, item) in local.lines().zip(doc["items"].as_array().unwrap()) {
+                let row: Value = serde_json::from_str(line)?;
+                assert!(row.get("expected_answer").is_none());
+                assert_eq!(row.get("response").is_some(), present);
+                assert_eq!(row.get("response"), item.get("output"));
+            }
+            if present {
+                assert_eq!(upload_samples(&rec.samples)?, local.as_bytes());
+                let mut incomplete = rec.samples;
+                incomplete.last_mut().unwrap().response = None;
+                assert!(upload_samples(&incomplete).is_err());
+            } else {
+                assert!(upload_samples(&rec.samples).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn private_measurement_persists_before_delivery_and_stays_unscored() -> Result<()> {

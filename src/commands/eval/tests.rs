@@ -880,7 +880,7 @@ async fn sse_streaming_measures_real_ttft_and_ungraded_items_report_perf_only() 
     assert!(report
         .raw_samples
         .iter()
-        .all(|s| s.response == "hello world"));
+        .all(|s| s.response.as_deref() == Some("hello world")));
     assert!(report.metrics.ttft_ms.is_some());
     assert!(report.metrics.decode_tok_per_sec.is_none());
     assert!(report.metrics.prefill_tok_per_sec.is_none());

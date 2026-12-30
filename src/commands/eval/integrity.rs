@@ -482,7 +482,7 @@ pub(super) fn build_canonical_receipt(
             } else {
                 s.total_ms.saturating_mul(1000)
             };
-            receipt::Measured {
+            Some(receipt::Measured {
                 id: s.item_id.clone(),
                 prompt_tokens: s.prompt_tokens,
                 completion_tokens: s.completion_tokens,
@@ -494,10 +494,10 @@ pub(super) fn build_canonical_receipt(
                 decode_us: s.decode_us,
                 total_us,
                 grade,
-                output: s.response.clone(),
-            }
+                output: s.response.clone()?,
+            })
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
 
     let run = receipt::Run {
         engine_version: engine_version.to_owned(),

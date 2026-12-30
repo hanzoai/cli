@@ -143,7 +143,8 @@ pub struct EvalArgs {
     #[arg(long, requires = "submit")]
     pub public: bool,
 
-    /// Also upload private per-item responses, expected answers and grades (requires --submit).
+    /// Also upload private responses, grades and available answers (requires --submit).
+    /// Missing output leaves the aggregate filed and reports a raw delivery failure.
     #[arg(long = "share-raw", requires = "submit")]
     pub share_raw: bool,
 
@@ -176,6 +177,11 @@ pub struct EvalArgs {
 }
 
 impl EvalArgs {
+    /// Request local output independently of permission to send it to Research.
+    pub(super) fn include_outputs(&self) -> bool {
+        self.out.is_some() || self.share_raw
+    }
+
     pub fn consent(&self) -> EvalConsent {
         EvalConsent {
             publish_verified_results: self.public,
@@ -412,7 +418,8 @@ pub struct EvalProvenance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSample {
     pub item_id: String,
-    pub expected_answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_answer: Option<String>,
     #[serde(default)]
     pub grader: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -443,7 +450,8 @@ pub struct EvalSample {
     /// The response held no readable answer for its grader; it was graded wrong.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unparsed: bool,
-    pub response: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

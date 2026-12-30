@@ -80,7 +80,7 @@ pub fn is_digest(s: &str) -> bool {
 
 /// A JSON number that is a non-negative integer within 2^53-1. `5.0` and `5e0` count as 5,
 /// exactly as in JavaScript, which cannot tell them apart.
-fn int(v: &Value) -> Option<u64> {
+pub(super) fn int(v: &Value) -> Option<u64> {
     let Value::Number(n) = v else { return None };
     let x = match n.as_u64() {
         Some(x) => x,

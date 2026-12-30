@@ -51,7 +51,7 @@ pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<Pars
             let usage = Usage {
                 prompt: i.prompt_tokens,
                 completion: i.completion_tokens,
-                cached: raw_it.and_then(|v| v["cached_prompt_tokens"].as_u64()),
+                cached: raw_it.and_then(|v| receipt::int(&v["cached_prompt_tokens"])),
                 prefill_us: i.prefill_us,
                 decode_us: i.decode_us,
                 ..Default::default()
@@ -59,8 +59,7 @@ pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<Pars
             let output = raw_it
                 .and_then(|v| v.get("output"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .map(str::to_owned);
             let grader = raw_it
                 .and_then(|v| v.get("grader"))
                 .and_then(Value::as_str)
@@ -68,7 +67,7 @@ pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<Pars
                 .to_string();
             EvalSample {
                 item_id: i.id.clone(),
-                expected_answer: String::new(),
+                expected_answer: None,
                 grader,
                 decode_tok_per_sec: usage.decode_per_second(),
                 prefill_tok_per_sec: usage.prefill_per_second(),
@@ -96,11 +95,7 @@ pub fn parse_engine_eval_receipt(parsed: &Value, _study_id: &str) -> Option<Pars
         .pointer("/suite/harness_sha256")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let items_total = parsed
-        .pointer("/suite/items_total")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(samples.len());
+    let items_total = usize::try_from(receipt::int(&parsed["suite"]["items_total"])?).ok()?;
     Some(ParsedEngineReceipt {
         questions: items_total,
         samples,
@@ -304,7 +299,7 @@ fn faulted_sample(item: &HarnessItem, t0: Instant, err: String) -> EvalSample {
     let total_us = t0.elapsed().as_micros().max(1) as u64;
     EvalSample {
         item_id: item.id.clone(),
-        expected_answer: item.expected_answer.clone(),
+        expected_answer: Some(item.expected_answer.clone()),
         grader: item.grader.clone(),
         decode_tok_per_sec: None,
         prefill_tok_per_sec: None,
@@ -320,7 +315,7 @@ fn faulted_sample(item: &HarnessItem, t0: Instant, err: String) -> EvalSample {
         passed: None,
         error: Some(err),
         unparsed: false,
-        response: String::new(),
+        response: None,
     }
 }
 
@@ -637,7 +632,7 @@ fn finish_item(
     // the remaining wall time for Engine decode.
     Ok(EvalSample {
         item_id: item.id.clone(),
-        expected_answer: item.expected_answer.clone(),
+        expected_answer: Some(item.expected_answer.clone()),
         grader: item.grader.clone(),
         decode_tok_per_sec: usage.decode_per_second(),
         prefill_tok_per_sec: usage.prefill_per_second(),
@@ -653,7 +648,7 @@ fn finish_item(
         passed: grade_item(item, &content),
         error: None,
         unparsed: is_unparsed(item, &content),
-        response: content,
+        response: Some(content),
     })
 }
 
@@ -858,6 +853,27 @@ mod tests {
             assert!(responses.0.is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn verified_partial_totals_and_cached_counts_preserve_integral_json_numbers() {
+        let original = super::super::tests::fixture("p-partial.json");
+        for (total, cached) in [("3.0", "0e0"), ("3e0", "0.0")] {
+            let mut doc = original.clone();
+            doc["suite"]["items_total"] = serde_json::from_str(total).unwrap();
+            doc["items"][0]["cached_prompt_tokens"] = serde_json::from_str(cached).unwrap();
+            let parsed =
+                parse_engine_eval_receipt(&doc, doc["suite"]["id"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed.samples.len(), 2);
+            assert_eq!(parsed.questions, 3);
+            assert_eq!(parsed.samples[0].cached_prompt_tokens, Some(0));
+            assert_eq!(
+                parsed.canonical_receipt.as_ref().unwrap()["receipt_sha256"],
+                original["receipt_sha256"]
+            );
+            doc["suite"]["items_total"] = json!(3.5);
+            assert!(parse_engine_eval_receipt(&doc, "").is_none());
+        }
     }
 
     #[test]
