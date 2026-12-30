@@ -34,6 +34,7 @@ mod idempotency;
 mod listing;
 mod page;
 pub(crate) mod review;
+mod selection;
 mod utilization;
 pub use review::reconcile_runs_locally;
 
@@ -256,7 +257,7 @@ pub struct JobsListArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct MachinesArgs {
-    /// Exclude machines currently reporting busy
+    /// Exclude machines reporting busy. Unknown load is shown as null.
     #[arg(long = "exclude-busy")]
     pub exclude_busy: bool,
     /// Include offline machines
@@ -1472,7 +1473,7 @@ fn apply_limit(mut val: Value, limit: Option<usize>) -> Value {
     val
 }
 
-fn extract_busy(obj: &serde_json::Map<String, Value>) -> (bool, String) {
+fn extract_busy(obj: &serde_json::Map<String, Value>) -> (Option<bool>, String) {
     let reason = ["busyReason", "busy_reason", "lastBusyReason"]
         .iter()
         .filter_map(|k| obj.get(*k).and_then(Value::as_str))
@@ -1481,7 +1482,10 @@ fn extract_busy(obj: &serde_json::Map<String, Value>) -> (bool, String) {
         .unwrap_or("")
         .to_string();
     if let Some(busy) = obj.get("busy").and_then(Value::as_bool) {
-        return (busy, reason);
+        let known = ["busyKnown", "busy_known"]
+            .iter()
+            .all(|key| obj.get(*key).is_none_or(|v| v.as_bool() == Some(true)));
+        return ((busy || known).then_some(busy), reason);
     }
     if let Some(running) = obj.get("running").and_then(Value::as_i64) {
         if running > 0 {
@@ -1490,7 +1494,7 @@ fn extract_busy(obj: &serde_json::Map<String, Value>) -> (bool, String) {
             } else {
                 reason
             };
-            return (true, r);
+            return (Some(true), r);
         }
     }
     let status = obj
@@ -1506,12 +1510,13 @@ fn extract_busy(obj: &serde_json::Map<String, Value>) -> (bool, String) {
         } else {
             reason
         };
-        return (true, r);
+        return (Some(true), r);
     }
     if !reason.is_empty() {
-        return (true, reason);
+        return (Some(true), reason);
     }
-    (false, String::new())
+    // Zero agent sessions or an online heartbeat say nothing about GPU load.
+    (None, String::new())
 }
 
 fn infer_backends(obj: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -2010,7 +2015,8 @@ fn normalize_machines(
                 .cloned();
             if let Some(ek) = existing {
                 if let Some(m) = by_key.get_mut(&ek) {
-                    if !m.get("busy").and_then(Value::as_bool).unwrap_or(false) && t_busy {
+                    if m.get("busy").and_then(Value::as_bool) != Some(true) && t_busy == Some(true)
+                    {
                         m.insert("busy".into(), json!(true));
                         if !t_reason.is_empty() {
                             m.insert("busy_reason".into(), json!(t_reason));
@@ -2115,7 +2121,7 @@ fn normalize_machines(
         if !include_offline && !ONLINE_MACHINE_STATES.contains(&status.as_str()) {
             continue;
         }
-        if exclude_busy && row.get("busy").and_then(Value::as_bool).unwrap_or(false) {
+        if exclude_busy && row.get("busy").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         if let Some(ref cap) = want_cap {
@@ -2161,6 +2167,7 @@ async fn fetch_machines(
     capability: Option<&str>,
     backend: Option<&str>,
     limit: Option<usize>,
+    max_gpu_util_pct: Option<f64>,
 ) -> Result<Vec<Value>> {
     let fleet = seam
         .send_json(
@@ -2186,7 +2193,7 @@ async fn fetch_machines(
         Err(_) if targets.is_some() => None,
         Err(e) => return Err(e),
     };
-    Ok(normalize_machines(
+    let mut machines = normalize_machines(
         fleet_ok.as_ref(),
         targets.as_ref(),
         exclude_busy,
@@ -2194,7 +2201,9 @@ async fn fetch_machines(
         capability,
         backend,
         limit,
-    ))
+    );
+    selection::retain_reported(&mut machines, fleet_ok.as_ref(), max_gpu_util_pct);
+    Ok(machines)
 }
 
 fn is_scheduled_job(row: &Value) -> bool {
@@ -2253,7 +2262,7 @@ fn why_job_waiting(row: &Value, machines: &[Value]) -> Option<String> {
                 return Some(format!("{id} has no {be} backend (it has {list})"));
             }
         }
-        let busy = m.get("busy").and_then(Value::as_bool).unwrap_or(false);
+        let busy = m.get("busy").and_then(Value::as_bool) == Some(true);
         let reason = m
             .get("busy_reason")
             .and_then(Value::as_str)
@@ -2345,7 +2354,7 @@ async fn annotate_waiting_jobs(seam: &Seam, jobs: &mut [Value]) {
     if !jobs.iter().any(is_scheduled_job) {
         return;
     }
-    let Ok(machines) = fetch_machines(seam, false, true, None, None, None).await else {
+    let Ok(machines) = fetch_machines(seam, false, true, None, None, None, None).await else {
         return;
     };
     for job in jobs.iter_mut() {
@@ -3373,7 +3382,7 @@ pub(crate) async fn dispatch_gpu_queue(
     if !explicit_targets.is_empty() {
         let mut status_map: std::collections::HashMap<String, &'static str> =
             std::collections::HashMap::new();
-        if let Ok(machines) = fetch_machines(seam, false, true, None, None, None).await {
+        if let Ok(machines) = fetch_machines(seam, false, true, None, None, None, None).await {
             for m in machines {
                 let st = m
                     .get("status")
@@ -3414,6 +3423,7 @@ pub(crate) async fn dispatch_gpu_queue(
             None,
             opts.backend.as_deref(),
             None,
+            opts.max_gpu_util_pct,
         )
         .await
         {
@@ -3427,18 +3437,7 @@ pub(crate) async fn dispatch_gpu_queue(
                 mem <= 0.0 || mem >= min_gb
             });
         }
-        fn machine_sort_key(m: &Value) -> (bool, bool, u64, u64, &str) {
-            let idle = !m.get("busy").and_then(Value::as_bool).unwrap_or(false);
-            let has_gpu = m
-                .get("gpus")
-                .and_then(Value::as_array)
-                .is_some_and(|g| !g.is_empty());
-            let mem_centi = (machine_memory_gb(m) * 100.0).round() as u64;
-            let cpus = m.get("cpus").and_then(Value::as_u64).unwrap_or(0);
-            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-            (idle, has_gpu, mem_centi, cpus, id)
-        }
-        machines.sort_by(|a, b| machine_sort_key(b).cmp(&machine_sort_key(a)));
+        selection::rank(&mut machines, opts.max_gpu_util_pct.is_some());
 
         if opts.fanout {
             let targets: Vec<String> = if machines.is_empty() {
@@ -4397,6 +4396,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 capability.as_deref(),
                 backend.as_deref(),
                 limit,
+                None,
             )
             .await?;
             let out = json!({
@@ -5775,11 +5775,11 @@ mod tests {
         let seam = Seam::for_http_test(&base_url, "test-token", None);
 
         // 1. machines excludes offline by default and respects --exclude-busy
-        let all_online = fetch_machines(&seam, false, false, None, None, None)
+        let all_online = fetch_machines(&seam, false, false, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(all_online.len(), 2);
-        let idle_only = fetch_machines(&seam, true, false, None, None, None)
+        let idle_only = fetch_machines(&seam, true, false, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(idle_only.len(), 1);
