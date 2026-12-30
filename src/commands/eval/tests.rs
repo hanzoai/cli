@@ -14,8 +14,6 @@ use crate::runtime::ExecFlags;
 
 pub(super) const VALID_MODEL_SHA: &str =
     "sha256:a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-pub(super) const VALID_TOK_SHA: &str =
-    "sha256:1029384756abcdef1029384756abcdef1029384756abcdef1029384756abcdef";
 pub(super) const VALID_DATA_SHA: &str =
     "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
@@ -274,181 +272,23 @@ async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and
 }
 
 #[tokio::test]
-async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_public_and_share_raw(
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let manifest_path = dir.path().join("sovereign-manifest.json");
-    let manifest = HarnessManifest {
-        study_id: "zen7-sovereign-qualification".to_string(),
-        benchmark: "zen7-sovereign-qualification".to_string(),
-        split: "all".to_string(),
-        harness_commit: "deadbeef12345678".to_string(),
-        dataset_digest: VALID_DATA_SHA.to_string(),
-        prompt_digest: VALID_DATA_SHA.to_string(),
-        max_tokens: 128,
-        timeout_secs: None,
-        temperature: None,
-        seed: None,
-        items: vec![
-            HarnessItem {
-                id: "q1".to_string(),
-                prompt: "Compute 17*23".to_string(),
-                expected_answer: "391".to_string(),
-                grader: "contains_exact".to_string(),
-            },
-            HarnessItem {
-                id: "q2".to_string(),
-                prompt: "Primes".to_string(),
-                expected_answer: "2,3,5,7,11,13".to_string(),
-                grader: "numbers_csv".to_string(),
-            },
-        ],
-    };
-    std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
-
-    let (engine_url, _) = spawn_mock_server(|req| {
-        if req.path == "/v1/models" {
-            return (
-                200,
-                None,
-                json!({
-                    "data": [{
-                        "id": "zen7",
-                        "quantization": "MLX 4-bit",
-                        "context_length": 131072,
-                        "model_sha256": VALID_MODEL_SHA,
-                        "tokenizer_sha256": VALID_TOK_SHA,
-                        "adapter_sha256": "none",
-                        "engine_revision": "v1.7.110"
-                    }]
-                }),
-            );
-        }
-        (
-            200,
-            None,
-            json!({
-                "model": "zen7",
-                "choices": [{"message": {"content": "391 and 2,3,5,7,11,13"}}],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 18},
-                "timings": {"ttft_ms": 25.0, "predicted_per_second": 91.5, "prompt_per_second": 320.0}
-            }),
-        )
-    })
-    .await;
-
-    let (api_url, api_reqs) = spawn_mock_server(|_req| (200, None, json!({"ok": true}))).await;
-
-    // 1. Partial run (1 of 2 items) with --public MUST NOT call /v1/research/grants
-    let mut partial_args = base_args();
-    partial_args.manifest = Some(manifest_path.clone());
-    partial_args.samples = Some(1);
-    partial_args.submit = true;
-    partial_args.public = true;
-    let r_partial = execute_eval(
-        &partial_args,
-        &engine_url,
-        Some(&api_url),
-        Some("tok-1"),
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(r_partial.metrics.completion, "partial");
-    assert!(r_partial.metrics.pass_rate_ci.is_none()); // n==1 omits CI
-    let sub_p = r_partial.submission.as_ref().unwrap();
-    assert_eq!(sub_p.visibility, "private");
-    assert!(sub_p.grant_status.is_none());
-    assert!(sub_p.publish_blocked_reason.is_some());
-    {
-        let reqs = api_reqs.lock().unwrap();
-        let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["/v1/research/runs", "/v1/research/experiments"]);
-        assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(0));
+async fn refused_grants_and_overrides_fail_before_eval_or_upload() {
+    let mut args = base_args();
+    args.submit = true;
+    for (publish, train, project) in [
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some("other".to_owned())),
+    ] {
+        args.public = publish;
+        args.trainable = train;
+        args.exec.project = project;
+        let reason = submit::validate_submission(&args).unwrap_err().to_string();
+        let err = execute_eval(&args, "", None, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), reason);
     }
-
-    // 2. Complete + verified run with --submit --public (without --share-raw or --trainable)
-    api_reqs.lock().unwrap().clear();
-    let mut pub_args = base_args();
-    pub_args.manifest = Some(manifest_path.clone());
-    pub_args.out = Some(dir.path().join("out"));
-    pub_args.submit = true;
-    pub_args.public = true;
-    let r_pub = execute_eval(&pub_args, &engine_url, Some(&api_url), Some("tok-2"), false)
-        .await
-        .unwrap();
-    assert_eq!(r_pub.metrics.completion, "complete");
-    assert!(r_pub.metrics.pass_rate_ci.is_some()); // n==2 emits Wilson CI
-    let sub_pub = r_pub.submission.as_ref().unwrap();
-    assert_eq!(sub_pub.visibility, "public");
-    assert!(!sub_pub.trainable);
-    assert_eq!(sub_pub.grant_status, Some(200));
-    assert!(!sub_pub.shared_raw_samples);
-    {
-        let reqs = api_reqs.lock().unwrap();
-        let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "/v1/research/runs",
-                "/v1/research/experiments",
-                "/v1/research/grants",
-            ]
-        );
-        assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(0));
-        assert_eq!(reqs[2].body["visibility"], "public");
-        assert_eq!(reqs[2].body["publishable"], true);
-        assert!(reqs[2].body["trainable"].is_null());
-    }
-
-    // 3. Complete + verified run with --submit --share-raw (without --public)
-    api_reqs.lock().unwrap().clear();
-    let mut raw_args = base_args();
-    raw_args.manifest = Some(manifest_path);
-    raw_args.out = Some(dir.path().join("out"));
-    raw_args.submit = true;
-    raw_args.share_raw = true;
-    let r_raw = execute_eval(&raw_args, &engine_url, Some(&api_url), Some("tok-3"), false)
-        .await
-        .unwrap();
-    let sub_raw = r_raw.submission.as_ref().unwrap();
-    assert_eq!(sub_raw.visibility, "private");
-    assert!(!sub_raw.trainable);
-    assert!(sub_raw.shared_raw_samples);
-    assert!(sub_raw.grant_status.is_none());
-    assert_eq!(sub_raw.raw_artifact_status, Some(200));
-    {
-        let reqs = api_reqs.lock().unwrap();
-        let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "/v1/research/runs",
-                "/v1/research/experiments",
-                "/v1/research/artifacts"
-            ]
-        );
-        assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(2));
-        let art = &reqs[2].body;
-        assert_eq!(art["run_id"], r_raw.run_id.as_str());
-        assert_eq!(art["kind"], "result");
-        use base64::Engine as _;
-        let sent = base64::engine::general_purpose::STANDARD
-            .decode(art["content"].as_str().unwrap())
-            .unwrap();
-        let on_disk = std::fs::read(r_raw.raw_outputs.as_ref().unwrap()).unwrap();
-        assert_eq!(sent, on_disk);
-        assert_eq!(String::from_utf8(sent).unwrap().lines().count(), 2);
-    }
-    assert!(r_pub
-        .raw_outputs
-        .as_ref()
-        .is_some_and(|p| std::path::Path::new(p).exists()));
-    let report_json = std::path::Path::new(r_raw.raw_outputs.as_ref().unwrap())
-        .with_file_name(format!("{}.report.json", r_raw.run_id));
-    let on_disk: Value =
-        serde_json::from_str(&std::fs::read_to_string(&report_json).unwrap()).unwrap();
-    assert_eq!(on_disk["submission"]["raw_artifact_status"], 200);
 }
 
 fn choice_item(expected: &str) -> HarnessItem {
@@ -490,7 +330,7 @@ fn choice_last_takes_the_last_anchored_answer_line() {
 }
 
 #[tokio::test]
-async fn outputs_are_opt_in_a_failed_write_keeps_the_run_and_a_failed_upload_keeps_the_receipt() {
+async fn outputs_are_opt_in_and_a_failed_offline_write_keeps_the_run() {
     let (engine_url, _) = spawn_mock_server(|req| {
         if req.path == "/v1/models" {
             return (200, None, json!({"data": [{"id": "zen7"}]}));
@@ -501,14 +341,6 @@ async fn outputs_are_opt_in_a_failed_write_keeps_the_run_and_a_failed_upload_kee
             json!({"choices": [{"message": {"content": "ANSWER: B"}}],
                    "usage": {"prompt_tokens": 3, "completion_tokens": 4}}),
         )
-    })
-    .await;
-    let (api_url, api_reqs) = spawn_mock_server(|req| {
-        if req.path == "/v1/research/artifacts" {
-            (503, None, json!({"error": "down"}))
-        } else {
-            (200, None, json!({"ok": true}))
-        }
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
@@ -539,21 +371,13 @@ async fn outputs_are_opt_in_a_failed_write_keeps_the_run_and_a_failed_upload_kee
     let blocked = dir.path().join("blocked");
     std::fs::write(&blocked, b"a file").unwrap();
     args.out = Some(blocked.join("sub"));
-    args.submit = true;
-    args.share_raw = true;
-    let r = execute_eval(&args, &engine_url, Some(&api_url), Some("tok"), false)
+    let r = execute_eval(&args, &engine_url, None, None, false)
         .await
         .unwrap();
     assert!(r.output_error.is_some() && r.raw_outputs.is_none());
     assert_eq!(r.metrics.passed, 1);
 
-    let sub = r.submission.as_ref().unwrap();
-    assert_eq!(sub.runs_status, 200);
-    assert_eq!(sub.raw_artifact_status, None);
-    assert!(sub.raw_artifact_error.as_deref().unwrap().contains("503"));
-    let reqs = api_reqs.lock().unwrap();
-    assert_eq!(reqs[0].path, "/v1/research/runs");
-    assert_eq!(reqs[0].body["runs"][0]["seed"], 42);
+    assert!(r.submission.is_none());
 }
 
 #[test]

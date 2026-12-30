@@ -1,15 +1,12 @@
-//! Authenticated HIP-0512 submission (with 4 strictly independent consent gates),
-//! disk output writers (`<run_id>.receipt.json`, `<run_id>.report.json`, `<run_id>.raw.jsonl`),
-//! and human-readable report formatting.
+//! Persist local evaluations and verify optional private Research artifacts.
+//! Acknowledging content never grants rights or scores a run.
 
 use anyhow::{bail, Context, Result};
 use colored::*;
 use serde_json::{json, Value};
 
 use super::integrity::{has_verified_provenance, is_valid_sha256_digest};
-use super::types::{
-    EvalConsent, EvalReport, EvalSample, SubmissionReceipt, CANONICAL_RECEIPT_SCHEMA,
-};
+use super::types::{EvalReport, EvalSample, SubmissionReceipt, CANONICAL_RECEIPT_SCHEMA};
 use crate::config::Config;
 use crate::iam::{paths, store};
 
@@ -31,347 +28,290 @@ pub async fn resolve_submit_token(cfg: &mut Config, env_api_key: Option<&str>) -
     )
 }
 
+pub(super) fn validate_submission(args: &super::types::EvalArgs) -> Result<()> {
+    if args.public || args.trainable {
+        bail!("Local diagnostics cannot authorize --public or --trainable. Use Cloud Eval for scoring and request each grant separately");
+    }
+    // Research derives the destination from the IAM claim. A placement flag
+    // cannot change or independently validate that claim.
+    if args.submit && args.exec.project.is_some() {
+        bail!("--submit files in the active Hanzo IAM project. Confirm that project first and omit the --project override");
+    }
+    if args.share_raw && !args.submit {
+        bail!("--share-raw requires explicit --submit");
+    }
+    Ok(())
+}
+
+/// Local measurements are diagnostics. Only Cloud Eval can issue a scored run.
+/// Never forward a local receipt, prompt, machine, path or arbitrary engine metadata.
+pub(super) fn summary(report: &EvalReport, local_sha256: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        !report.offline
+            && !report.consent.publish_verified_results
+            && !report.consent.participate_distributed_training,
+        "only explicitly requested private diagnostics may be filed"
+    );
+    let digest = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|d| is_valid_sha256_digest(d))
+            .map(|s| s.trim().to_owned())
+    };
+    anyhow::ensure!(
+        is_valid_sha256_digest(&format!("sha256:{local_sha256}")),
+        "missing digest for the retained measurement"
+    );
+    let study = &report.study;
+    let p = &report.provenance;
+    // A locally supplied path can measure a different file, and a locally
+    // constructed receipt cannot prove which weights the Engine loaded.
+    let is_engine = study.source == "hanzo-engine-verify";
+    let mut engine = None;
+    if is_engine {
+        let doc = report
+            .verification_receipt
+            .as_ref()
+            .context("missing Engine receipt")?;
+        let ev = crate::commands::receipt::read(doc)
+            .map_err(|_| anyhow::anyhow!("invalid Engine receipt"))?;
+        anyhow::ensure!(
+            ev.verified
+                && doc["schema"] == CANONICAL_RECEIPT_SCHEMA
+                && ev.model_id == report.model
+                && doc["suite"]["id"] == study.id
+                && ev.dataset_sha256 == study.dataset_digest
+                && doc["suite"]["items_total"].as_f64() == Some(report.metrics.questions as f64)
+                && ev.items.len() == report.metrics.answered
+                && ev.items.iter().filter(|i| i.correct.is_some()).count() == report.metrics.graded
+                && ev.items.iter().filter(|i| i.correct == Some(true)).count()
+                    == report.metrics.passed
+                && ev.weights_sha256 == p.model_sha256
+                && doc["model"]["weights_scheme"].as_str() == p.weights_scheme.as_deref()
+                && ev.tokenizer_sha256 == p.tokenizer_sha256
+                && p.adapter_sha256.is_none(),
+            "Engine receipt does not match the local measurement"
+        );
+        engine = Some(json!({
+            "receipt_sha256": ev.digest,
+            "weights_sha256": ev.weights_sha256,
+            "weights_scheme": doc["model"]["weights_scheme"],
+            "tokenizer_sha256": ev.tokenizer_sha256,
+            "harness_sha256": doc["suite"]["harness_sha256"],
+            "max_tokens": doc["sampling"]["max_tokens"],
+        }));
+    }
+    Ok(serde_json::to_vec(&json!({
+        "schema": "hanzo.local-eval-report/1",
+        "run_id": report.run_id,
+        "mode": "exploratory",
+        "qualification_status": "unverified_exploratory",
+        "publishable": false,
+        "trainable": false,
+        "local_sha256": local_sha256,
+        "engine": engine,
+        "local": {
+            "weights_sha256": digest(&p.model_sha256),
+            "tokenizer_sha256": digest(&p.tokenizer_sha256),
+            "adapter_sha256": digest(&p.adapter_sha256),
+            "provenance_fields_complete": has_verified_provenance(p),
+            "dataset_sha256": digest(&study.dataset_digest),
+            // Native receipts record the dataset digest. They do not identify a separate prompt set.
+            "prompt_sha256": if is_engine { None } else { digest(&study.prompt_digest) },
+            "seed": study.seed,
+            "temperature": study.temperature,
+            "requested_max_tokens": study.max_tokens,
+        },
+        "metrics": report.metrics,
+    }))?)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct Artifact {
+    bytes: Vec<u8>,
+    digest: String,
+    request: Value,
+}
+
+impl Artifact {
+    fn new(run_id: &str, kind: &str, media_type: &str, bytes: Vec<u8>) -> Result<Self> {
+        use base64::Engine as _;
+        if bytes.is_empty() || bytes.len() > 16 << 20 {
+            bail!("Research artifacts must be between one byte and 16 MiB");
+        }
+        let digest = sha256(&bytes);
+        let request = json!({
+            "kind": kind,
+            "artifact_id": format!("{run_id}.{kind}"),
+            "run_id": run_id,
+            "visibility": "private",
+            "media_type": media_type,
+            "sha256": digest,
+            "content": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        });
+        Ok(Self {
+            bytes,
+            digest,
+            request,
+        })
+    }
+
+    fn verify_ack(&self, ack: &Value) -> Result<bool> {
+        // A duplicate can retain another run's original metadata. Acknowledge
+        // only this exact artifact. The API does not attest a run or a grant.
+        anyhow::ensure!(
+            ack["kind"] == self.request["kind"]
+                && ack["artifact_id"] == self.request["artifact_id"]
+                && ack["media_type"] == self.request["media_type"]
+                && ack["sha256"] == self.digest
+                && ack["content_sha256"] == self.digest
+                && ack["ref"] == format!("sha256:{}", self.digest)
+                && ack["uncompressed_size"] == self.bytes.len()
+                && ack["received_at"].as_u64().is_some_and(|n| n > 0)
+                && ack.get("resolved_ids").is_none(),
+            "Research did not acknowledge the exact artifact"
+        );
+        ack["created"]
+            .as_bool()
+            .context("Research creation status missing")
+    }
+
+    async fn upload(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        token: &str,
+    ) -> Result<(u16, bool)> {
+        let url = format!("{base}/v1/research/artifacts");
+        let current = crate::iam::run_credential::current()?;
+        let posted = client
+            .post(&url)
+            .bearer_auth(current.as_deref().unwrap_or(token))
+            .json(&self.request)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Research delivery unconfirmed"))?;
+        let status = posted.status();
+        if !status.is_success() {
+            bail!(
+                "Research artifact submission returned HTTP {}",
+                status.as_u16()
+            );
+        }
+        let ack = posted
+            .json::<Value>()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid Research acknowledgment"))?;
+        let created = self.verify_ack(&ack)?;
+
+        let current = crate::iam::run_credential::current()?;
+        let mut read = client
+            .get(format!("{url}/{}", self.digest))
+            .bearer_auth(current.as_deref().unwrap_or(token))
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Research artifact readback failed"))?;
+        if read.status() != reqwest::StatusCode::OK {
+            bail!(
+                "Research artifact readback returned HTTP {}",
+                read.status().as_u16()
+            );
+        }
+        let mut expected = self.bytes.as_slice();
+        while let Some(chunk) = read
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("incomplete Research artifact readback"))?
+        {
+            expected = consume_chunk(expected, chunk.as_ref())?;
+        }
+        anyhow::ensure!(expected.is_empty(), "truncated Research artifact readback");
+        Ok((status.as_u16(), created))
+    }
+}
+
+fn consume_chunk<'a>(expected: &'a [u8], chunk: &[u8]) -> Result<&'a [u8]> {
+    expected
+        .strip_prefix(chunk)
+        .context("Research artifact readback mismatch")
+}
+
 pub(super) async fn submit_report(
     client: &reqwest::Client,
     api_base: &str,
     token: &str,
     report: &EvalReport,
-    consent: EvalConsent,
+    local_sha256: &str,
 ) -> Result<SubmissionReceipt> {
-    let is_complete = report.metrics.completion == "complete"
-        && report.metrics.answered == report.metrics.questions
-        && report.metrics.questions > 0;
-    let provenance_verified = has_verified_provenance(&report.provenance);
-    let dataset_verified = report
-        .study
-        .dataset_digest
-        .as_deref()
-        .is_some_and(is_valid_sha256_digest)
-        && report
-            .study
-            .prompt_digest
-            .as_deref()
-            .is_some_and(is_valid_sha256_digest);
-
-    let qualification_block = if !is_complete {
-        Some(format!(
-            "partial run ({}/{}) cannot be published as verified",
-            report.metrics.answered, report.metrics.questions
-        ))
-    } else if !provenance_verified || !dataset_verified {
-        Some(
-            "missing verified cryptographic artifact/dataset provenance (model/tokenizer/dataset/engine/harness); staying private"
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    let publish_blocked_reason = if consent.publish_verified_results {
-        qualification_block.clone()
-    } else {
-        None
-    };
-    let trainable_blocked_reason = if consent.participate_distributed_training {
-        qualification_block
-    } else {
-        None
-    };
-    let can_publish = consent.publish_verified_results && publish_blocked_reason.is_none();
-    let can_train = consent.participate_distributed_training && trainable_blocked_reason.is_none();
-
-    let mut notes_map = serde_json::Map::new();
-    notes_map.insert("schema_version".to_string(), json!(report.schema_version));
-    notes_map.insert(
-        "grading_status".to_string(),
-        json!(report.metrics.grading_status),
-    );
-    notes_map.insert(
-        "hardware".to_string(),
-        json!(format!(
-            "{} ({})",
-            report.hardware.gpu, report.hardware.backend
-        )),
-    );
-    if let Some(q) = &report.provenance.quantization {
-        notes_map.insert("quantization".to_string(), json!(q));
-    }
-    if let Some(ctx) = report.provenance.context_length {
-        notes_map.insert("context_length".to_string(), json!(ctx));
-    }
-    if let Some(h) = &report.provenance.model_sha256 {
-        notes_map.insert("model_sha256".to_string(), json!(h));
-    }
-    if let Some(s) = &report.provenance.weights_scheme {
-        notes_map.insert("weights_scheme".to_string(), json!(s));
-    }
-    if let Some(h) = &report.provenance.tokenizer_sha256 {
-        notes_map.insert("tokenizer_sha256".to_string(), json!(h));
-    }
-    if let Some(h) = &report.provenance.adapter_sha256 {
-        notes_map.insert("adapter_sha256".to_string(), json!(h));
-    }
-    if let Some(r) = &report.provenance.engine_revision {
-        notes_map.insert("engine_revision".to_string(), json!(r));
-    }
-    if let Some(rcpt) = &report.verification_receipt {
-        notes_map.insert(
-            "verification_receipt_schema".to_string(),
-            json!(CANONICAL_RECEIPT_SCHEMA),
-        );
-        if let Some(sha) = rcpt.get("receipt_sha256").and_then(Value::as_str) {
-            notes_map.insert("receipt_sha256".to_string(), json!(sha));
-        }
-    }
-    notes_map.insert(
-        "raw_digest".to_string(),
-        json!(report.provenance.raw_digest),
-    );
-    let notes = serde_json::to_string(&Value::Object(notes_map))?;
-
-    // STRICT: include ONLY genuinely measured metrics — omit unmeasured ones.
-    let mut measures = Vec::new();
-    if let Some(pr) = report.metrics.pass_rate {
-        let (lo, hi) = report
-            .metrics
-            .pass_rate_ci
-            .as_ref()
-            .map(|ci| (Some(ci.lo), Some(ci.hi)))
-            .unwrap_or((None, None));
-        measures.push(json!({
-            "category": "all",
-            "metric": "pass_rate",
-            "value": pr,
-            "lo": lo,
-            "hi": hi,
-            "n": report.metrics.graded,
-            "of": report.metrics.questions,
-        }));
-    }
-    if let Some(tps) = report.metrics.decode_tok_per_sec {
-        let (lo, hi) = report
-            .metrics
-            .decode_tok_per_sec_ci
-            .as_ref()
-            .map(|ci| (Some(ci.lo), Some(ci.hi)))
-            .unwrap_or((None, None));
-        let perf_n = report
-            .raw_samples
-            .iter()
-            .filter(|s| s.error.is_none() && s.decode_tok_per_sec.is_some())
-            .count();
-        measures.push(json!({
-            "category": "all",
-            "metric": "decode_tok/s",
-            "value": tps,
-            "lo": lo,
-            "hi": hi,
-            "n": perf_n,
-            "of": report.metrics.questions,
-        }));
-    }
-    if let Some(ttft) = report.metrics.ttft_ms {
-        let (lo, hi) = report
-            .metrics
-            .ttft_ms_ci
-            .as_ref()
-            .map(|ci| (Some(ci.lo), Some(ci.hi)))
-            .unwrap_or((None, None));
-        let ttft_n = report
-            .raw_samples
-            .iter()
-            .filter(|s| s.error.is_none() && s.ttft_ms.is_some())
-            .count();
-        measures.push(json!({
-            "category": "all",
-            "metric": "ttft_ms",
-            "value": ttft as f64,
-            "lo": lo,
-            "hi": hi,
-            "n": ttft_n,
-            "of": report.metrics.questions,
-        }));
-    }
-
-    let runs_body = json!({
-        "runs": [{
-            "id": report.run_id,
-            "benchmark": report.study.benchmark,
-            "split": report.study.split,
-            "system": report.model,
-            "version": report.provenance.engine_revision.clone().unwrap_or_default(),
-            "study": report.study.id,
-            "reader": report.model,
-            "temperature": report.study.temperature,
-            "seed": report.study.seed,
-            "max_tokens": report.study.max_tokens,
-            "prompt": report.study.id,
-            "prompt_digest": report.study.prompt_digest.clone().unwrap_or_default(),
-            "dataset_digest": report.study.dataset_digest.clone().unwrap_or_default(),
-            "store_digest": report.provenance.model_sha256.clone().unwrap_or_default(),
-            "facts_digest": report.provenance.tokenizer_sha256.clone().unwrap_or_default(),
-            "commit": report.provenance.harness_commit.clone().unwrap_or_default(),
-            "questions": report.metrics.questions,
-            "answered": report.metrics.answered,
-            "when": report.started_at,
-            "ended": if is_complete { report.ended_at.clone() } else { String::new() },
-            "measures": measures,
-            "notes": notes,
-        }]
-    });
-
-    let current = crate::iam::run_credential::current()?;
-    let runs_resp = client
-        .post(format!("{api_base}/v1/research/runs"))
-        .bearer_auth(current.as_deref().unwrap_or(token))
-        .json(&runs_body)
-        .send()
-        .await
-        .context("POST /v1/research/runs failed")?;
-    let runs_status = runs_resp.status().as_u16();
-    if !runs_resp.status().is_success() {
-        let detail = runs_resp.text().await.unwrap_or_default();
-        bail!("POST /v1/research/runs returned HTTP {runs_status}: {detail}");
-    }
-
-    // STRICT CONSENT SCOPE (b): raw sample outputs transmitted ONLY when `--share-raw` is set.
-    let attempts: Vec<Value> = if consent.share_raw_samples {
-        report
-            .raw_samples
-            .iter()
-            .map(|s| {
-                json!({
-                    "benchmark": report.study.benchmark,
-                    "item": s.item_id,
-                    "model": report.model,
-                    "status": if s.error.is_some() { "faulted" } else { "complete" },
-                    "gold": s.expected_answer,
-                    "answer": s.response.chars().take(512).collect::<String>(),
-                    "response": s.response,
-                    "correct": s.passed,
-                    "source": "hanzo-cli-eval",
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let (primary_metric, primary_value) = if let Some(pr) = report.metrics.pass_rate {
-        ("pass_rate", pr)
-    } else if let Some(tps) = report.metrics.decode_tok_per_sec {
-        ("decode_tok/s", tps)
-    } else {
-        ("answered_items", report.metrics.answered as f64)
-    };
-
-    let exp_body = json!({
-        "experiments": [{
-            "id": report.run_id,
-            "kind": "benchmark",
-            "subject": report.model,
-            "task": report.study.benchmark,
-            "metric": primary_metric,
-            "value": primary_value,
-            "n": report.metrics.answered,
-            "n_total": report.metrics.questions,
-            "git_sha": report.provenance.harness_commit.clone().unwrap_or_default(),
-            "lib_versions": {
-                "engine": report.provenance.engine_revision.clone().unwrap_or_default(),
-                "backend": report.hardware.backend,
-            },
-            "tags": ["open-science", report.study.id, report.model],
-            "meta": {
-                "schema_version": report.schema_version,
-                "grading_status": report.metrics.grading_status,
-                "hardware": report.hardware.gpu,
-                "completion": report.metrics.completion,
-                "raw_digest": report.provenance.raw_digest,
-                "model_sha256": report.provenance.model_sha256,
-            }
-        }],
-        "attempts": attempts,
-    });
-
-    let current = crate::iam::run_credential::current()?;
-    let exp_resp = client
-        .post(format!("{api_base}/v1/research/experiments"))
-        .bearer_auth(current.as_deref().unwrap_or(token))
-        .json(&exp_body)
-        .send()
-        .await
-        .context("POST /v1/research/experiments failed")?;
-    let experiments_status = exp_resp.status().as_u16();
-    if !exp_resp.status().is_success() {
-        let detail = exp_resp.text().await.unwrap_or_default();
-        bail!("POST /v1/research/experiments returned HTTP {experiments_status}: {detail}");
-    }
-
-    // STRICT CONSENT SCOPES (a) & (d): publish and trainable are independently gated on `/grants`.
-    let grant_status = if can_publish || can_train {
-        let current = crate::iam::run_credential::current()?;
-        let grant_resp = client
-            .post(format!("{api_base}/v1/research/grants"))
-            .bearer_auth(current.as_deref().unwrap_or(token))
-            .json(&json!({
-                "id": report.run_id,
-                "kind": "run",
-                "visibility": if can_publish { json!("public") } else { Value::Null },
-                "publishable": if can_publish { json!(true) } else { Value::Null },
-                "trainable": if can_train { json!(true) } else { Value::Null },
-            }))
-            .send()
-            .await
-            .context("POST /v1/research/grants failed")?;
-        let code = grant_resp.status().as_u16();
-        if !grant_resp.status().is_success() {
-            let detail = grant_resp.text().await.unwrap_or_default();
-            bail!("POST /v1/research/grants returned HTTP {code}: {detail}");
-        }
-        Some(code)
-    } else {
-        None
-    };
-
-    // The run is already posted: a failed upload is recorded, never raised, so a
-    // retry of the command cannot duplicate the run.
-    let (raw_artifact_status, raw_artifact_error) = if consent.share_raw_samples {
-        let current = crate::iam::run_credential::current()?;
-        match upload_raw_outputs(
-            client,
-            api_base,
-            current.as_deref().unwrap_or(token),
-            report,
-        )
-        .await
-        {
-            Ok(code) => (Some(code), None),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                eprintln!(
-                    "warning: raw outputs not uploaded (run {} was submitted): {msg}",
-                    report.run_id
-                );
-                (None, Some(msg))
-            }
-        }
-    } else {
-        (None, None)
-    };
-
-    Ok(SubmissionReceipt {
+    let aggregate = Artifact::new(
+        &report.run_id,
+        "report",
+        "application/json",
+        summary(report, local_sha256)?,
+    )?;
+    let (status, created) = aggregate.upload(client, api_base, token).await?;
+    let mut receipt = SubmissionReceipt {
         run_id: report.run_id.clone(),
-        runs_status,
-        experiments_status,
-        grant_status,
-        visibility: if can_publish { "public" } else { "private" }.to_string(),
-        trainable: can_train,
-        publish_blocked_reason,
-        trainable_blocked_reason,
-        shared_raw_samples: consent.share_raw_samples,
-        raw_artifact_status,
-        raw_artifact_error,
-    })
+        report_status: Some(status),
+        report_created: Some(created),
+        report_sha256: Some(aggregate.digest),
+        local_sha256: Some(local_sha256.to_owned()),
+        runs_status: None,
+        experiments_status: None,
+        grant_status: None,
+        // The acknowledgment never describes prior grants on existing bytes.
+        visibility: if created { "private" } else { "unknown" }.to_owned(),
+        trainable: false,
+        publish_blocked_reason: None,
+        trainable_blocked_reason: None,
+        shared_raw_samples: false,
+        raw_artifact_status: None,
+        raw_artifact_sha256: None,
+        raw_artifact_error: None,
+    };
+    if report.consent.share_raw_samples {
+        // Once the summary is filed, retain its receipt even if raw upload fails.
+        let send = async {
+            let raw = Artifact::new(
+                &report.run_id,
+                "artifact",
+                "application/x-ndjson",
+                upload_samples(&report.raw_samples)?,
+            )?;
+            let (code, _) = raw.upload(client, api_base, token).await?;
+            anyhow::Ok((code, raw.digest))
+        };
+        match send.await {
+            Ok((code, digest)) => {
+                receipt.shared_raw_samples = true;
+                receipt.raw_artifact_status = Some(code);
+                receipt.raw_artifact_sha256 = Some(digest);
+            }
+            Err(_) => receipt.raw_artifact_error = Some("private raw delivery unconfirmed".into()),
+        }
+    }
+    Ok(receipt)
+}
+
+/// Engine faults can include an HTTP body, URL or internal diagnostics.
+/// Retain the error locally but send only its occurrence with explicit raw consent.
+fn upload_samples(samples: &[EvalSample]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for sample in samples {
+        if sample.error.is_some() {
+            let mut redacted = sample.clone();
+            redacted.error = Some("engine error".into());
+            serde_json::to_writer(&mut bytes, &redacted)?;
+        } else {
+            serde_json::to_writer(&mut bytes, sample)?;
+        }
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
 }
 
 /// One JSON line per item: the response, the gold answer and the grade.
@@ -384,10 +324,46 @@ pub fn raw_jsonl(samples: &[EvalSample]) -> Result<String> {
     Ok(out)
 }
 
-/// Write `<run_id>.raw.jsonl`, `<run_id>.receipt.json` (when canonical), then `<run_id>.report.json`.
-pub(super) fn write_outputs(report: &mut EvalReport, dir: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create output directory {}", dir.display()))?;
+/// Make evidence durable before a network attempt. Never replace a prior run.
+fn save(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().context("missing evidence directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)
+        .with_context(|| format!("cannot save {}", path.display()))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn output_dir(args: &super::types::EvalArgs) -> Result<std::path::PathBuf> {
+    if let Some(path) = &args.out {
+        return Ok(path.clone());
+    }
+    anyhow::ensure!(args.submit, "no local output requested");
+    Ok(hanzo_gen::Root::need()?.hanzo().join("research/wal/eval"))
+}
+
+fn private_dir(dir: &std::path::Path) -> Result<()> {
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.create(dir)?;
+    Ok(())
+}
+
+pub(super) fn write_outputs(
+    report: &mut EvalReport,
+    dir: &std::path::Path,
+    retain_raw: bool,
+) -> Result<(std::path::PathBuf, String)> {
+    private_dir(dir)?;
     let stem: String = report
         .run_id
         .chars()
@@ -399,48 +375,31 @@ pub(super) fn write_outputs(report: &mut EvalReport, dir: &std::path::Path) -> R
             }
         })
         .collect();
-    let raw = dir.join(format!("{stem}.raw.jsonl"));
-    std::fs::write(&raw, raw_jsonl(&report.raw_samples)?)
-        .with_context(|| format!("failed to write {}", raw.display()))?;
-    report.raw_outputs = Some(raw.display().to_string());
-    if let Some(rcpt) = &report.verification_receipt {
-        let rcpt_path = dir.join(format!("{stem}.receipt.json"));
-        std::fs::write(&rcpt_path, serde_json::to_string_pretty(rcpt)?)
-            .with_context(|| format!("failed to write {}", rcpt_path.display()))?;
+    if retain_raw {
+        let raw = dir.join(format!("{stem}.raw.jsonl"));
+        save(&raw, raw_jsonl(&report.raw_samples)?.as_bytes())?;
+        report.raw_outputs = Some(raw.display().to_string());
     }
-    let summary = dir.join(format!("{stem}.report.json"));
-    std::fs::write(&summary, serde_json::to_string_pretty(&*report)?)
-        .with_context(|| format!("failed to write {}", summary.display()))?;
-    Ok(())
+    if let Some(rcpt) = &report.verification_receipt {
+        save(
+            &dir.join(format!("{stem}.receipt.json")),
+            &serde_json::to_vec_pretty(rcpt)?,
+        )?;
+    }
+    let suffix = if report.offline {
+        "report"
+    } else {
+        "measurement"
+    };
+    let path = dir.join(format!("{stem}.{suffix}.json"));
+    let bytes = serde_json::to_vec_pretty(&*report)?;
+    save(&path, &bytes)?;
+    Ok((path, sha256(&bytes)))
 }
 
-/// Attach the per-item outputs to the run as a content-addressed artifact.
-async fn upload_raw_outputs(
-    client: &reqwest::Client,
-    api_base: &str,
-    token: &str,
-    report: &EvalReport,
-) -> Result<u16> {
-    use base64::Engine as _;
-    let bytes = raw_jsonl(&report.raw_samples)?;
-    let resp = client
-        .post(format!("{api_base}/v1/research/artifacts"))
-        .bearer_auth(token)
-        .json(&json!({
-            "kind": "result",
-            "artifact_id": format!("{}.raw.jsonl", report.run_id),
-            "run_id": report.run_id,
-            "content": base64::engine::general_purpose::STANDARD.encode(bytes.as_bytes()),
-        }))
-        .send()
-        .await
-        .context("POST /v1/research/artifacts failed")?;
-    let code = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let detail = resp.text().await.unwrap_or_default();
-        bail!("POST /v1/research/artifacts returned HTTP {code}: {detail}");
-    }
-    Ok(code)
+pub(super) fn save_delivery(report: &EvalReport, dir: &std::path::Path) -> Result<()> {
+    let path = dir.join(format!("{}.report.json", report.run_id));
+    save(&path, &serde_json::to_vec_pretty(report)?)
 }
 
 pub fn format_report(report: &EvalReport) -> String {
@@ -451,7 +410,7 @@ pub fn format_report(report: &EvalReport) -> String {
         if report.offline {
             "offline · zero auth"
         } else {
-            "verified"
+            "exploratory"
         }
     ));
     out.push_str(&format!("  run_id      {}\n", report.run_id));
@@ -545,28 +504,27 @@ pub fn format_report(report: &EvalReport) -> String {
     ));
 
     if let Some(sub) = &report.submission {
-        out.push_str(&format!(
-            "  submitted   visibility={} trainable={} raw_samples={} (runs={}, experiments={}, grant={}){}\n",
-            sub.visibility,
-            sub.trainable,
-            if sub.shared_raw_samples {
-                "shared"
-            } else {
-                "omitted"
-            },
-            sub.runs_status,
-            sub.experiments_status,
-            sub.grant_status
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "none".to_string()),
-            sub.publish_blocked_reason
-                .as_deref()
-                .or(sub.trainable_blocked_reason.as_deref())
-                .map(|r| format!(" — {r}"))
-                .unwrap_or_default()
-        ));
+        if let Some(digest) = &sub.report_sha256 {
+            out.push_str(&format!(
+                "  Research    {} diagnostic sha256:{digest} · raw samples {} · no Cloud score or grant\n",
+                match sub.report_created { Some(true) => "filed private", Some(false) => "found existing", None => "retained" },
+                if sub.shared_raw_samples { "shared" } else if sub.raw_artifact_error.is_some() { "unconfirmed" } else { "omitted" }
+            ));
+        } else {
+            let status =
+                |code: Option<u16>| code.map(|n| n.to_string()).unwrap_or_else(|| "none".into());
+            out.push_str(&format!(
+                "  legacy      visibility={} trainable={} raw_samples={} (runs={}, experiments={}, grant={}){}\n",
+                sub.visibility, sub.trainable, sub.shared_raw_samples,
+                status(sub.runs_status), status(sub.experiments_status), status(sub.grant_status),
+                sub.publish_blocked_reason.as_deref().or(sub.trainable_blocked_reason.as_deref())
+                    .map(|r| format!(" — {r}")).unwrap_or_default()
+            ));
+        }
+    } else if report.offline {
+        out.push_str("  visibility  local only\n");
     } else {
-        out.push_str("  visibility  local-only (private; re-run with --submit to upload)\n");
+        out.push_str("  delivery    unconfirmed\n");
     }
     if let Some(raw) = &report.raw_outputs {
         out.push_str(&format!("  raw         {raw}\n"));
@@ -579,7 +537,124 @@ pub fn format_report(report: &EvalReport) -> String {
         .as_ref()
         .and_then(|s| s.raw_artifact_error.as_ref())
     {
-        out.push_str(&format!("  raw upload  failed (run was submitted): {e}\n"));
+        out.push_str(&format!(
+            "  raw upload  failed (private report filed): {e}\n"
+        ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::eval::tests::base_args;
+
+    #[test]
+    fn private_measurement_persists_before_delivery_and_stays_unscored() -> Result<()> {
+        use base64::Engine as _;
+        let mut report: EvalReport = serde_json::from_value(json!({
+            "schema_version": super::super::RECEIPT_SCHEMA_VERSION,
+            "run_id": "local-partial", "model": "private-model",
+            "study": {"id":"private-study","title":"private-title","benchmark":"private-suite",
+                "split":"private-split","max_tokens":128,"seed":42,"harness_required":true,
+                "source":"harness-manifest"},
+            "started_at":"", "ended_at":"",
+            "hardware":{"os":"","arch":"","cpu_cores":0,"backend":"","gpu":"private-device"},
+            "provenance":{"checkpoint":"private-path","raw_digest":""},
+            "metrics":{"questions":1,"answered":0,"graded":0,"grading_status":"ungraded",
+                "completion":"partial","n":0,"passed":0},
+            "offline":false,
+            "raw_samples":[{"item_id":"private-item","expected_answer":"private-answer",
+                "error":"private-error","total_ms":0,"response":""}]
+        }))?;
+        let dir = tempfile::tempdir()?;
+        let (path, digest) = write_outputs(&mut report, dir.path(), false)?;
+        let local_bytes = std::fs::read(&path)?;
+        assert_eq!(sha256(&local_bytes), digest);
+        let saved: EvalReport = serde_json::from_slice(&local_bytes)?;
+        assert!(saved.submission.is_none() && saved.raw_outputs.is_none());
+        assert!(saved.metrics.pass_rate.is_none());
+        assert!(saved.raw_samples.is_empty());
+        assert!(write_outputs(&mut report, dir.path(), false).is_err());
+        assert_eq!(std::fs::read(path)?, local_bytes);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        let aggregate = Artifact::new(
+            &report.run_id,
+            "report",
+            "application/json",
+            summary(&report, &digest)?,
+        )?;
+        let posted = base64::engine::general_purpose::STANDARD
+            .decode(aggregate.request["content"].as_str().unwrap())?;
+        let body: Value = serde_json::from_slice(&posted)?;
+        assert_eq!(body["local_sha256"], digest);
+        assert_eq!(body["metrics"]["completion"], "partial");
+        assert_eq!(body["metrics"]["answered"], 0);
+        assert_eq!(body["local"]["seed"], 42);
+        assert_eq!(body["qualification_status"], "unverified_exploratory");
+        assert_eq!(body["publishable"], false);
+        assert_eq!(body["trainable"], false);
+        assert!(body["engine"].is_null());
+        assert!(body.get("harness_wall_us").is_none());
+        assert!(!body.to_string().contains("private-"));
+        assert!(aggregate.verify_ack(&aggregate.request).is_err());
+        let (first, rest) = posted.split_at(posted.len() / 2);
+        let remaining = consume_chunk(&posted, first)?;
+        assert!(!remaining.is_empty());
+        assert!(consume_chunk(remaining, rest)?.is_empty());
+        assert!(consume_chunk(remaining, &posted).is_err());
+        assert!(consume_chunk(&posted, b"{}").is_err());
+        assert!(aggregate.verify_ack(&json!({})).is_err());
+        assert!(summary(&report, "").is_err());
+        assert!(aggregate
+            .verify_ack(&json!({"pre_registered":true}))
+            .is_err());
+        assert!(Artifact::new("empty", "artifact", "application/x-ndjson", Vec::new()).is_err());
+
+        // Preserve the existing opt-in local raw file separately from the aggregate.
+        let out = dir.path().join("explicit");
+        write_outputs(&mut report, &out, true)?;
+        let raw = std::fs::read_to_string(report.raw_outputs.as_ref().unwrap())?;
+        assert_eq!(raw, raw_jsonl(&report.raw_samples)?);
+        assert!(raw.contains("private-error"));
+        let upload: Value = serde_json::from_slice(&upload_samples(&report.raw_samples)?)?;
+        assert_eq!(upload["error"], "engine error");
+        assert!(!upload.to_string().contains("private-error"));
+        let mut missing = report.clone();
+        missing.study.source = "hanzo-engine-verify".into();
+        assert!(summary(&missing, &digest).is_err());
+        report.offline = true;
+        assert!(summary(&report, &digest).is_err());
+        report.offline = false;
+        report.consent.publish_verified_results = true;
+        assert!(summary(&report, &digest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grants_and_raw_are_independent_of_private_submission() {
+        let mut args = base_args();
+        assert!(validate_submission(&args).is_ok());
+        args.share_raw = true;
+        assert!(validate_submission(&args).is_err());
+        args.submit = true;
+        assert!(validate_submission(&args).is_ok());
+        args.public = true;
+        assert!(validate_submission(&args).is_err());
+        args.public = false;
+        args.trainable = true;
+        assert!(validate_submission(&args).is_err());
+    }
+
+    #[test]
+    fn old_runs_and_experiments_are_readable_without_artifact_claims() -> Result<()> {
+        let legacy: SubmissionReceipt = serde_json::from_value(json!({
+            "run_id": "old", "runs_status": 422, "experiments_status": 409,
+            "visibility": "private", "shared_raw_samples": false,
+        }))?;
+        assert_eq!(legacy.runs_status, Some(422));
+        assert_eq!(legacy.experiments_status, Some(409));
+        assert!(legacy.report_status.is_none() && legacy.report_sha256.is_none());
+        Ok(())
+    }
 }

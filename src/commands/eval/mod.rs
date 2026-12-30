@@ -5,9 +5,8 @@
 //! (`hanzo.verification-receipt/1`), executes offline over strict loopback
 //! (`127.0.0.0/8` / `::1` / `localhost`) with zero redirects and zero auth headers,
 //! computes real streaming SHA-256 over on-disk model/tokenizer/adapter/dataset bytes,
-//! measures real streamed TTFT and usage tokens (zero fabricated metrics), and enforces
-//! 4 strictly independent runtime consent scopes (`--public`, `--share-raw`,
-//! `--contribute-idle`, `--trainable`).
+//! and optionally retains exploratory reports in the active Research project.
+//! Local evaluation cannot score a Cloud run or grant publication or training rights.
 
 mod engine;
 mod integrity;
@@ -58,6 +57,7 @@ pub async fn execute_eval(
     submit_token: Option<&str>,
     use_engine_binary: bool,
 ) -> Result<EvalReport> {
+    submit::validate_submission(args)?;
     let model = args.model.as_deref().unwrap_or("").trim();
     if model.is_empty() {
         bail!("model name cannot be empty (pass a model ID like `hanzo eval zen7`, or use `hanzo eval run|suites|results`)");
@@ -84,6 +84,7 @@ pub async fn execute_eval(
         loopback_client.clone()
     } else {
         reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()
             .context("failed to initialize cloud HTTP client")?
@@ -510,7 +511,14 @@ async fn finalize_report(
     };
 
     let consent = args.consent();
+    // A CLI-computed digest cannot substitute for a missing Engine receipt.
+    let missing_engine_receipt = args.submit
+        && study.source == "hanzo-engine-verify"
+        && existing_canonical_receipt.is_none();
     let verification_receipt = existing_canonical_receipt.or_else(|| {
+        if missing_engine_receipt {
+            return None;
+        }
         integrity::build_canonical_receipt(
             &observed_model,
             &study,
@@ -523,13 +531,22 @@ async fn finalize_report(
         )
     });
 
-    let run_id = format!(
-        "{}-{}-{}-{}",
-        study.benchmark,
-        study.split,
-        observed_model.replace('/', "-"),
-        Utc::now().timestamp_millis()
-    );
+    let run_id = if args.submit {
+        // Model labels and study names can contain local paths. Their opaque ID
+        // identifies this measurement only. It is never a Cloud Eval arm ID.
+        format!(
+            "local-{}",
+            provenance.raw_digest.trim_start_matches("sha256:")
+        )
+    } else {
+        format!(
+            "{}-{}-{}-{}",
+            study.benchmark,
+            study.split,
+            observed_model.replace('/', "-"),
+            Utc::now().timestamp_millis()
+        )
+    };
 
     let mut report = EvalReport {
         schema_version: RECEIPT_SCHEMA_VERSION.to_string(),
@@ -552,20 +569,37 @@ async fn finalize_report(
     };
 
     if args.submit {
-        let base = api_base
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("no Hanzo API origin configured for `--submit`"))?;
-        let token = submit_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("missing authentication token for `--submit`"))?;
-        let receipt = submit::submit_report(api_client, base, token, &report, consent).await?;
-        report.submission = Some(receipt);
-    }
-
-    if let Some(dir) = args.out.as_deref() {
-        if let Err(e) = submit::write_outputs(&mut report, dir) {
+        let dir = submit::output_dir(args)?;
+        let (path, digest) = submit::write_outputs(
+            &mut report,
+            &dir,
+            args.out.is_some() || consent.share_raw_samples,
+        )
+        .context("cannot preserve local measurements, nothing submitted")?;
+        let delivery = async {
+            let base = api_base
+                .map(|s| s.trim_end_matches('/'))
+                .filter(|s| !s.is_empty())
+                .context("no Hanzo API origin configured for --submit")?;
+            let token = submit_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("missing authentication token for --submit")?;
+            submit::submit_report(api_client, base, token, &report, &digest).await
+        }
+        .await
+        .with_context(|| {
+            format!(
+                "private Research delivery unconfirmed, local measurements retained at {}",
+                path.display()
+            )
+        })?;
+        report.submission = Some(delivery);
+        submit::save_delivery(&report, &dir).with_context(|| format!(
+            "private report delivered but could not save delivery receipt, measurements retained at {}", path.display()
+        ))?;
+    } else if let Some(dir) = args.out.as_deref() {
+        if let Err(e) = submit::write_outputs(&mut report, dir, true) {
             let msg = format!("{e:#}");
             eprintln!("warning: outputs not written: {msg}");
             report.output_error = Some(msg);
@@ -613,7 +647,7 @@ pub(crate) async fn run_gen_subcommand(verb: &str, rest: Vec<String>) -> Result<
 }
 
 /// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen|wedge>` and
-/// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw] [--trainable]]`.
+/// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--share-raw]]`.
 pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
     if let Some(sub) = args.subcommand {
         let (verb, rest) = match sub {
@@ -628,6 +662,7 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
         return run_gen_subcommand(verb, rest).await;
     }
 
+    submit::validate_submission(&args)?;
     let project = runtime::discover_cwd_project()?;
     if args.model.is_none() {
         args.model = args
@@ -675,6 +710,18 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             return runtime::emit_plan(&plan, false);
         }
         if !matches!(plan.mode, PlacementMode::Local) {
+            if args.submit
+                && (args.share_raw
+                    || args.manifest.is_some()
+                    || args.weights_path.is_some()
+                    || args.tokenizer_path.is_some()
+                    || args.adapter_path.is_some()
+                    || args.engine_url.is_some()
+                    || args.out.is_some()
+                    || args.contribute_idle)
+            {
+                bail!("Remote diagnostic delivery cannot forward local files, engine settings, idle consent or raw samples");
+            }
             let seam = seam.ok_or_else(|| {
                 anyhow!("remote evaluation requires authentication — run `hanzo login`")
             })?;

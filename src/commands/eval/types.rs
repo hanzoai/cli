@@ -71,13 +71,13 @@ pub enum EvalSubcommand {
 /// Enabling any one scope NEVER implies or enables any other scope.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvalConsent {
-    /// (a) Grant public visibility to verified complete runs (`POST /v1/research/grants`).
+    /// (a) Public grant requested by legacy callers, unsupported for local diagnostics.
     pub publish_verified_results: bool,
-    /// (b) Share raw per-item sample outputs (`attempts[]` + raw artifact upload).
+    /// (b) Separately opt into private upload of per-item outputs.
     pub share_raw_samples: bool,
     /// (c) Opt into local `hanzod` idle compute contribution (requires verified worker receipt).
     pub contribute_idle_compute: bool,
-    /// (d) Participate in distributed training (`POST /v1/research/grants`, `trainable=true`).
+    /// (d) Training grant requested by legacy callers, unsupported for local diagnostics.
     pub participate_distributed_training: bool,
 }
 
@@ -133,15 +133,17 @@ pub struct EvalArgs {
     #[arg(long = "adapter-path", value_name = "FILE")]
     pub adapter_path: Option<PathBuf>,
 
-    /// Submit verified run privately to `/v1/research/runs` & `/v1/research/experiments`
+    /// File a private aggregate in the active IAM project via /v1/research/artifacts.
+    /// Only Cloud Eval can create scored runs. Raw samples require --share-raw.
+    /// Local evidence is saved first under --out or the Hanzo research/wal/eval directory.
     #[arg(long)]
     pub submit: bool,
 
-    /// Consent scope (a): grant public visibility via `POST /v1/research/grants` (requires `--submit`)
+    /// Public grants require a separate authorized action and cannot be issued by local eval.
     #[arg(long, requires = "submit")]
     pub public: bool,
 
-    /// Consent scope (b): share raw sample outputs in `POST /v1/research/experiments` (requires `--submit`)
+    /// Also upload private per-item responses, expected answers and grades (requires --submit).
     #[arg(long = "share-raw", requires = "submit")]
     pub share_raw: bool,
 
@@ -149,7 +151,7 @@ pub struct EvalArgs {
     #[arg(long = "contribute-idle")]
     pub contribute_idle: bool,
 
-    /// Consent scope (d): grant distributed-training consent (`trainable=true`, requires `--submit`)
+    /// Training grants require a separate authorized action and cannot be issued by local eval.
     #[arg(long, requires = "submit")]
     pub trainable: bool,
 
@@ -434,8 +436,22 @@ pub struct EvalMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmissionReceipt {
     pub run_id: String,
-    pub runs_status: u16,
-    pub experiments_status: u16,
+    /// Legacy submissions only. Never infer a scored run from private artifact storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiments_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_status: Option<u16>,
+    /// False signals byte-identical material already present in this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_artifact_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_status: Option<u16>,
     pub visibility: String,
@@ -449,7 +465,7 @@ pub struct SubmissionReceipt {
     /// Status of the raw-outputs artifact upload; present only with `--share-raw`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_artifact_status: Option<u16>,
-    /// Why the upload failed, when `--share-raw` was asked and it did; the run itself was posted.
+    /// Why the upload failed, when the private aggregate was already filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_artifact_error: Option<String>,
 }
@@ -481,7 +497,7 @@ pub struct EvalReport {
     /// Why `--out` could not be written, when it could not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_error: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub raw_samples: Vec<EvalSample>,
 }
 
