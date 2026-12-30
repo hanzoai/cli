@@ -69,7 +69,7 @@ async fn p0_1_executes_all_24_items_and_rejects_nonempty_wrong_answers() {
 
     let mut args = base_args();
     args.manifest = Some(manifest_path);
-    let report = execute_eval(&args, &engine_url, None, None, false)
+    let report = execute_eval(&args, &engine_url, None, None)
         .await
         .expect("24-item eval runs cleanly");
 
@@ -127,7 +127,8 @@ async fn p0_2_computes_real_disk_sha256_and_fails_closed_on_missing_artifact() {
     let (sh2, _) = sha256_weights_path(&shard_dir).unwrap();
     assert_ne!(sh1, sh2);
 
-    // Wired into execute_eval: real disk hashes populate provenance AND canonical receipt
+    // The requested files are local observations. The Engine has not bound
+    // its served model to those files.
     let (engine_url, _) = spawn_mock_server(|req| {
         if req.path == "/v1/models/verify" {
             return (404, None, json!({}));
@@ -152,20 +153,18 @@ async fn p0_2_computes_real_disk_sha256_and_fails_closed_on_missing_artifact() {
     args.tokenizer_path = Some(tok_file.clone());
     args.adapter_path = Some(adapter_file.clone());
     args.out = Some(dir.path().join("out"));
-    let report = execute_eval(&args, &engine_url, None, None, false)
+    let report = execute_eval(&args, &engine_url, None, None)
         .await
         .expect("eval hashes real files on disk");
+    let local = report.local_files.as_ref().unwrap();
+    assert_eq!(local.weights_sha256.as_deref(), Some(w_sha.as_str()));
+    assert_eq!(local.weights_scheme.as_deref(), Some("file"));
     assert_eq!(
-        report.provenance.model_sha256.as_deref(),
-        Some(w_sha.as_str())
-    );
-    assert_eq!(report.provenance.weights_scheme.as_deref(), Some("file"));
-    assert_eq!(
-        report.provenance.tokenizer_sha256.as_deref(),
+        local.tokenizer_sha256.as_deref(),
         Some(sha256_file(&tok_file).unwrap().as_str())
     );
     assert_eq!(
-        report.provenance.adapter_sha256.as_deref(),
+        local.adapter_sha256.as_deref(),
         Some(sha256_file(&adapter_file).unwrap().as_str())
     );
     // Canonical receipt written and self-verified through `commands::receipt::read`
@@ -176,12 +175,16 @@ async fn p0_2_computes_real_disk_sha256_and_fails_closed_on_missing_artifact() {
     assert_eq!(rcpt["schema"], CANONICAL_RECEIPT_SCHEMA);
     let verified = receipt::read(rcpt).expect("emitted receipt passes strict reader");
     assert!(verified.verified);
-    assert_eq!(verified.weights_sha256.as_deref(), Some(w_sha.as_str()));
+    assert!(verified.weights_sha256.is_none());
+    assert!(verified.tokenizer_sha256.is_none());
+    assert!(report.provenance.model_sha256.is_none());
+    assert!(report.provenance.tokenizer_sha256.is_none());
+    assert!(report.provenance.adapter_sha256.is_none());
 
     // Missing explicit weights file MUST fail closed (never hash model name)
     let mut missing = base_args();
     missing.weights_path = Some(dir.path().join("does-not-exist.gguf"));
-    assert!(execute_eval(&missing, &engine_url, None, None, false)
+    assert!(execute_eval(&missing, &engine_url, None, None)
         .await
         .is_err());
 }
@@ -209,9 +212,7 @@ async fn p0_3_non_streaming_prompt_ms_never_conflated_with_ttft() {
     .await;
     let mut args = base_args();
     args.samples = Some(1);
-    let report = execute_eval(&args, &engine_url, None, None, false)
-        .await
-        .unwrap();
+    let report = execute_eval(&args, &engine_url, None, None).await.unwrap();
     // prompt_ms MUST NOT be fabricated into ttft_ms, and n=1 MUST NOT invent a CI
     assert!(report.metrics.ttft_ms.is_none());
     assert!(report.metrics.prefill_tok_per_sec.is_some());
@@ -238,7 +239,7 @@ async fn p0_4_consumes_canonical_verify_endpoint_and_fails_closed_on_tampered_re
     })
     .await;
 
-    let report = execute_eval(&base_args(), &engine_url, None, None, false)
+    let report = execute_eval(&base_args(), &engine_url, None, None)
         .await
         .expect("canonical /v1/models/verify receipt accepted");
     assert_eq!(report.study.source, "hanzo-engine-verify");
@@ -272,7 +273,7 @@ async fn p0_4_consumes_canonical_verify_endpoint_and_fails_closed_on_tampered_re
         )
     })
     .await;
-    let err = execute_eval(&base_args(), &bad_engine, None, None, false)
+    let err = execute_eval(&base_args(), &bad_engine, None, None)
         .await
         .expect_err("tampered canonical receipt must fail closed");
     assert!(err.to_string().contains("verification-receipt"));
@@ -285,7 +286,7 @@ async fn p0_4_consumes_canonical_verify_endpoint_and_fails_closed_on_tampered_re
         (404, None, json!({}))
     })
     .await;
-    let redir_err = execute_eval(&base_args(), &redir_engine, None, None, false)
+    let redir_err = execute_eval(&base_args(), &redir_engine, None, None)
         .await
         .expect_err("redirect on /v1/models/verify must fail closed");
     assert!(redir_err.to_string().contains("redirect"));

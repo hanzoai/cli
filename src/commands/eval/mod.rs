@@ -55,9 +55,9 @@ pub async fn execute_eval(
     engine_url_raw: &str,
     api_base: Option<&str>,
     submit_token: Option<&str>,
-    use_engine_binary: bool,
 ) -> Result<EvalReport> {
     submit::validate_submission(args)?;
+    validate_selection(args)?;
     let model = args.model.as_deref().unwrap_or("").trim();
     if model.is_empty() {
         bail!("model name cannot be empty (pass a model ID like `hanzo eval zen7`, or use `hanzo eval run|suites|results`)");
@@ -107,6 +107,17 @@ pub async fn execute_eval(
                 .with_context(|| format!("invalid harness manifest JSON in {}", path.display()))?;
             m.validate()
                 .with_context(|| format!("invalid harness manifest {}", path.display()))?;
+            if args
+                .study
+                .as_deref()
+                .is_some_and(|s| s.trim() != m.study_id)
+                || args
+                    .suite
+                    .as_deref()
+                    .is_some_and(|s| s.trim() != m.benchmark)
+            {
+                bail!("Selected study or suite disagrees with the supplied manifest");
+            }
             if !is_valid_sha256_digest(&m.dataset_digest)
                 || !is_valid_sha256_digest(&m.prompt_digest)
             {
@@ -133,172 +144,45 @@ pub async fn execute_eval(
             source: "harness-manifest".to_string(),
         };
         (m.items, study, Some(m.harness_commit), params)
-    } else if let Some(study_id) = args
-        .study
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        // Try loopback canonical `POST /v1/models/verify` FIRST (single source of truth).
-        let canonical = engine::try_loopback_verify_endpoint(
-            &loopback_client,
-            &engine_url,
-            model,
-            study_id,
-            None,
-            256,
-            consent.share_raw_samples,
-        )
-        .await?;
-        let rec = match canonical {
-            Some(r) => r,
-            None => {
-                if !use_engine_binary {
-                    bail!(
-                        "study `{study_id}` requires a revision-pinned `--manifest <FILE>` or canonical `/v1/models/verify` receipt (refusing to run a smoke probe under `{study_id}`)"
-                    );
-                }
-                let Some(bin_rec) = engine::try_local_engine_binary(model, study_id, &engine_url)
-                else {
-                    bail!(
-                        "study `{study_id}` requires a revision-pinned `--manifest <FILE>` or local `hanzo-engine eval` harness"
-                    );
-                };
-                bin_rec
-            }
-        };
-        let hardware = detect_hardware();
-        let now = Utc::now().to_rfc3339();
-        let study = StudySpec {
-            id: study_id.to_string(),
-            title: study_id.to_string(),
-            benchmark: study_id.to_string(),
-            split: "all".to_string(),
-            max_tokens: 256,
-            temperature: 0.0,
-            seed: None,
-            prompt_digest: rec.prompt_digest,
-            dataset_digest: rec.dataset_digest,
-            harness_required: true,
-            source: "hanzo-engine-verify".to_string(),
-        };
-        let mut bin_art = types::ObservedArtifact {
-            model_id: rec.model_id,
-            quantization: rec.quantization,
-            context_length: rec.context_length,
-            model_sha256: rec.model_sha256,
-            weights_scheme: rec.weights_scheme,
-            tokenizer_sha256: rec.tokenizer_sha256,
-            adapter_sha256: rec.adapter_sha256,
-            engine_revision: rec.engine_revision,
-        };
-        if let Some(wp) = args.weights_path.as_deref() {
-            let (d, s) = sha256_weights_path(wp)?;
-            bin_art.model_sha256 = Some(d);
-            bin_art.weights_scheme = Some(s.to_string());
-        }
-        if let Some(tp) = args.tokenizer_path.as_deref() {
-            bin_art.tokenizer_sha256 = Some(sha256_file(tp)?);
-        }
-        if let Some(ap) = args.adapter_path.as_deref() {
-            bin_art.adapter_sha256 = Some(sha256_file(ap)?);
-        }
-        return finalize_report(
-            args,
-            &api_client,
-            api_base,
-            submit_token,
-            model,
-            study,
-            hardware,
-            now.clone(),
-            now,
-            rec.questions,
-            rec.samples,
-            bin_art,
-            rec.harness_commit,
-            rec.canonical_receipt,
-            idle_compute_authorized,
-        )
-        .await;
     } else {
-        // Check if the loopback engine natively exposes canonical `POST /v1/models/verify`
-        // for the selected quick suite (zero-sample override only).
+        let suite_id = args
+            .study
+            .as_deref()
+            .or(args.suite.as_deref())
+            .map(str::trim)
+            .unwrap_or("quick-perf");
         if args.samples.is_none() {
-            let suite_id = args
-                .suite
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("quick-perf");
+            let clock = HarnessClock::start();
             if let Some(rec) = engine::try_loopback_verify_endpoint(
                 &loopback_client,
                 &engine_url,
                 model,
                 suite_id,
-                None,
-                128,
+                if args.study.is_some() { 256 } else { 128 },
                 consent.share_raw_samples,
             )
             .await?
             {
-                let hardware = detect_hardware();
-                let now = Utc::now().to_rfc3339();
-                let study = StudySpec {
-                    id: suite_id.to_string(),
-                    title: format!("Canonical Engine Verification ({suite_id})"),
-                    benchmark: suite_id.to_string(),
-                    split: "canonical".to_string(),
-                    max_tokens: 128,
-                    temperature: 0.0,
-                    seed: None,
-                    prompt_digest: rec.prompt_digest,
-                    dataset_digest: rec.dataset_digest,
-                    harness_required: false,
-                    source: "hanzo-engine-verify".to_string(),
-                };
-                let mut art = types::ObservedArtifact {
-                    model_id: rec.model_id,
-                    quantization: rec.quantization,
-                    context_length: rec.context_length,
-                    model_sha256: rec.model_sha256,
-                    weights_scheme: rec.weights_scheme,
-                    tokenizer_sha256: rec.tokenizer_sha256,
-                    adapter_sha256: rec.adapter_sha256,
-                    engine_revision: rec.engine_revision,
-                };
-                if let Some(wp) = args.weights_path.as_deref() {
-                    let (d, s) = sha256_weights_path(wp)?;
-                    art.model_sha256 = Some(d);
-                    art.weights_scheme = Some(s.to_string());
-                }
-                if let Some(tp) = args.tokenizer_path.as_deref() {
-                    art.tokenizer_sha256 = Some(sha256_file(tp)?);
-                }
-                if let Some(ap) = args.adapter_path.as_deref() {
-                    art.adapter_sha256 = Some(sha256_file(ap)?);
-                }
-                return finalize_report(
+                return finalize_engine(
                     args,
                     &api_client,
                     api_base,
                     submit_token,
                     model,
-                    study,
-                    hardware,
-                    now.clone(),
-                    now,
-                    rec.questions,
-                    rec.samples,
-                    art,
-                    rec.harness_commit,
-                    rec.canonical_receipt,
+                    suite_id,
+                    rec,
+                    clock.finish(),
                     idle_compute_authorized,
                 )
                 .await;
             }
         }
 
+        // The only local fallback is the quick diagnostic. A different study
+        // cannot be reproduced by changing either the harness or the panel.
+        if !quick_diagnostic(args) {
+            bail!("This study or suite requires a revision-pinned --manifest or a canonical /v1/models/verify receipt");
+        }
         let items = integrity::quick_perf_items();
         let prompt_digest = integrity::sha256_prefixed(&serde_json::to_string(
             &items
@@ -329,16 +213,8 @@ pub async fn execute_eval(
     };
 
     let hardware = detect_hardware();
-    let started_at = Utc::now().to_rfc3339();
-    let mut observed = engine::inspect_local_artifact(
-        &loopback_client,
-        &engine_url,
-        model,
-        args.weights_path.as_deref(),
-        args.tokenizer_path.as_deref(),
-        args.adapter_path.as_deref(),
-    )
-    .await?;
+    let inventory = engine::query_loopback_models(&loopback_client, &engine_url, model).await?;
+    let files = check_files(args, &inventory)?;
 
     let questions = items.len();
     let run_count = args
@@ -347,24 +223,23 @@ pub async fn execute_eval(
         .unwrap_or(questions);
 
     let mut samples = Vec::with_capacity(run_count);
+    let mut identity = engine::Responses::default();
+    let clock = HarnessClock::start();
     for item in items.iter().take(run_count) {
-        let (sample, rev, obs_model) = engine::run_loopback_item(
+        let sample = engine::run_loopback_item(
             &loopback_client,
             &engine_url,
             model,
             study.max_tokens,
             &params,
             item,
+            &mut identity,
         )
-        .await;
-        if let Some(r) = rev {
-            observed.engine_revision = Some(r);
-        }
-        if let Some(m) = obs_model {
-            observed.model_id = Some(m);
-        }
+        .await?;
         samples.push(sample);
     }
+    let interval = clock.finish();
+    let observed = identity.finish();
 
     if harness_commit
         .as_deref()
@@ -375,7 +250,6 @@ pub async fn execute_eval(
         harness_commit = None;
     }
 
-    let ended_at = Utc::now().to_rfc3339();
     finalize_report(
         args,
         &api_client,
@@ -384,13 +258,235 @@ pub async fn execute_eval(
         model,
         study,
         hardware,
-        started_at,
-        ended_at,
+        interval,
+        files,
         questions,
         samples,
         observed,
         harness_commit,
         None,
+        idle_compute_authorized,
+    )
+    .await
+}
+
+fn quick_diagnostic(args: &EvalArgs) -> bool {
+    args.study.is_none()
+        && args
+            .suite
+            .as_deref()
+            .is_none_or(|suite| suite.trim() == "quick-perf")
+}
+
+fn validate_selection(args: &EvalArgs) -> Result<()> {
+    if args.samples == Some(0) {
+        bail!("--samples must be positive");
+    }
+    if args.study.as_deref().is_some_and(|s| s.trim().is_empty())
+        || args.suite.as_deref().is_some_and(|s| s.trim().is_empty())
+    {
+        bail!("An explicit --study or --suite cannot be empty");
+    }
+    if args.manifest.is_none() {
+        if args.suite.as_deref().is_some_and(|s| s.contains(',')) {
+            bail!("Select one --suite per evaluation");
+        }
+        if args.study.is_some() && args.suite.is_some() {
+            bail!("Select a single --study or --suite");
+        }
+        if args.samples.is_some() && !quick_diagnostic(args) {
+            bail!("A sample limit on a named benchmark requires a revision-pinned --manifest");
+        }
+    }
+    Ok(())
+}
+
+/// Return a display label only for a multi-benchmark plan. The executable
+/// selector must always name one suite, even on a remote worker.
+fn select_project_suite(args: &mut EvalArgs, benchmarks: &[String]) -> Result<Option<String>> {
+    if args.suite.is_none() && args.study.is_none() && args.manifest.is_none() {
+        match benchmarks {
+            [] => {}
+            [one] => args.suite = Some(one.trim().to_owned()),
+            _ if args.exec.dry_run && args.samples.is_none() => {
+                return Ok(Some(benchmarks.join(",")));
+            }
+            _ => bail!("Project declares multiple benchmarks. Select one --suite, --study or --manifest. For a smoke sample, specify --suite quick-perf"),
+        }
+    }
+    validate_selection(args)?;
+    Ok(None)
+}
+
+/// The CLI clock brackets dispatch and response, including transport.
+/// Device execution times belong to the Engine receipt.
+struct HarnessClock {
+    started_at: String,
+    monotonic: std::time::Instant,
+}
+
+struct Interval {
+    started_at: String,
+    ended_at: String,
+    wall_us: Option<u64>,
+}
+
+impl HarnessClock {
+    fn start() -> Self {
+        Self {
+            started_at: Utc::now().to_rfc3339(),
+            monotonic: std::time::Instant::now(),
+        }
+    }
+
+    fn finish(self) -> Interval {
+        let elapsed = std::time::Instant::now().checked_duration_since(self.monotonic);
+        Interval {
+            started_at: self.started_at,
+            ended_at: Utc::now().to_rfc3339(),
+            wall_us: elapsed.and_then(|d| u64::try_from(d.as_micros()).ok()),
+        }
+    }
+}
+
+/// File paths supplied to this CLI describe local bytes. They cannot fill a
+/// missing Engine identity, including adapters absent from the v1 receipt.
+fn check_files(
+    args: &EvalArgs,
+    measured: &types::ObservedArtifact,
+) -> Result<Option<types::LocalFiles>> {
+    if args.weights_path.is_none() && args.tokenizer_path.is_none() && args.adapter_path.is_none() {
+        return Ok(None);
+    }
+    let mut files = types::LocalFiles::default();
+    if let Some(path) = args.weights_path.as_deref() {
+        let (digest, scheme) = sha256_weights_path(path)?;
+        if let Some(expected) = &measured.model_sha256 {
+            if expected != &digest || measured.weights_scheme.as_deref() != Some(scheme) {
+                bail!("local weights or hash scheme disagree with the Engine receipt");
+            }
+        }
+        files.weights_sha256 = Some(digest);
+        files.weights_scheme = Some(scheme.to_owned());
+    }
+    if let Some(path) = args.tokenizer_path.as_deref() {
+        let digest = sha256_file(path)?;
+        if measured
+            .tokenizer_sha256
+            .as_ref()
+            .is_some_and(|d| d != &digest)
+        {
+            bail!("local tokenizer disagrees with the Engine receipt");
+        }
+        files.tokenizer_sha256 = Some(digest);
+    }
+    if let Some(path) = args.adapter_path.as_deref() {
+        let digest = sha256_file(path)?;
+        if measured
+            .adapter_sha256
+            .as_ref()
+            .is_some_and(|d| d != &digest)
+        {
+            bail!("local adapter disagrees with the Engine receipt");
+        }
+        files.adapter_sha256 = Some(digest);
+    }
+    Ok(Some(files))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_engine(
+    args: &EvalArgs,
+    client: &reqwest::Client,
+    api_base: Option<&str>,
+    submit_token: Option<&str>,
+    model: &str,
+    suite: &str,
+    rec: types::ParsedEngineReceipt,
+    interval: Interval,
+    idle_compute_authorized: bool,
+) -> Result<EvalReport> {
+    let doc = rec
+        .canonical_receipt
+        .as_ref()
+        .context("missing Engine receipt")?;
+    let observed = types::ObservedArtifact {
+        model_id: rec.model_id,
+        engine_version: None,
+        served_engine: None,
+        quantization: rec.quantization,
+        context_length: rec.context_length,
+        model_sha256: rec.model_sha256,
+        weights_scheme: rec.weights_scheme,
+        tokenizer_sha256: rec.tokenizer_sha256,
+        adapter_sha256: rec.adapter_sha256,
+        engine_revision: rec.engine_revision,
+    };
+    let checked = if !observed
+        .model_id
+        .as_deref()
+        .is_some_and(|id| engine::matches_model(model, id))
+        || doc["suite"]["id"] != suite
+    {
+        Err(anyhow!(
+            "Engine receipt does not match the requested model or suite"
+        ))
+    } else {
+        check_files(args, &observed)
+    };
+    let files = match checked {
+        Ok(files) => files,
+        Err(error) => {
+            if args.out.is_some() || args.submit {
+                return Err(match submit::retain_rejected(args, doc) {
+                    Ok(path) => error.context(format!(
+                        "Engine measurement rejected. Original receipt retained at {}",
+                        path.display()
+                    )),
+                    Err(save) => error.context(format!(
+                        "Engine measurement rejected. Could not preserve receipt: {save}"
+                    )),
+                });
+            }
+            return Err(error);
+        }
+    };
+    let named_study = args.study.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let study = StudySpec {
+        id: suite.to_owned(),
+        title: if named_study {
+            suite.to_owned()
+        } else {
+            format!("Canonical Engine Verification ({suite})")
+        },
+        benchmark: suite.to_owned(),
+        split: if named_study { "all" } else { "canonical" }.to_owned(),
+        max_tokens: if named_study { 256 } else { 128 },
+        temperature: 0.0,
+        seed: None,
+        // Native v1 reports the dataset digest, with no independent prompt digest.
+        prompt_digest: rec
+            .prompt_digest
+            .filter(|d| Some(d) != rec.dataset_digest.as_ref()),
+        dataset_digest: rec.dataset_digest,
+        harness_required: named_study,
+        source: "hanzo-engine-verify".to_owned(),
+    };
+    finalize_report(
+        args,
+        client,
+        api_base,
+        submit_token,
+        model,
+        study,
+        detect_hardware(),
+        interval,
+        files,
+        rec.questions,
+        rec.samples,
+        observed,
+        rec.harness_commit,
+        rec.canonical_receipt,
         idle_compute_authorized,
     )
     .await
@@ -405,8 +501,8 @@ async fn finalize_report(
     model: &str,
     study: StudySpec,
     hardware: HardwareProvenance,
-    started_at: String,
-    ended_at: String,
+    interval: Interval,
+    local_files: Option<types::LocalFiles>,
     questions: usize,
     samples: Vec<EvalSample>,
     observed: types::ObservedArtifact,
@@ -414,6 +510,11 @@ async fn finalize_report(
     existing_canonical_receipt: Option<Value>,
     idle_compute_authorized: bool,
 ) -> Result<EvalReport> {
+    let Interval {
+        started_at,
+        ended_at,
+        wall_us: harness_wall_us,
+    } = interval;
     let succeeded: Vec<&EvalSample> = samples.iter().filter(|s| s.error.is_none()).collect();
     let answered = succeeded.len();
     let graded = succeeded.iter().filter(|s| s.passed.is_some()).count();
@@ -499,6 +600,8 @@ async fn finalize_report(
     // NEVER hash model/tokenizer label strings — keep unverified digests as None.
     let provenance = EvalProvenance {
         checkpoint: observed_model.clone(),
+        requested_model: (model != observed_model).then(|| model.to_owned()),
+        served_engine: observed.served_engine,
         quantization: observed.quantization,
         context_length: observed.context_length,
         model_sha256: observed.model_sha256,
@@ -511,16 +614,14 @@ async fn finalize_report(
     };
 
     let consent = args.consent();
-    // A CLI-computed digest cannot substitute for a missing Engine receipt.
-    let missing_engine_receipt = args.submit
-        && study.source == "hanzo-engine-verify"
-        && existing_canonical_receipt.is_none();
+    anyhow::ensure!(
+        study.source != "hanzo-engine-verify" || existing_canonical_receipt.is_some(),
+        "missing Engine receipt"
+    );
     let verification_receipt = existing_canonical_receipt.or_else(|| {
-        if missing_engine_receipt {
-            return None;
-        }
         integrity::build_canonical_receipt(
             &observed_model,
+            observed.engine_version.as_deref()?,
             &study,
             &provenance,
             &started_at,
@@ -555,6 +656,8 @@ async fn finalize_report(
         study,
         started_at,
         ended_at,
+        harness_wall_us,
+        local_files,
         hardware,
         provenance,
         metrics,
@@ -607,6 +710,59 @@ async fn finalize_report(
     }
 
     Ok(report)
+}
+
+fn remote_command(args: &EvalArgs) -> Result<String> {
+    submit::validate_submission(args)?;
+    validate_selection(args)?;
+    if args.share_raw {
+        bail!(
+            "--share-raw requires local evaluation. Remote jobs cannot request sample disclosure"
+        );
+    }
+    if args.contribute_idle {
+        bail!("Remote evaluation cannot forward local idle compute consent");
+    }
+    if args.out.is_some()
+        || args.manifest.is_some()
+        || args.weights_path.is_some()
+        || args.tokenizer_path.is_some()
+        || args.adapter_path.is_some()
+        || args.engine_url.is_some()
+    {
+        bail!("remote evaluation cannot honor local file or engine options");
+    }
+    let model = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .context("a model ID is required for remote evaluation")?;
+    // Keep user-supplied labels as individual arguments. In particular a model
+    // or study name cannot append a consent flag on the worker.
+    let mut argv = vec![
+        "hanzo".into(),
+        "science".into(),
+        "eval".into(),
+        model.into(),
+    ];
+    for (flag, value) in [("--suite", &args.suite), ("--study", &args.study)] {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            anyhow::ensure!(!value.starts_with('-'), "invalid {flag} value");
+            argv.extend([flag.to_owned(), value.to_owned()]);
+        }
+    }
+    // The worker may have its own hanzo.toml. Bind the submitter's selection.
+    if args.suite.is_none() && args.study.is_none() {
+        argv.extend(["--suite".to_owned(), "quick-perf".to_owned()]);
+    }
+    if let Some(count) = args.samples {
+        argv.extend(["--samples".to_owned(), count.to_string()]);
+    }
+    if args.submit {
+        argv.push("--submit".into());
+    }
+    crate::commands::gpu::format_shell_command(&argv)
 }
 
 fn resolve_engine_url(explicit: Option<&str>) -> String {
@@ -671,13 +827,13 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             .clone()
             .or_else(|| project.as_ref().and_then(|p| p.config.model.name.clone()));
     }
-    if args.suite.is_none() {
-        if let Some(ref proj) = project {
-            if !proj.config.science.benchmarks.is_empty() {
-                args.suite = Some(proj.config.science.benchmarks.join(","));
-            }
-        }
-    }
+    let suite_preview = select_project_suite(
+        &mut args,
+        project
+            .as_ref()
+            .map(|p| p.config.science.benchmarks.as_slice())
+            .unwrap_or_default(),
+    )?;
 
     if args.exec.has_placement_override() {
         let req = args.exec.to_request_with_project(
@@ -692,7 +848,10 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             if args.exec.json {
                 let mut v = serde_json::to_value(&plan)?;
                 if let Some(obj) = v.as_object_mut() {
-                    if let Some(ref suite) = args.suite {
+                    if let Some(ref label) = suite_preview {
+                        obj.insert("suite".to_string(), json!(label));
+                        obj.insert("selection_required".to_string(), json!(true));
+                    } else if let Some(ref suite) = args.suite {
                         obj.insert("suite".to_string(), json!(suite));
                     }
                     if let Some(ref proj) = project {
@@ -707,53 +866,16 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&v)?);
                 return Ok(());
             }
+            if suite_preview.is_some() {
+                eprintln!("Select one --suite, --study or --manifest before running this plan.");
+            }
             return runtime::emit_plan(&plan, false);
         }
         if !matches!(plan.mode, PlacementMode::Local) {
-            if args.submit
-                && (args.share_raw
-                    || args.manifest.is_some()
-                    || args.weights_path.is_some()
-                    || args.tokenizer_path.is_some()
-                    || args.adapter_path.is_some()
-                    || args.engine_url.is_some()
-                    || args.out.is_some()
-                    || args.contribute_idle)
-            {
-                bail!("Remote diagnostic delivery cannot forward local files, engine settings, idle consent or raw samples");
-            }
             let seam = seam.ok_or_else(|| {
                 anyhow!("remote evaluation requires authentication — run `hanzo login`")
             })?;
-            let model_name = args
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("model ID is required for `hanzo science eval`"))?;
-            let mut cmd = format!("hanzo science eval {model_name}");
-            if let Some(suite) = args
-                .suite
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                cmd.push_str(&format!(" --suite {suite}"));
-            }
-            if let Some(study) = args
-                .study
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                cmd.push_str(&format!(" --study {study}"));
-            }
-            if let Some(samples) = args.samples {
-                cmd.push_str(&format!(" --samples {samples}"));
-            }
-            if args.submit {
-                cmd.push_str(" --submit");
-            }
+            let cmd = remote_command(&args)?;
             let out = dispatch_gpu_queue(
                 &seam,
                 &GpuQueueDispatchOptions {
@@ -799,19 +921,12 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
         }
     };
     let engine_url = resolve_engine_url(args.engine_url.as_deref());
-    let report = execute_eval(
-        &args,
-        &engine_url,
-        api_origin.as_deref(),
-        token.as_deref(),
-        true,
-    )
-    .await?;
+    let report = execute_eval(&args, &engine_url, api_origin.as_deref(), token.as_deref()).await?;
 
     if args.exec.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", format_report(&report));
     }
-    Ok(())
+    report.check_outcome(args.samples)
 }

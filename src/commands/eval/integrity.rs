@@ -115,8 +115,8 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Hash local model weights on disk: single file -> `("sha256:...", "file")`, or directory of
-/// weight shards -> deterministic `("sha256:...", "sharded-manifest")`.
+/// Match Engine Measured::weights_sha256. One weight file uses its own
+/// digest. Several use bare digest, two spaces and basename in path order.
 /// Strictly fails closed if missing, empty, or unreadable (NEVER hashes model labels).
 pub fn sha256_weights_path(path: &Path) -> Result<(String, &'static str)> {
     let meta = std::fs::metadata(path)
@@ -131,41 +131,38 @@ pub fn sha256_weights_path(path: &Path) -> Result<(String, &'static str)> {
         );
     }
 
-    let mut shards: Vec<(String, PathBuf, u64)> = Vec::new();
-    collect_weight_shards(path, path, &mut shards)?;
+    let mut shards = Vec::new();
+    collect_weight_shards(path, &mut shards)?;
     if shards.is_empty() {
         bail!(
             "cannot hash model weights {}: directory contains no weight files",
             path.display()
         );
     }
-    shards.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut manifest = Sha256::new();
-    for (rel, full, size) in shards {
-        let digest = sha256_file(&full)?;
-        manifest.update(rel.as_bytes());
-        manifest.update(b"\0");
-        manifest.update(digest.as_bytes());
-        manifest.update(b"\0");
-        manifest.update(size.to_string().as_bytes());
-        manifest.update(b"\n");
+    if let [only] = &shards[..] {
+        return Ok((sha256_file(only)?, "file"));
     }
-    let digest = manifest.finalize();
-    let mut hex = String::with_capacity(7 + digest.len() * 2);
-    hex.push_str("sha256:");
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+    shards.sort();
+    let mut names = std::collections::HashSet::new();
+    let mut manifest = String::new();
+    for shard in &shards {
+        let name = shard
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid shard name")?;
+        if name.contains(['\r', '\n']) || !names.insert(name) {
+            bail!("ambiguous weight shard name");
+        }
+        let digest = sha256_file(shard)?;
+        manifest.push_str(digest.trim_start_matches("sha256:"));
+        manifest.push_str("  ");
+        manifest.push_str(name);
+        manifest.push('\n');
     }
-    Ok((hex, "sharded-manifest"))
+    Ok((sha256_prefixed(&manifest), "sharded-manifest"))
 }
 
-fn collect_weight_shards(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf, u64)>,
-) -> Result<()> {
+fn collect_weight_shards(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("cannot read weights directory {}", dir.display()))?;
     for entry in entries {
@@ -173,19 +170,14 @@ fn collect_weight_shards(
         let p = entry.path();
         let meta = entry.metadata()?;
         if meta.is_dir() {
-            collect_weight_shards(root, &p, out)?;
+            collect_weight_shards(&p, out)?;
         } else if meta.is_file() {
             let ext_ok = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| WEIGHT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
             if ext_ok {
-                let rel = p
-                    .strip_prefix(root)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.push((rel, p, meta.len()));
+                out.push(p);
             }
         }
     }
@@ -423,6 +415,7 @@ pub fn detect_hardware() -> HardwareProvenance {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_canonical_receipt(
     model_id: &str,
+    engine_version: &str,
     study: &StudySpec,
     provenance: &EvalProvenance,
     started_at: &str,
@@ -470,7 +463,7 @@ pub(super) fn build_canonical_receipt(
             sha256: sha.to_string(),
             scheme: receipt::WeightsScheme::ShardedManifest,
         }),
-        (Some(sha), _) => Some(receipt::Weights {
+        (Some(sha), Some("file")) => Some(receipt::Weights {
             sha256: sha.to_string(),
             scheme: receipt::WeightsScheme::File,
         }),
@@ -493,7 +486,7 @@ pub(super) fn build_canonical_receipt(
                 id: s.item_id.clone(),
                 prompt_tokens: s.prompt_tokens,
                 completion_tokens: s.completion_tokens,
-                cached_prompt_tokens: None,
+                cached_prompt_tokens: s.cached_prompt_tokens,
                 ttft_us: s
                     .ttft_us
                     .or_else(|| s.ttft_ms.map(|m| m.saturating_mul(1000))),
@@ -507,10 +500,7 @@ pub(super) fn build_canonical_receipt(
         .collect();
 
     let run = receipt::Run {
-        engine_version: provenance
-            .engine_revision
-            .clone()
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+        engine_version: engine_version.to_owned(),
         engine_revision: provenance.engine_revision.clone(),
         model_id: model_id.to_string(),
         weights,

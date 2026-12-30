@@ -101,7 +101,7 @@ pub(super) fn summary(report: &EvalReport, local_sha256: &str) -> Result<Vec<u8>
             "max_tokens": doc["sampling"]["max_tokens"],
         }));
     }
-    Ok(serde_json::to_vec(&json!({
+    let mut body = json!({
         "schema": "hanzo.local-eval-report/1",
         "run_id": report.run_id,
         "mode": "exploratory",
@@ -122,8 +122,18 @@ pub(super) fn summary(report: &EvalReport, local_sha256: &str) -> Result<Vec<u8>
             "temperature": study.temperature,
             "requested_max_tokens": study.max_tokens,
         },
+        "harness_wall_us": report.harness_wall_us,
         "metrics": report.metrics,
-    }))?)
+    });
+    if let Some(served) = &p.served_engine {
+        anyhow::ensure!(
+            !is_engine,
+            "Unexpected response identity on a native receipt"
+        );
+        served.validate()?;
+        body["local"]["served_engine"] = json!(served);
+    }
+    Ok(serde_json::to_vec(&body)?)
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -358,6 +368,19 @@ fn private_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep the original Engine document for diagnosis, outside all upload paths.
+pub(super) fn retain_rejected(
+    args: &super::types::EvalArgs,
+    doc: &Value,
+) -> Result<std::path::PathBuf> {
+    let dir = output_dir(args)?;
+    private_dir(&dir)?;
+    let bytes = serde_json::to_vec_pretty(doc)?;
+    let path = dir.join(format!("{}.rejected-engine.json", sha256(&bytes)));
+    save(&path, &bytes)?;
+    Ok(path)
+}
+
 pub(super) fn write_outputs(
     report: &mut EvalReport,
     dir: &std::path::Path,
@@ -463,6 +486,15 @@ pub fn format_report(report: &EvalReport) -> String {
         report.provenance.raw_digest
     ));
 
+    if let Some(us) = report.harness_wall_us {
+        out.push_str(&format!(
+            "  harness     {us} µs elapsed including transport\n"
+        ));
+    }
+    if report.local_files.is_some() {
+        out.push_str("  local files recorded separately from Engine identity\n");
+    }
+
     let pass_line = match (report.metrics.pass_rate, &report.metrics.pass_rate_ci) {
         (Some(pr), Some(ci)) if report.metrics.graded > 1 => format!(
             "{:.1}% (n={} · 95% Wilson CI [{:.1}%, {:.1}%])",
@@ -537,9 +569,7 @@ pub fn format_report(report: &EvalReport) -> String {
         .as_ref()
         .and_then(|s| s.raw_artifact_error.as_ref())
     {
-        out.push_str(&format!(
-            "  raw upload  failed (private report filed): {e}\n"
-        ));
+        out.push_str(&format!("  raw upload  failed (aggregate retained): {e}\n"));
     }
     out
 }
@@ -595,7 +625,7 @@ mod tests {
         assert_eq!(body["publishable"], false);
         assert_eq!(body["trainable"], false);
         assert!(body["engine"].is_null());
-        assert!(body.get("harness_wall_us").is_none());
+        assert!(saved.harness_wall_us.is_none() && body["harness_wall_us"].is_null());
         assert!(!body.to_string().contains("private-"));
         assert!(aggregate.verify_ack(&aggregate.request).is_err());
         let (first, rest) = posted.split_at(posted.len() / 2);
@@ -623,6 +653,13 @@ mod tests {
         let mut missing = report.clone();
         missing.study.source = "hanzo-engine-verify".into();
         assert!(summary(&missing, &digest).is_err());
+        report.consent.share_raw_samples = true;
+        assert!(report
+            .check_outcome(None)
+            .unwrap_err()
+            .to_string()
+            .contains("Raw delivery unconfirmed"));
+        report.consent.share_raw_samples = false;
         report.offline = true;
         assert!(summary(&report, &digest).is_err());
         report.offline = false;

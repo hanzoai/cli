@@ -188,7 +188,7 @@ async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and
     })
     .await;
 
-    let report = execute_eval(&base_args(), &engine_url, None, None, false)
+    let report = execute_eval(&base_args(), &engine_url, None, None)
         .await
         .expect("offline eval succeeds with zero auth");
 
@@ -219,7 +219,7 @@ async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and
     }
 
     // Non-loopback engine URL MUST be rejected before any network call
-    let bad_host = execute_eval(&base_args(), "https://evil.example", None, None, false)
+    let bad_host = execute_eval(&base_args(), "https://evil.example", None, None)
         .await
         .expect_err("non-loopback engine must fail");
     assert!(bad_host.to_string().contains("loopback-only"));
@@ -232,7 +232,6 @@ async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and
         &engine_url,
         Some("https://api.hanzo.ai"),
         None,
-        false,
     )
     .await
     .expect_err("--submit without token must fail");
@@ -241,7 +240,7 @@ async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and
     // Qualification study without --manifest MUST fail closed when /v1/models/verify is absent
     let mut study_args = base_args();
     study_args.study = Some("zen7-sovereign-qualification".to_string());
-    let err = execute_eval(&study_args, &engine_url, None, None, false)
+    let err = execute_eval(&study_args, &engine_url, None, None)
         .await
         .expect_err("study without manifest must fail closed");
     assert!(err.to_string().contains("manifest"));
@@ -259,9 +258,7 @@ async fn offline_executes_all_items_never_fabricates_metrics_or_label_hashes_and
     .await;
     let mut single = base_args();
     single.samples = Some(1);
-    let redir_rep = execute_eval(&single, &redir_url, None, None, false)
-        .await
-        .unwrap();
+    let redir_rep = execute_eval(&single, &redir_url, None, None).await.unwrap();
     assert_eq!(redir_rep.metrics.answered, 0);
     assert_eq!(redir_rep.metrics.completion, "partial");
     assert!(redir_rep.raw_samples[0]
@@ -284,11 +281,308 @@ async fn refused_grants_and_overrides_fail_before_eval_or_upload() {
         args.trainable = train;
         args.exec.project = project;
         let reason = submit::validate_submission(&args).unwrap_err().to_string();
-        let err = execute_eval(&args, "", None, None, false)
-            .await
-            .unwrap_err();
+        let err = execute_eval(&args, "", None, None).await.unwrap_err();
         assert_eq!(err.to_string(), reason);
     }
+}
+
+#[tokio::test]
+async fn evaluation_retains_partial_engine_measurement_on_delivery_failure() {
+    // Time the real fixture read and strict parser here only to check the CLI
+    // interval plumbing. The historical Engine times stay in the receipt.
+    let clock = HarnessClock::start();
+    let doc = fixture("p-partial.json");
+    let model = doc["model"]["id"].as_str().unwrap();
+    let suite = doc["suite"]["id"].as_str().unwrap();
+    let parsed = parse_engine_eval_receipt(&doc, suite).unwrap();
+    let interval = clock.finish();
+    let elapsed = interval.wall_us.unwrap();
+    let started_at = interval.started_at.clone();
+    let ended_at = interval.ended_at.clone();
+    let mut args = base_args();
+    args.submit = true;
+    let out = tempfile::tempdir().unwrap();
+    args.out = Some(out.path().to_owned());
+    args.study = Some(suite.into());
+    // A missing API origin is rejected after measurement and before any HTTP request.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let error = finalize_engine(
+        &args, &client, None, None, model, suite, parsed, interval, false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("measurements retained"));
+    let path = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".measurement.json"))
+        .unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let digest = crate::commands::receipt::sha256_hex(&bytes);
+    let digest = digest.strip_prefix("sha256:").unwrap();
+    let mut saved: EvalReport = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        saved.metrics.questions,
+        doc["suite"]["items_total"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        saved.metrics.answered,
+        doc["suite"]["items_executed"].as_u64().unwrap() as usize
+    );
+    assert_eq!(saved.metrics.completion, "partial");
+    assert!(saved.submission.is_none());
+    assert_eq!(saved.verification_receipt.as_ref(), Some(&doc));
+    let body: Value = serde_json::from_slice(&submit::summary(&saved, digest).unwrap()).unwrap();
+    assert_eq!(body["engine"]["receipt_sha256"], doc["receipt_sha256"]);
+    assert_eq!(
+        body["engine"]["weights_sha256"],
+        doc["model"]["weights_sha256"]
+    );
+    assert_eq!(body["metrics"]["completion"], "partial");
+    assert_eq!(body["metrics"]["answered"], doc["suite"]["items_executed"]);
+    assert!(body["local"]["prompt_sha256"].is_null());
+    assert_eq!(saved.started_at, started_at);
+    assert_eq!(saved.ended_at, ended_at);
+    assert_eq!(saved.harness_wall_us, Some(elapsed));
+    assert_eq!(body["harness_wall_us"], elapsed);
+    assert!(body["engine"].get("harness_wall_us").is_none());
+    assert!(body.get("model").is_none());
+    saved.metrics.passed += 1;
+    assert!(submit::summary(&saved, digest).is_err());
+    saved.metrics.passed -= 1;
+    let token_digest = saved.provenance.tokenizer_sha256.take();
+    assert!(submit::summary(&saved, digest).is_err());
+    saved.provenance.tokenizer_sha256 = token_digest;
+    saved.provenance.model_sha256 = Some(crate::commands::receipt::sha256_hex(&bytes));
+    assert!(submit::summary(&saved, digest).is_err());
+}
+
+#[tokio::test]
+async fn engine_file_conflicts_preserve_only_the_original_receipt() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let unrelated = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/receipt/manifest.json");
+    // Each native route must reject either disagreement before a local
+    // provenance record or a Research upload can be produced.
+    for (named, submit) in [(false, false), (false, true), (true, false), (true, true)] {
+        for weights in [false, true] {
+            let doc = fixture("p-graded.json");
+            let model = doc["model"]["id"].as_str().unwrap();
+            let suite = doc["suite"]["id"].as_str().unwrap();
+            let parsed = parse_engine_eval_receipt(&doc, suite).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = base_args();
+            args.out = Some(dir.path().to_owned());
+            args.submit = submit;
+            if named {
+                args.study = Some(suite.to_owned());
+            }
+            if weights {
+                args.weights_path = Some(unrelated.clone());
+            } else {
+                args.tokenizer_path = Some(unrelated.clone());
+            }
+            let error = finalize_engine(
+                &args,
+                &client,
+                None,
+                None,
+                model,
+                suite,
+                parsed,
+                archived_interval(&doc),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("Original receipt retained"));
+            let files = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(files.len(), 1);
+            assert!(files[0]
+                .to_string_lossy()
+                .ends_with(".rejected-engine.json"));
+            let saved: Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+            assert_eq!(saved, doc);
+        }
+    }
+}
+
+fn archived_interval(doc: &Value) -> Interval {
+    Interval {
+        started_at: doc["started_at"].as_str().unwrap().to_owned(),
+        ended_at: doc["ended_at"].as_str().unwrap().to_owned(),
+        wall_us: None,
+    }
+}
+
+#[tokio::test]
+async fn local_files_cannot_fill_unknown_engine_identity_or_elapsed_time() {
+    let doc = fixture("p-ungraded.json");
+    let model = doc["model"]["id"].as_str().unwrap();
+    let suite = doc["suite"]["id"].as_str().unwrap();
+    let parsed = parse_engine_eval_receipt(&doc, suite).unwrap();
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/receipt/manifest.json");
+    let digest = sha256_file(&file).unwrap();
+    let mut args = base_args();
+    args.weights_path = Some(file.clone());
+    args.adapter_path = Some(file.clone());
+    args.tokenizer_path = Some(file);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let report = finalize_engine(
+        &args,
+        &client,
+        None,
+        None,
+        model,
+        suite,
+        parsed,
+        archived_interval(&doc),
+        false,
+    )
+    .await
+    .unwrap();
+    let files = report.local_files.unwrap();
+    assert_eq!(files.weights_sha256.as_ref(), Some(&digest));
+    assert_eq!(files.tokenizer_sha256.as_ref(), Some(&digest));
+    assert_eq!(files.adapter_sha256.as_ref(), Some(&digest));
+    assert!(report.provenance.model_sha256.is_none());
+    assert!(report.provenance.tokenizer_sha256.is_none());
+    assert!(report.provenance.adapter_sha256.is_none());
+    assert!(report.harness_wall_us.is_none());
+    assert_eq!(report.verification_receipt.as_ref(), Some(&doc));
+}
+
+#[test]
+fn remote_delivery_keeps_labels_and_consent_separate() {
+    let mut args = base_args();
+    args.suite = Some("two words".into());
+    assert_eq!(
+        remote_command(&args).unwrap(),
+        "hanzo science eval zen7 --suite 'two words'"
+    );
+    args.submit = true;
+    args.study = Some("study".into());
+    args.samples = Some(2);
+    assert!(remote_command(&args).is_err());
+    args.suite = None;
+    assert!(remote_command(&args).is_err());
+    args.samples = None;
+    assert_eq!(
+        remote_command(&args).unwrap(),
+        "hanzo science eval zen7 --study study --submit"
+    );
+    args.share_raw = true;
+    assert!(remote_command(&args).is_err());
+    args.share_raw = false;
+    args.manifest = Some("local.json".into());
+    assert!(remote_command(&args).is_err());
+    args.submit = false;
+    assert!(remote_command(&args).is_err());
+    args.submit = true;
+    args.manifest = None;
+    args.contribute_idle = true;
+    assert!(remote_command(&args).is_err());
+    args.contribute_idle = false;
+    args.exec.project = Some("another".into());
+    assert!(remote_command(&args).is_err());
+}
+
+#[test]
+fn named_selection_never_substitutes_smoke_or_drops_limits() {
+    let mut args = base_args();
+    assert!(quick_diagnostic(&args));
+    args.suite = Some("quick-perf".into());
+    assert!(quick_diagnostic(&args));
+    args.suite = Some("named-benchmark".into());
+    assert!(!quick_diagnostic(&args));
+    args.samples = Some(1);
+    assert!(validate_selection(&args).is_err());
+    args.suite = None;
+    args.study = Some("quick-perf".into());
+    assert!(!quick_diagnostic(&args));
+    assert!(validate_selection(&args).is_err());
+    args.manifest = Some("local.json".into());
+    assert!(validate_selection(&args).is_ok());
+}
+
+#[test]
+fn project_examples_require_an_explicit_single_benchmark() -> Result<()> {
+    // The generated hanzo.toml declares three independent benchmarks.
+    let benchmarks = ["gpqa", "aime", "swe-bench"].map(str::to_owned);
+    let mut args = base_args();
+    args.exec.dry_run = true;
+    args.exec.json = true;
+    assert_eq!(
+        select_project_suite(&mut args, &benchmarks)?.as_deref(),
+        Some("gpqa,aime,swe-bench")
+    );
+    assert!(args.suite.is_none());
+    args.exec.dry_run = false;
+    assert!(select_project_suite(&mut args, &benchmarks).is_err());
+    assert!(args.suite.is_none());
+    args.samples = Some(1);
+    assert!(select_project_suite(&mut args, &benchmarks).is_err());
+    args.exec.dry_run = true;
+    assert!(select_project_suite(&mut args, &benchmarks).is_err());
+    args.exec.dry_run = false;
+    assert!(select_project_suite(&mut args, &benchmarks[..1]).is_err());
+    args.suite = Some("quick-perf".into());
+    select_project_suite(&mut args, &benchmarks)?;
+    assert_eq!(
+        remote_command(&args)?,
+        "hanzo science eval zen7 --suite quick-perf --samples 1"
+    );
+    args.suite = None;
+    args.manifest = Some("local.json".into());
+    select_project_suite(&mut args, &benchmarks)?;
+    assert!(args.suite.is_none());
+    let mut args = base_args();
+    select_project_suite(&mut args, &[])?;
+    assert_eq!(
+        remote_command(&args)?,
+        "hanzo science eval zen7 --suite quick-perf"
+    );
+    select_project_suite(&mut args, &benchmarks[..1])?;
+    assert_eq!(args.suite.as_deref(), Some("gpqa"));
+    args.suite = Some("aime".into());
+    select_project_suite(&mut args, &benchmarks)?;
+    assert_eq!(
+        remote_command(&args)?,
+        "hanzo science eval zen7 --suite aime"
+    );
+    args.suite = Some(benchmarks.join(","));
+    assert!(select_project_suite(&mut args, &benchmarks).is_err());
+    Ok(())
+}
+
+#[test]
+fn local_shards_follow_engine_file_and_manifest_schemes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Exercise real byte hashing with the tracked receipt corpus.
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/receipt");
+    let b = dir.path().join("b.bin");
+    let a = dir.path().join("a.bin");
+    std::fs::copy(corpus.join("p-graded.json"), &b)?;
+    assert_eq!(sha256_weights_path(dir.path())?, (sha256_file(&b)?, "file"));
+    std::fs::copy(corpus.join("manifest.json"), &a)?;
+    let expected = format!(
+        "{}  a.bin\n{}  b.bin\n",
+        crate::commands::receipt::sha256_hex(&std::fs::read(&a)?).trim_start_matches("sha256:"),
+        crate::commands::receipt::sha256_hex(&std::fs::read(&b)?).trim_start_matches("sha256:")
+    );
+    assert_eq!(
+        sha256_weights_path(dir.path())?,
+        (integrity::sha256_prefixed(&expected), "sharded-manifest")
+    );
+    let duplicate = dir.path().join("duplicate");
+    std::fs::create_dir(&duplicate)?;
+    std::fs::copy(a, duplicate.join("a.bin"))?;
+    assert!(sha256_weights_path(dir.path()).is_err());
+    Ok(())
 }
 
 fn choice_item(expected: &str) -> HarnessItem {
@@ -362,18 +656,14 @@ async fn outputs_are_opt_in_and_a_failed_offline_write_keeps_the_run() {
 
     let mut args = base_args();
     args.manifest = Some(manifest_path.clone());
-    let r = execute_eval(&args, &engine_url, None, None, false)
-        .await
-        .unwrap();
+    let r = execute_eval(&args, &engine_url, None, None).await.unwrap();
     assert!(r.raw_outputs.is_none() && r.output_error.is_none());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
     let blocked = dir.path().join("blocked");
     std::fs::write(&blocked, b"a file").unwrap();
     args.out = Some(blocked.join("sub"));
-    let r = execute_eval(&args, &engine_url, None, None, false)
-        .await
-        .unwrap();
+    let r = execute_eval(&args, &engine_url, None, None).await.unwrap();
     assert!(r.output_error.is_some() && r.raw_outputs.is_none());
     assert_eq!(r.metrics.passed, 1);
 
@@ -449,9 +739,7 @@ async fn manifest_temperature_and_seed_reach_the_engine() {
     let mut args = base_args();
     args.manifest = Some(manifest_path);
     args.out = Some(dir.path().join("out"));
-    let report = execute_eval(&args, &engine_url, None, None, false)
-        .await
-        .unwrap();
+    let report = execute_eval(&args, &engine_url, None, None).await.unwrap();
     assert_eq!(report.metrics.passed, 1);
     assert_eq!(report.study.temperature, 0.6);
     assert_eq!(report.study.seed, Some(42));
@@ -488,7 +776,17 @@ async fn the_manifest_timeout_bounds_one_item() {
         ..RunParams::default()
     };
     let t0 = Instant::now();
-    let (sample, _, _) = run_loopback_item(&client, &url, "zen7", 8, &params, &item).await;
+    let sample = run_loopback_item(
+        &client,
+        &url,
+        "zen7",
+        8,
+        &params,
+        &item,
+        &mut Default::default(),
+    )
+    .await
+    .unwrap();
     let took = t0.elapsed();
     assert!(
         sample.error.is_some(),
@@ -566,7 +864,7 @@ async fn sse_streaming_measures_real_ttft_and_ungraded_items_report_perf_only() 
 
     let mut args = base_args();
     args.manifest = Some(manifest_path);
-    let report = execute_eval(&args, &engine_url, None, None, false)
+    let report = execute_eval(&args, &engine_url, None, None)
         .await
         .expect("SSE perf-only eval succeeds");
 
@@ -584,8 +882,8 @@ async fn sse_streaming_measures_real_ttft_and_ungraded_items_report_perf_only() 
         .iter()
         .all(|s| s.response == "hello world"));
     assert!(report.metrics.ttft_ms.is_some());
-    assert!(report.metrics.decode_tok_per_sec.is_some());
-    assert!(report.metrics.prefill_tok_per_sec.is_some());
+    assert!(report.metrics.decode_tok_per_sec.is_none());
+    assert!(report.metrics.prefill_tok_per_sec.is_none());
     assert!(format_report(&report).contains("ungraded (perf-only)"));
 }
 
@@ -602,6 +900,8 @@ fn engine_receipt_maps_measured_values_and_keeps_missing_ones_missing() {
         parse_engine_eval_receipt(&fixture("p-graded.json"), "s").expect("verified receipt parses");
     assert_eq!(graded.questions, 2);
     assert_eq!(graded.samples[0].ttft_ms, Some(100));
+    assert_eq!(graded.samples[0].cached_prompt_tokens, Some(0));
+    assert_eq!(graded.samples[0].prefill_tok_per_sec, Some(200.0));
     assert_eq!(graded.samples[0].total_ms, 500);
     assert_eq!(graded.samples[0].passed, Some(true));
     assert_eq!(graded.samples[1].passed, Some(false));

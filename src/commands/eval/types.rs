@@ -109,7 +109,7 @@ pub struct EvalArgs {
     #[arg(id = "target_model", value_name = "MODEL")]
     pub model: Option<String>,
 
-    /// Benchmark suite name (e.g. `core`, `gpqa`, `aime_2025`, `satori`)
+    /// Benchmark suite name. Only the default quick-perf may use the built-in diagnostic.
     #[arg(long, value_name = "SUITE")]
     pub suite: Option<String>,
 
@@ -159,11 +159,14 @@ pub struct EvalArgs {
     #[arg(long = "engine-url", value_name = "URL")]
     pub engine_url: Option<String>,
 
-    /// Maximum items to run from the suite (defaults to ALL items in the suite; partial subset is marked `partial`)
+    /// Run a subset of quick-perf or a pinned manifest. Named Engine suites require a full run.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub samples: Option<u32>,
 
-    /// Directory for `<run_id>.receipt.json`, `<run_id>.report.json`, and `<run_id>.raw.jsonl`
+    /// Save the local report and raw samples in <run_id>.report.json and <run_id>.raw.jsonl.
+    /// <run_id>.receipt.json is optional. Chat responses without X-Hanzo-Engine-Version
+    /// produce diagnostics only. Native verification preserves the Engine receipt.
+    /// With --submit, the pre-delivery report is preserved as <run_id>.measurement.json.
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
 
@@ -349,9 +352,44 @@ pub struct StudySpec {
     pub source: String,
 }
 
+/// The Engine's measured response identity. The base checkpoint includes
+/// loader inputs beyond the weight files, and a stack has one adapter digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServedEngine {
+    pub checkpoint_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+}
+
+impl ServedEngine {
+    pub(super) fn validate(&self) -> Result<()> {
+        for raw in [
+            Some(&self.checkpoint_sha256),
+            self.adapter_sha256.as_ref(),
+            self.binary_sha256.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if raw.len() != 64
+                || !super::integrity::is_valid_sha256_digest(&format!("sha256:{raw}"))
+            {
+                bail!("Invalid served digest");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvalProvenance {
     pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_engine: Option<ServedEngine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,6 +432,8 @@ pub struct EvalSample {
     pub total_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,6 +510,20 @@ pub struct SubmissionReceipt {
     pub raw_artifact_error: Option<String>,
 }
 
+/// The files explicitly named by the caller, independent of which artifacts
+/// the Engine reports as loaded. Local paths never enter a submitted report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalFiles {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weights_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weights_scheme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokenizer_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
     pub schema_version: String,
@@ -478,6 +532,12 @@ pub struct EvalReport {
     pub study: StudySpec,
     pub started_at: String,
     pub ended_at: String,
+    /// Monotonic CLI dispatch-to-response interval in microseconds. Includes
+    /// transport overhead, excludes local file checks, persistence and upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_wall_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_files: Option<LocalFiles>,
     pub hardware: HardwareProvenance,
     pub provenance: EvalProvenance,
     pub metrics: EvalMetrics,
@@ -501,8 +561,45 @@ pub struct EvalReport {
     pub raw_samples: Vec<EvalSample>,
 }
 
+impl EvalReport {
+    /// Report diagnostics first, then tell a managed worker whether all requested
+    /// answers arrived. Wrong answers are valid measurements. Transport failures
+    /// and missing outputs must never look like successful job completion.
+    pub(super) fn check_outcome(&self, sample_limit: Option<u32>) -> Result<()> {
+        if self.consent.share_raw_samples
+            && !self
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.shared_raw_samples && s.raw_artifact_error.is_none())
+        {
+            bail!("Raw delivery unconfirmed. Check the retained report before retrying");
+        }
+        if self.output_error.is_some() {
+            bail!("could not save the requested evaluation outputs");
+        }
+        let expected = sample_limit.map_or(self.metrics.questions, |n| {
+            self.metrics.questions.min(n as usize)
+        });
+        let answered = self
+            .raw_samples
+            .iter()
+            .filter(|sample| sample.error.is_none())
+            .count();
+        if expected == 0
+            || self.raw_samples.len() != expected
+            || answered != expected
+            || answered != self.metrics.answered
+        {
+            bail!("incomplete evaluation, {answered} of {expected} requested items answered");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct ObservedArtifact {
+    pub engine_version: Option<String>,
+    pub served_engine: Option<ServedEngine>,
     pub model_id: Option<String>,
     pub quantization: Option<String>,
     pub context_length: Option<u64>,
