@@ -34,6 +34,7 @@ mod idempotency;
 mod listing;
 mod page;
 pub(crate) mod review;
+mod utilization;
 pub use review::reconcile_runs_locally;
 
 pub(crate) async fn read_run_listing(
@@ -867,6 +868,10 @@ pub struct DispatchJobArgs {
     /// Allow dispatching to machines currently reporting busy
     #[arg(long = "allow-when-busy")]
     pub allow_when_busy: bool,
+    /// Require a fresh GPU utilization reading at or below this percent (0–100)
+    /// at admission. Requires a command worker that enforces this limit.
+    #[arg(long = "max-gpu-util-pct", value_parser = utilization::parse, conflicts_with = "allow_when_busy")]
+    pub max_gpu_util_pct: Option<f64>,
     /// Maximum worker compute budget in seconds (must be > 0)
     #[arg(long = "max-compute-seconds", value_parser = clap::value_parser!(u64).range(1..))]
     pub max_compute_seconds: Option<u64>,
@@ -907,6 +912,7 @@ pub struct GpuQueueDispatchOptions {
     pub min_memory_gb: Option<f64>,
     pub fanout: bool,
     pub allow_when_busy: bool,
+    pub max_gpu_util_pct: Option<f64>,
     pub max_compute_seconds: Option<u64>,
     pub activity_type: Option<String>,
     pub namespace: Option<String>,
@@ -1006,6 +1012,7 @@ impl DispatchJobArgs {
             || self.min_memory_gb.is_some()
             || self.fanout
             || self.allow_when_busy
+            || self.max_gpu_util_pct.is_some()
             || self.max_compute_seconds.is_some()
             || self.activity_type.is_some()
             || self.namespace.is_some()
@@ -1019,6 +1026,7 @@ impl DispatchJobArgs {
     }
 
     pub fn into_gpu_queue_options(self) -> Result<GpuQueueDispatchOptions> {
+        utilization::check_args(&self)?;
         let command = self
             .command
             .as_deref()
@@ -1065,6 +1073,7 @@ impl DispatchJobArgs {
             min_memory_gb,
             fanout: self.fanout,
             allow_when_busy: self.allow_when_busy,
+            max_gpu_util_pct: self.max_gpu_util_pct,
             max_compute_seconds,
             activity_type: non_empty_opt(self.activity_type),
             namespace: non_empty_opt(self.namespace),
@@ -1088,6 +1097,9 @@ impl DispatchJobArgs {
     }
 
     pub fn into_request(self) -> Result<ResearchDispatchRequest> {
+        if self.max_gpu_util_pct.is_some() {
+            bail!("--max-gpu-util-pct requires GPU queue dispatch");
+        }
         let kind = self
             .kind
             .as_deref()
@@ -2690,12 +2702,10 @@ async fn dispatch_single_gpu_activity(
     };
     let queue = resolve_task_queue(Some(raw_target));
     let sched_to_close = if is_targeted { "72h" } else { "24h" };
-    let when_idle_only = !opts.allow_when_busy;
 
     let mut enriched_input = Map::new();
     enriched_input.insert("command".into(), json!(opts.command));
-    enriched_input.insert("when_idle_only".into(), json!(when_idle_only));
-    enriched_input.insert("allow_when_busy".into(), json!(opts.allow_when_busy));
+    utilization::declare(opts, &mut enriched_input)?;
     if is_targeted {
         enriched_input.insert("target_machine".into(), json!(machine_name));
     }
@@ -2831,6 +2841,7 @@ async fn dispatch_single_gpu_activity(
         )
         .await?;
         if let Some(existing_job) = existing {
+            utilization::verify(opts.max_gpu_util_pct, existing_job.get("input"))?;
             let reason = idempotency::reason(&existing_job);
             let dedup_key = existing_job
                 .pointer("/input/_dedup_key")
@@ -2935,6 +2946,9 @@ async fn dispatch_single_gpu_activity(
     )
     .with_context(|| {
         format!("dispatch outcome unknown for activity {jid}. Reconcile its status before retrying")
+    })?;
+    utilization::verify(opts.max_gpu_util_pct, out.get("input")).with_context(|| {
+        format!("utilization policy unconfirmed for activity {jid}. Reconcile before retrying")
     })?;
     out.entry("machine".to_string())
         .or_insert_with(|| json!(machine_name));
@@ -3323,6 +3337,7 @@ pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
 ) -> Result<Value> {
+    utilization::check_options(opts)?;
     if opts.command.trim().is_empty() {
         bail!("--command is required for science dispatch");
     }
@@ -3519,12 +3534,13 @@ async fn dispatch_science_command(
     default_json: bool,
 ) -> Result<()> {
     let as_json = args.exec.json || default_json;
-    if args.exec.dry_run && args.target.is_none() && args.command.is_none() {
+    let placement_preview = args.exec.dry_run && args.max_gpu_util_pct.is_none();
+    if placement_preview && args.target.is_none() && args.command.is_none() {
         let req = args.exec.to_request("science.dispatch", None, false)?;
         let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
         return runtime::emit_plan(&plan, as_json);
     }
-    if args.exec.dry_run
+    if placement_preview
         && (args.exec.on.is_some()
             || args.exec.gpu.is_some()
             || args.exec.vram.is_some()
