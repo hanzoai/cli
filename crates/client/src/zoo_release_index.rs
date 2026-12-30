@@ -8,6 +8,17 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl ReleaseAuditRecord {
+    // Public Cloud responses may include sanitized reviewer fields. Retain
+    // the audit outcome and checks without redistributing names or URLs.
+    fn omit_review_details(&mut self) {
+        self.actor.clear();
+        self.confirmed_by.clear();
+        self.confirm_note.clear();
+        for check in self.checks.values_mut().filter_map(Value::as_object_mut) {
+            check.remove("receipt_url");
+        }
+    }
+
     /// Compare the two recorded digests only for a pinned repository revision.
     /// A readiness flag alone cannot establish a match or a mismatch.
     pub fn hf_digest_agreement(&self) -> Option<bool> {
@@ -96,6 +107,33 @@ struct IndexDocument {
     summary: Map<String, Value>,
 }
 
+// Match Cloud's isZen8Text on generation IDs, artifact keys and Hub repos.
+// A slash, dash, underscore or whitespace may separate the name and number.
+fn zen8_reference(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    if text.starts_with("zen8") || text.starts_with("zen-8") || text.starts_with("zen/8") {
+        return true;
+    }
+    text.match_indices("zen").any(|(at, _)| {
+        if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        let suffix = &text[at + 3..];
+        let number = suffix
+            .strip_prefix(['-', '_', '/', ' ', '\t', '\n', '\r', '\x0c'])
+            .unwrap_or(suffix);
+        suffix
+            .strip_prefix("8loop")
+            .or_else(|| number.strip_prefix('8'))
+            .is_some_and(|rest| {
+                !rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+            })
+    })
+}
+
 impl ReleaseIndexEntry {
     fn read(row: Value, public: bool) -> Result<Self, &'static str> {
         if row.get("audit").is_some() {
@@ -110,13 +148,10 @@ impl ReleaseIndexEntry {
         let mut audit: ReleaseAuditRecord =
             serde_json::from_value(row).map_err(|_| "invalid release audit")?;
         if public {
-            // Older flat responses scoped the entire document and included reviewer names.
+            // Older flat responses scoped the entire document.
             if audit.visibility.is_empty() {
                 audit.visibility = "public".into();
             }
-            audit.actor.clear();
-            audit.confirmed_by.clear();
-            audit.confirm_note.clear();
         }
         Ok(Self {
             family: audit.family.clone(),
@@ -161,11 +196,20 @@ impl ReleaseIndexEntry {
         let a = &self.audit;
         // Approval to list beta weights never authorizes private research data.
         let generation = self.generation.trim();
+        let beta = generation.eq_ignore_ascii_case("zen8")
+            && super::ZEN8_PUBLIC_REPOS.contains(&a.hf_repo.as_str());
+        // Cloud constructs catalog keys as <format>:<repo>. An unrelated
+        // private track cannot borrow a public beta repository's approval.
+        let key = a.artifact.trim();
+        let beta_key = key == a.hf_repo
+            || key
+                .split_once(':')
+                .is_some_and(|(format, repo)| !zen8_reference(format) && repo == a.hf_repo);
         self.visibility == "public"
             && a.visibility == "public"
             && !self.stage.trim().eq_ignore_ascii_case("private")
-            && (!generation.eq_ignore_ascii_case("zen8")
-                || super::ZEN8_PUBLIC_REPOS.contains(&a.hf_repo.as_str()))
+            && (beta || (!zen8_reference(generation) && !zen8_reference(&a.hf_repo)))
+            && (!zen8_reference(key) || (beta && beta_key))
             && !generation.eq_ignore_ascii_case("ttt")
             && self.lease.is_none()
             && self.leases.is_empty()
@@ -181,12 +225,23 @@ impl ReleaseIndexEntry {
 impl TryFrom<IndexDocument> for ReleaseIndexOut {
     type Error = &'static str;
 
-    fn try_from(doc: IndexDocument) -> Result<Self, Self::Error> {
-        let data = doc
+    fn try_from(mut doc: IndexDocument) -> Result<Self, Self::Error> {
+        let public = doc.visibility == "public";
+        let mut data = doc
             .data
             .into_iter()
-            .map(|row| ReleaseIndexEntry::read(row, doc.visibility == "public"))
+            .map(|row| ReleaseIndexEntry::read(row, public))
             .collect::<Result<Vec<_>, _>>()?;
+        if public {
+            let grouped = doc
+                .by_lineage
+                .iter_mut()
+                .flatten()
+                .flat_map(|group| &mut group.entries);
+            for row in data.iter_mut().chain(grouped) {
+                row.audit.omit_review_details();
+            }
+        }
         if doc.total.is_some_and(|n| n != data.len()) {
             return Err("invalid release index count");
         }
@@ -264,19 +319,23 @@ impl TryFrom<IndexDocument> for ReleaseIndexOut {
 
 impl ReleaseIndexOut {
     pub(crate) fn validate_scope(&self, query: &ReleaseIndexQuery) -> Result<(), &'static str> {
-        fn matches_filter(value: Option<&str>, actual: &str) -> bool {
-            value
-                .map(str::trim)
-                .is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case(actual))
-        }
+        // Cloud uses the first nonblank selector, with species taking precedence.
+        let filter = [query.species.as_deref(), query.family.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty());
         // IAM may return only the public projection on a request for private rows.
         let public = self.visibility == "public";
         if !(public || (query.include_private && self.visibility == "private_included"))
             || self.data.iter().any(|row| {
                 public && !row.public()
                     || query.confirmed.is_some_and(|v| v != row.audit.confirmed)
-                    || !matches_filter(query.species.as_deref(), &row.species)
-                    || !matches_filter(query.family.as_deref(), &row.family)
+                    || filter.is_some_and(|name| {
+                        ![&row.family, &row.species, &row.family_name]
+                            .iter()
+                            .any(|v| name.eq_ignore_ascii_case(v))
+                    })
             })
         {
             return Err("invalid release index scope or filter");
@@ -449,6 +508,105 @@ mod tests {
     }
 
     #[test]
+    fn both_views_omit_reviewer_details_only_in_the_public_projection() {
+        let mut doc = pending();
+        for p in ["/data/0/audit", "/by_lineage/0/entries/0/audit"] {
+            let a = doc.pointer_mut(p).unwrap();
+            a["updated_by"] = json!("author");
+            a["confirmed_by"] = json!("reviewer");
+            a["confirm_note"] = json!("note");
+            a["checks"] = json!({"identity":{"status":"pending","receipt_url":"omitted"}});
+        }
+        let public: ReleaseIndexOut = serde_json::from_value(doc.clone()).unwrap();
+        public
+            .validate_scope(&ReleaseIndexQuery::default())
+            .unwrap();
+        let projected = serde_json::to_value(public).unwrap();
+        for p in ["/data/0/audit", "/by_lineage/0/entries/0/audit"] {
+            let a = projected.pointer(p).unwrap();
+            for field in ["updated_by", "confirmed_by", "confirm_note"] {
+                assert!(a.get(field).is_none());
+            }
+            assert_eq!(a["checks"]["identity"], json!({"status":"pending"}));
+        }
+        doc["visibility"] = json!("private_included");
+        let private: ReleaseIndexOut = serde_json::from_value(doc).unwrap();
+        assert!(private
+            .validate_scope(&ReleaseIndexQuery::default())
+            .is_err());
+        private
+            .validate_scope(&ReleaseIndexQuery {
+                include_private: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let a = &private.data[0].audit;
+        assert_eq!(a.actor, "author");
+        assert_eq!(a.confirmed_by, "reviewer");
+        assert_eq!(a.confirm_note, "note");
+        assert_eq!(a.checks["identity"]["receipt_url"], "omitted");
+    }
+
+    #[test]
+    fn family_filter_accepts_id_name_or_species_with_server_precedence() {
+        let mut doc = pending();
+        doc.as_object_mut().unwrap().remove("by_lineage");
+        doc["data"][0]["family_name"] = json!("Family name");
+        let index: ReleaseIndexOut = serde_json::from_value(doc).unwrap();
+        for selector in ["F", " family NAME ", "S"] {
+            for (species, family) in [(selector, "other"), (" ", selector)] {
+                index
+                    .validate_scope(&ReleaseIndexQuery {
+                        species: Some(species.into()),
+                        family: Some(family.into()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+        }
+        assert!(index
+            .validate_scope(&ReleaseIndexQuery {
+                species: Some("other".into()),
+                family: Some("f".into()),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn public_scope_checks_aliases_across_all_three_identifiers() {
+        for alias in [
+            "zen-8",
+            "Zen/8",
+            "ZEn_8",
+            "Zen 8",
+            "zen8loop",
+            "adaptive_zen8",
+            "zen8-next",
+        ] {
+            for field in ["generation", "hf_repo", "artifact_key"] {
+                let mut doc = pending();
+                doc.as_object_mut().unwrap().remove("by_lineage");
+                let row = &mut doc["data"][0];
+                if field == "generation" {
+                    row["generation"] = json!(alias);
+                    row["audit"]["generation"] = json!(alias);
+                } else {
+                    row["audit"][field] = json!(format!("example/{alias}-next"));
+                }
+                let index: ReleaseIndexOut = serde_json::from_value(doc).unwrap();
+                assert!(
+                    index.validate_scope(&ReleaseIndexQuery::default()).is_err(),
+                    "{alias} {field}"
+                );
+            }
+        }
+        for other in ["frozen8", "other/zen80", "abc-zen7"] {
+            assert!(!zen8_reference(other));
+        }
+    }
+
+    #[test]
     fn public_beta_listing_does_not_authorize_private_reports() {
         let mut doc = pending();
         doc.as_object_mut().unwrap().remove("by_lineage");
@@ -456,12 +614,18 @@ mod tests {
         doc["data"][0]["audit"]["generation"] = json!("zen8");
         for repo in super::super::ZEN8_PUBLIC_REPOS {
             doc["data"][0]["audit"]["hf_repo"] = json!(repo);
+            doc["data"][0]["audit"]["artifact_key"] = json!(format!("format:{repo}"));
             let index: ReleaseIndexOut = serde_json::from_value(doc.clone()).unwrap();
             assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_ok());
             assert_eq!(index.summary.confirmed, 0);
             let mut restricted = doc.clone();
             restricted["data"][0]["audit"]["reported"] = json!({});
             let index: ReleaseIndexOut = serde_json::from_value(restricted).unwrap();
+            assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
+            let mut conflict = doc.clone();
+            conflict["data"][0]["audit"]["artifact_key"] =
+                json!(format!("format:{repo}-candidate"));
+            let index: ReleaseIndexOut = serde_json::from_value(conflict).unwrap();
             assert!(index.validate_scope(&ReleaseIndexQuery::default()).is_err());
         }
     }
