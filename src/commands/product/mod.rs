@@ -42,6 +42,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
+mod artifact;
 mod generated;
 pub(crate) use generated::{OPS, PRODUCTS};
 
@@ -444,6 +445,9 @@ fn leaf_named_skipping(
         }
         c = c.arg(arg);
     }
+    if let Some(arg) = artifact::file_arg(op) {
+        c = c.arg(arg);
+    }
     let has_body = op.fields.iter().any(|f| !f.query);
     if op.is_write()
         && !op.fields.iter().any(|f| f.flag == "data")
@@ -730,6 +734,8 @@ pub enum Resolved {
 /// absent (a read). The three tiers of the fallback ladder, resolved once.
 pub enum LeafBody {
     Typed(Value),
+    /// The file supplies one typed field, read only after IAM resolution.
+    ArtifactFile(Value, std::path::PathBuf),
     Data(Option<String>),
     /// `--data` given to an operation that types its body: refused at dispatch, naming the flags.
     Misused,
@@ -882,7 +888,7 @@ fn resolve_leaf(op: &'static Op, m: &ArgMatches) -> Resolved {
     let body = if has_body {
         match m.try_get_one::<String>("data").ok().flatten() {
             Some(_) => LeafBody::Misused,
-            None => LeafBody::Typed(typed_body(op, m)),
+            None => artifact::body(op, m, typed_body(op, m)),
         }
     } else if op.is_write() {
         // `--data` exists only when no field already claims the `data` long.

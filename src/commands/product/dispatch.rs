@@ -12,8 +12,8 @@ use crate::iam::{paths, store};
 use crate::zap;
 
 use super::{
-    command_words, flags_not_data, insert_path, memberships_query_ok, Field, HttpStatusError,
-    LeafBody, Op, Output, Resolved, Submit,
+    artifact, command_words, flags_not_data, insert_path, memberships_query_ok, Field,
+    HttpStatusError, LeafBody, Op, Output, Resolved, Submit,
 };
 
 pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
@@ -35,16 +35,27 @@ pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
     let owner = store::acting(cfg, paths::DEFAULT_BRAND).map(|i| i.owner);
     let path = fill_path(op.path, op.rest, owner.as_deref(), &values)?;
     let method = parse_method(op.method)?;
+    let mut source = None;
     let body = match body {
         // A typed body may carry a stdin-secret field, read here (the IO layer)
         // so `resolve` stays pure and the value never passes through argv.
         LeafBody::Typed(v) => Some(named(op, inject_secret(op, v)?)),
+        LeafBody::ArtifactFile(v, file) => {
+            if !artifact::supports(op) || submit != Submit::Sync {
+                bail!("unsupported artifact file input");
+            }
+            source = Some(file);
+            Some(named(op, inject_secret(op, v)?))
+        }
         LeafBody::Data(d) => read_body(d, &method)?,
         LeafBody::Misused => bail!("{}", flags_not_data(op)),
         LeafBody::None => None,
     };
+    if artifact::supports(op) {
+        artifact::check_project(body.as_ref().context("missing artifact body")?)?;
+    }
     match submit {
-        Submit::Sync => call(cfg, method, path, body, query, output).await,
+        Submit::Sync => call_with_file(cfg, method, path, body, query, output, source).await,
         Submit::Async | Submit::Wait(..) => {
             // `agent run` has exactly one path parameter: the ref the run is of.
             let r = values.first().ok_or_else(|| anyhow!("missing agent ref"))?;
@@ -352,6 +363,18 @@ pub(crate) async fn call(
     query: Vec<String>,
     output: Option<Output>,
 ) -> Result<()> {
+    call_with_file(cfg, method, path, body, query, output, None).await
+}
+
+async fn call_with_file(
+    cfg: &mut Config,
+    method: Method,
+    path: String,
+    mut body: Option<Value>,
+    query: Vec<String>,
+    output: Option<Output>,
+    source: Option<std::path::PathBuf>,
+) -> Result<()> {
     let read = method == Method::GET;
     let seam = match Seam::open(cfg, paths::DEFAULT_BRAND).await {
         Ok(seam) => seam,
@@ -363,7 +386,25 @@ pub(crate) async fn call(
         Err(e) => return Err(e),
     };
     let query = resolve_sentinel_project(&seam, &path, query).await?;
-    let Reply { status, body: resp } = seam.send(method, &path, &query, body).await?;
+    let expected = if let Some(source) = source {
+        if seam.current_token()?.trim().is_empty() {
+            bail!("{SIGNED_OUT_HINT}");
+        }
+        Some(artifact::prepare(
+            &source,
+            body.as_mut().context("missing artifact body")?,
+        )?)
+    } else {
+        None
+    };
+    let sent = seam.send(method, &path, &query, body).await;
+    if let Some(expected) = expected {
+        let reply = sent.map_err(|_| anyhow!("Research artifact delivery unconfirmed"))?;
+        let ack = expected.check(path, reply.status, &reply.body)?;
+        print_body(&ack, output);
+        return Ok(());
+    }
+    let Reply { status, body: resp } = sent?;
 
     // A listing that needs a sign-in has a public one: a signed-out caller is
     // shown that, and told so, rather than refused.
