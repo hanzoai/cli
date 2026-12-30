@@ -814,7 +814,16 @@ mod tests {
             if let Some(version) = header {
                 let receipt: Value = serde_json::from_slice(&std::fs::read(file("receipt.json"))?)?;
                 assert_eq!(receipt["engine"]["version"], version);
-                assert!(receipt::read(&receipt).unwrap().verified);
+                assert_eq!(receipt["schema"], receipt::SCHEMA);
+                let verified = receipt::read(&receipt).unwrap();
+                assert!(verified.verified);
+                assert!(verified.weights_sha256.is_none());
+                assert!(verified.tokenizer_sha256.is_none());
+                for (i, item) in doc["items"].as_array().unwrap().iter().enumerate() {
+                    assert_eq!(receipt["items"][i]["grader"], item["grader"]);
+                    assert_eq!(receipt["items"][i]["correct"], item["correct"]);
+                }
+                check_local_grades(&report, version);
             } else {
                 assert!(saved["verification_receipt"].is_null());
             }
@@ -832,6 +841,41 @@ mod tests {
             assert!(limited.check_outcome(Some(0)).is_err());
         }
         Ok(())
+    }
+
+    // Keep the first exact item. An incompatible second item must suppress
+    // the document instead of changing its grader or dropping that item.
+    fn check_local_grades(report: &super::super::types::EvalReport, version: &str) {
+        use super::super::{integrity::build_canonical_receipt, types::VALID_GRADERS};
+        let mut samples = report.raw_samples.clone();
+        let emit = |samples: &[EvalSample]| {
+            build_canonical_receipt(
+                &report.model,
+                version,
+                &report.study,
+                &report.provenance,
+                &report.started_at,
+                &report.ended_at,
+                report.metrics.questions,
+                samples,
+                false,
+            )
+        };
+        for &grader in VALID_GRADERS {
+            if !matches!(grader, "none" | "exact") {
+                samples[1].grader = grader.to_owned();
+                assert!(emit(&samples).is_none(), "{grader}");
+            }
+        }
+        samples[1].grader = "none".into();
+        assert!(emit(&samples).is_none());
+        samples[1].passed = None;
+        let ungraded = emit(&samples).unwrap();
+        assert_eq!(ungraded["items"][1]["grader"], "none");
+        assert!(ungraded["items"][1]["correct"].is_null());
+        assert!(ungraded["items"][1].get("output").is_none());
+        samples[1].grader = "exact".into();
+        assert!(emit(&samples).is_none());
     }
 
     #[test]

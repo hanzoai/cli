@@ -409,9 +409,8 @@ pub fn detect_hardware() -> HardwareProvenance {
     }
 }
 
-/// Emit a canonical, self-verified `hanzo.verification-receipt/1` JSON document from a
-/// deterministic (`temperature == 0`) completed run. Returns `None` if sampling was
-/// non-deterministic or zero items succeeded (never coerces non-zero temperature to 0).
+/// Emit a canonical, self-verified `hanzo.verification-receipt/1` only for
+/// deterministic measurements whose successful items all have a v1 grader.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_canonical_receipt(
     model_id: &str,
@@ -473,9 +472,13 @@ pub(super) fn build_canonical_receipt(
     let items: Vec<receipt::Measured> = succeeded
         .iter()
         .map(|s| {
-            let grade = match s.passed {
-                None => receipt::Grade::None,
-                Some(ok) => receipt::Grade::Exact(ok),
+            // Keep every diagnostic result. If v1 cannot describe even one
+            // grader, omit the optional local receipt for the entire batch.
+            let grade = match (s.grader.as_str(), s.passed) {
+                ("none", None) => receipt::Grade::None,
+                ("exact", Some(ok)) => receipt::Grade::Exact(ok),
+                ("regex", Some(ok)) => receipt::Grade::Regex(ok),
+                _ => return None,
             };
             let total_us = if s.total_us > 0 {
                 s.total_us

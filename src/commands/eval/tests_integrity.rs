@@ -9,7 +9,6 @@ use serde_json::json;
 
 use super::tests::{base_args, fixture, spawn_mock_server, VALID_DATA_SHA};
 use super::*;
-use crate::commands::receipt;
 
 #[tokio::test]
 async fn p0_1_executes_all_24_items_and_rejects_nonempty_wrong_answers() {
@@ -77,6 +76,7 @@ async fn p0_1_executes_all_24_items_and_rejects_nonempty_wrong_answers() {
     assert_eq!(report.metrics.answered, 24);
     assert_eq!(report.metrics.graded, 24);
     assert_eq!(report.metrics.passed, 18);
+    assert!(report.verification_receipt.is_none());
     assert!((report.metrics.pass_rate.unwrap() - 0.75).abs() < 1e-6);
     let ci = report
         .metrics
@@ -167,16 +167,16 @@ async fn p0_2_computes_real_disk_sha256_and_fails_closed_on_missing_artifact() {
         local.adapter_sha256.as_deref(),
         Some(sha256_file(&adapter_file).unwrap().as_str())
     );
-    // Canonical receipt written and self-verified through `commands::receipt::read`
-    let rcpt = report
-        .verification_receipt
+    // The quick panel's three graders are all outside the v1 vocabulary.
+    assert_eq!(report.metrics.graded, 3);
+    assert_eq!(report.metrics.answered, 3);
+    assert!(report.verification_receipt.is_none());
+    assert!(!args
+        .out
         .as_ref()
-        .expect("deterministic eval emits canonical hanzo.verification-receipt/1");
-    assert_eq!(rcpt["schema"], CANONICAL_RECEIPT_SCHEMA);
-    let verified = receipt::read(rcpt).expect("emitted receipt passes strict reader");
-    assert!(verified.verified);
-    assert!(verified.weights_sha256.is_none());
-    assert!(verified.tokenizer_sha256.is_none());
+        .unwrap()
+        .join(format!("{}.receipt.json", report.run_id))
+        .exists());
     assert!(report.provenance.model_sha256.is_none());
     assert!(report.provenance.tokenizer_sha256.is_none());
     assert!(report.provenance.adapter_sha256.is_none());
