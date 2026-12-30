@@ -249,7 +249,7 @@ fn rejects_invalid_gpu_arguments() {
         &["hanzo", "gpu", "list", "--backend", "vulkan"][..],
         &["hanzo", "gpu", "list", "--min-memory-gb", "0"][..],
         &["hanzo", "gpu", "list", "--min-memory-gb", "-16"][..],
-        &["hanzo", "gpu", "queue", "--status", "completed"][..],
+        &["hanzo", "gpu", "queue", "--status", "deleted"][..],
         &["hanzo", "gpu", "run", "--memory-gb", "0", "--", "nvidia-smi"][..],
         &["hanzo", "gpu", "run", "--gpu", "dgx:0"][..],
         &["hanzo", "gpu", "run", "--unknown-flag", "--", "nvidia-smi"][..],
@@ -268,7 +268,7 @@ fn list_and_queue_queries_and_paths_build_cleanly() {
     assert_eq!(
         list_query(Some(" dev_dgx01 "), Some(GpuBackend::Cuda), true, Some(80.0)),
         vec![
-            "device=dev_dgx01",
+            "device_id=dev_dgx01",
             "backend=cuda",
             "idle=true",
             "min_memory_gb=80",
@@ -276,13 +276,20 @@ fn list_and_queue_queries_and_paths_build_cleanly() {
     );
     assert_eq!(
         list_query(None, Some(GpuBackend::Metal), false, Some(15.5)),
-        vec!["backend=metal", "min_memory_gb=15.5"]
+        vec!["backend=metal", "min_memory_gb=16"]
     );
 
+    for status in GpuQueueStatus::value_variants() {
+        let expected = status.to_possible_value().unwrap();
+        assert_eq!(
+            queue_query(None, None, Some(*status)),
+            vec![format!("status={}", expected.get_name())]
+        );
+    }
     assert!(queue_query(None, None, None).is_empty());
     assert_eq!(
         queue_query(Some(" dgx:0 "), Some("dev_dgx01"), Some(GpuQueueStatus::Queued)),
-        vec!["gpu=dgx:0", "device=dev_dgx01", "status=queued"]
+        vec!["gpu=dgx:0", "device_id=dev_dgx01", "status=queued"]
     );
     assert_eq!(
         queue_query(None, None, Some(GpuQueueStatus::Running)),
@@ -551,7 +558,7 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     let gpus_body = r#"{"gpus":[{"id":"dgx:0","name":"NVIDIA GB10","device_id":"dev_dgx01","backend":"cuda","status":"idle","memory_gb":128}]}"#;
     let (base, srv) = spawn_mock_server(
         "GET",
-        "/v1/gpus?device=dev_dgx01&backend=cuda&idle=true&min_memory_gb=80",
+        "/v1/gpus?device_id=dev_dgx01&backend=cuda&idle=true&min_memory_gb=80",
         "200 OK",
         gpus_body,
     )
@@ -591,7 +598,7 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     let queue_body = r#"{"queue":[{"id":"job_1","status":"queued","gpu":"dgx:0","device":"dev_dgx01","type":"bench","command":["nvidia-smi"]}]}"#;
     let (base, srv) = spawn_mock_server(
         "GET",
-        "/v1/gpus/queue?gpu=dgx%3A0&device=dev_dgx01&status=queued",
+        "/v1/gpus/queue?gpu=dgx%3A0&device_id=dev_dgx01&status=queued",
         "200 OK",
         queue_body,
     )

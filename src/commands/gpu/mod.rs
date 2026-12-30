@@ -57,6 +57,10 @@ impl GpuBackend {
 pub enum GpuQueueStatus {
     Queued,
     Running,
+    Stalled,
+    Completed,
+    Failed,
+    Canceled,
 }
 
 impl GpuQueueStatus {
@@ -64,6 +68,10 @@ impl GpuQueueStatus {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::Stalled => "stalled",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
         }
     }
 }
@@ -97,7 +105,7 @@ pub struct GpuArgs {
     #[arg(long)]
     pub idle: bool,
 
-    /// Minimum GPU memory in GiB
+    /// Minimum GPU memory in GiB (rounded up to the next whole GiB)
     #[arg(long = "min-memory-gb", value_name = "GB", value_parser = parse_positive_f64)]
     pub min_memory_gb: Option<f64>,
 
@@ -124,7 +132,7 @@ pub enum GpuCommand {
         /// Show only idle GPUs
         #[arg(long)]
         idle: bool,
-        /// Minimum GPU memory in GiB
+        /// Minimum GPU memory in GiB (rounded up to the next whole GiB)
         #[arg(long = "min-memory-gb", value_name = "GB", value_parser = parse_positive_f64)]
         min_memory_gb: Option<f64>,
         /// Return cached GPU inventory immediately when available (falls back to live API on miss)
@@ -144,7 +152,7 @@ pub enum GpuCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect queued and running GPU workloads (`GET /v1/gpus/queue`)
+    /// Inspect GPU workloads and their lifecycle states (`GET /v1/gpus/queue`)
     Queue {
         /// Filter queue entries by target GPU ID
         #[arg(long, value_name = "ID")]
@@ -152,7 +160,7 @@ pub enum GpuCommand {
         /// Filter queue entries by linked device ID
         #[arg(long, value_name = "ID")]
         device: Option<String>,
-        /// Filter queue entries by status (`queued` or `running`)
+        /// Filter queue entries by lifecycle state
         #[arg(long, value_enum, ignore_case = true)]
         status: Option<GpuQueueStatus>,
         /// Filter queue entries by canonical Zoo model family (e.g. `zen6`, `zen7`, `kai`)
@@ -394,6 +402,8 @@ pub struct GpuJob {
     pub status: String,
     #[serde(default, alias = "gpu_id", deserialize_with = "null_as_default")]
     pub gpu: String,
+    #[serde(default, alias = "gpuIndex", skip_serializing_if = "Option::is_none")]
+    pub gpu_index: Option<u32>,
     #[serde(
         default,
         alias = "device_id",
@@ -656,7 +666,7 @@ pub(crate) fn list_query(
 ) -> Vec<String> {
     let mut query = Vec::new();
     if let Some(d) = device.map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("device={d}"));
+        query.push(format!("device_id={d}"));
     }
     if let Some(b) = backend {
         query.push(format!("backend={}", b.as_str()));
@@ -665,7 +675,7 @@ pub(crate) fn list_query(
         query.push("idle=true".to_string());
     }
     if let Some(gb) = min_memory_gb {
-        query.push(format!("min_memory_gb={}", format_number(gb)));
+        query.push(format!("min_memory_gb={}", format_number(gb.ceil())));
     }
     query
 }
@@ -690,7 +700,7 @@ pub(crate) fn queue_query_with_lineage(
         query.push(format!("gpu={g}"));
     }
     if let Some(d) = device.map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(format!("device={d}"));
+        query.push(format!("device_id={d}"));
     }
     if let Some(s) = status {
         query.push(format!("status={}", s.as_str()));
@@ -924,6 +934,7 @@ pub(crate) async fn fetch_gpus(
         .send_json(Method::GET, "/v1/gpus", &query, None, "list GPUs")
         .await?;
     let gpus = decode_gpus(&val)?;
+    queue::check_inventory_scope(&gpus, device)?;
     Ok((val, gpus))
 }
 
@@ -958,6 +969,7 @@ pub(crate) async fn fetch_queue_with_lineage(
         .send_json(Method::GET, "/v1/gpus/queue", &query, None, "list GPU queue")
         .await?;
     let jobs = decode_queue(&val)?;
+    queue::check_queue_scope(&jobs, device, status)?;
     Ok((val, jobs))
 }
 
