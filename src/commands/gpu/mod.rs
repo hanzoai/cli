@@ -19,7 +19,9 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
 mod cache;
+mod inventory;
 mod queue;
+pub(crate) use inventory::{decode_gpu, decode_gpus};
 pub(crate) use queue::{decode_queue, render_queue_table};
 #[cfg(test)]
 pub(crate) use cache::fetch_gpus_cached;
@@ -834,94 +836,6 @@ pub(crate) fn format_json(val: &Value) -> Result<String> {
     serde_json::to_string_pretty(val).context("serializing JSON output")
 }
 
-fn fill_device_id_from_device(val: &mut Value) {
-    match val {
-        Value::Object(map) => {
-            let missing = map
-                .get("device_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.is_empty())
-                .unwrap_or(true);
-            if missing {
-                if let Some(dev) = map.get("device") {
-                    let id = match dev {
-                        Value::String(s) => Some(s.clone()),
-                        Value::Object(o) => o.get("id").and_then(|v| v.as_str()).map(str::to_owned),
-                        _ => None,
-                    };
-                    if let Some(id) = id {
-                        map.insert("device_id".to_string(), Value::String(id));
-                    }
-                }
-            }
-            if let Some(Value::String(s)) = map.get("active_job").cloned() {
-                if map.get("current_job").is_none() {
-                    map.insert("current_job".to_string(), Value::String(s));
-                }
-                map.remove("active_job");
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                fill_device_id_from_device(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn normalized_one(mut v: Value) -> Value {
-    fill_device_id_from_device(&mut v);
-    v
-}
-
-fn normalized_list(arr: &Value) -> Value {
-    match arr {
-        Value::Array(items) => Value::Array(items.iter().cloned().map(normalized_one).collect()),
-        other => other.clone(),
-    }
-}
-
-pub(crate) fn decode_gpus(val: &Value) -> Result<Vec<Gpu>> {
-    if let Some(arr) = val.get("gpus") {
-        return serde_json::from_value::<Vec<Gpu>>(normalized_list(arr))
-            .context("decoding GPUs list from response");
-    }
-    if let Some(data) = val.get("data") {
-        if let Some(arr) = data.get("gpus") {
-            return serde_json::from_value::<Vec<Gpu>>(normalized_list(arr))
-                .context("decoding GPUs list from data envelope");
-        }
-        if data.is_array() {
-            return serde_json::from_value::<Vec<Gpu>>(normalized_list(data))
-                .context("decoding GPUs array from data envelope");
-        }
-    }
-    if val.is_array() {
-        return serde_json::from_value::<Vec<Gpu>>(normalized_list(val))
-            .context("decoding GPUs array");
-    }
-    Ok(Vec::new())
-}
-
-pub(crate) fn decode_gpu(val: &Value) -> Result<Gpu> {
-    if let Some(obj) = val.get("gpu").filter(|v| v.is_object()) {
-        return serde_json::from_value::<Gpu>(normalized_one(obj.clone()))
-            .context("decoding GPU record");
-    }
-    if let Some(data) = val.get("data") {
-        if let Some(obj) = data.get("gpu").filter(|v| v.is_object()) {
-            return serde_json::from_value::<Gpu>(normalized_one(obj.clone()))
-                .context("decoding GPU record from data envelope");
-        }
-        if data.is_object() {
-            return serde_json::from_value::<Gpu>(normalized_one(data.clone()))
-                .context("decoding GPU record from data envelope");
-        }
-    }
-    serde_json::from_value::<Gpu>(normalized_one(val.clone())).context("decoding GPU record")
-}
-
 pub(crate) async fn fetch_gpus(
     seam: &Seam,
     device: Option<&str>,
@@ -1041,14 +955,14 @@ async fn list(
     let dx = crate::dx_cache::DxCache::default_dir();
     let key = cache::gpu_list_cache_key(cfg, &query);
     let res = match prefer_cached
-        .then(|| cache::read_cached_gpus(&dx, &key))
+        .then(|| cache::read_cached_gpus(&dx, key.as_deref(), device))
         .flatten()
     {
         Some(hit) => hit,
         None => {
             let seam = open(cfg).await?;
             cache::fetch_gpus_cached(
-                &seam, &dx, &key, device, backend, idle, min_memory_gb, false,
+                &seam, &dx, key.as_deref(), device, backend, idle, min_memory_gb, false,
             )
             .await?
         }
@@ -1059,9 +973,18 @@ async fn list(
             crate::dx_cache::format_age(age)
         ));
     }
+    if inventory::incomplete(&res.raw) {
+        crate::warn("GPU inventory is partial. Availability and queue counts may be unknown.");
+    }
     if as_json {
+        if let Some(age) = res.cached_age_secs.filter(|_| res.fallback_reason.is_none()) {
+            crate::warn(&format!("Using GPU inventory cached {} ago", crate::dx_cache::format_age(age)));
+        }
         println!("{}", format_json(&res.raw)?);
         return Ok(());
+    }
+    if inventory::incomplete(&res.raw) && res.gpus.is_empty() {
+        bail!("Cannot determine GPU availability from a partial inventory");
     }
     print!("{}", render_gpus_table(&res.gpus));
     if res.fallback_reason.is_none() {
@@ -1078,6 +1001,9 @@ async fn list(
 async fn show(cfg: &mut Config, gpu_id: &str, as_json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let (val, gpu) = fetch_gpu(&seam, gpu_id).await?;
+    if inventory::incomplete(&val) {
+        crate::warn("GPU detail is partial. Availability and queue counts may be unknown.");
+    }
     if as_json {
         println!("{}", format_json(&val)?);
         return Ok(());

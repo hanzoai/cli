@@ -9,7 +9,7 @@ fn nonempty(value: &str) -> Option<&str> {
 }
 
 pub(super) fn check_inventory_scope(gpus: &[Gpu], device: Option<&str>) -> Result<()> {
-    if let Some(id) = device.and_then(nonempty) {
+    if let Some(id) = super::inventory::device_filter(device) {
         ensure!(
             gpus.iter().all(|g| g.device_id.eq_ignore_ascii_case(id)),
             "GPU inventory did not respect the requested device filter"
@@ -23,7 +23,7 @@ pub(super) fn check_queue_scope(
     device: Option<&str>,
     status: Option<GpuQueueStatus>,
 ) -> Result<()> {
-    if let Some(id) = device.and_then(nonempty) {
+    if let Some(id) = super::inventory::device_filter(device) {
         // A queue device can be the target or the worker that claimed the job.
         ensure!(
             jobs.iter().all(|job| {

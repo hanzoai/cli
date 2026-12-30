@@ -725,7 +725,7 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     let gpus_body = r#"{"gpus":[{"id":"dgx:0","name":"NVIDIA GB10","device_id":"dev_dgx01","backend":"cuda","status":"idle","memory_gb":128}]}"#;
     let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let live = fetch_gpus_cached(&seam, &cache, &cache_key, None, None, false, None, false)
+    let live = fetch_gpus_cached(&seam, &cache, Some(&cache_key), None, None, false, None, false)
         .await
         .unwrap();
     assert_eq!(live.gpus.len(), 1);
@@ -739,7 +739,7 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     let hit = fetch_gpus_cached(
         &closed_seam,
         &cache,
-        &cache_key,
+        Some(&cache_key),
         None,
         None,
         false,
@@ -777,7 +777,7 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     let fallback = fetch_gpus_cached(
         &bad_seam,
         &cache,
-        &cache_key,
+        Some(&cache_key),
         None,
         None,
         false,
@@ -803,7 +803,7 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     assert!(fetch_gpus_cached(
         &auth_seam,
         &cache,
-        &cache_key,
+        Some(&cache_key),
         None,
         None,
         false,
