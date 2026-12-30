@@ -22,6 +22,48 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
+mod listing;
+
+pub(crate) async fn read_run_listing(
+    seam: &Seam,
+    study: Option<&str>,
+    id: Option<&str>,
+) -> Result<Vec<Value>> {
+    let study = study.map(str::trim);
+    let id = id.map(str::trim);
+    if study == Some("") || id.is_some_and(|v| v.is_empty() || v.contains(',')) {
+        bail!("one non-empty study or exact run ID is required when filtering");
+    }
+    let mut query = vec![("limit".to_owned(), "200".to_owned())];
+    if let Some(study) = study {
+        query.push(("study".to_owned(), study.to_owned()));
+    }
+    if let Some(id) = id {
+        query.push(("id".to_owned(), id.to_owned()));
+    }
+    let fixed = query.len();
+    let mut listing = listing::Listing::default();
+    loop {
+        let page = send_with_fallback(
+            seam,
+            Method::GET,
+            "/v1/science/runs",
+            &query,
+            None,
+            "/v1/research/runs",
+            &query,
+            None,
+            "read canonical study runs",
+        )
+        .await?;
+        let Some(cursor) = listing.accept(page, study, id)? else {
+            return listing.single_project();
+        };
+        query.truncate(fixed);
+        query.push(("cursor".to_owned(), cursor));
+    }
+}
+
 pub const STUDY_MODES: &[&str] = &[
     "exploratory",
     "confirmatory",

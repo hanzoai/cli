@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::commands::eval::wilson_interval;
-use crate::commands::product::{enc, Seam};
+use crate::commands::product::Seam;
 use crate::commands::science::{
     dispatch_gpu_queue, reconcile_runs_locally, send_with_fallback, should_fallback_science_error,
     GpuQueueDispatchOptions, STUDY_MODES,
@@ -298,34 +298,8 @@ fn run_is_complete(run: &Value) -> bool {
         || (q > 0 && a >= q)
 }
 
-fn extract_runs_array(val: &Value) -> Vec<Value> {
-    val.get("data")
-        .or_else(|| val.get("runs"))
-        .or_else(|| val.pointer("/upstream/data"))
-        .and_then(Value::as_array)
-        .or_else(|| val.as_array())
-        .cloned()
-        .unwrap_or_default()
-}
-
 pub async fn fetch_research_runs(seam: &Seam, study: Option<&str>) -> Result<Vec<Value>> {
-    let mut q = Vec::new();
-    if let Some(s) = study.map(str::trim).filter(|s| !s.is_empty()) {
-        q.push(("study".to_string(), s.to_string()));
-    }
-    let val = send_with_fallback(
-        seam,
-        Method::GET,
-        "/v1/research/runs",
-        &q,
-        None,
-        "/v1/science/runs",
-        &q,
-        None,
-        "fetch research runs",
-    )
-    .await?;
-    Ok(extract_runs_array(&val))
+    crate::commands::science::read_run_listing(seam, study, None).await
 }
 
 // ── Evolve Validation ────────────────────────────────────────────────────────
@@ -1036,35 +1010,11 @@ pub fn extract_pinned_provenance(run_id: &str, run: &Value) -> Result<PinnedProv
 }
 
 async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
-    let direct_path = format!("/v1/research/runs/{}", enc(run_id));
-    if let Ok(v) = seam
-        .send_json(Method::GET, &direct_path, &[], None, "fetch pinned run")
-        .await
-    {
-        if let Some(d) = v.get("data").filter(|d| d.is_object()) {
-            return Ok(d.clone());
-        }
-        if v.is_object() && v.get("error").is_none() {
-            return Ok(v);
-        }
+    let mut runs = crate::commands::science::read_run_listing(seam, None, Some(run_id)).await?;
+    if runs.len() != 1 {
+        bail!("expected exactly one canonical Research run for {run_id:?}");
     }
-    let q = vec![("id".to_string(), run_id.to_string())];
-    let list = send_with_fallback(
-        seam,
-        Method::GET,
-        "/v1/research/runs",
-        &q,
-        None,
-        "/v1/science/runs",
-        &q,
-        None,
-        "fetch pinned run by id",
-    )
-    .await?;
-    extract_runs_array(&list)
-        .into_iter()
-        .find(|r| str_path(r, &["id", "run_id"]) == Some(run_id))
-        .ok_or_else(|| anyhow!("run {run_id:?} not found in /v1/research/runs"))
+    Ok(runs.remove(0))
 }
 
 pub async fn run_reproduce(
