@@ -310,6 +310,9 @@ pub struct ModelsOut {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelDetailOut {
+    /// Scoped qualification specifications supplied by the model detail operation.
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub gate_specs: Vec<crate::zoo_open_types::readback::Spec>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub visibility: String,
     #[serde(default)]

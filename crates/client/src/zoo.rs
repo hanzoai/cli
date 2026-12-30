@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::http::{Http, Method, Request, Transport};
+use crate::zoo_open_types::readback::ScopedDetail;
 use crate::zoo_sse::ZooSseStream;
 use crate::zoo_types::{
     AuditOut, ChainOut, ClaimLeaseRequest, CommonsArtifact, CommonsOut, CommonsQuery,
@@ -406,7 +407,15 @@ impl<T: Transport> ZooClient<T> {
         let id = validate_zoo_segment(id)?;
         let path = format!("/v1/zoo/models/{id}");
         let pairs = self.scope_pairs(scope);
-        self.get_json(&path, &pairs, scope.org.as_deref()).await
+        if scope.include_private && self.has_token() {
+            self.get_json::<ScopedDetail<true>>(&path, &pairs, scope.org.as_deref())
+                .await
+                .map(|result| result.0)
+        } else {
+            self.get_json::<ScopedDetail<false>>(&path, &pairs, scope.org.as_deref())
+                .await
+                .map(|result| result.0)
+        }
     }
 
     /// `GET /v1/zoo/runs`

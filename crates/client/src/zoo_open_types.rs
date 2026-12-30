@@ -16,6 +16,9 @@ use serde_json::Value;
 use crate::zoo_catalog_types::{BenchmarkScore, MemoryBankRef, RunRef, ZooModel};
 use crate::zoo_types::null_as_default;
 
+#[path = "zoo_gate_readback.rs"]
+pub mod readback;
+
 // ── Live Gate Specs, Formats & Frontier Generations ──────────────────────────
 
 /// One gate definition retrieved live from `/v1/zoo` (never hardcoded in the CLI).
@@ -36,6 +39,8 @@ pub struct ZooGateSpec {
 /// One measured gate status entry on a model format, retrieved live from `/v1/zoo/*`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ZooGateResult {
+    #[serde(flatten, skip_deserializing)]
+    pub readback: readback::Check,
     #[serde(default, deserialize_with = "null_as_default")]
     pub gate: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -73,6 +78,8 @@ pub struct ZooGateResult {
 /// Master or quantized serving format tracked on a model record with its live gate checks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ZooModelFormat {
+    #[serde(flatten, skip_deserializing)]
+    pub readback: readback::Format,
     #[serde(default, deserialize_with = "null_as_default")]
     pub format: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -124,6 +131,8 @@ pub struct ZooModelFormat {
 /// Dual-format certification progress summary on a model record.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZooGatesSummary {
+    #[serde(flatten, skip_deserializing)]
+    pub readback: readback::Decision,
     #[serde(default)]
     pub master_passed: i64,
     #[serde(default)]
