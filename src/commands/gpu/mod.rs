@@ -19,6 +19,8 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
 mod cache;
+mod queue;
+pub(crate) use queue::{decode_queue, render_queue_table};
 #[cfg(test)]
 pub(crate) use cache::fetch_gpus_cached;
 
@@ -365,6 +367,22 @@ impl GpuProgress {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GpuJob {
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub namespace: String,
+    #[serde(
+        default,
+        rename = "runId",
+        alias = "run_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
     #[serde(
         default,
         alias = "job_id",
@@ -894,32 +912,6 @@ pub(crate) fn decode_gpu(val: &Value) -> Result<Gpu> {
     serde_json::from_value::<Gpu>(normalized_one(val.clone())).context("decoding GPU record")
 }
 
-pub(crate) fn decode_queue(val: &Value) -> Result<Vec<GpuJob>> {
-    for key in ["queue", "jobs", "items"] {
-        if let Some(arr) = val.get(key) {
-            return serde_json::from_value::<Vec<GpuJob>>(arr.clone())
-                .context("decoding GPU queue from response");
-        }
-    }
-    if let Some(data) = val.get("data") {
-        for key in ["queue", "jobs", "items"] {
-            if let Some(arr) = data.get(key) {
-                return serde_json::from_value::<Vec<GpuJob>>(arr.clone())
-                    .context("decoding GPU queue from data envelope");
-            }
-        }
-        if data.is_array() {
-            return serde_json::from_value::<Vec<GpuJob>>(data.clone())
-                .context("decoding GPU queue array from data envelope");
-        }
-    }
-    if val.is_array() {
-        return serde_json::from_value::<Vec<GpuJob>>(val.clone())
-            .context("decoding GPU queue array");
-    }
-    Ok(Vec::new())
-}
-
 pub(crate) async fn fetch_gpus(
     seam: &Seam,
     device: Option<&str>,
@@ -1244,73 +1236,6 @@ pub(crate) fn render_gpu_detail(g: &Gpu) -> String {
     }
     if !g.last_seen.is_empty() {
         out.push_str(&format!("Last seen:   {}\n", g.last_seen));
-    }
-    out
-}
-
-pub(crate) fn render_queue_table(jobs: &[GpuJob]) -> String {
-    if jobs.is_empty() {
-        return "GPU queue is empty\n".to_string();
-    }
-    let mut out = String::new();
-    for j in jobs {
-        let status = if j.status.is_empty() {
-            "queued"
-        } else {
-            j.status.as_str()
-        };
-        let dot = match status {
-            "running" => "●".green().to_string(),
-            "queued" | "pending" => "◐".yellow().to_string(),
-            _ => "○".dimmed().to_string(),
-        };
-        let target = if !j.gpu.is_empty() {
-            j.gpu.as_str()
-        } else if !j.device.is_empty() {
-            j.device.as_str()
-        } else {
-            "any"
-        };
-        let kind = if j.job_type.is_empty() {
-            "-"
-        } else {
-            j.job_type.as_str()
-        };
-        let cmd = if !j.command.is_empty() {
-            j.command.join(" ")
-        } else if !j.label.trim().is_empty() {
-            j.label.trim().to_string()
-        } else {
-            "-".to_string()
-        };
-        let mut meta = Vec::new();
-        if !j.zoo_family.trim().is_empty() {
-            meta.push(format!("family={}", j.zoo_family.trim()));
-        }
-        if !j.lineage_id.trim().is_empty() {
-            meta.push(format!("lineage={}", j.lineage_id.trim()));
-        }
-        if !j.experiment_id.trim().is_empty() {
-            meta.push(format!("exp={}", j.experiment_id.trim()));
-        }
-        if !j.worker.trim().is_empty() {
-            meta.push(format!("worker={}", j.worker.trim()));
-        }
-        if let Some(prog) = j.effective_progress() {
-            let summary = prog.summary();
-            if !summary.is_empty() {
-                meta.push(format!("progress={summary}"));
-            }
-        }
-        let suffix = if meta.is_empty() {
-            String::new()
-        } else {
-            format!("  [{}]", meta.join(" "))
-        };
-        out.push_str(&format!(
-            "{dot} {:<18}  {:<9}  {:<14}  {:<14}  {}{suffix}\n",
-            j.id, status, target, kind, cmd
-        ));
     }
     out
 }
