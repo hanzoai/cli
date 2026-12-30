@@ -109,7 +109,7 @@ pub(crate) enum ModelCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Fail-closed release publisher (12/12 `eval_report.json`, `SHA256SUMS`, zero `qwen`, zero `PQ2_0`/`Q2_0`/`mlx-2bit`, `zenlm/*`)
+    /// Inspect a file inventory or verify paired checkpoints locally (no upload)
     Publish(Box<publish::PublishArgs>),
     /// Pure-Rust continuous learning (`status|consent|skills|inspect|export|import|rollback|reset|budget`)
     Learn(commands::learn::LearnArgs),

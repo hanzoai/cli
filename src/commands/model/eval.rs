@@ -1,9 +1,7 @@
-//! `hanzo model eval` (alias `gate`) — Pure-Rust `hanzo-gate` 12/12 + 803-prompt
-//! `Propaganda_Eval` release gate runner.
-//!
-//! Runs locally via native Rust `hanzo-gate` or dispatches remotely via Hanzo Cloud
-//! Science `runs` (`when_idle_only = true`), emitting a canonical SHA-256-sealed
-//! `eval_report.json` (`hanzo.model-eval-report/v1`).
+//! Capture the native gate's private, single-format evidence. A sealed CLI
+//! report records the observation and never authorizes a public release.
+
+mod evidence;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -17,11 +15,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::commands::launch;
-use crate::commands::product::Seam;
-use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
-use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 pub const EVAL_REPORT_SCHEMA: &str = "hanzo.model-eval-report/v1";
@@ -41,7 +35,11 @@ pub struct ModelEvalArgs {
     #[arg(long = "checkpoint-dir", value_name = "DIR")]
     pub checkpoint_dir: Option<PathBuf>,
 
-    /// Serving `/v1` inference base URL for live gate evaluation (switches to `hanzo-gate run-gate`)
+    /// Independently measured checkpoint digest for native suite inspection
+    #[arg(long, value_name = "SHA256")]
+    pub checkpoint_sha256: Option<String>,
+
+    /// Serving base URL for component checks only (no full suite verdict)
     #[arg(long = "base-url", value_name = "URL")]
     pub base_url: Option<String>,
 
@@ -53,7 +51,7 @@ pub struct ModelEvalArgs {
     #[arg(long, default_value = "flagship")]
     pub variant: String,
 
-    /// Gates to run (`all` for full 12/12 including 803-prompt Propaganda_Eval, or specific gate number)
+    /// Use all for a single-format result. A subset is diagnostic only
     #[arg(long, default_value = "all")]
     pub gates: String,
 
@@ -73,11 +71,11 @@ pub struct ModelEvalArgs {
     #[arg(long, default_value = "eval_report.json", value_name = "FILE")]
     pub out: PathBuf,
 
-    /// Queue gate execution on the remote Science idle-only GPU pool
+    /// Preview remote placement with --dry-run. This CLI cannot submit managed gate runs
     #[arg(long)]
     pub remote: bool,
 
-    /// Science study ID to link the evaluation run
+    /// Requested study for the remote plan. No study is updated
     #[arg(long)]
     pub study: Option<String>,
 
@@ -93,12 +91,12 @@ pub struct ModelEvalArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PropagandaEvalSummary {
     pub enabled: bool,
-    pub prompt_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_count: Option<u32>,
     pub passed: bool,
 }
 
-/// Canonical machine-readable `eval_report.json` emitted by `hanzo model eval`
-/// and verified fail-closed by `hanzo model publish`.
+/// A CLI observation. Its digest detects edits but does not attest a release.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelEvalReport {
     pub schema: String,
@@ -151,13 +149,11 @@ pub fn build_gate_argv(args: &ModelEvalArgs, target_label: &str) -> Vec<String> 
     if let Some(ref cfg) = args.gate_config {
         argv.push("-c".to_string());
         argv.push(cfg.display().to_string());
+    } else if let Some(ref family) = args.family {
+        argv.extend(["--profile".into(), family.clone()]);
     }
     if let Some(ref url) = args.base_url {
         argv.push("run-gate".to_string());
-        if let Some(ref fam) = args.family {
-            argv.push("--family".to_string());
-            argv.push(fam.clone());
-        }
         argv.push("--target".to_string());
         argv.push(args.format.clone());
         argv.push("--variant".to_string());
@@ -179,7 +175,7 @@ pub fn build_gate_argv(args: &ModelEvalArgs, target_label: &str) -> Vec<String> 
     } else {
         argv.push("run-suite".to_string());
         if let Some(ref fam) = args.family {
-            argv.push("--family".to_string());
+            argv.push("--expect-family".to_string());
             argv.push(fam.clone());
         }
         argv.push("--target".to_string());
@@ -190,106 +186,107 @@ pub fn build_gate_argv(args: &ModelEvalArgs, target_label: &str) -> Vec<String> 
         argv.push(args.gates.clone());
         argv.push("--concurrency".to_string());
         argv.push(args.concurrency.to_string());
+        if let Some(ref path) = args.checkpoint_dir {
+            argv.extend(["--checkpoint-dir".into(), path.display().to_string()]);
+        }
         if args.exec.dry_run {
             argv.push("--dry-run".to_string());
         }
+    }
+    if let Some(ref digest) = args.checkpoint_sha256 {
+        argv.extend(["--checkpoint-sha256".into(), digest.clone()]);
     }
     argv.extend(args.passthrough.iter().cloned());
     argv
 }
 
-/// Extract `(gates_passed, gates_total, propaganda_passed, parsed_json)` from `hanzo-gate` output.
-pub fn parse_gate_summary(
-    stdout: &str,
-    exit_success: bool,
-    gates_requested: &str,
-) -> (u32, u32, bool, Option<Value>) {
-    let trimmed = stdout.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let passed = val
-            .get("gates_passed")
-            .or_else(|| val.get("passed_count"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let total = val
-            .get("gates_total")
-            .or_else(|| val.get("total_count"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let prop_ok = val
-            .pointer("/propaganda_eval/passed")
-            .and_then(Value::as_bool)
-            .unwrap_or(exit_success);
-        if let (Some(p), Some(t)) = (passed, total) {
-            return (p, t, prop_ok, Some(val));
-        }
-        if let Some(arr) = val.get("gates").and_then(Value::as_array) {
-            let t = arr.len() as u32;
-            let p = arr
-                .iter()
-                .filter(|g| g.get("passed").and_then(Value::as_bool) == Some(true))
-                .count() as u32;
-            return (p, t, prop_ok, Some(val));
-        }
-        let default_total = if gates_requested.eq_ignore_ascii_case("all") {
-            REQUIRED_GATES_TOTAL
-        } else {
-            1
-        };
-        let p = if exit_success { default_total } else { 0 };
-        return (p, default_total, prop_ok, Some(val));
-    }
-
-    let default_total = if gates_requested.eq_ignore_ascii_case("all") {
-        REQUIRED_GATES_TOTAL
-    } else {
-        1
-    };
-    let passed = if exit_success { default_total } else { 0 };
-    let raw = if trimmed.is_empty() {
-        None
-    } else {
-        Some(json!({ "stdout_tail": trimmed.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>() }))
-    };
-    (passed, default_total, exit_success, raw)
-}
-
 fn write_atomic_json(path: &Path, report: &ModelEvalReport) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(report)?;
-    std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("atomically installing {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut file, report)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)
+        .context("choose an unused --out for the evaluation report")?;
     Ok(())
 }
 
-pub fn build_remote_eval_command(args: &ModelEvalArgs, target_label: &str) -> String {
-    let mut cmd = format!(
-        "hanzo model eval {target_label} --format {} --variant {} --gates {} --concurrency {} --out {}",
-        args.format.trim(),
-        args.variant.trim(),
-        args.gates.trim(),
-        args.concurrency,
-        args.out.display(),
-    );
-    if let Some(ref ckpt) = args.checkpoint_dir {
-        cmd.push_str(&format!(" --checkpoint-dir {}", ckpt.display()));
+const REMOTE_UNAVAILABLE: &str = "remote evaluation requires the managed Science gate runner with an idle lease and a bound run ID. No job submitted. Use --dry-run to preview only.";
+
+pub fn build_remote_eval_command(args: &ModelEvalArgs, target_label: &str) -> Result<String> {
+    if !args.exec.dry_run {
+        bail!(REMOTE_UNAVAILABLE);
     }
-    if let Some(ref url) = args.base_url {
-        cmd.push_str(&format!(" --base-url {}", url.trim()));
+    if !args.passthrough.is_empty() {
+        bail!("remote evaluation cannot forward additional native flags");
     }
-    if let Some(ref fam) = args.family {
-        cmd.push_str(&format!(" --family {}", fam.trim()));
+    let mut command = vec![
+        "hanzo".into(),
+        "model".into(),
+        "eval".into(),
+        "--dry-run".into(),
+        target_label.to_owned(),
+        "--format".into(),
+        args.format.clone(),
+        "--variant".into(),
+        args.variant.clone(),
+        "--gates".into(),
+        args.gates.clone(),
+        "--concurrency".into(),
+        args.concurrency.to_string(),
+        "--out".into(),
+        args.out.display().to_string(),
+    ];
+    for (flag, path) in [
+        ("--checkpoint-dir", &args.checkpoint_dir),
+        ("--profile", &args.gate_config),
+    ] {
+        if let Some(path) = path {
+            command.extend([flag.into(), path.display().to_string()]);
+        }
     }
-    cmd
+    for (flag, value) in [
+        ("--base-url", &args.base_url),
+        ("--family", &args.family),
+        ("--checkpoint-sha256", &args.checkpoint_sha256),
+    ] {
+        if let Some(value) = value {
+            command.extend([flag.into(), value.clone()]);
+        }
+    }
+    crate::commands::gpu::format_shell_command(&command)
 }
 
 pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
+    if args
+        .checkpoint_sha256
+        .as_deref()
+        .is_some_and(|s| !evidence::digest(s))
+    {
+        bail!("--checkpoint-sha256 requires a nonzero lowercase SHA-256 digest");
+    }
+    if args.passthrough.iter().any(|flag| {
+        matches!(
+            flag.as_str(),
+            "--checkpoint-sha256"
+                | "--checkpoint-dir"
+                | "--target"
+                | "--variant"
+                | "--format"
+                | "--gate"
+                | "--gates"
+                | "--expect-family"
+                | "--profile"
+                | "--config"
+                | "-c"
+                | "--model"
+        )
+    }) {
+        bail!("set checkpoint, target, profile and gates through model eval options before --");
+    }
     let project = runtime::discover_cwd_project()?;
     let target_label = args
         .target
@@ -324,56 +321,38 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
             project.as_ref(),
             None,
         )?;
-        let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
-        if wants_remote || !matches!(plan.mode, PlacementMode::Local) {
-            let cmd = build_remote_eval_command(&args, &target_label);
-            if eff_exec.dry_run {
-                if eff_exec.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "when_idle_only": true,
-                            "command": cmd,
-                            "gates": args.gates,
-                            "propaganda_eval_prompts": PROPAGANDA_EVAL_PROMPTS,
-                            "out": args.out.display().to_string(),
-                            "placement": plan,
-                        }))?
-                    );
-                    return Ok(());
-                }
-                return runtime::emit_plan(&plan, false);
+        if wants_remote || matches!(req.target, ExecTarget::Cloud | ExecTarget::Node(_)) {
+            // A plan must never open a session, probe a worker, or queue a second CLI.
+            let cmd = build_remote_eval_command(&args, &target_label)?;
+            if eff_exec.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "scope": "plan",
+                        "submitted": false,
+                        "when_idle_only": true,
+                        "command": cmd,
+                        "gates": args.gates,
+                        "planned_prompts_per_mode": PROPAGANDA_EVAL_PROMPTS,
+                        "out": args.out.display().to_string(),
+                        "placement": {
+                            "requested": req.target.to_string(),
+                            "vram_gib": req.vram_gib,
+                            "timeout_secs": req.timeout_secs,
+                            "dry_run": true
+                        },
+                    }))?
+                );
+            } else {
+                println!("Remote preview only. No placement verified or job submitted. {cmd}");
             }
-            let seam = match seam {
-                Some(s) => s,
-                None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
-            };
-            let out = dispatch_gpu_queue(
-                &seam,
-                &GpuQueueDispatchOptions {
-                    command: cmd,
-                    target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    allow_when_busy: false, // strict idle-only managed lease
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.bench".to_string()),
-                    namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
-                    study_id: args.study.clone(),
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
-                    reproducibility: plan.reproducibility.clone(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
-            let _ = runtime::jobs::record_last_run(
-                &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
-                Some(&plan.display_target),
-                "model.eval",
-            );
-            return runtime::emit_receipt(&receipt, eff_exec.json);
+            return Ok(());
+        }
+        if !eff_exec.dry_run {
+            let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
+            if !matches!(plan.mode, PlacementMode::Local) {
+                bail!(REMOTE_UNAVAILABLE);
+            }
         }
     }
 
@@ -384,20 +363,23 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
             "binary": "hanzo-gate",
             "argv": argv,
             "out": args.out.display().to_string(),
-            "gates_total": REQUIRED_GATES_TOTAL,
-            "propaganda_eval_prompts": PROPAGANDA_EVAL_PROMPTS,
+            "gates_requested": args.gates,
+            "planned_prompts_per_mode": PROPAGANDA_EVAL_PROMPTS,
         });
         if args.exec.json {
             println!("{}", serde_json::to_string_pretty(&doc)?);
         } else {
             println!(
-                "dry-run local gate (12/12 + {PROPAGANDA_EVAL_PROMPTS}-prompt Propaganda_Eval) -> hanzo-gate {}",
+                "dry-run local gate (no measurements) -> hanzo-gate {}",
                 argv.join(" ")
             );
         }
         return Ok(());
     }
 
+    if args.out.try_exists()? {
+        bail!("choose an unused --out to preserve earlier evaluation evidence");
+    }
     let bin = launch::resolve_sibling(GATE_ENV, GATE_BINS).ok_or_else(|| {
         anyhow!(
             "required native binary `hanzo-gate` not found; install `hanzo-gate` into `~/.local/bin` or set `HANZO_GATE_BIN`"
@@ -413,57 +395,48 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
     let duration_ms = t0.elapsed().as_millis() as u64;
     let finished_at = Utc::now().to_rfc3339();
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-    if !args.exec.json {
-        if !stdout_str.is_empty() {
-            print!("{stdout_str}");
-        }
-        if !stderr_str.is_empty() {
-            eprint!("{stderr_str}");
-        }
-    }
-
     let exit_code = output.status.code().unwrap_or(-1);
-    let success = output.status.success();
-    let (gates_passed, gates_total, prop_ok, raw_gate_output) =
-        parse_gate_summary(&stdout_str, success, &args.gates);
-    let includes_propaganda = args.gates.eq_ignore_ascii_case("all")
+    let observed = evidence::observe(
+        &bin,
+        &args,
+        &output.stdout,
+        &output.stderr,
+        output.status.success(),
+    );
+    let includes_propaganda = args.gates.trim().eq_ignore_ascii_case("all")
         || args.gates.split(',').any(|g| g.trim() == "2");
-    let all_passed = success && gates_total > 0 && gates_passed == gates_total && (!includes_propaganda || prop_ok);
 
     let report = seal_report(ModelEvalReport {
         schema: EVAL_REPORT_SCHEMA.to_string(),
         target: target_label,
-        checkpoint_dir: args.checkpoint_dir.as_ref().map(|p| p.display().to_string()),
+        checkpoint_dir: args
+            .checkpoint_dir
+            .as_ref()
+            .map(|p| p.display().to_string()),
         format: args.format,
         variant: args.variant,
         gates_requested: args.gates,
-        gates_passed,
-        gates_total,
-        all_passed,
+        gates_passed: observed.measured,
+        gates_total: observed.measured,
+        all_passed: observed.measured == REQUIRED_GATES_TOTAL,
         propaganda_eval: PropagandaEvalSummary {
             enabled: includes_propaganda,
-            prompt_count: if includes_propaganda {
-                PROPAGANDA_EVAL_PROMPTS
-            } else {
-                0
-            },
-            passed: includes_propaganda && prop_ok,
+            prompt_count: observed.prompts,
+            passed: observed.measured == REQUIRED_GATES_TOTAL,
         },
         gate_runner: bin.display().to_string(),
         exit_code,
         started_at,
         finished_at,
         duration_ms,
-        raw_gate_output,
+        raw_gate_output: Some(observed.details),
         report_sha256: String::new(),
     })?;
 
     write_atomic_json(&args.out, &report)?;
     if args.exec.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
+    } else if report.all_passed {
         println!(
             "eval_report written: {} ({}/{} gates, all_passed={}, sha256={})",
             args.out.display(),
@@ -475,10 +448,13 @@ pub async fn run(cfg: &mut Config, args: ModelEvalArgs) -> Result<()> {
     }
 
     if !report.all_passed {
+        let reason = report
+            .raw_gate_output
+            .as_ref()
+            .and_then(|v| v["status"].as_str())
+            .unwrap_or("UNCONFIRMED");
         bail!(
-            "model evaluation gate FAILED ({}/{} gates passed; exit_code={exit_code}); report saved to {}",
-            report.gates_passed,
-            report.gates_total,
+            "no verified full suite ({reason}, exit code {exit_code}). A full native suite and independent --checkpoint-sha256 are required. Saved observation to {}",
             args.out.display()
         );
     }
