@@ -174,6 +174,20 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    // Hash the original request. Stored inputs may also carry server stamps.
+    fn with_legacy_input(mut self, input: &Map<String, Value>) -> Self {
+        if self.key.is_none() && workflow_namespace(self.ns) == DEFAULT_WORKFLOW_NAMESPACE {
+            self.alternate = Some(compute_dedup_key(
+                DEFAULT_WORKFLOW_NAMESPACE,
+                self.queue,
+                self.kind,
+                input,
+                None,
+            ));
+        }
+        self
+    }
+
     fn matching(&self, row: &Value) -> Result<Option<Value>> {
         let (id, run) = execution(row)?;
         let queue = required(row, &["/taskQueue", "/task_queue"])?;
@@ -222,7 +236,9 @@ impl<'a> Lookup<'a> {
                 declared.is_none_or(|s| s == key) && (keyed || digest.is_none()),
                 "conflicting prior activity key"
             );
-        } else if !keyed && compute_dedup_key(self.ns, queue, kind, payload, None) != self.primary {
+        } else if !keyed
+            && compute_dedup_key(key_namespace(self.ns), queue, kind, payload, None) != self.primary
+        {
             return Ok(None);
         }
         validate_state(row)?;
@@ -286,20 +302,26 @@ impl<'a> Lookup<'a> {
             }
         } else {
             // Implicit keys reuse inflight work but can start a new generation
-            // after terminal jobs. Reconcile the occupied prefix and first gap.
-            for n in 1..=super::MAX_IDEMPOTENT_SLOTS {
-                if n > 1 {
-                    next = format!("{base}-g{n}");
+            // after terminal jobs. Check the occupied prefix and first gap for
+            // both spellings. Only the canonical namespace supplies a new ID.
+            for digest in self.alternate.as_deref().into_iter().chain([self.primary]) {
+                let base = slot(digest, false);
+                for n in 1..=super::MAX_IDEMPOTENT_SLOTS {
+                    next = if n == 1 {
+                        base.clone()
+                    } else {
+                        format!("{base}-g{n}")
+                    };
+                    let identity = (next.clone(), next.clone());
+                    checks.push(identity.clone());
+                    if !self.listed.get(&identity).is_some_and(is_terminal_activity) {
+                        break;
+                    }
+                    ensure!(
+                        n < super::MAX_IDEMPOTENT_SLOTS || prior.is_some(),
+                        "implicit slots exhausted, reconcile existing jobs"
+                    );
                 }
-                let identity = (next.clone(), next.clone());
-                checks.push(identity.clone());
-                if !self.listed.get(&identity).is_some_and(is_terminal_activity) {
-                    break;
-                }
-                ensure!(
-                    n < super::MAX_IDEMPOTENT_SLOTS || prior.is_some(),
-                    "implicit slots exhausted, reconcile existing jobs"
-                );
             }
         }
         if let Some(execution) = prior.as_ref() {
@@ -389,8 +411,9 @@ pub(super) async fn prior(
     kind: &str,
     key: Option<&str>,
     primary: &str,
+    input: &Map<String, Value>,
 ) -> Result<(String, Option<Value>)> {
-    let mut lookup = Lookup::new(ns, queue, kind, key, primary);
+    let mut lookup = Lookup::new(ns, queue, kind, key, primary).with_legacy_input(input);
     let path = workflow_activities_path(ns);
     let mut query = vec!["pageSize=100".to_string()];
     for _ in 0..50 {
@@ -747,6 +770,28 @@ mod tests {
         assert_eq!(plan.prior.as_ref(), Some(&actual));
         assert!(plan.checks.contains(&actual));
         assert!(lookup.reconcile(&actual, Ok(active)).unwrap().is_some());
+    }
+
+    #[test]
+    fn implicit_namespace_aliases_check_both_digests_and_allocate_only_one_slot() {
+        let mut input = Map::new();
+        let primary = compute_dedup_key(DEFAULT_FLOW_NAMESPACE, QUEUE, KIND, &input, None);
+        let old = compute_dedup_key(DEFAULT_WORKFLOW_NAMESPACE, QUEUE, KIND, &input, None);
+        assert_ne!(primary, old);
+        input.insert("_dedup_key".into(), json!(primary));
+        for ns in [DEFAULT_FLOW_NAMESPACE, DEFAULT_WORKFLOW_NAMESPACE] {
+            let canonical = compute_dedup_key(key_namespace(ns), QUEUE, KIND, &input, None);
+            assert_eq!(canonical, primary);
+            let lookup = Lookup::new(ns, QUEUE, KIND, None, &canonical).with_legacy_input(&input);
+            assert_eq!(lookup.alternate.as_ref(), Some(&old));
+            let plan = lookup.plan().unwrap();
+            assert_eq!(plan.slot, slot(&primary, false));
+            assert_eq!(plan.checks.len(), 2);
+            for digest in [&old, &primary] {
+                let id = slot(digest, false);
+                assert!(plan.checks.contains(&(id.clone(), id)));
+            }
+        }
     }
 
     #[test]

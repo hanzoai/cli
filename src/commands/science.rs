@@ -2924,7 +2924,7 @@ async fn dispatch_single_gpu_activity(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let key_ns = if explicit_idem.is_some() && !opts.force_new {
+    let key_ns = if !opts.force_new {
         idempotency::key_namespace(ns)
     } else {
         ns
@@ -2955,8 +2955,16 @@ async fn dispatch_single_gpu_activity(
         }
         (jid, rid, req_id)
     } else {
-        let (resolved_slot, existing) =
-            idempotency::prior(seam, ns, &queue, act_type, explicit_idem, &dedup_key).await?;
+        let (resolved_slot, existing) = idempotency::prior(
+            seam,
+            ns,
+            &queue,
+            act_type,
+            explicit_idem,
+            &dedup_key,
+            &enriched_input,
+        )
+        .await?;
         if let Some(existing_job) = existing {
             let reason = idempotency::reason(&existing_job);
             let dedup_key = existing_job
