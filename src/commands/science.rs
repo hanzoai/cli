@@ -799,7 +799,11 @@ async fn record_science_operation_best_effort(seam: &Seam, rec: ScienceOperation
     );
     body.insert("runRef".into(), Value::Object(run_ref));
     body.insert("status".into(), json!(rec.status));
-    if let Some(sum) = rec.summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(sum) = rec
+        .summary
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         body.insert("summary".into(), json!(sum));
     }
     let _ = seam
@@ -4074,12 +4078,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let attr = resolve_agent_attribution(
-                agent_model,
-                agent_harness,
-                mcp_client,
-                experiment_group,
-            );
+            let attr =
+                resolve_agent_attribution(agent_model, agent_harness, mcp_client, experiment_group);
             let scientist_by = build_scientist_v1_by(
                 attr.agent_model.as_deref(),
                 attr.agent_harness.as_deref(),
@@ -5449,8 +5449,14 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].path, "/v1/science/runs");
         assert_eq!(log[1].path, "/v1/research/runs");
-        assert_eq!(log[0].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
-        assert_eq!(log[1].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
+        assert_eq!(
+            log[0].authorization.as_deref(),
+            Some("Bearer valid-hanzo-jwt")
+        );
+        assert_eq!(
+            log[1].authorization.as_deref(),
+            Some("Bearer valid-hanzo-jwt")
+        );
         assert_eq!(log[0].org.as_deref(), Some("hanzo"));
         assert_eq!(log[1].org.as_deref(), Some("hanzo"));
     }
@@ -5498,7 +5504,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            format!("list science runs: {}", crate::commands::product::SIGNED_OUT_HINT)
+            format!(
+                "list science runs: {}",
+                crate::commands::product::SIGNED_OUT_HINT
+            )
         );
         let http = crate::commands::product::http_status_error(&err)
             .expect("must retain typed HttpStatusError on 401");
@@ -5855,7 +5864,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("unable to confirm workflow status"),
+            err.to_string()
+                .contains("unable to confirm workflow status"),
             "{err}"
         );
 
