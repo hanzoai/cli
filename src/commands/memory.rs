@@ -2338,11 +2338,21 @@ mod tests {
                 if p == "/v1/workflow/namespaces/gpu-jobs/activities"
                     || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
             {
-                MockResp::Json(200, json!({"activities": []}))
+                MockResp::Json(200, json!({"activities": [], "nextCursor": ""}))
+            }
+            ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                MockResp::Json(404, json!({"error": "activity not found", "code": 404}))
             }
             ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(
                 200,
-                json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"}),
+                json!({
+                    "execution": {"workflowId": req.body["activityId"], "runId": req.body["runId"]},
+                    "type": req.body["activityType"],
+                    "taskQueue": req.body["taskQueue"],
+                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                    "attempt": 1,
+                    "input": req.body["input"]
+                }),
             ),
             _ => MockResp::Json(404, json!({"error": "not found"})),
         })

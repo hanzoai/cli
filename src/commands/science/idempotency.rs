@@ -307,6 +307,52 @@ impl<'a> Lookup<'a> {
     }
 }
 
+// StartActivityWithOptions returns an activity in both the created and
+// request-ID replay cases. The response carries no creation bit. A scheduled
+// attempt 1, an advanced state, or different prior inputs cannot resolve that.
+pub(super) fn acknowledge(
+    raw: &Value,
+    ns: &str,
+    queue: &str,
+    kind: &str,
+    key: Option<&str>,
+    digest: &str,
+    requested: (&str, &str),
+) -> Result<Map<String, Value>> {
+    let lookup = Lookup::new(ns, queue, kind, key, digest);
+    let row = lookup
+        .matching(raw)?
+        .context("unmatched workflow acknowledgement")?;
+    ensure!(
+        row["id"] == requested.0
+            && row["runId"] == requested.1
+            && row["input"]["_dedup_key"] == digest,
+        "unconfirmed workflow execution or digest"
+    );
+    let mut out = row
+        .as_object()
+        .context("invalid workflow acknowledgement")?
+        .clone();
+    out.insert("activity_id".into(), Value::from(requested.0));
+    out.insert("run_id".into(), Value::from(requested.1));
+    out.insert("taskQueue".into(), Value::from(queue));
+    out.insert("task_queue".into(), Value::from(queue));
+    out.insert("dedup_key".into(), Value::from(digest));
+    out.insert("deduplicated".into(), Value::Null);
+    out.insert("existing".into(), Value::Null);
+    out.remove("dedup_reason");
+    let budget = row["input"]
+        .get("max_compute_seconds")
+        .map(|v| {
+            v.as_u64()
+                .filter(|s| *s > 0)
+                .context("invalid worker budget in workflow acknowledgement")
+        })
+        .transpose()?;
+    out.insert("worker_budget_seconds".into(), serde_json::json!(budget));
+    Ok(out)
+}
+
 pub(super) async fn prior(
     seam: &super::Seam,
     ns: &str,
@@ -692,5 +738,80 @@ mod tests {
                 .page(&json!({"activities":[row],"nextCursor":""}))
                 .is_err());
         }
+    }
+    #[test]
+    fn acknowledgement_preserves_observed_state_without_claiming_creation_or_replay() {
+        let primary = digest("runs");
+        let id = slot(&primary, true);
+        for status in [
+            "ACTIVITY_TASK_STATE_SCHEDULED",
+            "ACTIVITY_TASK_STATE_STARTED",
+            "ACTIVITY_TASK_STATE_FAILED",
+        ] {
+            let mut row = activity(&primary, status);
+            if status != "ACTIVITY_TASK_STATE_SCHEDULED" {
+                row["attempt"] = json!(2);
+                row["input"]["max_compute_seconds"] = json!(600);
+            }
+            let out =
+                acknowledge(&row, "runs", QUEUE, KIND, Some(KEY), &primary, (&id, &id)).unwrap();
+            assert_eq!(out["status"], status);
+            assert_eq!(out["attempt"], row["attempt"]);
+            assert_eq!(out["runId"], row["execution"]["runId"]);
+            assert_eq!(out["activityId"], row["execution"]["workflowId"]);
+            assert_eq!(
+                out["worker_budget_seconds"],
+                row["input"]["max_compute_seconds"]
+            );
+            assert!(out["deduplicated"].is_null());
+            assert!(out["existing"].is_null());
+        }
+    }
+
+    #[test]
+    fn unknown_or_wrong_acknowledgements_never_produce_a_receipt() {
+        let primary = digest("runs");
+        let id = slot(&primary, true);
+        let check =
+            |row: &Value| acknowledge(row, "runs", QUEUE, KIND, Some(KEY), &primary, (&id, &id));
+        for row in [
+            Value::Null,
+            json!({"ok":true}),
+            json!({}),
+            json!({"error":"activity not found"}),
+        ] {
+            assert!(check(&row).is_err());
+        }
+        for path in [
+            "/execution/workflowId",
+            "/execution/runId",
+            "/taskQueue",
+            "/type/name",
+            "/status",
+            "/attempt",
+            "/input/_dedup_key",
+        ] {
+            for value in [Value::Null, json!("other")] {
+                let mut row = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
+                *row.pointer_mut(path).unwrap() = value;
+                assert!(check(&row).is_err());
+            }
+        }
+        let mut row = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
+        row["attempt"] = json!(0);
+        assert!(check(&row).is_err());
+        let mut forced = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
+        forced["execution"] = json!({"workflowId":"job-1","runId":"run-1"});
+        assert!(check(&forced).is_err());
+        assert!(acknowledge(
+            &forced,
+            "runs",
+            QUEUE,
+            KIND,
+            Some(KEY),
+            &primary,
+            ("job-1", "run-1")
+        )
+        .is_ok());
     }
 }

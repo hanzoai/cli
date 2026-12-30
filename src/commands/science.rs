@@ -3059,65 +3059,29 @@ async fn dispatch_single_gpu_activity(
             Some(body),
             "dispatch shared gpu queue activity",
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!("dispatch did not confirm activity {jid}. Reconcile its status before retrying")
+        })?;
 
-    let mut out = match resp {
-        Value::Object(m) => m,
-        _ => Map::new(),
-    };
-    let exec_ref = out.get("execution").and_then(Value::as_object);
-    let resolved_id = exec_ref
-        .and_then(|e| e.get("workflowId"))
-        .or_else(|| out.get("activityId"))
-        .or_else(|| out.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| jid.clone());
-    let resolved_run = exec_ref
-        .and_then(|e| e.get("runId"))
-        .or_else(|| out.get("runId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| rid.clone());
-
-    out.entry("id".to_string())
-        .or_insert_with(|| json!(resolved_id));
-    out.entry("activityId".to_string())
-        .or_insert_with(|| json!(resolved_id));
-    out.entry("activity_id".to_string())
-        .or_insert_with(|| json!(resolved_id));
-    out.entry("runId".to_string())
-        .or_insert_with(|| json!(resolved_run));
-    out.entry("run_id".to_string())
-        .or_insert_with(|| json!(resolved_run));
-    out.entry("taskQueue".to_string())
-        .or_insert_with(|| json!(queue));
-    out.entry("task_queue".to_string())
-        .or_insert_with(|| json!(queue));
+    let mut out = idempotency::acknowledge(
+        &resp,
+        ns,
+        &queue,
+        act_type,
+        explicit_idem,
+        &dedup_key,
+        (&jid, &rid),
+    )
+    .with_context(|| {
+        format!("dispatch outcome unknown for activity {jid}. Reconcile its status before retrying")
+    })?;
     out.entry("machine".to_string())
         .or_insert_with(|| json!(machine_name));
     out.entry("machine_status".to_string())
         .or_insert_with(|| json!(machine_status));
-    out.entry("scheduleToCloseTimeout".to_string())
-        .or_insert_with(|| json!(sched_to_close));
     out.entry("requestId".to_string())
         .or_insert_with(|| json!(req_id));
-    out.entry("input".to_string())
-        .or_insert_with(|| Value::Object(enriched_input));
-    out.entry("deduplicated".to_string())
-        .or_insert_with(|| json!(false));
-    out.entry("existing".to_string())
-        .or_insert_with(|| json!(false));
-    out.insert("dedup_key".into(), json!(dedup_key));
-    out.insert(
-        "worker_budget_seconds".into(),
-        match opts.max_compute_seconds {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-    );
     out.insert(
         "client_wait_timeout_seconds".into(),
         match client_wait_timeout_seconds {
@@ -3125,45 +3089,9 @@ async fn dispatch_single_gpu_activity(
             None => Value::Null,
         },
     );
-    let _ = runtime::jobs::record_last_run(
-        &resolved_id,
-        ns,
-        Some(machine_name),
-        opts.activity_type
-            .as_deref()
-            .unwrap_or(DEFAULT_ACTIVITY_TYPE),
-    );
-    let has_science_tracking = opts.study_id.is_some()
-        || opts.experiment_id.is_some()
-        || opts.agent_model.is_some()
-        || opts.agent_harness.is_some()
-        || opts.experiment_group.is_some();
-    if has_science_tracking {
-        let track_attr = ResolvedAgentAttribution {
-            agent_model: opts.agent_model.clone(),
-            agent_harness: opts.agent_harness.clone(),
-            mcp_client: opts
-                .mcp_client
-                .clone()
-                .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION"))),
-            experiment_group: opts.experiment_group.clone(),
-        };
-        record_science_operation_best_effort(
-            seam,
-            ScienceOperationRecord {
-                run_id: &resolved_run,
-                study_id: opts.study_id.as_deref(),
-                benchmark_id: Some(act_type),
-                candidate_id: None,
-                attr: &track_attr,
-                kind: "execute",
-                surface: "/v1/eval",
-                status: "running",
-                summary: Some(format!("dispatched {act_type} to {queue}")),
-            },
-        )
-        .await;
-    }
+    // This is a confirmed workflow execution, with no Research run binding.
+    // Keep its attribution in the job input and its ID in local workflow history.
+    let _ = runtime::jobs::record_last_run(&jid, ns, Some(machine_name), act_type);
     Ok(Value::Object(out))
 }
 
@@ -3631,11 +3559,7 @@ pub(crate) async fn dispatch_gpu_queue(
         let timeout = Duration::from_secs(wait_secs.max(1));
         let mut completed = Vec::with_capacity(dispatched.len());
         for d in dispatched {
-            if d.get("deduplicated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && is_terminal_activity(&d)
-            {
+            if is_terminal_activity(&d) {
                 completed.push(d);
                 continue;
             }
@@ -6204,10 +6128,12 @@ mod tests {
                 ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
-                        "activityId": req.body["activityId"],
-                        "runId": req.body["runId"],
+                        "execution": {"workflowId": req.body["activityId"], "runId": req.body["runId"]},
                         "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                        "taskQueue": req.body["taskQueue"]
+                        "taskQueue": req.body["taskQueue"],
+                        "type": req.body["activityType"],
+                        "attempt": 1,
+                        "input": req.body["input"]
                     }),
                 ),
                 _ => (404, json!({"error": "not found"})),
@@ -6229,8 +6155,8 @@ mod tests {
         let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
         assert_eq!(dispatched["machine"], json!("dgx"));
         assert_eq!(dispatched["taskQueue"], json!("gpu:dgx"));
-        assert_eq!(dispatched["deduplicated"], json!(false));
-        assert_eq!(dispatched["existing"], json!(false));
+        assert_eq!(dispatched["deduplicated"], Value::Null);
+        assert_eq!(dispatched["existing"], Value::Null);
         assert_eq!(dispatched["worker_budget_seconds"], json!(900));
 
         let posts: Vec<RecordedRequest> = reqs
@@ -6320,14 +6246,12 @@ mod tests {
                     let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
                     let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
                     let saved = json!({
-                        "id": aid,
-                        "activityId": aid,
-                        "runId": rid,
-                        "status": "ACTIVITY_TASK_STATE_RUNNING",
+                        "execution": {"workflowId": aid, "runId": rid},
+                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
                         "taskQueue": req.body["taskQueue"],
-                        "type": req.body["type"],
-                        "input": req.body["input"],
-                        "attempt": 1
+                        "type": req.body["activityType"],
+                        "attempt": 1,
+                        "input": req.body["input"]
                     });
                     store_bg.lock().unwrap().insert(aid, saved.clone());
                     (200, saved)
@@ -6367,8 +6291,8 @@ mod tests {
             ..dry_opts.clone()
         };
         let first = dispatch_gpu_queue(&seam, &live_opts).await.unwrap();
-        assert_eq!(first["deduplicated"], json!(false));
-        assert_eq!(first["existing"], json!(false));
+        assert_eq!(first["deduplicated"], Value::Null);
+        assert_eq!(first["existing"], Value::Null);
         let first_id = first["id"].as_str().unwrap().to_string();
         assert!(
             first_id.starts_with("idem-"),
@@ -6424,7 +6348,7 @@ mod tests {
             ..live_opts
         };
         let forced = dispatch_gpu_queue(&seam, &force_opts).await.unwrap();
-        assert_eq!(forced["deduplicated"], json!(false));
+        assert_eq!(forced["deduplicated"], Value::Null);
         assert_ne!(forced["id"], json!(first_id));
         assert_eq!(
             reqs.lock()
@@ -6537,11 +6461,12 @@ mod tests {
                             (
                                 200,
                                 json!({
-                                    "id": jid,
-                                    "activityId": jid,
-                                    "runId": jid,
-                                    "status": "ACTIVITY_TASK_STATE_RUNNING",
-                                    "taskQueue": body["taskQueue"]
+                                    "execution": {"workflowId": jid, "runId": jid},
+                                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                                    "taskQueue": body["taskQueue"],
+                                    "type": body["activityType"],
+                                    "attempt": 1,
+                                    "input": body["input"]
                                 }),
                             )
                         }
@@ -6651,7 +6576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_job_stamps_scientist_attribution_and_records_science_operation() {
+    async fn dispatch_keeps_attribution_without_claiming_a_research_execution() {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/v1/devices") => (
@@ -6677,13 +6602,14 @@ mod tests {
                 ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
-                        "activityId": req.body["activityId"],
-                        "runId": req.body["runId"],
+                        "execution": {"workflowId": req.body["activityId"], "runId": req.body["runId"]},
                         "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                        "taskQueue": req.body["taskQueue"]
+                        "taskQueue": req.body["taskQueue"],
+                        "type": req.body["activityType"],
+                        "attempt": 1,
+                        "input": req.body["input"]
                     }),
                 ),
-                ("POST", "/v1/science/operations") => (201, json!({"id": "sciop_test"})),
                 _ => (404, json!({"error": "not found"})),
             }
         })
@@ -6709,32 +6635,24 @@ mod tests {
             .iter()
             .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
             .expect("workflow post");
-        assert_eq!(wf_post.body["input"]["agent_model"], json!("claude-opus-4-6"));
+        assert_eq!(
+            wf_post.body["input"]["agent_model"],
+            json!("claude-opus-4-6")
+        );
         assert_eq!(wf_post.body["input"]["agent_harness"], json!("antigravity"));
-        assert_eq!(wf_post.body["input"]["experiment_group"], json!("zen7-release"));
+        assert_eq!(
+            wf_post.body["input"]["experiment_group"],
+            json!("zen7-release")
+        );
         let by_val: Value =
             serde_json::from_str(wf_post.body["input"]["by"].as_str().unwrap()).unwrap();
         assert_eq!(by_val["schema"], json!("scientist/v1"));
 
-        let op_post = log
-            .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/science/operations")
-            .expect("science operation post");
-        assert_eq!(op_post.body["kind"], json!("execute"));
-        assert_eq!(op_post.body["surface"], json!("/v1/eval"));
-        assert_eq!(op_post.body["status"], json!("running"));
-        assert_eq!(op_post.body["runRef"]["studyId"], json!("zen7-final-v1"));
-        assert_eq!(
-            op_post.body["runRef"]["agentModel"],
-            json!("claude-opus-4-6")
-        );
-        assert_eq!(
-            op_post.body["runRef"]["agentHarness"],
-            json!("antigravity")
-        );
-        assert_eq!(
-            op_post.body["runRef"]["experimentGroup"],
-            json!("zen7-release")
-        );
+        assert_eq!(dispatched["status"], "ACTIVITY_TASK_STATE_SCHEDULED");
+        assert_eq!(dispatched["attempt"], 1);
+        assert_eq!(dispatched["input"], wf_post.body["input"]);
+        assert_eq!(dispatched["input"]["study_id"], "zen7-final-v1");
+        assert_eq!(dispatched["input"]["experiment_id"], "exp-nvfp4-1");
+        assert!(!log.iter().any(|r| r.path == "/v1/science/operations"));
     }
 }

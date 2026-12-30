@@ -154,7 +154,8 @@ fn assert_no_internal_leaks(text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     let home = tempfile::tempdir().unwrap();
-    let (api_url, reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
+    let submitted = Mutex::new(std::collections::HashMap::new());
+    let (api_url, reqs) = spawn_mock_api(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/devices") => Resp::Json(
             200,
             json!({
@@ -172,6 +173,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => Resp::Json(
             200,
             json!({
+                "nextCursor": "",
                 "activities": [
                     {
                         "activityId": "run-live-1",
@@ -192,34 +194,25 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             }),
         ),
         ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            let id = req.body["activityId"]
-                .as_str()
-                .unwrap_or("run-live-1")
-                .to_string();
-            Resp::Json(
-                200,
-                json!({
-                    "id": id,
-                    "activityId": id,
-                    "runId": id,
-                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                    "taskQueue": "queue:dgx.hanzod.run"
-                }),
-            )
+            let id = req.body["activityId"].as_str().unwrap();
+            let run = req.body["runId"].as_str().unwrap();
+            let activity = json!({
+                "execution": {"workflowId": id, "runId": run},
+                "type": req.body["activityType"],
+                "taskQueue": req.body["taskQueue"],
+                "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                "attempt": 1,
+                "input": req.body["input"]
+            });
+            submitted.lock().unwrap().insert(format!("{id}/{run}"), activity.clone());
+            Resp::Json(200, activity)
         }
         ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-            let seg = p.rsplit('/').next().unwrap_or("run-live-1");
-            Resp::Json(
-                200,
-                json!({
-                    "id": seg,
-                    "activityId": seg,
-                    "runId": seg,
-                    "status": "ACTIVITY_TASK_STATE_RUNNING",
-                    "taskQueue": "queue:dgx.hanzod.run",
-                    "logs": "booting worker...\n"
-                }),
-            )
+            let key = p.trim_start_matches("/v1/workflow/namespaces/gpu-jobs/activities/");
+            match submitted.lock().unwrap().get(key) {
+                Some(row) => Resp::Json(200, row.clone()),
+                None => Resp::Json(404, json!({"error": "activity not found", "code": 404})),
+            }
         }
         ("POST", p) if p.ends_with("/cancel") => Resp::Json(
             200,
