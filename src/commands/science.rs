@@ -22,6 +22,8 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
+mod idempotency;
+
 mod listing;
 pub(crate) mod review;
 pub use review::reconcile_runs_locally;
@@ -2372,6 +2374,7 @@ fn normalize_job_row(raw: &Value) -> Option<Value> {
     let aid = exec_ref
         .and_then(|e| e.get("workflowId"))
         .or_else(|| obj.get("activityId"))
+        .or_else(|| obj.get("activity_id"))
         .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -2379,6 +2382,7 @@ fn normalize_job_row(raw: &Value) -> Option<Value> {
     let rid = exec_ref
         .and_then(|e| e.get("runId"))
         .or_else(|| obj.get("runId"))
+        .or_else(|| obj.get("run_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
@@ -2742,123 +2746,12 @@ async fn describe_activity(seam: &Seam, ns: &str, job_id: &str, run_id: &str) ->
     Ok(val)
 }
 
-async fn probe_activity_if_exists(
-    seam: &Seam,
-    ns: &str,
-    job_id: &str,
-    run_id: &str,
-) -> Result<Option<Value>> {
-    match describe_activity(seam, ns, job_id, run_id).await {
-        Ok(val) => Ok(Some(val)),
-        Err(err) if is_science_unavailable_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-async fn resolve_idempotent_slot(
-    seam: &Seam,
-    ns: &str,
-    base_id: &str,
-    strict_idempotent: bool,
-    suffix_prefix: &str,
-) -> Result<(String, Option<Value>, &'static str)> {
-    for slot_num in 1..=MAX_IDEMPOTENT_SLOTS {
-        let slot = if slot_num == 1 {
-            base_id.to_string()
-        } else {
-            format!("{base_id}-{suffix_prefix}{slot_num}")
-        };
-        let Some(existing) = probe_activity_if_exists(seam, ns, &slot, &slot).await? else {
-            return Ok((slot, None, ""));
-        };
-        let st = activity_state(&existing);
-        if !TERMINAL_ACTIVITY_STATES.contains(&st) {
-            return Ok((slot, Some(existing), "attached_to_inflight_activity"));
-        }
-        if strict_idempotent && st == "ACTIVITY_TASK_STATE_COMPLETED" {
-            return Ok((slot, Some(existing), "reused_completed_idempotent_result"));
-        }
-    }
-    Ok((
-        format!("{base_id}-{}", Utc::now().timestamp_millis()),
-        None,
-        "",
-    ))
-}
-
-async fn find_active_duplicate_in_namespace(
-    seam: &Seam,
-    ns: &str,
-    queue: &str,
-    act_type: &str,
-    dedup_key: &str,
-    explicit_idem: Option<&str>,
-) -> Result<Option<Value>> {
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let resp = match seam
-        .send_json(
-            Method::GET,
-            &path,
-            &["pageSize=100".to_string()],
-            None,
-            "scan active gpu queue jobs for duplicates",
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(err) if is_science_unavailable_error(&err) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    for raw in extract_rows(&resp, &["activities", "data", "jobs"]) {
-        let Some(row) = normalize_job_row(raw) else {
-            continue;
-        };
-        if is_terminal_activity(&row) {
-            continue;
-        }
-        let row_queue = row
-            .get("taskQueue")
-            .or_else(|| row.get("task_queue"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let row_type = row
-            .get("type")
-            .and_then(|t| t.as_str().or_else(|| t.get("name").and_then(Value::as_str)))
-            .or_else(|| row.pointer("/activityType/name").and_then(Value::as_str))
-            .unwrap_or("");
-        let row_input = row.get("input").and_then(Value::as_object);
-
-        if let Some(inp) = row_input {
-            if inp.get("_dedup_key").and_then(Value::as_str) == Some(dedup_key) {
-                return Ok(Some(row));
-            }
-            if let Some(idem) = explicit_idem {
-                if row_queue == queue
-                    && (row_type.is_empty() || row_type == act_type)
-                    && inp.get("idempotency_key").and_then(Value::as_str) == Some(idem)
-                {
-                    return Ok(Some(row));
-                }
-            }
-            if row_queue == queue
-                && (row_type.is_empty() || row_type == act_type)
-                && compute_dedup_key(ns, row_queue, act_type, inp, None) == dedup_key
-            {
-                return Ok(Some(row));
-            }
-        }
-    }
-    Ok(None)
-}
-
 struct DedupAttachmentMeta<'a> {
     queue: &'a str,
     machine_name: &'a str,
     machine_status: &'a str,
-    sched_to_close: &'a str,
     dedup_key: &'a str,
     dedup_reason: &'a str,
-    worker_budget_secs: Option<u64>,
     client_wait_timeout_seconds: Option<f64>,
 }
 
@@ -2871,6 +2764,7 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
     let resolved_id = exec_ref
         .and_then(|e| e.get("workflowId"))
         .or_else(|| obj.get("activityId"))
+        .or_else(|| obj.get("activity_id"))
         .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -2878,6 +2772,7 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
     let resolved_run = exec_ref
         .and_then(|e| e.get("runId"))
         .or_else(|| obj.get("runId"))
+        .or_else(|| obj.get("run_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
@@ -2896,19 +2791,16 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
         .or_insert_with(|| json!(meta.machine_name));
     obj.entry("machine_status".to_string())
         .or_insert_with(|| json!(meta.machine_status));
-    obj.entry("scheduleToCloseTimeout".to_string())
-        .or_insert_with(|| json!(meta.sched_to_close));
+    // A retry's requested budget and queue timeout do not describe the prior job.
+    let original_budget = obj
+        .get("input")
+        .and_then(|v| v.get("max_compute_seconds"))
+        .and_then(Value::as_u64);
     obj.insert("deduplicated".into(), json!(true));
     obj.insert("existing".into(), json!(true));
     obj.insert("dedup_key".into(), json!(meta.dedup_key));
     obj.insert("dedup_reason".into(), json!(meta.dedup_reason));
-    obj.insert(
-        "worker_budget_seconds".into(),
-        match meta.worker_budget_secs {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-    );
+    obj.insert("worker_budget_seconds".into(), json!(original_budget));
     obj.insert(
         "client_wait_timeout_seconds".into(),
         match meta.client_wait_timeout_seconds {
@@ -2917,7 +2809,9 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
         },
     );
     let next_action = if meta.dedup_reason == "reused_completed_idempotent_result" {
-        "idempotency key already completed — reusing cached result (pass --force-new to intentionally rerun)"
+        "previous attempt completed. Inspect that run before intentionally rerunning with --force-new"
+    } else if meta.dedup_reason == "reused_terminal_idempotent_activity" {
+        "previous attempt ended without completing. Inspect that run before intentionally retrying with --force-new"
     } else {
         "identical job is already in flight — attached to existing job (pass --wait to await completion, or --force-new to spawn a parallel copy)"
     };
@@ -3043,7 +2937,12 @@ async fn dispatch_single_gpu_activity(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let dedup_key = compute_dedup_key(ns, &queue, act_type, &enriched_input, explicit_idem);
+    let key_ns = if explicit_idem.is_some() && !opts.force_new {
+        idempotency::key_namespace(ns)
+    } else {
+        ns
+    };
+    let dedup_key = compute_dedup_key(key_ns, &queue, act_type, &enriched_input, explicit_idem);
     enriched_input.insert("_dedup_key".into(), json!(dedup_key));
 
     let (jid, rid, req_id) = if opts.force_new {
@@ -3069,42 +2968,23 @@ async fn dispatch_single_gpu_activity(
         }
         (jid, rid, req_id)
     } else {
-        let strict = explicit_idem.is_some();
-        let base_id = if strict {
-            format!("idem-{}", &dedup_key[..16])
-        } else {
-            format!("job-{}", &dedup_key[..16])
-        };
-        let suffix_prefix = if strict { "r" } else { "g" };
-
-        let (resolved_slot, mut existing, mut reason) =
-            resolve_idempotent_slot(seam, ns, &base_id, strict, suffix_prefix).await?;
-        if existing.is_none() {
-            if let Some(found) = find_active_duplicate_in_namespace(
-                seam,
-                ns,
-                &queue,
-                act_type,
-                &dedup_key,
-                explicit_idem,
-            )
-            .await?
-            {
-                existing = Some(found);
-                reason = "attached_to_inflight_activity";
-            }
-        }
+        let (resolved_slot, existing) =
+            idempotency::prior(seam, ns, &queue, act_type, explicit_idem, &dedup_key).await?;
         if let Some(existing_job) = existing {
+            let reason = idempotency::reason(&existing_job);
+            let dedup_key = existing_job
+                .pointer("/input/_dedup_key")
+                .and_then(Value::as_str)
+                .unwrap_or(&dedup_key)
+                .to_owned();
             let attached = format_dedup_attachment(
                 existing_job,
                 &DedupAttachmentMeta {
                     queue: &queue,
                     machine_name,
                     machine_status,
-                    sched_to_close,
                     dedup_key: &dedup_key,
                     dedup_reason: reason,
-                    worker_budget_secs: opts.max_compute_seconds,
                     client_wait_timeout_seconds,
                 },
             );
@@ -6316,7 +6196,10 @@ mod tests {
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                 ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
-                    (200, json!({"activities": []}))
+                    (200, json!({"activities": [], "nextCursor": ""}))
+                }
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                    (404, json!({"error":"activity not found","code":404}))
                 }
                 ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
                     200,
@@ -6420,7 +6303,7 @@ mod tests {
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                 ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
-                    (200, json!({"activities": vals}))
+                    (200, json!({"activities": vals, "nextCursor": ""}))
                 }
                 ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
                     let tail = p
@@ -6430,7 +6313,7 @@ mod tests {
                     if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
                         (200, existing)
                     } else {
-                        (404, json!({"error": "not found"}))
+                        (404, json!({"error": "activity not found", "code": 404}))
                     }
                 }
                 ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
@@ -6443,7 +6326,8 @@ mod tests {
                         "status": "ACTIVITY_TASK_STATE_RUNNING",
                         "taskQueue": req.body["taskQueue"],
                         "type": req.body["type"],
-                        "input": req.body["input"]
+                        "input": req.body["input"],
+                        "attempt": 1
                     });
                     store_bg.lock().unwrap().insert(aid, saved.clone());
                     (200, saved)
@@ -6645,7 +6529,7 @@ mod tests {
                         ("GET", p)
                             if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
                         {
-                            (200, json!({"activities": []}))
+                            (200, json!({"activities": [], "nextCursor": ""}))
                         }
                         ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
                             let jid = body["activityId"].as_str().unwrap_or("").to_string();
@@ -6666,7 +6550,7 @@ mod tests {
                         {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {
-                                (404, json!({"error": "not found"}))
+                                (404, json!({"error": "activity not found", "code": 404}))
                             } else if completed.load(Ordering::SeqCst) {
                                 (
                                     200,
@@ -6785,7 +6669,10 @@ mod tests {
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                 ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
-                    (200, json!({"activities": []}))
+                    (200, json!({"activities": [], "nextCursor": ""}))
+                }
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                    (404, json!({"error":"activity not found","code":404}))
                 }
                 ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
                     200,
