@@ -75,7 +75,11 @@ fn gate_badge(g: &GenerationRecord) -> String {
     if total == 0 {
         return "-".to_string();
     }
-    let cert = if g.gate.certified { " CERT" } else { "" };
+    let cert = if g.gate.certified {
+        " (certified per catalog)"
+    } else {
+        ""
+    };
     format!(
         "BF16 {}/{} Q {}/{}{}",
         g.gate.bf16_gates_passed, total, g.gate.quant_gates_passed, total, cert
@@ -158,7 +162,7 @@ pub fn render_overview(ov: &OverviewOut) -> String {
 pub fn render_families(fams: &FamiliesOut) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{} ({} species, {} generations, {} public, {} dual-12/12 certified, visibility={})\n\n",
+        "{} ({} species, {} generations, {} public, catalog reports {} certified, visibility={})\n\n",
         "Global AI Species".bold(),
         fams.summary.species_total,
         fams.summary.generations_total,
@@ -219,7 +223,7 @@ pub fn render_families(fams: &FamiliesOut) -> String {
             "NAME",
             "GENS",
             "STAGES",
-            "DUAL GATES",
+            "REPORTED GATES",
             "FORMATS",
             "BLOCKERS",
         ],
@@ -325,7 +329,7 @@ pub fn render_family_detail(detail: &FamilyDetailOut) -> String {
             "GEN",
             "NAME",
             "STAGE",
-            "12/12 GATES",
+            "REPORTED GATES",
             "LEASE",
             "FORMATS",
             "BLOCKERS",
@@ -345,7 +349,11 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
         g.id,
         g.stage,
         g.visibility,
-        if g.sha256_verified { "verified" } else { "pending" }
+        if g.sha256_verified {
+            "reported"
+        } else {
+            "unverified"
+        }
     ));
     out.push_str(&format!(
         "  Architecture: {}  |  Params: {}  |  Owner: {}  |  License: {}\n",
@@ -355,7 +363,7 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
         dash_if_empty(&g.license)
     ));
     out.push_str(&format!(
-        "  Gates ({}): {}  |  Next: {}\n",
+        "  Reported gates ({}): {}  |  Next: {}\n",
         dash_if_empty(&g.gate.program),
         gate_badge(g),
         dash_if_empty(&g.next_milestone)
@@ -399,7 +407,15 @@ pub fn render_generation_detail(detail: &GenerationDetailOut) -> String {
             })
             .collect();
         out.push_str(&render_table(
-            &["VARIANT", "FORMAT", "PREC", "SIZE", "STATUS", "SHA256", "HF REPO"],
+            &[
+                "VARIANT",
+                "FORMAT",
+                "PREC",
+                "SIZE",
+                "STATUS",
+                "SHA256 READY",
+                "HF REPO",
+            ],
             &rows,
         ));
     }
@@ -874,5 +890,36 @@ pub fn render_zap_event(ev: &ZooZapEvent, as_json: bool) -> String {
             format!("[{}{seq_part}] {sp}/{gen} artifact={artifact} confirmed={confirmed}", ev.event)
         }
         other => format!("[{other}{seq_part}] {}", ev.raw_payload),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_hash_declarations_do_not_imply_an_artifact_check() {
+        for (generation, expected) in [
+            (serde_json::json!({}), "unverified"),
+            (serde_json::json!({"sha256_verified": false}), "unverified"),
+            (serde_json::json!({"sha256_verified": true}), "reported"),
+        ] {
+            let detail: GenerationDetailOut =
+                serde_json::from_value(serde_json::json!({"generation": generation})).unwrap();
+            let text = render_generation_detail(&detail);
+            assert!(text.contains(&format!("sha256={expected}")));
+            assert!(text.contains("Reported gates"));
+            assert!(!text.contains("certified"));
+        }
+    }
+
+    #[test]
+    fn catalog_tables_attribute_gate_counts_without_assuming_a_fixed_total() {
+        let families = render_families(&FamiliesOut::default());
+        assert!(families.contains("catalog reports 0 certified"));
+        for text in [families, render_family_detail(&FamilyDetailOut::default())] {
+            assert!(text.contains("REPORTED GATES"));
+            assert!(!text.contains("12/12"));
+        }
     }
 }
