@@ -6,18 +6,21 @@
 //! provenance, confinement, and non-regression gates.
 
 use anyhow::{anyhow, bail, Result};
-use chrono::Utc;
 use clap::Args;
 use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use crate::commands::eval::wilson_interval;
 use crate::commands::product::Seam;
-use crate::commands::science::{review, send_with_fallback, should_fallback_science_error, STUDY_MODES};
+use crate::commands::science::{review, STUDY_MODES};
 use crate::config::Config;
 use crate::runtime::ExecFlags;
+
+mod observations;
+pub use observations::{
+    build_frontier_report, build_radar_report, build_scientific_report, compute_local_compare,
+};
 
 // ── CLI Arg Structs ──────────────────────────────────────────────────────────
 
@@ -59,7 +62,7 @@ pub struct ReportArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct ReproduceArgs {
-    /// Run ID to fetch pinned provenance from and replay
+    /// Inspect the recorded checkpoint and revisions for this Research run with --dry-run.
     pub run_id: String,
     /// Unified execution, resource, and placement flags
     #[command(flatten)]
@@ -115,7 +118,7 @@ pub fn is_valid_hex_sha256(raw: &str) -> bool {
     let hex = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
     hex.len() == 64
         && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        && !hex.to_ascii_lowercase().ends_with("000000000000000000000000")
+        && hex.bytes().any(|b| b != b'0')
 }
 
 fn str_path<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -142,156 +145,6 @@ pub fn is_retracted_run(run: &Value) -> bool {
         }
     }
     false
-}
-
-fn run_model_label(run: &Value) -> String {
-    str_path(
-        run,
-        &[
-            "candidate",
-            "candidate_id",
-            "model",
-            "agent_model",
-            "model_id",
-            "checkpoint",
-        ],
-    )
-    .unwrap_or("")
-    .to_string()
-}
-
-fn run_matches_model(run: &Value, model: &str) -> bool {
-    let want = model.trim();
-    if want.is_empty() {
-        return false;
-    }
-    for k in [
-        "id",
-        "run_id",
-        "candidate",
-        "candidate_id",
-        "model",
-        "agent_model",
-        "model_id",
-        "checkpoint",
-    ] {
-        if let Some(v) = run.get(k).and_then(Value::as_str) {
-            if v.trim().eq_ignore_ascii_case(want) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn run_benchmark(run: &Value) -> Option<String> {
-    str_path(run, &["benchmark", "benchmark_id", "suite", "dimension"])
-        .map(str::to_string)
-}
-
-fn run_score(run: &Value) -> Option<f64> {
-    for k in ["score", "accuracy", "pass_rate", "value"] {
-        if let Some(v) = run.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()) {
-            return Some(if v > 1.0 && v <= 100.0 { v / 100.0 } else { v });
-        }
-        if let Some(v) = run
-            .get("metrics")
-            .and_then(|m| m.get(k))
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite())
-        {
-            return Some(if v > 1.0 && v <= 100.0 { v / 100.0 } else { v });
-        }
-    }
-    let passed = run
-        .get("passed")
-        .or_else(|| run.get("correct"))
-        .or_else(|| run.pointer("/metrics/passed"))
-        .and_then(Value::as_u64);
-    let total = run
-        .get("answered")
-        .or_else(|| run.get("questions"))
-        .or_else(|| run.get("n"))
-        .or_else(|| run.pointer("/metrics/answered"))
-        .or_else(|| run.pointer("/metrics/questions"))
-        .and_then(Value::as_u64);
-    match (passed, total) {
-        (Some(p), Some(t)) if t > 0 && p <= t => Some((p as f64) / (t as f64)),
-        _ => None,
-    }
-}
-
-fn run_n_and_passed(run: &Value) -> (usize, Option<usize>) {
-    let n = run
-        .get("answered")
-        .or_else(|| run.get("questions"))
-        .or_else(|| run.get("n"))
-        .or_else(|| run.pointer("/metrics/answered"))
-        .or_else(|| run.pointer("/metrics/questions"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let passed = run
-        .get("passed")
-        .or_else(|| run.get("correct"))
-        .or_else(|| run.pointer("/metrics/passed"))
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .or_else(|| {
-            let s = run_score(run)?;
-            (n > 0 && (0.0..=1.0).contains(&s)).then(|| (s * n as f64).round() as usize)
-        });
-    (n, passed)
-}
-
-pub fn run_has_verified_provenance(run: &Value) -> bool {
-    if run.get("provenance_verified").and_then(Value::as_bool) == Some(false) {
-        return false;
-    }
-    let has_model_sha = str_path(
-        run,
-        &["model_sha256", "base_model_sha256", "checkpoint_sha256"],
-    )
-    .is_some_and(is_valid_hex_sha256);
-    let has_data_sha = str_path(run, &["dataset_sha256", "dataset_digest"])
-        .is_some_and(is_valid_hex_sha256);
-    let has_commit = str_path(run, &["harness_commit", "commit", "git_commit", "git_ref"])
-        .is_some();
-    if has_model_sha && has_data_sha && has_commit {
-        return true;
-    }
-    run.get("provenance_verified").and_then(Value::as_bool) == Some(true)
-}
-
-fn run_is_complete(run: &Value) -> bool {
-    let completion = run
-        .get("completion")
-        .or_else(|| run.pointer("/metrics/completion"))
-        .or_else(|| run.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if completion.eq_ignore_ascii_case("partial")
-        || completion.eq_ignore_ascii_case("pending")
-        || completion.eq_ignore_ascii_case("failed")
-        || completion.eq_ignore_ascii_case("retracted")
-    {
-        return false;
-    }
-    let q = run
-        .get("questions")
-        .or_else(|| run.pointer("/metrics/questions"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let a = run
-        .get("answered")
-        .or_else(|| run.pointer("/metrics/answered"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if q > 0 && a < q {
-        return false;
-    }
-    completion.eq_ignore_ascii_case("complete")
-        || completion.eq_ignore_ascii_case("completed")
-        || (q > 0 && a >= q)
 }
 
 pub async fn fetch_research_runs(seam: &Seam, study: Option<&str>) -> Result<Vec<Value>> {
@@ -364,298 +217,33 @@ pub async fn run_compare(
     model_b: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let a = pos_a
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let b = pos_b
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let eff_model_a = model_a.or_else(|| a.clone());
-    let eff_model_b = model_b.or_else(|| b.clone());
-    let eff_baseline = baseline.or(a);
-    let eff_candidate = candidate.or(b);
-
-    let mut q = Vec::new();
-    if let Some(v) = &study {
-        q.push(("study".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_baseline {
-        q.push(("baseline".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_candidate {
-        q.push(("candidate".to_string(), v.clone()));
-    }
-    if let Some(v) = &benchmark {
-        q.push(("benchmark".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_model_a {
-        q.push(("model_a".to_string(), v.clone()));
-    }
-    if let Some(v) = &eff_model_b {
-        q.push(("model_b".to_string(), v.clone()));
-    }
-
-    let (fb_path, fb_q) =
-        if let (Some(bm), Some(ma), Some(mb)) = (&benchmark, &eff_model_a, &eff_model_b) {
-            (
-                "/v1/benchmark/compare",
-                vec![
-                    ("benchmark".to_string(), bm.clone()),
-                    ("a".to_string(), ma.clone()),
-                    ("b".to_string(), mb.clone()),
-                ],
-            )
-        } else {
-            ("/v1/research/compare", q.clone())
-        };
-
-    let server_val = send_with_fallback(
-        seam,
-        Method::GET,
-        "/v1/science/compare",
-        &q,
-        None,
-        fb_path,
-        &fb_q,
-        None,
-        "compare science runs",
-    )
-    .await;
-
-    let live_token = seam.current_token().unwrap_or_default();
-    let mut out = match server_val {
-        Ok(mut v) => {
-            enrich_compare_stats(&mut v);
-            v
+    fn resolve(values: [Option<String>; 3]) -> Result<String> {
+        let mut labels = BTreeSet::new();
+        for v in values.into_iter().flatten() {
+            if v.trim().is_empty() {
+                bail!("a nonempty run or model is required on each side");
+            }
+            labels.insert(v.trim().to_owned());
         }
-        Err(e) if should_fallback_science_error(&live_token, &e) => {
-            let Some(arm_a) = eff_model_a.as_deref() else {
-                return Err(e);
-            };
-            let Some(arm_b) = eff_model_b.as_deref() else {
-                return Err(e);
-            };
-            let runs = fetch_research_runs(seam, study.as_deref()).await?;
-            compute_local_compare(arm_a, arm_b, benchmark.as_deref(), &runs)
+        if labels.len() != 1 {
+            bail!("specify exactly one run or model per comparison arm");
         }
-        Err(e) => return Err(e),
-    };
-
-    enrich_compare_stats(&mut out);
-
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else if let Some(p) = out.get("mcnemar_p").and_then(Value::as_f64) {
-        let delta = out
-            .get("delta_b_minus_a")
-            .and_then(Value::as_f64)
-            .map(|d| format!(" delta={:+.2}%", d * 100.0))
-            .unwrap_or_default();
-        println!("Compare complete:{delta} McNemar exact p={p:.6}");
-    } else {
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        Ok(labels.pop_first().unwrap())
     }
+    let a = resolve([pos_a, baseline, model_a])?;
+    let b = resolve([pos_b, candidate, model_b])?;
+    if a == b {
+        bail!("comparison requires two distinct arms");
+    }
+    // The benchmark model-name endpoint cannot enforce the study filter.
+    // Resolve both labels in one canonical listing and never emit raw notes.
+    let runs = fetch_research_runs(seam, study.as_deref()).await?;
+    let out = compute_local_compare(&a, &b, benchmark.as_deref(), &runs);
+    if !as_json && out["comparable"] != true {
+        eprintln!("Comparison withheld. Inspect arm matches and missing evidence below.");
+    }
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
-}
-
-fn enrich_compare_stats(val: &mut Value) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    // If discordant pair counts (b, c) are present and mcnemar_p is missing, compute exact McNemar!
-    if obj.get("mcnemar_p").is_none() {
-        let b = obj
-            .get("discordant_a_only")
-            .or_else(|| obj.get("b"))
-            .or_else(|| obj.get("mcnemar").and_then(|m| m.get("b")))
-            .and_then(Value::as_u64);
-        let c = obj
-            .get("discordant_b_only")
-            .or_else(|| obj.get("c"))
-            .or_else(|| obj.get("mcnemar").and_then(|m| m.get("c")))
-            .and_then(Value::as_u64);
-        if let (Some(bv), Some(cv)) = (b, c) {
-            let p = exact_mcnemar_p(bv as usize, cv as usize);
-            obj.insert("mcnemar_p".to_string(), json!(p));
-            obj.insert(
-                "mcnemar".to_string(),
-                json!({
-                    "method": "exact-binomial-two-sided",
-                    "b": bv,
-                    "c": cv,
-                    "p_value": p,
-                }),
-            );
-        }
-    }
-}
-
-pub fn compute_local_compare(
-    arm_a: &str,
-    arm_b: &str,
-    benchmark: Option<&str>,
-    runs: &[Value],
-) -> Value {
-    let valid: Vec<&Value> = runs.iter().filter(|r| !is_retracted_run(r)).collect();
-    let pick = |arm: &str| -> Option<&Value> {
-        valid.iter().copied().find(|r| {
-            run_matches_model(r, arm)
-                && benchmark.is_none_or(|bm| {
-                    run_benchmark(r).is_some_and(|b| b.eq_ignore_ascii_case(bm))
-                })
-        })
-    };
-    let ra = pick(arm_a);
-    let rb = pick(arm_b);
-
-    let arm_summary = |label: &str, r: Option<&Value>| -> Value {
-        let Some(run) = r else {
-            return json!({ "label": label, "found": false });
-        };
-        let (n, passed) = run_n_and_passed(run);
-        let ci = passed.and_then(|k| wilson_interval(k, n));
-        json!({
-            "label": label,
-            "found": true,
-            "run_id": str_path(run, &["id", "run_id"]),
-            "benchmark": run_benchmark(run),
-            "score": run_score(run),
-            "n": n,
-            "passed": passed,
-            "wilson_ci_95": ci,
-        })
-    };
-
-    // If both runs carry per-item boolean outcomes (`items`), compute exact paired McNemar!
-    let paired = match (
-        ra.and_then(|r| r.get("items").and_then(Value::as_array)),
-        rb.and_then(|r| r.get("items").and_then(Value::as_array)),
-    ) {
-        (Some(ia), Some(ib)) => {
-            let map_a: BTreeMap<&str, bool> = ia
-                .iter()
-                .filter_map(|x| {
-                    Some((
-                        x.get("id").and_then(Value::as_str)?,
-                        x.get("passed").and_then(Value::as_bool)?,
-                    ))
-                })
-                .collect();
-            let (mut n_paired, mut b_only_a, mut c_only_b) = (0usize, 0usize, 0usize);
-            for item in ib {
-                if let (Some(id), Some(pb)) = (
-                    item.get("id").and_then(Value::as_str),
-                    item.get("passed").and_then(Value::as_bool),
-                ) {
-                    if let Some(&pa) = map_a.get(id) {
-                        n_paired += 1;
-                        if pa && !pb {
-                            b_only_a += 1;
-                        } else if !pa && pb {
-                            c_only_b += 1;
-                        }
-                    }
-                }
-            }
-            if n_paired > 0 {
-                let p = exact_mcnemar_p(b_only_a, c_only_b);
-                Some(json!({
-                    "method": "exact-binomial-two-sided",
-                    "paired_n": n_paired,
-                    "b": b_only_a,
-                    "c": c_only_b,
-                    "p_value": p,
-                }))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    let delta = match (ra.and_then(run_score), rb.and_then(run_score)) {
-        (Some(sa), Some(sb)) => Some(sb - sa),
-        _ => None,
-    };
-
-    json!({
-        "a": arm_summary(arm_a, ra),
-        "b": arm_summary(arm_b, rb),
-        "delta_b_minus_a": delta,
-        "mcnemar": paired,
-        "mcnemar_p": paired.as_ref().and_then(|m| m.get("p_value")).cloned(),
-    })
-}
-
-// ── 2. `hanzo science frontier <model>` ──────────────────────────────────────
-
-pub fn build_frontier_report(model: &str, runs: &[Value]) -> Value {
-    let mut retracted_excluded = 0usize;
-    let mut by_bench: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
-    for r in runs {
-        if is_retracted_run(r) {
-            retracted_excluded += 1;
-            continue;
-        }
-        if let Some(bm) = run_benchmark(r) {
-            by_bench.entry(bm).or_default().push(r);
-        }
-    }
-
-    let mut rows = Vec::new();
-    for (bench, group) in by_bench {
-        let mut sota: Option<(f64, String, Option<String>)> = None;
-        let mut best_model: Option<(f64, &Value)> = None;
-
-        for r in &group {
-            let Some(score) = run_score(r) else {
-                continue;
-            };
-            let label = run_model_label(r);
-            let rid = str_path(r, &["id", "run_id"]).map(str::to_string);
-            if sota.as_ref().is_none_or(|(s, _, _)| score > *s) {
-                sota = Some((score, label, rid));
-            }
-            if run_matches_model(r, model)
-                && best_model.as_ref().is_none_or(|(s, _)| score > *s)
-            {
-                best_model = Some((score, *r));
-            }
-        }
-
-        if let Some((model_score, mr)) = best_model {
-            let (sota_score, sota_model, sota_run_id) =
-                sota.unwrap_or((model_score, model.to_string(), None));
-            let (n, passed) = run_n_and_passed(mr);
-            let ci = passed.and_then(|k| wilson_interval(k, n));
-            let gap = model_score - sota_score;
-            rows.push(json!({
-                "benchmark": bench,
-                "model_score": model_score,
-                "frontier_score": sota_score,
-                "frontier_model": sota_model,
-                "frontier_run_id": sota_run_id,
-                "gap": gap,
-                "n": n,
-                "passed": passed,
-                "wilson_ci_95": ci,
-                "run_id": str_path(mr, &["id", "run_id"]),
-                "provenance_verified": run_has_verified_provenance(mr),
-            }));
-        }
-    }
-
-    json!({
-        "model": model,
-        "source": "/v1/research/runs",
-        "retracted_excluded": retracted_excluded,
-        "benchmarks": rows,
-    })
 }
 
 pub async fn run_frontier(seam: &Seam, args: FrontierArgs, default_json: bool) -> Result<()> {
@@ -668,17 +256,20 @@ pub async fn run_frontier(seam: &Seam, args: FrontierArgs, default_json: bool) -
     let rows = report["benchmarks"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
         println!(
-            "No non-retracted benchmark runs found for `{}` in /v1/research/runs.",
+            "No comparable groups. Check track, prompt, budget and receipt fields with science report for `{}` in /v1/research/runs.",
             args.model.trim()
         );
         return Ok(());
     }
+    println!("Local comparisons by matched protocol. Receipt verification is separate.");
     println!(
         "{:<24} {:>8} {:>10} {:>10} {:>6}  FRONTIER MODEL",
         "BENCHMARK", "MODEL", "FRONTIER", "GAP", "N"
     );
     for r in rows {
         let bm = r["benchmark"].as_str().unwrap_or("-");
+        let track = r["track"].as_str().unwrap_or("unspecified");
+        let bm = format!("{bm} ({track})");
         let ms = r["model_score"].as_f64().unwrap_or(0.0) * 100.0;
         let fs = r["frontier_score"].as_f64().unwrap_or(0.0) * 100.0;
         let gap = r["gap"].as_f64().unwrap_or(0.0) * 100.0;
@@ -690,75 +281,6 @@ pub async fn run_frontier(seam: &Seam, args: FrontierArgs, default_json: bool) -
 }
 
 // ── 3. `hanzo science radar <model>` ─────────────────────────────────────────
-
-pub fn build_radar_report(model: &str, runs: &[Value]) -> Value {
-    let mut all_benchmarks: BTreeSet<String> = BTreeSet::new();
-    let mut best_for_model: BTreeMap<String, (f64, &Value)> = BTreeMap::new();
-    let mut retracted_excluded = 0usize;
-
-    for r in runs {
-        if is_retracted_run(r) {
-            retracted_excluded += 1;
-            continue;
-        }
-        let Some(bm) = run_benchmark(r) else {
-            continue;
-        };
-        all_benchmarks.insert(bm.clone());
-        if run_matches_model(r, model) {
-            if let Some(score) = run_score(r) {
-                if best_for_model.get(&bm).is_none_or(|(s, _)| score > *s) {
-                    best_for_model.insert(bm, (score, r));
-                }
-            }
-        }
-    }
-
-    let mut dimensions = Vec::new();
-    for bm in &all_benchmarks {
-        if let Some((score, r)) = best_for_model.get(bm) {
-            let (n, passed) = run_n_and_passed(r);
-            let ci = passed.and_then(|k| wilson_interval(k, n));
-            dimensions.push(json!({
-                "dimension": bm,
-                "measured": true,
-                "score": score,
-                "n": n,
-                "passed": passed,
-                "wilson_ci_95": ci,
-                "run_id": str_path(r, &["id", "run_id"]),
-            }));
-        } else {
-            dimensions.push(json!({
-                "dimension": bm,
-                "measured": false,
-                "score": Value::Null,
-                "n": 0,
-                "passed": Value::Null,
-                "wilson_ci_95": Value::Null,
-                "run_id": Value::Null,
-            }));
-        }
-    }
-
-    let total = all_benchmarks.len();
-    let covered = best_for_model.len();
-    let coverage = if total == 0 {
-        0.0
-    } else {
-        (covered as f64) / (total as f64)
-    };
-
-    json!({
-        "model": model,
-        "source": "/v1/research/runs",
-        "covered_dimensions": covered,
-        "total_dimensions": total,
-        "coverage": coverage,
-        "retracted_excluded": retracted_excluded,
-        "dimensions": dimensions,
-    })
-}
 
 pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Result<()> {
     let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
@@ -778,7 +300,7 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
     let covered = radar["covered_dimensions"].as_u64().unwrap_or(0);
     let total = radar["total_dimensions"].as_u64().unwrap_or(0);
     println!(
-        "Radar: {} (coverage {}/{}, {:.0}%)",
+        "Diagnostic radar: {} (coverage {}/{}, {:.0}%)",
         args.model.trim(),
         covered,
         total,
@@ -786,6 +308,8 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
     );
     for d in dims {
         let name = d["dimension"].as_str().unwrap_or("-");
+        let track = d["track"].as_str().unwrap_or("unspecified");
+        let name = format!("{name} ({track})");
         if d["measured"].as_bool() == Some(true) {
             let score = d["score"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
             let filled = (score * 20.0).round() as usize;
@@ -814,105 +338,6 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
 
 // ── 4. `hanzo science report <model>` ────────────────────────────────────────
 
-pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
-    let mut retracted_ids = Vec::new();
-    let mut matched = Vec::new();
-
-    for r in runs {
-        if !run_matches_model(r, model) {
-            continue;
-        }
-        if is_retracted_run(r) {
-            if let Some(id) = str_path(r, &["id", "run_id"]) {
-                retracted_ids.push(id.to_string());
-            } else {
-                retracted_ids.push("unknown".to_string());
-            }
-            continue;
-        }
-        matched.push(r);
-    }
-
-    let mut model_shas = BTreeSet::new();
-    let mut dataset_shas = BTreeSet::new();
-    let mut commits = BTreeSet::new();
-    let mut all_complete = !matched.is_empty();
-    let mut all_provenance = !matched.is_empty();
-    let mut all_qualifying_mode = !matched.is_empty();
-
-    let mut benchmark_entries = Vec::new();
-    for r in &matched {
-        if let Some(s) = str_path(
-            r,
-            &["model_sha256", "base_model_sha256", "checkpoint_sha256"],
-        ) {
-            model_shas.insert(s.to_string());
-        }
-        if let Some(s) = str_path(r, &["dataset_sha256", "dataset_digest"]) {
-            dataset_shas.insert(s.to_string());
-        }
-        if let Some(s) = str_path(r, &["harness_commit", "commit", "git_commit"]) {
-            commits.insert(s.to_string());
-        }
-        let complete = run_is_complete(r);
-        let prov = run_has_verified_provenance(r);
-        let mode = str_path(r, &["mode"]).unwrap_or("");
-        let tier_hint = str_path(r, &["qualification_tier"]).unwrap_or("");
-        let qual_mode = matches!(mode, "confirmatory" | "replication" | "qualification")
-            || tier_hint == "qualified_verified";
-        if !complete {
-            all_complete = false;
-        }
-        if !prov {
-            all_provenance = false;
-        }
-        if !qual_mode {
-            all_qualifying_mode = false;
-        }
-        let (n, passed) = run_n_and_passed(r);
-        let ci = passed.and_then(|k| wilson_interval(k, n));
-        benchmark_entries.push(json!({
-            "run_id": str_path(r, &["id", "run_id"]),
-            "study": str_path(r, &["study", "study_id"]),
-            "benchmark": run_benchmark(r),
-            "mode": mode,
-            "complete": complete,
-            "provenance_verified": prov,
-            "score": run_score(r),
-            "n": n,
-            "passed": passed,
-            "wilson_ci_95": ci,
-        }));
-    }
-
-    let qualification_tier = if matched.is_empty() {
-        "no_runs"
-    } else if all_complete && all_provenance && all_qualifying_mode {
-        "qualified_verified"
-    } else if all_complete && all_provenance {
-        "candidate"
-    } else {
-        "unverified"
-    };
-
-    json!({
-        "model": model,
-        "generated_at": Utc::now().to_rfc3339(),
-        "source": "/v1/research/runs",
-        "qualification_tier": qualification_tier,
-        "provenance_verified": all_provenance && !matched.is_empty(),
-        "retracted_excluded": retracted_ids.len(),
-        "retracted_run_ids": retracted_ids,
-        "provenance_pins": {
-            "model_sha256": model_shas.into_iter().collect::<Vec<_>>(),
-            "dataset_sha256": dataset_shas.into_iter().collect::<Vec<_>>(),
-            "harness_commit": commits.into_iter().collect::<Vec<_>>(),
-        },
-        "run_count": benchmark_entries.len(),
-        "runs": benchmark_entries,
-    })
-}
-
 pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Result<()> {
     let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
     let report = build_scientific_report(args.model.trim(), &runs);
@@ -921,7 +346,7 @@ pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Re
         return Ok(());
     }
     println!(
-        "Scientific Report: {} — tier={} (runs={}, retracted_excluded={}, provenance_verified={})",
+        "Diagnostic report: {} — tier={} (runs={}, retracted_excluded={}, provenance_verified={})",
         args.model.trim(),
         report["qualification_tier"].as_str().unwrap_or("unknown"),
         report["run_count"].as_u64().unwrap_or(0),
@@ -931,11 +356,13 @@ pub async fn run_report(seam: &Seam, args: ReportArgs, default_json: bool) -> Re
     if let Some(arr) = report["runs"].as_array() {
         for r in arr {
             let bm = r["benchmark"].as_str().unwrap_or("-");
+            let track = r["track"].as_str().unwrap_or("unspecified");
+            let bm = format!("{bm} ({track})");
             let score = r["score"]
                 .as_f64()
                 .map(|s| format!("{:.1}%", s * 100.0))
                 .unwrap_or_else(|| "n/a".into());
-            let n = r["n"].as_u64().unwrap_or(0);
+            let n = r["n"].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "unknown".into());
             let ci_txt = match (
                 r.pointer("/wilson_ci_95/lo").and_then(Value::as_f64),
                 r.pointer("/wilson_ci_95/hi").and_then(Value::as_f64),
@@ -1309,233 +736,4 @@ pub fn ensure_valid_study_mode(mode: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const VALID_SHA: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-
-    #[test]
-    fn exact_mcnemar_matches_binomial_truth() {
-        assert_eq!(exact_mcnemar_p(0, 0), 1.0);
-        assert_eq!(exact_mcnemar_p(5, 5), 1.0);
-        // 2 * (0.5)^10 = 2 / 1024 = 0.001953125
-        let p = exact_mcnemar_p(10, 0);
-        assert!((p - 0.001_953_125).abs() < 1e-12, "got {p}");
-        assert_eq!(exact_mcnemar_p(0, 10), p);
-    }
-
-    #[test]
-    fn evolve_dimension_validation_fails_closed() {
-        assert!(validate_evolve_dimensions(&[], &[]).is_err());
-        assert!(validate_evolve_dimensions(&["".into()], &[]).is_err());
-        assert!(validate_evolve_dimensions(&["math".into()], &["math".into()]).is_err());
-        let (t, p) = validate_evolve_dimensions(
-            &["Math".into(), "code".into()],
-            &["safety".into(), "reasoning".into()],
-        )
-        .unwrap();
-        assert_eq!(t, vec!["math", "code"]);
-        assert_eq!(p, vec!["safety", "reasoning"]);
-    }
-
-    #[test]
-    fn frontier_radar_and_report_exclude_retracted_and_never_fake_scores() {
-        let runs = vec![
-            json!({
-                "id": "r-zen-math",
-                "candidate": "zen7",
-                "benchmark": "aime_2025",
-                "mode": "qualification",
-                "completion": "complete",
-                "questions": 30,
-                "answered": 30,
-                "passed": 24,
-                "model_sha256": VALID_SHA,
-                "dataset_sha256": VALID_SHA,
-                "harness_commit": "abc1234",
-            }),
-            json!({
-                "id": "r-sota-math",
-                "candidate": "frontier-x",
-                "benchmark": "aime_2025",
-                "mode": "qualification",
-                "completion": "complete",
-                "questions": 30,
-                "answered": 30,
-                "passed": 27,
-            }),
-            json!({
-                "id": "r-retracted-fake",
-                "candidate": "zen7",
-                "benchmark": "gpqa_diamond",
-                "status": "retracted",
-                "score": 0.99,
-            }),
-        ];
-
-        let frontier = build_frontier_report("zen7", &runs);
-        assert_eq!(frontier["retracted_excluded"], json!(1));
-        assert_eq!(frontier["benchmarks"].as_array().unwrap().len(), 1);
-        let row = &frontier["benchmarks"][0];
-        assert_eq!(row["benchmark"], json!("aime_2025"));
-        assert!((row["model_score"].as_f64().unwrap() - 0.8).abs() < 1e-9);
-        assert!((row["frontier_score"].as_f64().unwrap() - 0.9).abs() < 1e-9);
-        assert!((row["gap"].as_f64().unwrap() - (-0.1)).abs() < 1e-9);
-
-        let radar = build_radar_report("zen7", &runs);
-        assert_eq!(radar["covered_dimensions"], json!(1));
-        assert_eq!(radar["total_dimensions"], json!(1));
-
-        let rep = build_scientific_report("zen7", &runs);
-        assert_eq!(rep["qualification_tier"], json!("qualified_verified"));
-        assert_eq!(rep["retracted_excluded"], json!(1));
-        assert_eq!(rep["provenance_verified"], json!(true));
-        assert!(rep["runs"][0]["wilson_ci_95"].is_object());
-
-        // Unknown model gets zero fabricated scores
-        let empty = build_frontier_report("nonexistent-model", &runs);
-        assert!(empty["benchmarks"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn promote_gate_fails_closed_on_unverified_or_regressed_candidate() {
-        // Unverified tier -> refused
-        assert!(enforce_promotion_gates(
-            "cand-1",
-            &json!({"passed": true, "qualification_tier": "candidate", "provenance_verified": true}),
-            &[]
-        )
-        .is_err());
-
-        // Missing provenance -> refused
-        assert!(enforce_promotion_gates(
-            "cand-1",
-            &json!({"passed": true, "qualification_tier": "qualified_verified", "provenance_verified": false}),
-            &[]
-        )
-        .is_err());
-
-        // Protected dimension regression -> refused
-        assert!(enforce_promotion_gates(
-            "cand-1",
-            &json!({
-                "passed": true,
-                "qualification_tier": "qualified_verified",
-                "provenance_verified": true,
-                "protected_deltas": { "safety": -0.02 }
-            }),
-            &["safety".into()]
-        )
-        .is_err());
-
-        // Locally computed values are not an acknowledgement from Science.
-        let local = enforce_promotion_gates(
-            "cand-1",
-            &json!({
-                "passed": true,
-                "qualification_tier": "qualified_verified",
-                "provenance_verified": true,
-                "protected_deltas": { "safety": 0.01 }
-            }),
-            &["safety".into()],
-        );
-        assert!(local.is_err());
-    }
-
-    // Shape checks only. There is no job, measurement, score or receipt.
-    fn reproduction_metadata() -> Value {
-        json!({
-            "project": "default", "id": "r1", "canonical": true,
-            "commit": &VALID_SHA[..40], "checkpoint_sha256": VALID_SHA,
-            "dataset_digest": format!("sha256:{VALID_SHA}"),
-        })
-    }
-
-    #[test]
-    fn reproduce_requires_a_canonical_project_run_and_checkpoint() {
-        for field in [
-            "id",
-            "project",
-            "canonical",
-            "commit",
-            "dataset_digest",
-            "checkpoint_sha256",
-        ] {
-            let mut row = reproduction_metadata();
-            row[field] = Value::Null;
-            row["base_model_sha256"] = json!(VALID_SHA);
-            row["model_sha256"] = json!(VALID_SHA);
-            row["harness_commit"] = json!(format!("sha256:{VALID_SHA}"));
-            assert!(extract_pinned_provenance("r1", &row).is_err(), "{field}");
-        }
-        for extra in [
-            json!({"id":"r2"}),
-            json!({"canonical":false}),
-            json!({"state":"retracted"}),
-            json!({"commit":"main"}),
-            json!({"commit":"abc1234"}),
-            json!({"commit":"0".repeat(40)}),
-            json!({"provenance":{"project":"other"}}),
-            json!({"provenance":{"canonical":false}}),
-            json!({"served_identity":{"provider":{}}}),
-            json!({"provenance":{"harness_commit":"abc1234"}}),
-            json!({"provenance":{"run_id":"r2"}}),
-        ] {
-            let mut row = reproduction_metadata();
-            row.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert!(extract_pinned_provenance("r1", &row).is_err());
-        }
-    }
-
-    #[test]
-    fn reproduce_refuses_conflicting_served_or_declared_pins() {
-        for path in [
-            "/model_sha256",
-            "/version",
-            "/provenance/checkpoint_sha256",
-            "/provenance/dataset_sha256",
-            "/provenance/served_engine/checkpoint_sha256",
-            "/served_identity/engine/checkpoint_sha256",
-        ] {
-            let mut row = reproduction_metadata();
-            row["kind"] = json!("eval");
-            row["provenance"] = json!({"served_engine":{"checkpoint_sha256":VALID_SHA}});
-            row["served_identity"] = json!({"engine":{"checkpoint_sha256":VALID_SHA}});
-            let other = VALID_SHA.chars().rev().collect::<String>();
-            let (key, leaf) = path.rsplit_once('/').unwrap();
-            row.pointer_mut(key).unwrap()[leaf] = json!(other);
-            assert!(extract_pinned_provenance("r1", &row).is_err(), "{path}");
-        }
-    }
-
-    #[test]
-    fn reproduce_does_not_infer_harness_identity_or_print_inputs() {
-        let mut row = reproduction_metadata();
-        row["kind"] = json!("eval");
-        row["version"] = json!(VALID_SHA);
-        row["base_model_sha256"] = json!(VALID_SHA);
-        row["provenance"] = json!({"harness_commit":format!("sha256:{VALID_SHA}")});
-        for key in ["config", "command", "agent_model", "candidate"] {
-            row[key] = json!("never-copy");
-        }
-        let p = extract_pinned_provenance("r1", &row).unwrap();
-        assert_eq!(p.commit_role, "grader");
-        assert_eq!(p.harness_commit, None);
-        assert_eq!(p.harness_sha256.as_deref(), Some(VALID_SHA));
-        assert_eq!(p.base_model_sha256.as_deref(), Some(VALID_SHA));
-        assert_eq!(p.model_sha256, VALID_SHA);
-        assert_eq!(p.dataset_sha256, VALID_SHA);
-        assert!(!serde_json::to_string(&p).unwrap().contains("never-copy"));
-        row["provenance"]["harness_commit"] = json!(&VALID_SHA[1..41]);
-        let p = extract_pinned_provenance("r1", &row).unwrap();
-        assert_eq!(p.harness_commit.as_deref(), Some(&VALID_SHA[1..41]));
-        assert_eq!(p.harness_sha256, None);
-        let other = VALID_SHA.chars().rev().collect::<String>();
-        row["base_model_sha256"] = json!(other);
-        let p = extract_pinned_provenance("r1", &row).unwrap();
-        assert_eq!(p.base_model_sha256.as_deref(), Some(other.as_str()));
-        assert_eq!(p.model_sha256, VALID_SHA);
-    }
-}
+mod tests;

@@ -239,7 +239,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             Resp::Sse(sse)
         }
         ("GET", p) if p.starts_with("/v1/science/runs") || p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/studies") || p.starts_with("/v1/research/studies") => {
-            Resp::Json(200, json!({"data": []}))
+            Resp::Json(200, json!({"total": 0, "data": []}))
         }
         _ => Resp::Json(404, json!({"error": "not found"})),
     })
@@ -384,7 +384,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn high_level_science_verbs_and_fail_closed_gates() {
     let home = tempfile::tempdir().unwrap();
-    let (api_url, _reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
+    let (api_url, requests) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/devices") => Resp::Json(
             200,
             json!({
@@ -397,48 +397,51 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                 }]
             }),
         ),
-        ("GET", p) if p.starts_with("/v1/science/compare") => Resp::Json(
-            200,
-            json!({
-                "a": "zen7",
-                "b": "zen7-v2",
-                "discordant_a_only": 1,
-                "discordant_b_only": 11
-            }),
-        ),
-        ("GET", "/v1/research/runs/run-pinned-1") => Resp::Json(
-            200,
-            json!({
-                "id": "run-pinned-1",
-                "study": "s-qual",
-                "benchmark": "aime_2025",
-                "candidate": "zen7",
-                "harness_commit": "deadbeef1234",
-                "model_sha256": MODEL_SHA,
-                "dataset_sha256": DATA_SHA,
-                "config": {"temperature": 0.0, "seed": 42}
-            }),
-        ),
-        ("GET", "/v1/research/runs/run-unpinned-1") => Resp::Json(
-            200,
-            json!({
-                "id": "run-unpinned-1",
-                "benchmark": "aime_2025",
-                "candidate": "zen7"
-            }),
-        ),
         ("GET", p) if p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/runs") => {
+            let id = p.split_once('?').and_then(|(_, q)| {
+                q.split('&').find_map(|pair| pair.strip_prefix("id="))
+            });
+            if id == Some("run-pinned-1") {
+                return Resp::Json(
+                    200,
+                    json!({"total": 1, "data": [{
+                        "project": "default", "canonical": true,
+                        "id": "run-pinned-1",
+                        "study": "s-qual",
+                        "benchmark": "aime_2025",
+                        "candidate": "zen7",
+                        "commit": "deadbeef1234deadbeef1234deadbeef1234aaaa",
+                        "checkpoint_sha256": MODEL_SHA,
+                        "dataset_sha256": DATA_SHA,
+                        "config": {"temperature": 0.0, "seed": 42}
+                    }]}),
+                );
+            }
+            if id == Some("run-unpinned-1") {
+                return Resp::Json(
+                    200,
+                    json!({"total": 1, "data": [{
+                        "project": "default", "canonical": true,
+                        "id": "run-unpinned-1",
+                        "benchmark": "aime_2025",
+                        "candidate": "zen7"
+                    }]}),
+                );
+            }
             Resp::Json(
                 200,
                 json!({
+                    "total": 3,
                     "data": [
                         {
                             "id": "r-zen-aime",
+                            "project": "default",
                             "study": "s-qual",
                             "candidate": "zen7",
                             "benchmark": "aime_2025",
                             "mode": "qualification",
                             "completion": "complete",
+                            "ended": "2000-01-01T00:00:00Z",
                             "questions": 30,
                             "answered": 30,
                             "passed": 24,
@@ -448,17 +451,20 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                         },
                         {
                             "id": "r-sota-aime",
+                            "project": "default",
                             "study": "s-qual",
                             "candidate": "sota-1",
                             "benchmark": "aime_2025",
                             "mode": "qualification",
                             "completion": "complete",
+                            "ended": "2000-01-01T00:00:00Z",
                             "questions": 30,
                             "answered": 30,
                             "passed": 27
                         },
                         {
                             "id": "r-zen-retracted",
+                            "project": "default",
                             "study": "s-qual",
                             "candidate": "zen7",
                             "benchmark": "gpqa_diamond",
@@ -468,37 +474,6 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                     ]
                 }),
             )
-        }
-        ("POST", "/v1/science/review") => {
-            let cand = req.body["candidate_id"].as_str().unwrap_or("");
-            match cand {
-                "zen7-qualified" => Resp::Json(
-                    200,
-                    json!({
-                        "passed": true,
-                        "qualification_tier": "qualified_verified",
-                        "provenance_verified": true,
-                        "protected_deltas": {"safety": 0.02}
-                    }),
-                ),
-                "zen7-regressed" => Resp::Json(
-                    200,
-                    json!({
-                        "passed": true,
-                        "qualification_tier": "qualified_verified",
-                        "provenance_verified": true,
-                        "protected_deltas": {"safety": -0.03}
-                    }),
-                ),
-                _ => Resp::Json(
-                    200,
-                    json!({
-                        "passed": false,
-                        "qualification_tier": "candidate",
-                        "provenance_verified": false
-                    }),
-                ),
-            }
         }
         _ => Resp::Json(404, json!({"error": "not found"})),
     })
@@ -535,7 +510,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert_eq!(eval_plan["operation"], json!("science.eval"));
     assert_eq!(eval_plan["display_target"], json!("dgx"));
 
-    // 2. `science compare <a> <b> --json` includes exact McNemar p-value
+    // 2. `science compare <a> <b> --json` withholds tests without an exact paired item set
     let cmp_res = run_in(
         home.path(),
         home.path(),
@@ -549,7 +524,9 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         String::from_utf8_lossy(&cmp_res.stderr)
     );
     let cmp: Value = serde_json::from_slice(&cmp_res.stdout).unwrap();
-    assert!(cmp["mcnemar_p"].as_f64().unwrap() < 0.01, "{cmp}");
+    assert_eq!(cmp["comparable"], false);
+    assert!(cmp["mcnemar_p"].is_null());
+    assert_eq!(cmp["b"]["found"], false);
 
     // 3. `science evolve`: passes with valid --target & --protect, fails closed on empty target or overlap
     let ev_ok = run_in(
@@ -624,8 +601,9 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     );
     let fr_j: Value = serde_json::from_slice(&fr.stdout).unwrap();
     assert_eq!(fr_j["retracted_excluded"], json!(1));
-    assert_eq!(fr_j["benchmarks"].as_array().unwrap().len(), 1);
-    assert!((fr_j["benchmarks"][0]["gap"].as_f64().unwrap() - (-0.1)).abs() < 1e-9);
+    assert!(fr_j["benchmarks"].as_array().unwrap().is_empty());
+    assert_eq!(fr_j["withheld"], 2);
+    assert_eq!(fr_j["diagnostic_only"], true);
 
     let rad_txt = run_in(
         home.path(),
@@ -654,7 +632,9 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         String::from_utf8_lossy(&rep.stderr)
     );
     let rep_j: Value = serde_json::from_slice(&rep.stdout).unwrap();
-    assert_eq!(rep_j["qualification_tier"], json!("qualified_verified"));
+    assert_eq!(rep_j["qualification_tier"], json!("unverified"));
+    assert_eq!(rep_j["provenance_verified"], false);
+    assert_eq!(rep_j["diagnostic_only"], true);
     assert_eq!(rep_j["retracted_excluded"], json!(1));
     assert!(rep_j["runs"][0]["wilson_ci_95"].is_object());
 
@@ -728,7 +708,9 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         String::from_utf8_lossy(&repro_ok.stderr)
     );
     let repro_j: Value = serde_json::from_slice(&repro_ok.stdout).unwrap();
-    assert_eq!(repro_j["pinned"]["commit"], json!("deadbeef1234"));
+    assert_eq!(repro_j["status"], "metadata_only");
+    assert_eq!(repro_j["dispatch_supported"], false);
+    assert_eq!(repro_j["pinned"]["commit"], "deadbeef1234deadbeef1234deadbeef1234aaaa");
     assert_eq!(repro_j["pinned"]["model_sha256"], json!(MODEL_SHA));
     assert_eq!(repro_j["pinned"]["dataset_sha256"], json!(DATA_SHA));
 
@@ -752,30 +734,8 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         "unpinned reproduce must fail closed"
     );
 
-    // 7. `science promote`: fails closed on unverified or regressed candidate, succeeds on qualified_verified
-    let prom_ok = run_in(
-        home.path(),
-        home.path(),
-        &[
-            "science",
-            "promote",
-            "zen7-qualified",
-            "--protect",
-            "safety",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
-    assert!(
-        prom_ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&prom_ok.stderr)
-    );
-    let prom_j: Value = serde_json::from_slice(&prom_ok.stdout).unwrap();
-    assert_eq!(prom_j["promoted"], json!(true));
-
-    for bad_cand in ["zen7-unverified", "zen7-regressed"] {
+    // Require server-side protection before any candidate mutation.
+    for bad_cand in ["zen7-qualified", "zen7-unverified", "zen7-regressed"] {
         let r = run_in(
             home.path(),
             home.path(),
@@ -783,6 +743,10 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                 "science",
                 "promote",
                 bad_cand,
+                "--study",
+                "s-qual",
+                "--benchmarks",
+                "aime_2025",
                 "--protect",
                 "safety",
                 "--json",
@@ -795,6 +759,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
             "promote MUST fail closed for {bad_cand}"
         );
     }
+    assert!(!requests.lock().unwrap().iter().any(|r| r.path == "/v1/science/review"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
