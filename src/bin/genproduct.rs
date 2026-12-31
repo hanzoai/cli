@@ -185,6 +185,9 @@ fn main() {
                 continue;
             }
             let method = m.to_uppercase();
+            if curation::OMITTED.contains(&(method.as_str(), path.as_str())) {
+                continue;
+            }
             let Some(f) = fold(&method, path, &all, &multi) else {
                 continue;
             };

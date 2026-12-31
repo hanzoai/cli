@@ -186,8 +186,8 @@ pub(crate) enum MemoryCommands {
     /// Inspect creator royalties and payouts (`GET /v1/memory/banks/earnings`)
     Earnings(commands::memory::EarningsArgs),
     /// Zero-VRAM NVMe-mmap ML-DSA-65 signed `.plebank` construction, verification, and query
-    #[command(name = "ple-bank", disable_help_flag = true)]
-    PleBank {
+    #[command(disable_help_flag = true)]
+    Ple {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
