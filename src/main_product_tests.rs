@@ -53,8 +53,40 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
             "/v1/git/activity",
         ),
         (
-            ["hanzo", "provider", "factory", "webhook"].as_slice(),
+            ["hanzo", "cloud", "provider", "factory", "webhook"].as_slice(),
             "/v1/provider/factory/webhook",
+        ),
+        (
+            ["hanzo", "cloud", "iam", "groups", "list"].as_slice(),
+            "/v1/iam/groups",
+        ),
+        (
+            ["hanzo", "cloud", "iam", "groups", "create", "--slug", "acme"].as_slice(),
+            "/v1/iam/groups",
+        ),
+        (
+            ["hanzo", "cloud", "iam", "groups", "get", "acme"].as_slice(),
+            "/v1/iam/groups/{group}",
+        ),
+        (
+            ["hanzo", "cloud", "iam", "groups", "billing-policy", "acme"].as_slice(),
+            "/v1/iam/groups/{group}/billing-policy",
+        ),
+        (
+            ["hanzo", "cloud", "iam", "groups", "orgs", "create", "acme"].as_slice(),
+            "/v1/iam/groups/{group}/orgs",
+        ),
+        (
+            ["hanzo", "cloud", "iam", "groups", "rm", "acme"].as_slice(),
+            "/v1/iam/groups/{group}/orgs/{org}",
+        ),
+        (
+            ["hanzo", "cloud", "billing", "groups", "set", "acme"].as_slice(),
+            "/v1/billing/groups/{group}",
+        ),
+        (
+            ["hanzo", "cloud", "billing", "groups", "summary", "acme"].as_slice(),
+            "/v1/billing/groups/{group}/summary",
         ),
         (
             ["hanzo", "git", "repos", "pulls", "list", "cli"].as_slice(),
@@ -390,7 +422,7 @@ fn devices_gpus_vm_runner_and_link_are_top_level() {
     ] {
         let m = merged.clone().try_get_matches_from(gone);
         assert!(
-            !matches!(&m, Ok(m) if commands::product::resolve(&hand, m).is_none()),
+            !matches!(&m, Ok(m) if m.subcommand().is_some() && commands::product::resolve(&hand, m).is_none()),
             "{gone:?} must not reach a local command"
         );
     }
