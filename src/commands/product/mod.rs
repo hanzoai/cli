@@ -1023,18 +1023,8 @@ fn scalar(v: &Value) -> String {
     }
 }
 
-// Keep these compatibility endpoints in the Cloud contract. Interactive GPU
-// submissions must use Science admission, including the hand-written `gpu run`.
-fn duplicate_gpu_submission(op: &Op) -> bool {
-    op.method == "POST"
-        && matches!(
-            op.path,
-            "/v1/compute/fleet/jobs" | "/v1/gpus/run" | "/v1/gpus/{id}/run"
-        )
-}
-
 fn cli_ops() -> impl Iterator<Item = &'static Op> {
-    OPS.iter().filter(|op| !duplicate_gpu_submission(op))
+    OPS.iter().filter(|op| op.gpu_refusal().is_none())
 }
 
 fn ops_by_product() -> &'static HashMap<&'static str, Vec<&'static Op>> {
@@ -1086,10 +1076,9 @@ mod dispatch;
 /// Check the generated CLI operation before resolving authentication or reading stdin.
 pub async fn dispatch(cfg: &mut crate::config::Config, resolved: Resolved) -> anyhow::Result<()> {
     let Resolved::Leaf { op, .. } = &resolved;
-    anyhow::ensure!(
-        !duplicate_gpu_submission(op),
-        "Submit managed GPU work with `hanzo science dispatch` or `hanzo gpu run`"
-    );
+    if let Some(reason) = op.gpu_refusal() {
+        anyhow::bail!("{reason}");
+    }
     dispatch::dispatch(cfg, resolved).await
 }
 #[cfg(test)]

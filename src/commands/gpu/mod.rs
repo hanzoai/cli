@@ -139,7 +139,7 @@ pub enum GpuCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect GPU workloads and their lifecycle states (`GET /v1/gpus/queue`)
+    /// Inspect active and recent GPU runs (`GET /v1/gpus/runs`)
     Queue {
         /// Filter queue entries by target GPU ID
         #[arg(long, value_name = "ID")]
@@ -719,13 +719,7 @@ pub(crate) async fn fetch_queue_with_lineage(
 ) -> Result<(Value, Vec<GpuJob>)> {
     let query = queue_query_with_lineage(gpu, device, status, lineage);
     let val = seam
-        .send_json(
-            Method::GET,
-            "/v1/gpus/queue",
-            &query,
-            None,
-            "list GPU queue",
-        )
+        .send_json(Method::GET, "/v1/gpus/runs", &query, None, "list GPU runs")
         .await?;
     let (val, jobs) = decode_queue(val)?;
     queue::check_queue_scope(&jobs, device, status)?;

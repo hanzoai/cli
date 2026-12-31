@@ -24,7 +24,7 @@ struct Run {
 #[derive(Deserialize)]
 struct Execution {
     id: String,
-    #[serde(rename = "runId")]
+    #[serde(rename = "run_id", alias = "runId")]
     run: String,
     #[serde(rename = "type")]
     kind: String,
@@ -861,6 +861,13 @@ mod tests {
         let submission = validate(response.clone(), &request).unwrap();
         assert_eq!(submission.job, id);
         assert!(submission.response.get("waiting").is_none());
+        let mut canonical = response.clone();
+        let execution = canonical["factory_response"].as_object_mut().unwrap();
+        let run = execution.remove("runId").unwrap();
+        execution.insert("run_id".into(), run);
+        assert_eq!(validate(canonical.clone(), &request).unwrap().job, id);
+        canonical["factory_response"]["runId"] = json!("another");
+        assert!(validate(canonical, &request).is_err());
         let mut row =
             json!({"taskQueue":format!("gpu:{device}"),"input":{"target_machine":device}});
         submission.check_placement(&row).unwrap();

@@ -189,18 +189,18 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             let rows = submitted.lock().unwrap();
             Resp::Json(200, json!({"nextCursor":"", "activities":rows.values().collect::<Vec<_>>()}))
         }
-        ("GET", "/v1/gpus/queue") => {
+        ("GET", "/v1/gpus/runs") => {
             // One history. Project the Tasks rows without a worker or a lease.
             let jobs: Vec<_> = submitted.lock().unwrap().values().map(|row| {
                 let status = row["status"].as_str().unwrap().strip_prefix("ACTIVITY_TASK_STATE_").unwrap();
                 let gpu = row["taskQueue"].as_str().unwrap().strip_prefix("gpu:").unwrap();
                 json!({
-                    "id":row["execution"]["workflowId"], "runId":row["execution"]["runId"],
+                    "id":row["execution"]["workflowId"], "run_id":row["execution"]["runId"],
                     "namespace":row["namespace"], "attempt":row["attempt"], "type":row["type"]["name"],
                     "status":status.to_ascii_lowercase(), "gpu":gpu
                 })
             }).collect();
-            Resp::Json(200, json!({"jobs":jobs}))
+            Resp::Json(200, json!({"runs":jobs}))
         }
         ("POST", "/v1/science/runs") => {
             let body = &req.body;
@@ -362,7 +362,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         assert_eq!(reads.len(), 2, "one Cloud queue read per ps invocation");
         assert!(reads
             .iter()
-            .all(|r| r.method == "GET" && r.path == "/v1/gpus/queue"));
+            .all(|r| r.method == "GET" && r.path == "/v1/gpus/runs"));
     }
 
     // 3. Control one execution. Only retry may advance the attempt.

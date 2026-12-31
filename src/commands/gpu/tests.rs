@@ -639,26 +639,34 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     assert_eq!(gpu.backend, "rocm");
     srv.await.unwrap();
 
-    // 3. GET /v1/gpus/queue
-    let queue_body = r#"{"queue":[{"id":"job_1","namespace":"gpu","runId":"job_1","attempt":1,"status":"queued","gpu":"dgx:0","device":"dev_dgx01","type":"bench","command":["nvidia-smi"]}]}"#;
+    // 3. The physical GPU index and the execution ID are separate fields.
+    let device = "dev_11111111111111111111111111111111";
+    let queue_body = r#"{"runs":[{
+        "id":"job_1","namespace":"gpu","run_id":"run_1","attempt":1,"status":"queued",
+        "gpu":"dev_11111111111111111111111111111111","gpu_index":0,"type":"research.bench",
+        "links":{"self":"/v1/gpus/runs/job_1"}
+    }]}"#;
     let (base, srv) = spawn_mock_server(
         "GET",
-        "/v1/gpus/queue?gpu=dgx%3A0&device_id=dev_dgx01&status=queued",
+        "/v1/gpus/runs?gpu=dev_11111111111111111111111111111111%3A0&device_id=dev_11111111111111111111111111111111&status=queued",
         "200 OK",
         queue_body,
     )
     .await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let (_, jobs) = fetch_queue(
+    let (raw, jobs) = fetch_queue(
         &seam,
-        Some("dgx:0"),
-        Some("dev_dgx01"),
+        Some(&format!("{device}:0")),
+        Some(device),
         Some(GpuQueueStatus::Queued),
     )
     .await
     .unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].id, "job_1");
+    assert_eq!(jobs[0].run_id, "run_1");
+    assert_eq!(jobs[0].gpu_index, Some(0));
+    assert_eq!(raw["runs"][0]["links"]["self"], "/v1/gpus/runs/job_1");
     srv.await.unwrap();
 
     // A control must resolve exactly one execution before requesting a cancel.

@@ -5252,12 +5252,12 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", "/v1/gpus/queue") => (
+                ("GET", "/v1/gpus/runs") => (
                     200,
-                    json!({"jobs": [
-                        {"namespace":"gpu","id":"job-1","runId":"run-sched-1","attempt":1,"status":"queued","gpu":"evo","type":"research.bench"},
-                        {"namespace":"gpu","id":"job-2","runId":"job-2","attempt":1,"status":"completed","gpu":"dgx","type":"research.bench"},
-                        {"namespace":"gpu","id":"job-3","runId":"job-3","attempt":1,"status":"running","gpu":"dgx","type":"research.bench"}
+                    json!({"runs": [
+                        {"namespace":"gpu","id":"job-1","run_id":"run-sched-1","attempt":1,"status":"queued","gpu":"evo","type":"research.bench"},
+                        {"namespace":"gpu","id":"job-2","run_id":"job-2","attempt":1,"status":"completed","gpu":"dgx","type":"research.bench"},
+                        {"namespace":"gpu","id":"job-3","run_id":"job-3","attempt":1,"status":"running","gpu":"dgx","type":"research.bench"}
                     ]}),
                 ),
                 ("GET", LEGACY_FIRST) => (200, json!({"activities":[],"nextCursor":""})),
@@ -5329,12 +5329,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/gpus/queue");
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/gpus/runs");
         let rows = jobs["data"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(jobs["truncated"], true);
         assert_eq!(rows[0]["id"], json!("job-1"));
         assert_eq!(rows[0]["namespace"], "gpu");
+        assert_eq!(rows[0]["runId"], "run-sched-1");
 
         // 3. Resolve the exact execution through both histories, then explain its wait.
         let got = get_job(&seam, "runs", "job-1", None).await.unwrap();

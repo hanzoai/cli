@@ -366,8 +366,10 @@ that can read memory files.
 
 ## Managed GPU work
 
-Use `hanzo gpu queue` to see the jobs your identity can access. `hanzo science who`
-reads the same Cloud view and shows claimed work separately from waiting jobs.
+Use `hanzo gpu queue` to see active and recent runs your identity can access.
+`hanzo science who`, `hanzo science jobs` and `hanzo ps` read the same Cloud
+view at `GET /v1/gpus/runs`. Its `runs` list includes bounded terminal history.
+Keep each run's `namespace`, `id` and `run_id` together for exact status checks.
 A requested device is a placement constraint. Only a valid worker lease shows
 that a job is running.
 

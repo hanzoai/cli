@@ -42,12 +42,12 @@ fn every_coordinate_parses_and_dispatches_to_its_own_route() {
 #[tokio::test]
 async fn generated_gpu_submissions_are_absent_and_rejected_before_iam() {
     let merged = augment(hand());
-    let blocked: Vec<_> = OPS
+    let blocked: Vec<_> = OPS.iter().filter(|op| op.gpu_refusal().is_some()).collect();
+    assert!(blocked
         .iter()
-        .filter(|op| duplicate_gpu_submission(op))
-        .collect();
-    assert_eq!(blocked.len(), 3);
+        .any(|op| op.method == "POST" && matches!(op.path, "/v1/gpus/run" | "/v1/gpus/runs")));
     for op in blocked {
+        assert!(op::OperationSpec::from_cloud_op(op).is_none());
         let argv = argv_for(op);
         assert!(merged.clone().try_get_matches_from(&argv).is_err());
         let lazy = augment_for_product(hand(), op.product);
@@ -71,7 +71,7 @@ async fn generated_gpu_submissions_are_absent_and_rejected_before_iam() {
         let error = dispatch(&mut crate::config::Config::default(), stale)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("hanzo science dispatch"));
+        assert_eq!(error.to_string(), op.gpu_refusal().unwrap());
     }
 }
 
@@ -90,7 +90,16 @@ fn managed_gpu_aliases_preserve_science_reads_and_worker_controls() {
         &["compute", "fleet", "jobs", "list"][..],
         &["compute", "fleet", "jobs", "get"],
         &["compute", "fleet", "jobs", "cancel"],
+        &["compute", "fleet", "jobs", "create"],
+        &["gpus", "queue", "list"],
         &["gpus", "queue", "claim"],
+        &["gpus", "runs", "create"],
+    ] {
+        assert!(find_op(chain).is_none(), "{chain:?}");
+    }
+    for chain in [
+        &["compute", "fleet", "workers"][..],
+        &["compute", "fleet", "reservations", "list"],
         &["science", "runs", "create"],
     ] {
         assert!(find_op(chain).is_some(), "{chain:?}");

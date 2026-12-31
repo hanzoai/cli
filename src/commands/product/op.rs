@@ -17,6 +17,9 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+#[path = "gpu_ops.rs"]
+mod gpu_ops;
+
 /// One generated operation — pure DATA derived from the authored spec SHAPE.
 pub struct Op {
     /// First path segment after `/v1/` — the top-level command.
@@ -346,12 +349,9 @@ impl OperationRegistry {
 }
 
 impl OperationSpec {
-    /// Convert one generated cloud `Op` into a unified `OperationSpec`.
-    /// Returns `None` for deprecated redirect stubs that are excluded from the
-    /// unified operation surface.
+    /// Project only commands available to clients.
     pub fn from_cloud_op(op: &'static Op) -> Option<Self> {
-        // Legacy redirect stub superseded by `/v1/flow`.
-        if op.product == "workflow" {
+        if op.product == "workflow" || op.gpu_refusal().is_some() {
             return None;
         }
 

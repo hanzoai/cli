@@ -118,10 +118,12 @@ pub(crate) fn decode_queue(mut val: Value) -> Result<(Value, Vec<GpuJob>)> {
     }
     let mut lists = [
         "",
+        "/runs",
         "/queue",
         "/jobs",
         "/items",
         "/data",
+        "/data/runs",
         "/data/queue",
         "/data/jobs",
         "/data/items",
@@ -255,6 +257,10 @@ mod tests {
             Value::Null,
             json!({}),
             json!({"data":{}}),
+            json!({"runs":null}),
+            json!({"runs":[],"jobs":[]}),
+            json!({"runs":[],"data":{"runs":[]}}),
+            json!({"data":{"runs":[],"unavailable":true}}),
             json!({"jobs":null}),
             json!({"jobs":[{}]}),
             json!({"error":"unavailable","jobs":[]}),
@@ -265,6 +271,8 @@ mod tests {
         }
         for empty in [
             json!([]),
+            json!({"runs":[]}),
+            json!({"data":{"runs":[]}}),
             json!({"jobs":[]}),
             json!({"data":{"queue":[]}}),
             json!({"data":[]}),
@@ -288,9 +296,9 @@ mod tests {
             rows.push(json!({"id":state,"state":state,"workerNode":"old","step":3,
                 "progress":{"pct":45.0},"leaseExpiry":"2001-01-01T00:00:00Z","runId":"run"}));
         }
-        let (raw, jobs) = decode_queue(json!({"data":{"jobs":rows}})).unwrap();
+        let (raw, jobs) = decode_queue(json!({"data":{"runs":rows}})).unwrap();
         assert_eq!(jobs.last().unwrap().status, "stalled");
-        for (row, job) in raw["data"]["jobs"].as_array().unwrap().iter().zip(jobs) {
+        for (row, job) in raw["data"]["runs"].as_array().unwrap().iter().zip(jobs) {
             assert_eq!(row["runId"], "run");
             assert_eq!(row["state"], job.status);
             assert!(
@@ -317,14 +325,17 @@ mod tests {
         assert!(check_inventory_scope(&devices, Some(" ONE ")).is_ok());
         assert!(check_inventory_scope(&devices, Some("two")).is_err());
         assert!(check_inventory_scope(&[], Some("one")).is_ok());
-        let (_, jobs) = decode_queue(json!({"jobs":[
-            {"id":"a","runId":"x","namespace":"gpu","status":"completed","gpu":"one","gpu_index":0},
-            {"id":"b","runId":"y","namespace":"gpu-jobs","status":"completed","device":"one","gpuIndex":1},
+        let (_, jobs) = decode_queue(json!({"runs":[
+            {"id":"a","run_id":"x","namespace":"gpu","status":"completed","gpu":"one","gpu_index":0},
+            {"id":"a","run_id":"y","namespace":"gpu-jobs","status":"completed","device":"one","gpuIndex":1},
             {"id":"c","runId":"z","namespace":"gpu","status":"completed","device_id":"one"}
         ]}))
         .unwrap();
         assert_eq!(jobs[0].gpu_index, Some(0));
         assert_eq!(jobs[1].gpu_index, Some(1));
+        assert_eq!(jobs[0].run_id, "x");
+        assert_eq!(jobs[1].run_id, "y");
+        assert_eq!(jobs[1].namespace, "gpu-jobs");
         assert_eq!(jobs[2].gpu_index, None);
         assert!(check_queue_scope(&jobs, Some(" ONE "), Some(GpuQueueStatus::Completed)).is_ok());
         assert!(check_queue_scope(&jobs, Some("two"), None).is_err());
