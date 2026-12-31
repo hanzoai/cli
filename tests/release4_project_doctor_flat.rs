@@ -1,5 +1,5 @@
 //! Integration tests for Release 4 (`v8.5.1543`):
-//! 1. Flat orthogonal top-level `hanzo git`, `hanzo factory`, `hanzo cd` (and rejection of nested `factory git` / `factory ci`)
+//! 1. Flat orthogonal top-level `hanzo git`, `hanzo ci`, `hanzo cd` (and rejection of nested `factory git` / `factory ci`)
 //! 2. `hanzo init`, `hanzo.toml` upward discovery, default inheritance, CLI override precedence, and `ReproducibilityPin`
 //! 3. `hanzo doctor --json` and `hanzo doctor --fix --json` across all 8 domains in a hermetic `HOME`
 
@@ -103,14 +103,14 @@ fn run_hanzo_in(
 }
 
 #[test]
-fn flat_git_cd_factory_top_level_commands_exist_and_nested_factory_git_ci_are_rejected() {
+fn flat_git_ci_cd_top_level_commands_exist_and_nested_factory_git_ci_are_rejected() {
     let home = tempfile::tempdir().unwrap();
 
     // `hanzo --help` lists git, ci, cd at top level
     let root_help = run_hanzo_in(home.path(), home.path(), &["--help"], None, None);
     assert!(root_help.status.success());
     let root_text = String::from_utf8_lossy(&root_help.stdout);
-    for cmd in ["git", "cd", "factory"] {
+    for cmd in ["git", "ci", "cd", "factory"] {
         assert!(
             root_text.contains(cmd),
             "root help missing `{cmd}`:\n{root_text}"
@@ -126,6 +126,14 @@ fn flat_git_cd_factory_top_level_commands_exist_and_nested_factory_git_ci_are_re
             git_text.contains(sub),
             "git help missing `{sub}`:\n{git_text}"
         );
+    }
+
+    // `hanzo ci --help` exposes runs, workflows, attestations, dependencies and events
+    let ci_help = run_hanzo_in(home.path(), home.path(), &["ci", "--help"], None, None);
+    assert!(ci_help.status.success());
+    let ci_text = String::from_utf8_lossy(&ci_help.stdout);
+    for sub in ["runs", "workflows", "attestations", "dependencies", "events"] {
+        assert!(ci_text.contains(sub), "ci help missing `{sub}`:\n{ci_text}");
     }
 
     // `hanzo cd --help` exposes applications, clusters, health, live, projects, release, pin, checksums
@@ -160,11 +168,11 @@ fn flat_git_cd_factory_top_level_commands_exist_and_nested_factory_git_ci_are_re
         );
     }
 
-    // `hanzo factory --help` lists the CI verbs and does NOT list git or ci
+    // `hanzo factory --help` keeps status and does NOT list git or ci
     let factory_help = run_hanzo_in(home.path(), home.path(), &["factory", "--help"], None, None);
     assert!(factory_help.status.success());
     let factory_text = String::from_utf8_lossy(&factory_help.stdout);
-    for keep in ["status", "runs", "runners", "pools", "workflows", "releases"] {
+    for keep in ["status"] {
         assert!(factory_text.contains(keep), "factory help missing `{keep}`");
     }
     for line in factory_text.lines() {
