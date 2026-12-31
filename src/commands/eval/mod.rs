@@ -63,7 +63,7 @@ pub async fn execute_eval(
         bail!("model name cannot be empty (pass a model ID like `hanzo eval zen7`, or use `hanzo eval run|suites|results`)");
     }
     if args.submit && submit_token.map(str::trim).unwrap_or("").is_empty() {
-        bail!("`--submit` requires authentication (`HANZO_API_KEY` or `hanzo auth login`)");
+        bail!("`--submit` requires authentication (`HANZO_API_KEY` or `hanzo login`)");
     }
 
     // Strict loopback-only validation BEFORE issuing any HTTP request.

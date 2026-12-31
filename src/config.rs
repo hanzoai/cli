@@ -139,7 +139,7 @@ pub struct DeviceState {
 #[serde(default)]
 pub struct AuthState {
     /// The ACTIVE identity per brand: brand -> "owner/name". Changed ONLY by an
-    /// explicit `hanzo auth login` / `hanzo auth switch` — never automatically, never as a
+    /// explicit `hanzo login` / `hanzo auth switch` — never automatically, never as a
     /// fallback. See `iam::store`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub active: BTreeMap<String, String>,
@@ -155,7 +155,7 @@ pub struct AuthState {
     /// The active MODEL provider for `hanzo dev` routing — "hanzo" (the gateway),
     /// "openai", or "anthropic". NON-SECRET: it only NAMES which credential to
     /// use; the credential itself is filed in the Vault (`iam::provider`). Set by
-    /// the login picker / `hanzo auth login --provider`. `None` ⇒ the gateway default.
+    /// the login picker / `hanzo login --provider`. `None` ⇒ the gateway default.
     /// A separate axis from the active IDENTITY: the identity is who cloud bills,
     /// the provider is which model endpoint a coding session's calls go to.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,7 +272,7 @@ pub struct StoredNetwork {
     pub rpc: String,
     /// Hanzo cloud/control API endpoint.
     pub api: String,
-    /// The issuer this network's API trusts: where `hanzo auth login` signs in
+    /// The issuer this network's API trusts: where `hanzo login` signs in
     /// and whose credentials go to `api`. `None` (a network added before this
     /// field) is the brand's own, hanzo.ai.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,7 +375,7 @@ impl Config {
     ///
     /// The config file is a shared mutable PLACE: several `hanzo` processes write
     /// it at once (a `hanzo dev` migrating a legacy credential in one terminal
-    /// while you run `hanzo auth login` in another). A load-mutate-save against a
+    /// while you run `hanzo login` in another). A load-mutate-save against a
     /// stale in-memory snapshot silently reverts the other process's write, and
     /// for the auth index that means landing on a principal you did not choose —
     /// the hard invariant broken by a write race rather than a cascade.

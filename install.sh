@@ -566,8 +566,8 @@ case ":$PATH:" in
   *":$PREFIX:"*) ;;
   *) printf '%s: %s is not on PATH — add it:\n  export PATH="%s:$PATH"\n' "$BIN" "$PREFIX" "$PREFIX" ;;
 esac
-# `hanzo auth login` is the one way to sign in.
-if [ "$BIN" = hanzo ]; then printf 'hanzo: next → hanzo auth login\n'; fi
+# `hanzo login` is the one way to sign in.
+if [ "$BIN" = hanzo ]; then printf 'hanzo: next → hanzo login\n'; fi
 
 group_exists() {
   if command -v getent >/dev/null 2>&1; then

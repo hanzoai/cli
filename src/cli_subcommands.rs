@@ -930,29 +930,6 @@ pub(crate) enum WalletCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum AuthCommands {
-    /// Sign in (defaults to Hanzo IAM; pass `--provider <name>` for another provider)
-    Login {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long, value_name = "PROVIDER")]
-        provider: Option<String>,
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
-        #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
-        account: Option<String>,
-        /// End this sign-in after `15m`, `8h`, `7d` (default: as long as Hanzo IAM allows)
-        #[arg(long, value_name = "TIME", conflicts_with = "token")]
-        ttl: Option<iam::ttl::Ttl>,
-    },
-    /// Sign out one identity (the active one by default), or every identity with `--all`
-    Logout {
-        #[arg(value_name = "IDENTITY")]
-        identity: Option<String>,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
-        #[arg(long)]
-        all: bool,
-    },
     /// Who is signed in: the active identity and its org
     Whoami {
         #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]

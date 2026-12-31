@@ -353,7 +353,7 @@ fn render_cloud(f: &mut Frame, area: Rect, b: &Board) {
         None => lines.push(Line::from(dim("  reading /v1/usage/summary…"))),
         Some(Err(why)) if why == crate::commands::status::SIGNED_OUT => {
             lines.push(Line::from(bold(format!("  {why}"), Color::Yellow)));
-            lines.push(Line::from(dim("  hanzo auth login")));
+            lines.push(Line::from(dim("  hanzo login")));
         }
         Some(Err(why)) => {
             lines.push(Line::from(bold("  unavailable", Color::Red)));
@@ -690,7 +690,7 @@ mod tests {
         )));
         let text = screen(&b);
         assert!(text.contains("signed out — sign in"), "{text}");
-        assert!(text.contains("hanzo auth login"), "{text}");
+        assert!(text.contains("hanzo login"), "{text}");
         assert!(!text.contains("unavailable"), "{text}");
         assert!(!text.contains("401"), "{text}");
     }

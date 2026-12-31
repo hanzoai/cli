@@ -925,7 +925,7 @@ fn a_gpu_toggle_answer_updates_the_row_and_the_status_line() {
     b.apply(Update::Gpu {
         key: "ra".into(),
         label: "ra".into(),
-        result: Err("not signed in for it — `hanzo auth login`".into()),
+        result: Err("not signed in for it — `hanzo login`".into()),
     });
     assert!(b.notice.take().unwrap().starts_with("✗ ra: not signed in"));
     // No machine on the mesh: nothing is sent.

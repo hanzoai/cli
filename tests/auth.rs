@@ -89,7 +89,7 @@ fn b64url(data: &[u8]) -> String {
 
 fn sign_in(home: &Home, token: &str) {
     hanzo(home)
-        .args(["auth", "login", "--provider", "hanzo", "--token", "-"])
+        .args(["login", "--provider", "hanzo", "--token", "-"])
         .write_stdin(format!("{token}\n"))
         .assert()
         .success()
@@ -134,9 +134,9 @@ fn the_listing_names_each_identity_by_owner_name_and_address() {
 fn an_account_or_a_length_never_rides_a_handed_token() {
     let home = Home::new();
     for args in [
-        vec!["auth", "login", "--token", "-", "--account", "hanzo/z"],
-        vec!["auth", "login", "--token", "-", "--account", "z@hanzo.ai"],
-        vec!["auth", "login", "--token", "-", "--ttl", "8h"],
+        vec!["login", "--token", "-", "--account", "hanzo/z"],
+        vec!["login", "--token", "-", "--account", "z@hanzo.ai"],
+        vec!["login", "--token", "-", "--ttl", "8h"],
     ] {
         let out = hanzo(&home)
             .args(&args)
@@ -151,7 +151,6 @@ fn an_account_or_a_length_never_rides_a_handed_token() {
     }
     let out = hanzo(&home)
         .args([
-            "auth",
             "login",
             "--provider",
             "openai",
@@ -163,7 +162,7 @@ fn an_account_or_a_length_never_rides_a_handed_token() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("picks a Hanzo account"));
     let out = hanzo(&home)
-        .args(["auth", "login", "--provider", "openai", "--ttl", "8h"])
+        .args(["login", "--provider", "openai", "--ttl", "8h"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -180,7 +179,7 @@ fn logout_without_a_browser_prints_the_end_session_link() {
     let out = hanzo(&home)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
-        .args(["auth", "logout"])
+        .args(["logout"])
         .output()
         .unwrap();
     assert!(
@@ -217,7 +216,6 @@ fn as_an_org_files_its_identity_beside_the_default_and_speaks_as_it() {
             .args([
                 "--as",
                 "admin",
-                "auth",
                 "login",
                 "--provider",
                 "hanzo",
@@ -273,7 +271,7 @@ fn as_an_org_files_its_identity_beside_the_default_and_speaks_as_it() {
     assert!(out.contains("identity: hanzo/z"), "{out}");
 }
 
-/// Under `--as <org>`, `auth logout` and `auth token` act on the identity held
+/// Under `--as <org>`, `logout` and `auth token` act on the identity held
 /// in that org, and refuse when there is none rather than act on the default.
 #[test]
 fn as_an_org_signs_out_and_hands_out_only_its_own_identity() {
@@ -282,7 +280,7 @@ fn as_an_org_signs_out_and_hands_out_only_its_own_identity() {
     let run = |args: &[&str]| hanzo(&home).args(args).output().unwrap();
 
     for refused in [
-        run(&["--as", "admin", "auth", "logout"]),
+        run(&["--as", "admin", "logout"]),
         run(&["--as", "admin", "auth", "token"]),
     ] {
         assert!(!refused.status.success());
@@ -304,7 +302,6 @@ fn as_an_org_signs_out_and_hands_out_only_its_own_identity() {
         .args([
             "--as",
             "admin",
-            "auth",
             "login",
             "--provider",
             "hanzo",
@@ -316,7 +313,7 @@ fn as_an_org_signs_out_and_hands_out_only_its_own_identity() {
         .success();
     let token = run(&["--as", "admin", "auth", "token"]);
     assert_eq!(String::from_utf8_lossy(&token.stdout).trim(), admin);
-    let out = run(&["--as", "admin", "auth", "logout"]);
+    let out = run(&["--as", "admin", "logout"]);
     assert!(
         out.status.success(),
         "{}",
@@ -330,7 +327,7 @@ fn as_an_org_signs_out_and_hands_out_only_its_own_identity() {
     );
 }
 
-/// Each org has its own active identity. `hanzo --as hanzo auth login` among
+/// Each org has its own active identity. `hanzo --as hanzo login` among
 /// four hanzo identities and a default in admin made `--as hanzo` refuse ("none
 /// is active"), and `auth switch admin/z` cleared hanzo's choice the same way.
 #[test]
@@ -357,7 +354,6 @@ fn each_org_keeps_its_own_active_identity() {
         .args([
             "--as",
             "hanzo",
-            "auth",
             "login",
             "--provider",
             "hanzo",
@@ -406,7 +402,7 @@ fn each_org_keeps_its_own_active_identity() {
     );
 
     // Signing out hanzo's active identity leaves hanzo with none, not a survivor.
-    assert!(run(&["--as", "hanzo", "auth", "logout"]).status.success());
+    assert!(run(&["--as", "hanzo", "logout"]).status.success());
     let refused = run(&["--as", "hanzo", "auth", "token"]);
     assert!(!refused.status.success() && refused.stdout.is_empty());
     assert_eq!(token(&["auth", "token"]), jwt("admin", "z", None));
@@ -572,8 +568,8 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
     );
 }
 
-/// Regression for #207: under `HANZO_HERMETIC_TEST=1`, `auth login --token -`,
-/// `auth whoami`, and `auth logout` must never dial the network (no auto-link, no
+/// Regression for #207: under `HANZO_HERMETIC_TEST=1`, `login --token -`,
+/// `auth whoami`, and `logout` must never dial the network (no auto-link, no
 /// userinfo fetch, no token revocation, no OIDC discovery fetch).
 #[test]
 fn hermetic_auth_lifecycle_opens_zero_network_connections() {
@@ -592,7 +588,7 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
         .env("https_proxy", &proxy)
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
-        .args(["auth", "login", "--provider", "hanzo", "--token", "-"])
+        .args(["login", "--provider", "hanzo", "--token", "-"])
         .write_stdin(format!("{tok}\n"))
         .output()
         .unwrap();
@@ -632,12 +628,12 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
         .env_remove("no_proxy")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
-        .args(["auth", "logout"])
+        .args(["logout"])
         .output()
         .unwrap();
     assert!(
         logout.status.success(),
-        "auth logout failed: {}",
+        "logout failed: {}",
         String::from_utf8_lossy(&logout.stderr)
     );
 
@@ -660,7 +656,7 @@ fn git_credential_helper_filters_hosts_and_reports_unsigned_cleanly() {
     assert!(!unsigned.status.success());
     assert!(unsigned.stdout.is_empty());
     assert!(String::from_utf8_lossy(&unsigned.stderr)
-        .contains(r#"not signed in: run "hanzo auth login""#));
+        .contains(r#"not signed in: run "hanzo login""#));
 
     // Not signed in on unrelated host -> empty stdout, empty stderr, exit 0
     let other = hanzo(&home)

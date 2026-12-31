@@ -55,7 +55,7 @@ cargo install --path .
 
 ```bash
 # Sign in — interactive picker: Hanzo (OIDC) · OpenAI · Anthropic · paste a key
-hanzo auth login
+hanzo login
 
 # Bare `hanzo` IS an AI engineer in your terminal — an interactive coding session,
 # linked to your cloud (mission-control) when you're signed in.
@@ -72,7 +72,7 @@ hanzo billing balance
 
 A group name on its own is not a command — `hanzo usage` and `hanzo auth` print their
 subcommands and stop. A first word the CLI does not recognise is read as the task. Sign
-in with `hanzo auth login`; there is no shorter spelling. A word that is no verb of its
+in with `hanzo login`; there is no shorter spelling. A word that is no verb of its
 group is refused in one line that names the verb to use and lists the group's verbs.
 
 ## Coding — `hanzo dev`
@@ -157,13 +157,13 @@ Multi-identity, like `gh auth switch` — hold many principals at once and switc
 between them; a second login never clobbers the first.
 
 ```bash
-hanzo auth login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email] [--ttl 8h]
+hanzo login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email] [--ttl 8h]
 hanzo auth whoami [--json]      # the active identity
 hanzo auth list [--json]        # every identity, active one marked
 hanzo auth switch [owner/name]  # make an identity the active one, everywhere
 hanzo auth token [--ttl 15m]    # the active access token, or a new one that ends sooner
 hanzo auth link list            # AI provider accounts signed in on your machines
-hanzo auth logout [identity] [--all]
+hanzo logout [identity] [--all]
 hanzo usage summary             # your own footprint over a window
 hanzo usage samples             # per-provider: one linked account's own plan
 hanzo billing balance | topup
@@ -171,11 +171,11 @@ hanzo provider connect|verify|disconnect <provider>  # add / re-check / drop a c
 hanzo connection list|rm [id]                        # your connectors across providers, and forget one
 ```
 
-`auth login` asks hanzo.ai for its account chooser every time (the accounts
+`login` asks hanzo.ai for its account chooser every time (the accounts
 signed in on that browser, and "Use another account") instead of continuing as
 the browser's latest session; `--account` names the account instead. The
 account you choose becomes active, and the output says which identity the
-terminal uses. `auth logout` revokes the
+terminal uses. `logout` revokes the
 session at IAM and signs the browser out of hanzo.ai too, so the next sign-in
 asks again.
 

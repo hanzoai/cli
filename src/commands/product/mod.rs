@@ -273,9 +273,12 @@ fn absorb_node_with_globals(
         .map(str::to_string)
         .collect();
     let runnable = local.get_arguments().next().is_some();
+    // `build --cloud` and `test --cloud` are how a run starts, and `serve` runs
+    // here: their generated leaves resolve but are not listed.
+    let hidden = matches!(local.get_name(), "build" | "test" | "serve");
     for (&name, child) in &node.children {
         if !owned.contains(name) {
-            local = local.subcommand(to_command_skipping(name, child, &globals));
+            local = local.subcommand(to_command_skipping(name, child, &globals).hide(hidden));
         } else if !child.children.is_empty() {
             let group_name = local
                 .get_subcommands()

@@ -212,7 +212,7 @@ impl Identity {
                  claims the token itself carries, and this value has none.\n\
                  An `hk-` gateway API key identifies no principal, so it is not an identity and \
                  cannot be stored as one.\n\
-                 Run `hanzo auth login` to sign in as a human identity (it obtains an IAM access token)."
+                 Run `hanzo login` to sign in as a human identity (it obtains an IAM access token)."
             ),
         };
         let claims: Claims = serde_json::from_slice(&raw)

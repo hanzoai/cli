@@ -367,7 +367,7 @@ impl NativeZtDialer {
 
     async fn dial_via_zt_tunnel(&self, host: &str) -> Result<TcpStream> {
         let Some(backend) = &self.backend else {
-            bail!("no Hanzo ZT dial backend available for {host} (run `hanzo auth login`)");
+            bail!("no Hanzo ZT dial backend available for {host} (run `hanzo login`)");
         };
         let service = zt_service_name(host, &self.org)?;
 

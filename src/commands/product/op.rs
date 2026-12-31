@@ -2003,21 +2003,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["auth", "login"],
-            "Sign in with Hanzo IAM OIDC PKCE S256",
-            obj_schema(
-                json!({
-                    "brand": { "type": "string" },
-                    "provider": { "type": "string" }
-                }),
-                &[],
-            ),
-            &["auth:write"],
-            true,
-            true,
-        ),
-        builtin(
-            &["auth", "logout"],
+            &["logout"],
             "Clear stored Hanzo IAM credentials for the active identity",
             obj_schema(json!({ "brand": { "type": "string" } }), &[]),
             &["auth:write"],

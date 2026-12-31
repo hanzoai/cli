@@ -65,7 +65,7 @@ fn brand_flag(brand: &str) -> String {
 /// a Cloud tenant org in which no separate IAM identity is held locally.
 ///
 /// Commands like `hanzo auth whoami`, `hanzo auth whoami`, `hanzo auth token`, and bare
-/// `hanzo auth logout` keep speaking with the active identity's token in this
+/// `hanzo logout` keep speaking with the active identity's token in this
 /// state, whereas an explicit `--as <org>` (or `admin`, the IAM SuperAdmin realm)
 /// still enforces `store::within`.
 pub(crate) fn is_saved_org_override(cfg: &Config, brand: &str) -> bool {
@@ -173,7 +173,7 @@ fn require_active_held(seam: &dyn IdentitySeam, cfg: &Config, brand: &str) -> Re
     let ids = store::list(cfg, brand);
     if ids.is_empty() {
         bail!(
-            "not signed in to {brand} — run `hanzo auth login{}`",
+            "not signed in to {brand} — run `hanzo login{}`",
             brand_flag(brand)
         );
     }
@@ -186,7 +186,7 @@ fn require_active_held(seam: &dyn IdentitySeam, cfg: &Config, brand: &str) -> Re
     if seam.token_for(cfg, brand, &act)?.is_none() {
         bail!(
             "{brand} identity {act} is indexed but its credential is not in the keychain \
-             — run `hanzo auth login{}` to sign in as it again",
+             — run `hanzo login{}` to sign in as it again",
             brand_flag(brand)
         );
     }
@@ -287,7 +287,7 @@ pub(crate) fn switch_in(
                 .map(|id| format!(" (without --as you are {id})"))
                 .unwrap_or_default();
             bail!(
-                "you hold no {brand} identity in {SUPERADMIN}; `hanzo --as {SUPERADMIN} auth login{}` signs one in{suffix}",
+                "you hold no {brand} identity in {SUPERADMIN}; `hanzo --as {SUPERADMIN} login{}` signs one in{suffix}",
                 brand_flag(brand)
             );
         }
@@ -345,7 +345,7 @@ pub(crate) fn switch_in(
                             .map(|id| format!(" (without --as you are {id})"))
                             .unwrap_or_default();
                         bail!(
-                            "you hold no {brand} identity in {SUPERADMIN}; `hanzo --as {SUPERADMIN} auth login{}` signs one in{suffix}",
+                            "you hold no {brand} identity in {SUPERADMIN}; `hanzo --as {SUPERADMIN} login{}` signs one in{suffix}",
                             brand_flag(brand)
                         );
                     }

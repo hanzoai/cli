@@ -1,4 +1,4 @@
-//! `hanzo auth login` / `whoami` / `switch` / `logout` — the IAM auth commands.
+//! `hanzo login` / `whoami` / `switch` / `logout` — the IAM auth commands.
 //!
 //! Thin orchestration over [`oauth`] (protocol) and [`store`] (which identity,
 //! and its credential): run the flow, add/read/select/remove the identity,
@@ -23,7 +23,7 @@ use super::token::TokenSet;
 use super::ttl::Ttl;
 use super::{device, oauth, store};
 
-/// `hanzo auth login [--brand] [--account A]`: interactive OIDC sign-in. ADDS an
+/// `hanzo login [--brand] [--account A]`: interactive OIDC sign-in. ADDS an
 /// identity (never clobbers another). It becomes the active identity when the
 /// person chose it — in the chooser, or by `--account` — or when nothing else
 /// was active; an account other than the one `--account` named is added beside
@@ -315,7 +315,7 @@ fn browser_here() -> bool {
     std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-/// `hanzo auth login --token`: store a hanzo.ai bearer directly, for a shell
+/// `hanzo login --token`: store a hanzo.ai bearer directly, for a shell
 /// that cannot open a browser (CI, a container, a remote host). Same identity law
 /// as the browser flow — the principal comes from the token's own claims, never
 /// from the caller.
@@ -373,7 +373,7 @@ async fn report(cfg: &Config, brand: &str, filed: &Filed, want: Option<&Wanted>)
     );
     if let Some(want) = want.filter(|w| tokens.as_ref().is_some_and(|t| !w.names(id, t))) {
         crate::warn(&format!(
-            "you asked for {}, and hanzo.ai signed in {id}; `hanzo auth login --account {}` asks again",
+            "you asked for {}, and hanzo.ai signed in {id}; `hanzo login --account {}` asks again",
             want.raw, want.raw
         ));
     }
@@ -431,7 +431,7 @@ async fn resolve_whoami(cfg: &mut Config, brand: &str) -> Result<ActiveWhoami> {
     }
     let Some((id, tokens)) = store::active_token(cfg, &brand).await? else {
         bail!(
-            "not signed in to {brand} — run `hanzo auth login{}`",
+            "not signed in to {brand} — run `hanzo login{}`",
             brand_flag(&brand)
         );
     };
@@ -506,7 +506,7 @@ pub async fn whoami(cfg: &mut Config, brand: &str, all: bool) -> Result<()> {
     if all {
         if store::list(cfg, brand).is_empty() {
             bail!(
-                "not signed in to {brand} — run `hanzo auth login{}`",
+                "not signed in to {brand} — run `hanzo login{}`",
                 brand_flag(brand)
             );
         }
@@ -580,7 +580,7 @@ fn listing(cfg: &Config, brand: &str) -> String {
         .join("\n")
 }
 
-/// `hanzo auth logout [IDENTITY] [--brand] [--all]`: remove one identity, or every
+/// `hanzo logout [IDENTITY] [--brand] [--all]`: remove one identity, or every
 /// identity for the brand. Signing out of the active identity signs you OUT — it
 /// never silently promotes whatever identity remains.
 ///
@@ -603,7 +603,7 @@ pub async fn logout(
     let brand: &str = &store::realm(cfg, brand)?;
     if all {
         if identity.is_some() {
-            bail!("`hanzo auth logout --all` removes every identity; do not also name one");
+            bail!("`hanzo logout --all` removes every identity; do not also name one");
         }
         let removed = store::remove_all(cfg, brand)?;
         if brand == DEFAULT_BRAND && cfg.default_org.is_some() {
@@ -717,7 +717,7 @@ async fn revoke_all(brand: &str, removed: &[store::Removed]) {
 }
 
 /// End the browser's session at the issuer too (OIDC RP-Initiated Logout), so
-/// the next `hanzo auth login` asks which account instead of continuing as the
+/// the next `hanzo login` asks which account instead of continuing as the
 /// one that just signed out. Once per sign-out, whatever was removed: IAM ends
 /// every session that browser holds. It goes through the CLI's own client,
 /// whose registered loopback brings the tab back here; with no browser on this
@@ -739,7 +739,7 @@ async fn end_browser(brand: &str, removed: &[store::Removed]) {
         ),
         Ok(false) if open => crate::warn(&format!(
             "the browser did not come back from {host}, so it may still be signed in there; \
-             `hanzo auth login` asks which account next time"
+             `hanzo login` asks which account next time"
         )),
         Ok(false) => {}
         Err(e) => crate::warn(&format!("could not sign this browser out of {host}: {e}")),

@@ -405,7 +405,6 @@ fn auth_flow_stdin_login_show_token_and_logout_isolated() {
     // 1. Login via stdin `--token -`
     hanzo_in(&home)
         .args([
-            "auth",
             "login",
             "--token",
             "-",
@@ -433,9 +432,9 @@ fn auth_flow_stdin_login_show_token_and_logout_isolated() {
         token
     );
 
-    // 4. `auth logout` clears credentials cleanly
+    // 4. `logout` clears credentials cleanly
     hanzo_in(&home)
-        .args(["auth", "logout", "--config", &home.config_arg()])
+        .args(["logout", "--config", &home.config_arg()])
         .assert()
         .success();
 

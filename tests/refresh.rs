@@ -327,7 +327,7 @@ impl Rig {
             .success());
         let access = jwt(&self.origin, exp, 0);
         let signed = self.run(
-            &["auth", "login", "--provider", "hanzo", "--token", "-"],
+            &["login", "--provider", "hanzo", "--token", "-"],
             Some(&format!("{access}\n")),
         );
         assert!(
@@ -435,7 +435,7 @@ fn a_sign_out_in_one_process_ends_the_session_for_all() {
         String::from_utf8_lossy(&token.stderr)
     );
 
-    let out = rig.run(&["auth", "logout"], None);
+    let out = rig.run(&["logout"], None);
     assert!(
         out.status.success(),
         "{}",
@@ -496,7 +496,7 @@ fn a_session_iam_ended_reads_as_signed_out_not_as_iams_body() {
     assert!(out.stdout.is_empty());
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        said.contains("signed out — sign in (hanzo/z): hanzo auth login --account hanzo/z"),
+        said.contains("signed out — sign in (hanzo/z): hanzo login --account hanzo/z"),
         "{said}"
     );
     for raw in ["invalid_grant", "400", "Bad Request"] {
@@ -612,7 +612,7 @@ fn a_piped_secret_value_reaches_the_request_body() {
         .success());
     let token = jwt("http://127.0.0.1:1", now() + 3600, 0);
     let signed = run(
-        &["auth", "login", "--provider", "hanzo", "--token", "-"],
+        &["login", "--provider", "hanzo", "--token", "-"],
         &format!("{token}\n"),
     );
     assert!(

@@ -374,7 +374,7 @@ fn status_signed_out_shows_local_layers_and_never_shows_an_empty_fleet() {
             predicate::str::contains("local system (3-layer)")
                 .and(predicate::str::contains("Hanzo Runtime"))
                 .and(predicate::str::contains("not signed in"))
-                .and(predicate::str::contains("hanzo auth login"))
+                .and(predicate::str::contains("hanzo login"))
                 .and(predicate::str::contains("all clear").not()),
         );
 }
@@ -630,7 +630,7 @@ fn hanzo_files_a_credential_from_hanzo_ai_and_hanzo_id_and_refuses_a_foreign_iss
     let (cfg, home) = (tmp(), tmp());
     let login = |iss: &str, name: &str| {
         let mut cmd = hanzo();
-        cmd.args(["auth", "login", "--provider", "hanzo", "--token", "-"])
+        cmd.args(["login", "--provider", "hanzo", "--token", "-"])
             .args(cfg_args(&cfg))
             .env("HOME", home.path())
             .write_stdin(format!("{}\n", issued(iss, "hanzo", name)));
@@ -658,7 +658,7 @@ fn identities_never_cross_networks() {
         }
         cmd.assert()
     };
-    let login = ["auth", "login", "--provider", "hanzo", "--token", "-"];
+    let login = ["login", "--provider", "hanzo", "--token", "-"];
     let prod = issued("https://hanzo.ai", "hanzo", "net");
     let dev = issued("https://id-dev.hanzo.ai", "hanzo", "net");
 
@@ -678,7 +678,6 @@ fn identities_never_cross_networks() {
     // No other brand signs in on devnet: its API trusts id-dev alone.
     run(
         &[
-            "auth",
             "login",
             "--brand",
             "lux",
@@ -771,7 +770,7 @@ fn network_add_sovereign_roundtrip() {
 
 // ── Identity + secrets law (hermetic) ────────────────────────────────────────
 
-/// `auth whoami` with no identity is an honest refusal naming `hanzo auth login`.
+/// `auth whoami` with no identity is an honest refusal naming `hanzo login`.
 #[test]
 fn auth_show_signed_out_refuses_with_login_hint() {
     let cfg = tmp();
@@ -782,7 +781,7 @@ fn auth_show_signed_out_refuses_with_login_hint() {
         .failure()
         .stderr(
             predicate::str::contains("not signed in")
-                .and(predicate::str::contains("hanzo auth login")),
+                .and(predicate::str::contains("hanzo login")),
         );
 }
 
@@ -793,7 +792,6 @@ fn login_refuses_a_literal_token_on_argv() {
     let cfg = tmp();
     hanzo()
         .args([
-            "auth",
             "login",
             "--provider",
             "hanzo",
@@ -811,7 +809,7 @@ fn login_refuses_a_literal_token_on_argv() {
 fn login_rejects_a_garbage_token_from_stdin() {
     let cfg = tmp();
     hanzo()
-        .args(["auth", "login", "--provider", "hanzo", "--token", "-"])
+        .args(["login", "--provider", "hanzo", "--token", "-"])
         .args(cfg_args(&cfg))
         .write_stdin("garbage-not-a-jwt\n")
         .assert()
@@ -858,7 +856,7 @@ fn live_login_whoami_usage_with_env_token() {
     let cfg = tmp();
 
     hanzo()
-        .args(["auth", "login", "--provider", "hanzo", "--token", "-"])
+        .args(["login", "--provider", "hanzo", "--token", "-"])
         .args(cfg_args(&cfg))
         .write_stdin(format!("{token}\n"))
         .assert()

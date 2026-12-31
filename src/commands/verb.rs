@@ -61,7 +61,6 @@ pub fn refuse(group: &str, words: &[String]) -> anyhow::Error {
 /// The path of a command that lives under a canonical noun.
 pub fn moved(word: &str) -> Option<&'static str> {
     match word {
-        "logout" => Some("auth logout"),
         "whoami" => Some("auth whoami"),
         "switch" => Some("auth switch"),
         "eval" => Some("science eval"),

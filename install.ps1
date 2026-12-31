@@ -158,7 +158,7 @@ function Invoke-HanzoInstall {
     }
 
     if ($Bin -eq 'hanzo') {
-        Write-Host "hanzo: next -> hanzo auth login"
+        Write-Host "hanzo: next -> hanzo login"
     }
 }
 

@@ -7,7 +7,7 @@
 //! one answer in exactly one place.
 //!
 //! HARD INVARIANT — the active identity changes ONLY by explicit user action
-//! (choosing the account at `hanzo auth login`, `hanzo auth switch`). There is no auto-switch, no fallback and no
+//! (choosing the account at `hanzo login`, `hanzo auth switch`). There is no auto-switch, no fallback and no
 //! cascade: if the active identity's credential is missing, the run is
 //! UNAUTHENTICATED. It never quietly becomes some other identity you happen to
 //! hold. Acting as the wrong principal is worse than not acting.
@@ -319,7 +319,7 @@ enum Adopted {
 /// to put the same claims in it. `active_token_in` fails CLOSED when a slot's
 /// contents name a different principal, so filing a re-labelled token under the
 /// old key would poison that slot: every later read would bail until the user
-/// worked out that only `hanzo auth login` clears it.
+/// worked out that only `hanzo login` clears it.
 ///
 /// One relabel is IAM's own and is followed: the same person (`sub`) under a new
 /// `owner`, which is what moving a founder into the org they found does. The
@@ -428,7 +428,7 @@ fn human(realm: &str, id: &Identity, access_token: &str) -> Result<()> {
         bail!(
             "{id} is an OAuth application (`client_credentials`), not a human user — refusing to \
              store or use it in the user credential vault. Remove any existing slot with \
-             `hanzo auth logout {id}{}` and sign in as a user with `hanzo auth login{}` \
+             `hanzo logout {id}{}` and sign in as a user with `hanzo login{}` \
              (pass machine credentials via `HANZO_TOKEN_COMMAND` or `HANZO_API_KEY`)",
             brand_flag(realm),
             brand_flag(realm)
@@ -451,22 +451,22 @@ fn issued(realm: &str, access_token: &str) -> Result<()> {
         None if !realm.contains('@') => Ok(()),
         stated => bail!(
             "this credential was issued by {}, and {realm} signs in at {origin} — refusing to \
-             file or send it; run `hanzo auth login{}`",
+             file or send it; run `hanzo login{}`",
             stated.as_deref().unwrap_or("no stated issuer"),
             brand_flag(realm)
         ),
     }
 }
 
-/// `hanzo auth login` for `id`'s org: through that org's own client, which is
-/// plain `hanzo auth login` only for the org the default client serves.
+/// `hanzo login` for `id`'s org: through that org's own client, which is
+/// plain `hanzo login` only for the org the default client serves.
 fn sign_in(brand: &str, id: &Identity, tail: &str) -> String {
     let org = if oauth::client(Some(&id.owner)) == oauth::client(None) {
         String::new()
     } else {
         format!(" --as {}", id.owner)
     };
-    format!("hanzo{org} auth login{tail}{}", brand_flag(brand))
+    format!("hanzo{org} login{tail}{}", brand_flag(brand))
 }
 
 /// The command that signs `id` in again. Named, so the sign-in comes back as
@@ -567,7 +567,7 @@ pub fn remove(cfg: &mut Config, brand: &str, sel: Option<Selector>) -> Result<Re
     remove_in(&*token::vault()?, cfg, brand, sel)
 }
 
-/// Remove EVERY identity for `brand` (`hanzo auth logout --all`).
+/// Remove EVERY identity for `brand` (`hanzo logout --all`).
 pub fn remove_all(cfg: &mut Config, brand: &str) -> Result<Vec<Removed>> {
     remove_all_in(&*token::vault()?, cfg, brand)
 }
@@ -795,7 +795,7 @@ pub fn within(cfg: &Config, brand: &str) -> Result<Option<Identity>> {
     };
     match list(cfg, brand).iter().filter(|i| i.owner == org).count() {
         0 => bail!(
-            "you hold no {brand} identity in {org}{from}; `hanzo --as {org} auth login{}` signs one in \
+            "you hold no {brand} identity in {org}{from}; `hanzo --as {org} login{}` signs one in \
              (without --as you are {id})",
             brand_flag(brand)
         ),
@@ -882,7 +882,7 @@ pub(crate) fn file_in(
     // An explicit login to this brand supersedes any pre-multi-identity
     // credential filed under the bare brand: the user just re-authenticated, so
     // the old blob is dead weight. This is also the escape hatch that clears a
-    // legacy entry whose claims cannot be read — `hanzo auth login` always works.
+    // legacy entry whose claims cannot be read — `hanzo login` always works.
     v.remove(token::legacy_key(brand))?;
     Ok(id)
 }
@@ -924,7 +924,7 @@ pub(crate) fn switch_in(
     if token::load(v, brand, &target)?.is_none() {
         bail!(
             "{brand} identity {target} is indexed but its credential is not in the keychain \
-             — run `hanzo auth login{}` to sign in as it again",
+             — run `hanzo login{}` to sign in as it again",
             brand_flag(brand)
         );
     }
@@ -989,7 +989,7 @@ pub(crate) fn active_token_in(
     if claimed != id {
         bail!(
             "stored credential for {brand} identity {id} actually identifies as {claimed} — \
-             refusing to use it; run `hanzo auth login{}`",
+             refusing to use it; run `hanzo login{}`",
             brand_flag(brand)
         );
     }
@@ -1014,7 +1014,7 @@ fn selection(id: &Identity, org: &str, orgs: &[String]) -> Result<()> {
     }
     bail!(
         "{id} is not a member of org {org}, so `--as {org}` would be ignored by the server \
-         (it acts in: {}). Sign in as an identity in {org} with `hanzo --as {org} auth login`, \
+         (it acts in: {}). Sign in as an identity in {org} with `hanzo --as {org} login`, \
          or use one that belongs to it",
         orgs.join(", ")
     )
@@ -1046,7 +1046,7 @@ pub(crate) fn token_for_in(
     if &claimed != id {
         bail!(
             "stored credential for {brand} identity {id} actually identifies as {claimed} — \
-             refusing to use it; run `hanzo auth login{}`",
+             refusing to use it; run `hanzo login{}`",
             brand_flag(brand)
         );
     }
@@ -1067,7 +1067,7 @@ fn migrate_in(v: &dyn Vault, cfg: &mut Config, brand: &str) -> Result<Option<Ide
     let id = Identity::from_access_token(&tokens.access_token).with_context(|| {
         format!(
             "the credential stored by an older `hanzo` carries no identity — \
-             run `hanzo auth login{}` to replace it (or `hanzo auth logout --all{}` to clear it)",
+             run `hanzo login{}` to replace it (or `hanzo logout --all{}` to clear it)",
             brand_flag(brand),
             brand_flag(brand)
         )
@@ -1085,7 +1085,7 @@ fn migrate_in(v: &dyn Vault, cfg: &mut Config, brand: &str) -> Result<Option<Ide
         //
         // This check runs INSIDE the update, i.e. against fresh on-disk state
         // under the lock. That is what makes it correct under a race: a migration
-        // that started before a concurrent `hanzo auth login` finished still sees that
+        // that started before a concurrent `hanzo login` finished still sees that
         // login's pointer here and leaves it alone. Deciding on the caller's
         // stale snapshot would silently revert the user's explicit choice — on
         // the real fleet, demoting them off the identity they just picked.
@@ -1115,7 +1115,7 @@ pub(crate) fn remove_in(
             Some(s) => resolve_selector(c, brand, s)?,
             None => active(c, brand).ok_or_else(|| {
                 anyhow!(
-                    "no active identity on {brand} — name one:\n{}\n\n  hanzo auth logout <owner/name>",
+                    "no active identity on {brand} — name one:\n{}\n\n  hanzo logout <owner/name>",
                     render(c, brand)
                 )
             })?,
@@ -1212,7 +1212,7 @@ fn resolve_selector(cfg: &Config, brand: &str, sel: &Selector) -> Result<Identit
     let ids = list(cfg, brand);
     if ids.is_empty() {
         bail!(
-            "not signed in to {brand} — run `hanzo auth login{}`",
+            "not signed in to {brand} — run `hanzo login{}`",
             brand_flag(brand)
         );
     }
@@ -1249,7 +1249,7 @@ fn resolve_selector(cfg: &Config, brand: &str, sel: &Selector) -> Result<Identit
 fn toggle_target(cfg: &Config, brand: &str) -> Result<Identity> {
     let ids = list(cfg, brand);
     match ids.len() {
-        0 => bail!("not signed in to {brand} — run `hanzo auth login{}`", brand_flag(brand)),
+        0 => bail!("not signed in to {brand} — run `hanzo login{}`", brand_flag(brand)),
         1 => Ok(ids[0].clone()),
         2 => {
             let cur = active(cfg, brand).ok_or_else(|| {
@@ -1295,7 +1295,7 @@ mod tests {
             .to_string();
         assert!(
             err.contains("hanzo/z is not a member of org zoo")
-                && err.contains("hanzo --as zoo auth login"),
+                && err.contains("hanzo --as zoo login"),
             "{err}"
         );
         assert!(
@@ -1769,25 +1769,25 @@ mod tests {
     fn signing_in_again_names_the_identitys_own_org() {
         assert_eq!(
             relogin("hanzo", &ident(ADMIN)),
-            "hanzo --as admin auth login --account admin/z"
+            "hanzo --as admin login --account admin/z"
         );
         assert_eq!(
             relogin("hanzo", &ident(ORG)),
-            "hanzo auth login --account hanzo/z"
+            "hanzo login --account hanzo/z"
         );
-        assert_eq!(choose("hanzo", &ident(ORG)), "hanzo auth login");
+        assert_eq!(choose("hanzo", &ident(ORG)), "hanzo login");
         assert_eq!(
             choose("hanzo", &ident(ADMIN)),
-            "hanzo --as admin auth login"
+            "hanzo --as admin login"
         );
         assert_eq!(
             relogin("lux", &ident("lux/a")),
-            "hanzo --as lux auth login --account lux/a --brand lux"
+            "hanzo --as lux login --account lux/a --brand lux"
         );
         let err = adopted("hanzo", &ident(ADMIN), tokens(&jwt("hanzo", "z"))).unwrap_err();
         assert!(
             err.to_string()
-                .contains("run `hanzo --as admin auth login --account admin/z`"),
+                .contains("run `hanzo --as admin login --account admin/z`"),
             "{err}"
         );
     }
@@ -1801,7 +1801,7 @@ mod tests {
         c.org = Some("admin".into());
         let err = within(&c, "hanzo").unwrap_err().to_string();
         assert!(err.contains("no hanzo identity in admin"), "{err}");
-        assert!(err.contains("hanzo --as admin auth login"), "{err}");
+        assert!(err.contains("hanzo --as admin login"), "{err}");
         assert!(err.contains("without --as you are hanzo/z"), "{err}");
 
         add_in(&v, &mut c, "hanzo", &tokens(&jwt("admin", "z"))).unwrap();
@@ -1867,7 +1867,7 @@ mod tests {
         assert_eq!(id.to_string(), ORG);
     }
 
-    /// The incident: `hanzo --as hanzo auth login` filed hanzo/z, said
+    /// The incident: `hanzo --as hanzo login` filed hanzo/z, said
     /// `--as hanzo` speaks as hanzo/z, and the next `--as hanzo` command refused
     /// because four identities were held there and none was active. A sign-in is
     /// its org's active identity whether or not it moves the default.
@@ -2333,7 +2333,7 @@ mod tests {
     ///
     /// Interleaving:
     ///   A: `hanzo dev` starts migrating the legacy credential (in flight)
-    ///   B: `hanzo auth login` explicitly sets active = hanzo/z, and saves
+    ///   B: `hanzo login` explicitly sets active = hanzo/z, and saves
     ///   A: migration finishes
     ///
     /// A must NOT land the user on the legacy identity. On the real fleet the
@@ -2541,7 +2541,7 @@ mod tests {
             .to_string();
         assert!(err.contains("not in the keychain"), "{err}");
         assert!(
-            err.contains("hanzo auth login"),
+            err.contains("hanzo login"),
             "must be actionable: {err}"
         );
         // A refused switch changes nothing.
@@ -2563,7 +2563,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("hanzo auth login"),
+            err.contains("hanzo login"),
             "must be actionable: {err}"
         );
 
@@ -2892,7 +2892,7 @@ mod tests {
     /// server to put the same claims in it. `active_token_in` fails closed when a
     /// slot's contents name a different principal, so filing a re-labelled token
     /// under the old key would wedge that slot: every later read bails, and only
-    /// `hanzo auth login` clears it. Refuse before writing — a rename then costs
+    /// `hanzo login` clears it. Refuse before writing — a rename then costs
     /// a login rather than a credential nobody can use or explain.
     #[test]
     fn a_refresh_that_comes_back_as_someone_else_is_refused_not_filed() {
@@ -2904,7 +2904,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("identifies as admin/z"), "{err}");
-        assert!(err.contains("hanzo auth login"), "{err}");
+        assert!(err.contains("hanzo login"), "{err}");
 
         // Nothing was written, so the slot still resolves to what it always held.
         let (still, tok) = active_token_in(&v, &mut c, "hanzo").unwrap().unwrap();
@@ -3429,7 +3429,7 @@ mod tests {
         for t in tasks {
             let err = t.await.unwrap().unwrap_err().to_string();
             assert!(err.starts_with("signed out — sign in (hanzo/z)"), "{err}");
-            assert!(err.contains("hanzo auth login --account hanzo/z"), "{err}");
+            assert!(err.contains("hanzo login --account hanzo/z"), "{err}");
             assert!(
                 err.contains("already rotated or a prior refresh response was lost"),
                 "{err}"

@@ -283,7 +283,7 @@ pub async fn login(brand: &str, org: Option<&str>, open: bool, ask: &Ask) -> Res
 
     // Print the link BEFORE asking the OS to open it. `open` on this machine
     // can sit there until a browser answers, and that wait used to be the
-    // whole of `hanzo auth login`: no line, no URL, nothing to paste.
+    // whole of `hanzo login`: no line, no URL, nothing to paste.
     if open {
         println!("Opening your browser to sign in to {brand}...");
         println!("If it does not open, visit:\n  {authorize_url}\n");
@@ -507,7 +507,7 @@ pub(crate) async fn userinfo_at(origin: &str, access_token: &str) -> Result<User
         })?;
     let status = resp.status();
     if matches!(status.as_u16(), 401 | 403) {
-        bail!("userinfo failed ({status}): session may be expired — run `hanzo auth login`");
+        bail!("userinfo failed ({status}): session may be expired — run `hanzo login`");
     }
     if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
         return Err(Transient(unreachable_message(&status.as_u16().to_string())).into());
@@ -841,7 +841,7 @@ impl Keyboard {
         // THE READ ENDS WITH THE LOGIN. On a desktop the socket wins and this
         // side is dropped mid-read; `tokio::io::stdin()` left that read parked
         // on the runtime's blocking pool, and the runtime waits for its blocking
-        // threads before the process can exit — so `hanzo auth login` printed "Signed
+        // threads before the process can exit — so `hanzo login` printed "Signed
         // in" and then sat there until someone pressed Enter, and that Enter was
         // swallowed. `typed` reads only a line that is already waiting, on its
         // own thread, and `_stop` ends it the moment this is dropped.
@@ -1107,7 +1107,7 @@ fn conclusion(origin: &str, failure: Option<&str>) -> String {
                  <p style=\"font-size:.875rem;letter-spacing:.08em;text-transform:uppercase;color:#a1a1aa\">{host}</p>\
                  <h1 style=\"font-size:1.5rem;font-weight:600;margin:.5rem 0 1rem\">Sign-in failed</h1>\
                  <p style=\"color:#d4d4d8;line-height:1.5\">{why}</p>\
-                 <p style=\"color:#a1a1aa\">Run <code style=\"color:#fff\">hanzo auth login</code> again.</p></main></body>"
+                 <p style=\"color:#a1a1aa\">Run <code style=\"color:#fff\">hanzo login</code> again.</p></main></body>"
             );
             format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\
@@ -1203,7 +1203,7 @@ fn page(origin: &str, title: &str, account: &str, heading: &str, detail: &str) -
     )
 }
 
-/// The page a finished `hanzo auth login` leaves in the browser. It names the
+/// The page a finished `hanzo login` leaves in the browser. It names the
 /// identity that signed in, and the one the terminal goes on as: the same one,
 /// or `kept` when hanzo.ai answered with an account nobody chose, or `--as`
 /// signed in another org, and the active identity stays as it was. The account
@@ -1231,7 +1231,7 @@ fn signed_in_page(origin: &str, who: Option<&Shown>, kept: Option<&str>, again: 
     page(origin, "Signed in", &account, "You're signed in", &detail)
 }
 
-/// The page `hanzo auth logout` leaves in the browser once hanzo.ai has ended
+/// The page `hanzo logout` leaves in the browser once hanzo.ai has ended
 /// that browser's sessions.
 fn signed_out_page(origin: &str) -> String {
     page(
@@ -1333,10 +1333,10 @@ fn end_session_url(origin: &str, client: &str, back: Option<(&str, &str)>) -> Re
     Url::parse_with_params(&paths::endpoint(origin, LOGOUT), &q).context("building end-session URL")
 }
 
-/// How long `hanzo auth logout` waits for the browser to come back.
+/// How long `hanzo logout` waits for the browser to come back.
 const SIGN_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// End the browser's session at the issuer, so the next `hanzo auth login`
+/// End the browser's session at the issuer, so the next `hanzo login`
 /// asks which account rather than continuing as the one that signed out.
 ///
 /// The session lives in a cookie only the browser holds, so only a browser
@@ -1879,7 +1879,7 @@ mod tests {
         )
     }
 
-    /// `hanzo --as admin auth login` end to end over the wire, as it runs where
+    /// `hanzo --as admin login` end to end over the wire, as it runs where
     /// no browser opens: the descriptor grants `admin-cli` no device code, so
     /// the sign-in is the browser flow's (authorize URL, pasted code, exchange),
     /// then the owner check, a refresh and a revocation. Every request names
@@ -2210,7 +2210,7 @@ mod tests {
             label: "z@hanzo.ai".into(),
             id: "hanzo/z".into(),
         };
-        let page = signed_in_page("https://hanzo.ai", Some(&who), None, "hanzo auth login");
+        let page = signed_in_page("https://hanzo.ai", Some(&who), None, "hanzo login");
         assert!(
             page.contains("The terminal continues as hanzo/z."),
             "{page}"
@@ -2233,7 +2233,7 @@ mod tests {
             "{page}"
         );
         assert!(page.contains("Use a different account"), "{page}");
-        assert!(page.contains("data-c=\"hanzo auth login\""), "{page}");
+        assert!(page.contains("data-c=\"hanzo login\""), "{page}");
         for gone in [
             "/switch",
             "/remove",
@@ -2251,7 +2251,7 @@ mod tests {
             "https://hanzo.ai",
             Some(&who),
             Some("hanzo/grundy"),
-            "hanzo auth login",
+            "hanzo login",
         );
         assert!(
             kept.contains("Added hanzo/z. The terminal still uses hanzo/grundy."),
@@ -2321,7 +2321,7 @@ mod tests {
         };
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
         let finished = tokio::spawn(async move {
-            finish(held, &tokens, None, "hanzo auth login", async {
+            finish(held, &tokens, None, "hanzo login", async {
                 let _ = wait.await;
                 Ok(7)
             })
@@ -2636,7 +2636,7 @@ mod tests {
     }
 
     /// The paste leg shares the runtime with the loopback. When the keyboard
-    /// is not a terminal it must not take a blocking read, or `hanzo auth login`
+    /// is not a terminal it must not take a blocking read, or `hanzo login`
     /// never returns after the browser already won.
     #[tokio::test]
     async fn wire_a_paste_does_not_hold_the_runtime_when_nothing_is_typed() {
