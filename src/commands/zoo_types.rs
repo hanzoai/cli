@@ -344,8 +344,8 @@ pub struct ZooArgs {
     #[command(subcommand)]
     pub command: Option<ZooCommand>,
 
-    /// Target organization override (falls back to `--as` / `HANZO_ORG`)
-    #[arg(long = "org", value_name = "ORG", global = true)]
+    /// Target organization override (populated from global `--as` / `--org` or `HANZO_ORG`)
+    #[arg(skip)]
     pub zoo_org: Option<String>,
 
     /// Include private generations, runs, and org/personal resources (requires IAM access)

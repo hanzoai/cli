@@ -53,12 +53,8 @@ pub(crate) struct PickOption {
 
 type Picker<'a> = &'a dyn Fn(&[PickOption], usize) -> Result<usize>;
 
-fn brand_flag(brand: &str) -> String {
-    if brand == DEFAULT_BRAND {
-        String::new()
-    } else {
-        format!(" --brand {brand}")
-    }
+fn brand_flag(_brand: &str) -> String {
+    String::new()
 }
 
 /// True when `cfg.org` comes from the saved `cfg.default_org` override and names

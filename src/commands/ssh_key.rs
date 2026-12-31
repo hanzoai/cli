@@ -69,12 +69,7 @@ struct CreateKeyRequest<'a> {
 
 pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) -> Result<()> {
     match command {
-        SshKeyCommands::List {
-            api,
-            repo,
-            json,
-            ..
-        } => {
+        SshKeyCommands::List { api, repo, json } => {
             let (token, org) = resolve_api_auth(cfg, brand).await?;
             let client = CloudGitClient::new(&api, token, org)?;
             let keys = client.list_keys(repo.as_deref()).await?;
@@ -104,7 +99,6 @@ pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) 
             read_only,
             api,
             json,
-            ..
         } => {
             let (raw_key, source_hint) = read_key_input(key_file.as_deref())?;
             let cleaned_key = validate_public_key(&raw_key)
@@ -131,7 +125,7 @@ pub(crate) async fn run(cfg: &mut Config, brand: &str, command: SshKeyCommands) 
             }
             Ok(())
         }
-        SshKeyCommands::Delete { id, api, json, .. } => {
+        SshKeyCommands::Delete { id, api, json } => {
             let trimmed_id = id.trim();
             if trimmed_id.is_empty() {
                 bail!("SSH key ID cannot be empty");

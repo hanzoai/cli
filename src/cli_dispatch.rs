@@ -242,17 +242,25 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
 
         // ── 3 Onboarding Verbs ───────────────────────────────────────────────
         Commands::Login {
-            brand,
             provider,
             token,
             account,
             ttl,
-        } => commands::auth::login(&mut config, &brand, provider, token, account, ttl).await?,
-        Commands::Logout {
-            identity,
-            brand,
-            all,
-        } => commands::auth::logout(&mut config, &brand, identity, all).await?,
+        } => {
+            commands::auth::login(
+                &mut config,
+                crate::iam::paths::DEFAULT_BRAND,
+                provider,
+                token,
+                account,
+                ttl,
+            )
+            .await?
+        }
+        Commands::Logout { identity, all } => {
+            commands::auth::logout(&mut config, crate::iam::paths::DEFAULT_BRAND, identity, all)
+                .await?
+        }
         Commands::Init {
             template,
             name,

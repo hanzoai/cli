@@ -674,12 +674,12 @@ fn identities_never_cross_networks() {
         .success()
         .stdout(format!("{dev}\n"));
 
-    // No other brand signs in on devnet: its API trusts id-dev alone.
+    // `--brand` is removed; org scoping uses `--as` / `--org`.
     run(
         &[
             "login",
             "--brand",
-            "lux",
+            "admin",
             "--provider",
             "hanzo",
             "--token",
@@ -688,7 +688,7 @@ fn identities_never_cross_networks() {
         Some(&prod),
     )
     .failure()
-    .stderr(predicate::str::contains("lux does not sign in"));
+    .stderr(predicate::str::contains("unexpected argument '--brand'"));
 
     run(&["cloud", "network", "use", "mainnet"], None).success();
     run(&["auth", "token"], None)
@@ -700,22 +700,9 @@ fn identities_never_cross_networks() {
         .stdout(format!("{prod}\n"));
 
     // A devnet session's token helper is bound to devnet: selecting another
-    // network meanwhile changes nothing it prints, and its realm is refused
-    // anywhere but on devnet.
-    let helper = [
-        "auth",
-        "token",
-        "--brand",
-        "hanzo@id-dev.hanzo.ai",
-        "--network",
-        "devnet",
-    ];
+    // network meanwhile changes nothing it prints.
+    let helper = ["auth", "token", "--network", "devnet"];
     run(&helper, None).success().stdout(format!("{dev}\n"));
-    run(&["auth", "token", "--brand", "hanzo@id-dev.hanzo.ai"], None)
-        .failure()
-        .stderr(predicate::str::contains(
-            "not a realm of the active network",
-        ));
 }
 
 /// An unknown network is refused with a useful hint, non-zero.

@@ -3,41 +3,38 @@
 use anyhow::Result;
 
 use crate::{commands, config};
-use crate::{AuthCommands, ContributeCommands, SshKeyCommands};
+use crate::{AuthCommands, ContributeCommands};
 
 pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Config) -> Result<()> {
+    let brand = crate::iam::paths::DEFAULT_BRAND;
     match command {
-        AuthCommands::Whoami { brand, json } => commands::auth::whoami(config, &brand, json).await,
-        AuthCommands::List { brand, json } => commands::auth::list(config, &brand, json).await,
+        AuthCommands::Whoami { json } => commands::auth::whoami(config, brand, json).await,
+        AuthCommands::List { json } => commands::auth::list(config, brand, json).await,
         AuthCommands::Switch {
             identity,
-            context_org,
             clear_org,
-            brand,
-        } => commands::auth::switch_context(config, &brand, identity, context_org, clear_org),
-        AuthCommands::Token {
-            brand,
-            network,
-            ttl,
         } => {
+            let context_org = if config.org_from == Some("--as") {
+                config.org.take()
+            } else {
+                None
+            };
+            if clear_org && context_org.is_some() {
+                anyhow::bail!("`--org` / `--as` cannot be combined with `--clear-org`");
+            }
+            commands::auth::switch_context(config, brand, identity, context_org, clear_org)
+        }
+        AuthCommands::Token { network, ttl } => {
             if let Some(network) = network {
                 commands::network::bind(config, &network)?;
             }
-            commands::auth::token(config, &brand, ttl).await
+            commands::auth::token(config, brand, ttl).await
         }
-        AuthCommands::GitCredential { operation, brand } => {
-            commands::auth::git_credential(config, &brand, operation).await
+        AuthCommands::GitCredential { operation } => {
+            commands::auth::git_credential(config, brand, operation).await
         }
-        AuthCommands::SshKey { command } => {
-            let brand = match &command {
-                SshKeyCommands::List { brand, .. }
-                | SshKeyCommands::Add { brand, .. }
-                | SshKeyCommands::Delete { brand, .. } => brand.clone(),
-            };
-            commands::ssh_key::run(config, &brand, command).await
-        }
+        AuthCommands::SshKey { command } => commands::ssh_key::run(config, brand, command).await,
         AuthCommands::SshCert {
-            brand,
             network,
             key,
             ttl,
@@ -52,7 +49,7 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
             }
             commands::auth::ssh_cert(
                 config,
-                &brand,
+                brand,
                 commands::auth::SshCertOptions {
                     key_path: key,
                     ttl,
