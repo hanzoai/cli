@@ -7,21 +7,21 @@
 //! `gpqa-exclusion-manifest-v1` decontamination with zero Python/shell bridges.
 
 use anyhow::{bail, Context, Result};
-use audit::compared::Comparison;
+use audit::compared::{Comparison, MIN_COVERAGE};
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
 use hanzo_gen::learning::corpus::{self, CorpusSubcommand};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use crate::commands::decontam::{
-    run_decontam, unmeasured, words, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE,
+    certifiable, counted, run_decontam, unmeasured, Check, DEFAULT_EXCLUSION_MANIFEST,
+    DEFAULT_NGRAM_SIZE,
 };
 use crate::commands::exit::audited;
 use crate::commands::product::{enc, Seam};
@@ -61,6 +61,12 @@ pub enum DataCommands {
 
 #[derive(Args, Debug, Clone)]
 pub struct DataAddArgs {
+    /// Share of rows that must be compared for a pass
+    #[arg(long, default_value_t = MIN_COVERAGE)]
+    pub min_coverage: f64,
+    /// Text field of a JSON Lines row [default: text]
+    #[arg(long = "text", value_name = "FIELD")]
+    pub field: Option<String>,
     /// Path to a local dataset file or directory
     pub path: PathBuf,
     /// Dataset name (defaults to file/directory stem)
@@ -94,6 +100,12 @@ pub struct DataInspectArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct DataVerifyArgs {
+    /// Share of rows that must be compared for a pass
+    #[arg(long, default_value_t = MIN_COVERAGE)]
+    pub min_coverage: f64,
+    /// Text field of a JSON Lines row [default: text]
+    #[arg(long = "text", value_name = "FIELD")]
+    pub field: Option<String>,
     /// Optional local path or registered dataset name (omitted verifies all entries in `.hanzo/data/manifest.json`)
     pub target: Option<String>,
     /// Expected SHA-256 hex digest (optional; checked against manifest if registered)
@@ -122,6 +134,12 @@ pub struct DataListArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct DataFilterArgs {
+    /// Share of rows that must be compared for a pass
+    #[arg(long, default_value_t = MIN_COVERAGE)]
+    pub min_coverage: f64,
+    /// Text field of a JSON Lines row [default: text]
+    #[arg(long = "text", value_name = "FIELD")]
+    pub field: Option<String>,
     /// Input corpus file (`.jsonl`, `.jsonl.gz`, `.parquet`, `.json`, `.txt`, `.md`), directory, or URL
     #[arg(value_name = "INPUT")]
     pub input_pos: Option<String>,
@@ -162,6 +180,9 @@ pub struct DataFilterArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct DataCompileArgs {
+    /// Share of rows that must be compared for a certificate
+    #[arg(long, default_value_t = MIN_COVERAGE)]
+    pub min_coverage: f64,
     /// Local file/directory path or presigned URL
     pub input: String,
     /// Output `.hmem` file path
@@ -199,7 +220,7 @@ pub struct DataCompileArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DatasetRecord {
     pub name: String,
     pub path: String,
@@ -345,53 +366,6 @@ fn status(measured: bool, passed: bool) -> &'static str {
     }
 }
 
-/// The harness certifies what it filters as free of contamination, even against
-/// nothing: it is started only for a comparison that can show something.
-async fn certifiable(
-    what: &str,
-    input: &str,
-    partition: &str,
-    limit: Option<usize>,
-    dir: Option<&Path>,
-    manifest: Option<&Path>,
-) -> Result<Comparison> {
-    const GIVE: &str = "--decontam-dir <DIR> with reference items";
-    let mut comparison = Comparison::new(DEFAULT_NGRAM_SIZE);
-    for doc in &corpus::load_decontam_references(dir, manifest)?.docs {
-        comparison.reference(words(&doc.text));
-    }
-    if comparison.reference_ngrams == 0 {
-        return Err(unmeasured(what, "no reference set", GIVE));
-    }
-    let partition = corpus::LicensePartition::from_str(partition)?;
-    for row in corpus::read_corpus_rows(input, partition, limit).await? {
-        comparison.row(words(&row.decontam_text()));
-    }
-    match comparison.unmeasured() {
-        Some(why) => Err(unmeasured(what, &why, GIVE)),
-        None => Ok(comparison),
-    }
-}
-
-/// Put the counts that justify it into the certificate and the JSON output.
-fn counted(rendered: String, cert: Option<&Path>, comparison: Comparison) -> Result<String> {
-    let add = |mut value: Value| -> Result<String> {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("comparison".into(), serde_json::to_value(comparison)?);
-        }
-        Ok(serde_json::to_string_pretty(&value)?)
-    };
-    if let Some(path) = cert {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading certificate {}", path.display()))?;
-        std::fs::write(path, add(serde_json::from_str(&text)?)?)?;
-    }
-    match serde_json::from_str::<Value>(&rendered) {
-        Ok(value) => add(value),
-        Err(_) => Ok(rendered),
-    }
-}
-
 fn find_manifest_entry<'a>(manifest: &'a DataManifest, target: &str) -> Option<&'a DatasetRecord> {
     if let Some(rec) = manifest.entries.get(target) {
         return Some(rec);
@@ -452,7 +426,15 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| DEFAULT_EXCLUSION_MANIFEST.to_string());
-            let report = run_decontam(&args.path, &manifest_ref, DEFAULT_NGRAM_SIZE)?;
+            let report = run_decontam(
+                &args.path,
+                &manifest_ref,
+                DEFAULT_NGRAM_SIZE,
+                &Check {
+                    field: args.field.clone(),
+                    min_coverage: Some(args.min_coverage),
+                },
+            )?;
             if report.contaminated_records > 0 {
                 bail!(
                     "decontamination failed closed: {} contaminated record(s) matched {}",
@@ -609,7 +591,12 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             let p = Path::new(target);
             if p.exists() {
                 let stats = hash_dataset_path(p)?;
-                let decontam = run_decontam(p, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE)?;
+                let decontam = run_decontam(
+                    p,
+                    DEFAULT_EXCLUSION_MANIFEST,
+                    DEFAULT_NGRAM_SIZE,
+                    &Check::default(),
+                )?;
                 let out = json!({
                     "path": p.display().to_string(),
                     "sha256": stats.sha256,
@@ -673,6 +660,10 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             Ok(())
         }
         DataCommands::Verify(args) => {
+            let check = Check {
+                field: args.field.clone(),
+                min_coverage: Some(args.min_coverage),
+            };
             let mpath = workspace_manifest_path();
             let manifest = load_workspace_manifest(&mpath)?;
             let manifest_ref = args
@@ -710,7 +701,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                             rec.sha256
                         );
                     }
-                    let decontam = run_decontam(p, &manifest_ref, DEFAULT_NGRAM_SIZE)?;
+                    let decontam = run_decontam(p, &manifest_ref, DEFAULT_NGRAM_SIZE, &check)?;
                     if decontam.contaminated_records > 0 {
                         bail!(
                             "dataset {} failed decontamination gate: {} contaminated record(s)",
@@ -798,7 +789,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     );
                 }
             }
-            let decontam = run_decontam(&target_path, &manifest_ref, DEFAULT_NGRAM_SIZE)?;
+            let decontam = run_decontam(&target_path, &manifest_ref, DEFAULT_NGRAM_SIZE, &check)?;
             if decontam.contaminated_records > 0 {
                 bail!(
                     "dataset failed decontamination gate: {} contaminated record(s)",
@@ -817,10 +808,11 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else if decontam.measured {
                 println!(
-                    "VERIFIED {} (sha256={}…, {} records, decontam=PASS)",
+                    "VERIFIED {} (sha256={}…, {} records, decontam=PASS, matched {})",
                     target_path.display(),
                     &stats.sha256[..12],
-                    stats.record_count
+                    stats.record_count,
+                    decontam.matched
                 );
             }
             if !decontam.measured {
@@ -898,6 +890,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     args.limit,
                     args.decontam_dir.as_deref(),
                     args.exclusion_manifest.as_deref(),
+                    args.min_coverage,
                 )
                 .await?;
                 let cert = args.cert_out.clone();
@@ -925,7 +918,15 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             }
 
             let input_path = PathBuf::from(&input_str);
-            let report = run_decontam(&input_path, &args.manifest, args.ngram)?;
+            let report = run_decontam(
+                &input_path,
+                &args.manifest,
+                args.ngram,
+                &Check {
+                    field: args.field.clone(),
+                    min_coverage: Some(args.min_coverage),
+                },
+            )?;
             if let Some(out_path) = &args.out {
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -940,9 +941,10 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else if let (false, Some(proof)) = (dirty, &report.proof_sha256) {
                 println!(
-                    "Filter PASS — scanned={}, contaminated=0, proof={}",
+                    "Filter PASS — scanned={}, contaminated=0, proof={}, matched {}",
                     report.records_scanned,
-                    &proof[..16]
+                    &proof[..16],
+                    report.matched
                 );
             } else {
                 let verdict = if dirty {
@@ -975,6 +977,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 args.limit,
                 args.decontam_dir.as_deref(),
                 args.exclusion_manifest.as_deref(),
+                args.min_coverage,
             )
             .await?;
             let cert = args.cert_out.clone();

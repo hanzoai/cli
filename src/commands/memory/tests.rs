@@ -299,6 +299,8 @@ async fn build_compiles_local_hmem_pure_rust_and_queues_remote_flow_jobs() {
             quant: MemoryQuant::Int4,
             license: Some("apache-2.0".into()),
             manifest: None,
+            min_coverage: audit::compared::MIN_COVERAGE,
+            field: None,
             study: None,
             exec: ExecFlags {
                 json: true,
@@ -351,6 +353,8 @@ async fn build_compiles_local_hmem_pure_rust_and_queues_remote_flow_jobs() {
             // A remote source declares its licence: none is assumed.
             license: Some("apache-2.0".into()),
             manifest: None,
+            min_coverage: audit::compared::MIN_COVERAGE,
+            field: None,
             study: Some("study-chem-1".into()),
             exec: ExecFlags {
                 on: Some(ExecTarget::Node("dgx".into())),
@@ -399,7 +403,8 @@ async fn publish_validates_hmem_magic_decontam_cert_and_fails_closed() {
         "decontam_proof_sha256": MODEL_SHA,
         "decontam_passed": true,
         "decontam_comparison": {
-            "ngram": 13, "rows_scanned": 1, "rows_comparable": 1, "reference_ngrams": 1
+            "ngram": 13, "rows_scanned": 1, "rows_comparable": 1, "reference_ngrams": 1,
+            "coverage": 1.0
         },
         "license": "apache-2.0"
     }));
@@ -410,7 +415,8 @@ async fn publish_validates_hmem_magic_decontam_cert_and_fails_closed() {
     let no_cert_bytes = make_valid_hmem(&json!({
         "bank_id": "chem-v1", "license": "apache-2.0",
         "decontam_comparison": {
-            "ngram": 13, "rows_scanned": 1, "rows_comparable": 1, "reference_ngrams": 1
+            "ngram": 13, "rows_scanned": 1, "rows_comparable": 1, "reference_ngrams": 1,
+            "coverage": 1.0
         }
     }));
     std::fs::write(&no_cert_path, &no_cert_bytes).unwrap();

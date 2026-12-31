@@ -116,6 +116,7 @@ pub(crate) fn compile_hmem_v1_sources(
     out_path: &Path,
     quant: MemoryQuant,
     manifest: &str,
+    check: &Check,
     register_pkg: bool,
 ) -> Result<Value> {
     use hanzo_gen::learning::hmem::{
@@ -143,7 +144,7 @@ pub(crate) fn compile_hmem_v1_sources(
         if let Some(detected) = detect_spdx_license(input) {
             validate_license(&detected)?;
         }
-        let report = run_decontam(input, manifest, DEFAULT_NGRAM_SIZE)?;
+        let report = run_decontam(input, manifest, DEFAULT_NGRAM_SIZE, check)?;
         if report.contaminated_records > 0 {
             bail!(
                 "decontamination gate failed closed: {} contaminated record(s) in {} matched {}",
@@ -159,8 +160,7 @@ pub(crate) fn compile_hmem_v1_sources(
         why = why.or_else(|| report.reason.clone());
         let own = report.comparison();
         compared = Some(compared.map_or(own, |mut all| {
-            all.rows_scanned += own.rows_scanned;
-            all.rows_comparable += own.rows_comparable;
+            all.add(&own);
             all
         }));
         proof_hasher.update(
@@ -575,6 +575,10 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
             &out_path,
             args.quant,
             manifest,
+            &Check {
+                field: args.field.clone(),
+                min_coverage: Some(args.min_coverage),
+            },
             register_pkg,
         );
     }
@@ -594,15 +598,22 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     };
     let timeout_secs = args.exec.timeout_secs()?;
     let out_str = out_path.display().to_string();
+    let mut command = build_remote_compile_command(
+        &from,
+        &domain,
+        base_model_sha256.as_deref(),
+        &out_str,
+        args.quant,
+        manifest,
+    );
+    if args.min_coverage != MIN_COVERAGE {
+        let _ = write!(command, " --min-coverage {}", args.min_coverage);
+    }
+    if let Some(field) = &args.field {
+        let _ = write!(command, " --text {}", sh_quote(field));
+    }
     let opts = GpuQueueDispatchOptions {
-        command: build_remote_compile_command(
-            &from,
-            &domain,
-            base_model_sha256.as_deref(),
-            &out_str,
-            args.quant,
-            manifest,
-        ),
+        command,
         target,
         min_memory_gb: args.exec.vram_gib()?.map(|v| v as f64),
         max_compute_seconds: timeout_secs,

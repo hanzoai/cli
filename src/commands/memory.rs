@@ -5,7 +5,7 @@
 //! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`, `ple`.
 
 use anyhow::{bail, Context, Result};
-use audit::compared::Comparison;
+use audit::compared::{Comparison, MIN_COVERAGE};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use clap::{Args, ValueEnum};
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::cli_subcommands::MemoryCommands;
 use crate::commands::data::{load_workspace_manifest, workspace_manifest_path};
 use crate::commands::decontam::{
-    run_decontam, unmeasured, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE, NOT_MEASURED,
+    run_decontam, unmeasured, Check, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE, NOT_MEASURED,
 };
 use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::commands::provenance::{
@@ -148,6 +148,12 @@ fn parse_positive_usize(raw: &str) -> std::result::Result<usize, String> {
 
 #[derive(Args, Debug, Clone)]
 pub struct BuildArgs {
+    /// Share of rows that must be compared to certify the bank
+    #[arg(long, default_value_t = MIN_COVERAGE)]
+    pub min_coverage: f64,
+    /// Text field of a JSON Lines row [default: text]
+    #[arg(long = "text", value_name = "FIELD")]
+    pub field: Option<String>,
     /// Package name for the compiled `.hmem` bank (e.g. `chem-kb`)
     #[arg(id = "memory_name", value_name = "NAME")]
     pub name: Option<String>,

@@ -173,6 +173,13 @@ for `corpus` and 2 GB for `contamination` with n = 8 and 13. At the limits:
 
 Tested on macOS (Apple silicon). Linux and Windows: not yet run.
 
+## `compared`
+
+For a caller that says PASS on an n-gram check: `Comparison` holds rows scanned,
+rows compared and reference n-grams, and is measured only with a reference n-gram
+and at least `min_coverage` (0.95) of the rows compared. `Matcher` streams a
+corpus past a reference and compares rows shorter than `n` as one run of words.
+
 ## Tests
 
 ```
