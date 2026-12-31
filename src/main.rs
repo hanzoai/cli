@@ -621,7 +621,10 @@ fn run_door(mut claim: commands::door::Claim) -> Result<Option<Result<()>>> {
             return None;
         }
         // An unlisted word is user input and is never recorded.
-        let label = if claim.listed { claim.svc.as_str() } else { "door" };
+        let label = match claim.listed {
+            true => claim.svc.as_str(),
+            false => "door",
+        };
         if let Err(ref err) = outcome {
             if telemetry::should_capture_error(err) {
                 telemetry.capture_error(

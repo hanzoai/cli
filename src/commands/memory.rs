@@ -2126,8 +2126,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy",
-                "ple"
+                "build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy", "ple"
             ]
         );
 

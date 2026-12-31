@@ -52,8 +52,8 @@ fn named(word: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Split the global flags before the verb out of `argv` and decide whether what is left can be a
-/// capability call. A local command keeps every subcommand and positional it has.
+/// Split the global flags before the verb out of `argv` and decide whether the rest
+/// can be a capability call. A local command keeps every subcommand and positional it has.
 pub fn claim(tree: &clap::Command, argv: &[String]) -> Option<Claim> {
     let (mut config, mut org, mut words) = (None, None, Vec::new());
     let mut verbose = 0u8;
@@ -399,7 +399,8 @@ fn is_secret(href: &str, name: &str, schema: &Value) -> bool {
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect();
-    !DESCRIBES.iter().chain(CURSORS).any(|w| n.ends_with(w)) && CARRIES.iter().any(|w| n.ends_with(w))
+    !DESCRIBES.iter().chain(CURSORS).any(|w| n.ends_with(w))
+        && CARRIES.iter().any(|w| n.ends_with(w))
 }
 
 /// The first key under which argv carried a secret string, at any depth.
