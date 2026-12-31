@@ -1,21 +1,17 @@
-//! `hanzo universe up|down|status` — pure-Rust environment lifecycle controller
-//! (replaces `scripts/universe-ctl.sh` and unifies with `hanzo up` / `hanzo down`).
+//! `hanzo cd up|down|status` — pure-Rust environment lifecycle controller
+//! over remote environments; this machine is `hanzo up` / `hanzo down`.
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Serialize;
 use std::process::Command;
 
-use crate::commands::lifecycle::{self, RuntimeChoice};
-use crate::commands::up;
-use crate::config::Config;
-
 const SAVED_REPLICAS_ANNOTATION: &str = "universe.hanzo.ai/saved-replicas";
 
 #[derive(Args, Debug, Clone)]
 pub struct CtlArgs {
-    /// Target environment (`local`, `devnet`, `testnet`, `mainnet`, `prod`, or `all`)
-    pub env: Option<String>,
+    /// Target environment (`devnet`, `testnet`, `mainnet`, `prod`, or `all`)
+    pub env: String,
     /// Kubernetes context override (defaults to current context)
     #[arg(long, env = "KCTX")]
     pub context: Option<String>,
@@ -49,7 +45,7 @@ pub fn namespaces_for_env(env: &str) -> Result<Vec<&'static str>> {
         "prod" => Ok(vec!["hanzo"]),
         "all" => Ok(vec!["hanzo-devnet", "hanzo-testnet", "hanzo-mainnet", "hanzo"]),
         other => bail!(
-            "unknown environment `{other}` — expected one of: local, devnet, testnet, mainnet, prod, all"
+            "unknown environment `{other}` — expected one of: devnet, testnet, mainnet, prod, all"
         ),
     }
 }
@@ -58,19 +54,15 @@ pub fn is_prod_env(env: &str) -> bool {
     matches!(env, "mainnet" | "main" | "prod" | "all")
 }
 
-/// `hanzo universe status [env]`
-pub async fn status(args: CtlArgs) -> Result<()> {
-    let env_name = args.env.as_deref().unwrap_or("all");
-    if env_name == "local" {
-        return up::status().await;
-    }
+/// `hanzo cd status <env>`
+pub fn status(env_name: &str, context: Option<&str>, json: bool) -> Result<()> {
     let namespaces = namespaces_for_env(env_name)?;
     let mut rows = Vec::new();
     for ns in &namespaces {
-        let ns_rows = list_workloads(args.context.as_deref(), ns)?;
+        let ns_rows = list_workloads(context, ns)?;
         rows.extend(ns_rows);
     }
-    if args.json {
+    if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -95,36 +87,9 @@ pub async fn status(args: CtlArgs) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo universe up [env]` — unified with `hanzo up` when targeting `local` (or omitted).
-pub async fn up_env(cfg: &mut Config, args: CtlArgs) -> Result<()> {
-    let env_name = args.env.as_deref().unwrap_or("local");
-    if env_name == "local" {
-        let boot = up::Boot {
-            cpus: 4,
-            memory_mb: 4096,
-            disk_mb: 32768,
-            cloud: up::CLOUD.to_string(),
-            staged: None,
-            iam_issuer: None,
-            ai_base_url: None,
-            strict_registry: false,
-            local: None,
-        };
-        let mode = lifecycle::resolve_up_mode(false, false, false);
-        lifecycle::resolve_up_network(cfg, false, false)?;
-        return lifecycle::env_up(
-            cfg,
-            boot,
-            mode,
-            None,
-            false,
-            true,
-            RuntimeChoice::from_flags(false, false),
-            None,
-        )
-        .await;
-    }
-
+/// `hanzo cd up <env>`
+pub fn up_env(args: CtlArgs) -> Result<()> {
+    let env_name = args.env.as_str();
     let namespaces = namespaces_for_env(env_name)?;
     let mut actions = Vec::new();
     for ns in &namespaces {
@@ -179,13 +144,9 @@ pub async fn up_env(cfg: &mut Config, args: CtlArgs) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo universe down [env]` — unified with `hanzo down` when targeting `local` (or omitted).
-pub async fn down_env(cfg: &mut Config, args: CtlArgs) -> Result<()> {
-    let env_name = args.env.as_deref().unwrap_or("local");
-    if env_name == "local" {
-        return lifecycle::env_down(cfg, false, false, false).await;
-    }
-
+/// `hanzo cd down <env>`
+pub fn down_env(args: CtlArgs) -> Result<()> {
+    let env_name = args.env.as_str();
     if is_prod_env(env_name) && !args.confirm_prod {
         bail!(
             "REFUSED: stopping hanzo/{env_name} touches production/mainnet workloads. Re-run with `--confirm-prod` (or `CONFIRM_PROD=1`) to confirm."

@@ -10,7 +10,7 @@ use colored::Colorize;
 pub const CANONICAL_NOUNS: &[&str] = &[
     "dev", "console", "factory", "git", "ci", "cd", "science", "zoo", "model", "dataset",
     "memory", "mcp", "bot", "inbox", "prompt", "rsi", "autopilot", "monitor", "devices", "gpus", "vm",
-    "runner", "sandbox", "k8s", "shell", "cloud", "universe", "auth", "config",
+    "runner", "sandbox", "k8s", "shell", "cloud", "auth", "config",
 ];
 
 pub const LIFECYCLE_VERBS: &[&str] = &[

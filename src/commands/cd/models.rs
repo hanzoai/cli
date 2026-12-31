@@ -1,4 +1,4 @@
-//! `hanzo universe models` — pure-Rust `/v1/models` catalog + streaming
+//! `hanzo cd models` — pure-Rust `/v1/models` catalog + streaming
 //! `/v1/chat/completions` smoke verifier (replaces `scripts/verify-models.sh`).
 
 use anyhow::{bail, Result};

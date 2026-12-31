@@ -1,4 +1,4 @@
-//! `hanzo universe cd-publish` — pure-Rust fail-closed release publisher for
+//! `hanzo cd publish` — pure-Rust fail-closed release publisher for
 //! `POST /v1/cd/applications/<app>/releases` + HMAC-SHA256 signed
 //! `POST /v1/cd/webhook/git` notifications (zero shell/Python).
 
@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
 #[derive(Args, Debug, Clone)]
-pub struct CdPublishArgs {
+pub struct PublishArgs {
     /// Repository root directory
     #[arg(long, default_value = ".")]
     pub root: PathBuf,
@@ -108,7 +108,7 @@ pub fn infer_app_from_path(rel: &str) -> Option<String> {
     None
 }
 
-/// Shared release publisher used by both `hanzo universe cd-publish` and `hanzo cd deploy`.
+/// Shared release publisher used by both `hanzo cd publish` and `hanzo cd deploy`.
 pub async fn publish_app_release(
     seam: &Seam,
     app: &str,
@@ -146,7 +146,7 @@ pub async fn publish_app_release(
     Ok(resp)
 }
 
-pub async fn run(cfg: &mut Config, args: CdPublishArgs) -> Result<()> {
+pub async fn run(cfg: &mut Config, args: PublishArgs) -> Result<()> {
     let root = args
         .root
         .canonicalize()

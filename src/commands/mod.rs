@@ -48,7 +48,6 @@ pub mod scan;
 pub mod serve;
 pub mod ssh_key;
 pub mod status;
-pub mod universe;
 pub mod up;
 pub mod upgrade;
 pub mod verb;

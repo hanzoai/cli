@@ -196,8 +196,6 @@ enum Commands {
         command: Option<CloudCommands>,
     },
 
-    /// Sovereign Hanzo Universe operations: guards, health, models, lifecycle, pins, hooks, review & CD
-    Universe(Box<commands::universe::UniverseArgs>),
 
     /// Hanzo IAM identities, org context, SSH keys, and credentials
     Auth {
