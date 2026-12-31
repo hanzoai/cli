@@ -417,55 +417,17 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
 }
 
 #[test]
-fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh_config() {
-    assert_eq!(fabric::default_git_port(false), 2224);
-    assert_eq!(fabric::default_git_port(true), 2222);
-
-    let added = fabric::update_unified_ssh_config(
-        "Host dgx\n  HostName 10.0.0.19\n",
-        2224,
-        "/usr/local/bin/hanzo",
-    )
-    .expect("adds unified managed stanza");
-    assert!(added.contains("# Managed by hanzo link\nHost git.zt factory.zt git.hanzo.zt factory.hanzo.zt git-ssh.hanzo.zt ssh.hanzo.zt\n  HostName 127.0.0.1\n  Port 2224\n  User git\n  ProxyCommand none\n  StrictHostKeyChecking accept-new\nHost *.zt\n  ProxyCommand '/usr/local/bin/hanzo' link dial-stdio %h %p\n  CheckHostIP no\n  StrictHostKeyChecking accept-new\n# End managed by hanzo link\n"), "{added}");
-    assert!(fabric::update_unified_ssh_config(&added, 2224, "/usr/local/bin/hanzo").is_none());
-
-    let legacy = "Host dgx\n  HostName 10.0.0.19\n\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n  User git\n";
-    let migrated = fabric::update_git_zt_ssh_config(legacy, 2224).expect("upgrades legacy block");
-    assert!(migrated.contains("# Managed by hanzo link\n"), "{migrated}");
-    assert!(
-        !migrated.contains("# Managed by `hanzo link git`"),
-        "{migrated}"
-    );
-    assert!(migrated.contains("  Port 2224\n"), "{migrated}");
-    assert!(!migrated.contains("  Port 2222\n"), "{migrated}");
-    assert!(
-        migrated.contains("Host *.zt\n  ProxyCommand 'hanzo' link dial-stdio %h %p\n"),
-        "{migrated}"
-    );
-    assert!(migrated.ends_with('\n'));
-    assert!(fabric::update_git_zt_ssh_config(&migrated, 2224).is_none());
-
-    let legacy_plain = "# Managed by hanzo link git\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n\nHost prod\n  HostName 10.0.0.99\n";
-    let upgraded_plain =
-        fabric::update_git_zt_ssh_config(legacy_plain, 2224).expect("upgrades plain legacy header");
-    assert!(upgraded_plain.contains("Host prod\n  HostName 10.0.0.99\n"));
-    assert!(upgraded_plain.contains("Host *.zt\n"));
-    assert!(fabric::update_git_zt_ssh_config(&upgraded_plain, 2224).is_none());
-
-    let unmanaged = "Host git.zt\n  HostName 127.0.0.1\n  Port 2299\n";
-    assert!(fabric::update_git_zt_ssh_config(unmanaged, 2224).is_none());
-}
-
-#[test]
-fn an_older_managed_stanza_gains_every_factory_name() {
-    let old = "# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2224\n";
-    let new = fabric::update_git_zt_ssh_config(old, 2224).unwrap();
-    assert!(new.contains("Host git.zt factory.zt git.hanzo.zt"), "{new}");
-    assert!(new.contains("Host *.zt"), "{new}");
-    assert_eq!(fabric::update_git_zt_ssh_config(&new, 2224), None);
-    let own = "Host git.zt git.hanzo.zt\n  Port 2299\n";
-    assert_eq!(fabric::update_git_zt_ssh_config(own, 2224), None);
+fn the_managed_ssh_block_replaces_the_git_stanzas() {
+    let block = "# Managed by hanzo link\nHost *.zt\n  ProxyCommand '/usr/local/bin/hanzo' link dial-stdio %h %p\n  CheckHostIP no\n  StrictHostKeyChecking accept-new\n# End managed by hanzo link\n";
+    let update = |s: &str| fabric::update_unified_ssh_config(s, "/usr/local/bin/hanzo");
+    assert_eq!(update("").unwrap(), block);
+    assert_eq!(update(block), None);
+    for old in [
+        "# Managed by hanzo link\nHost git.zt factory.zt\n  Port 2224\nHost *.zt\n  ProxyCommand x\n# End managed by hanzo link\n",
+        "# Managed by `hanzo link git`\nHost git.zt\n  Port 2222\n",
+    ] {
+        assert_eq!(update(old).unwrap(), block);
+    }
 }
 
 #[test]
@@ -608,21 +570,6 @@ fn hidden_dial_stdio_subcommand_parses_with_default_and_explicit_port() {
     assert_eq!(port, 2222);
 }
 
-/// What `link git` writes on a machine with nothing is what the first clone needs.
-#[test]
-fn a_first_run_on_an_empty_home_ends_with_a_passing_host_check() {
-    let home = tempfile::tempdir().unwrap();
-    let ssh = home.path().join(".ssh");
-    crate::commands::git_ssh::ensure_known_host(home.path(), 2224).unwrap();
-    let config = fabric::update_git_zt_ssh_config("", 2224).unwrap();
-    std::fs::write(ssh.join("config"), config).unwrap();
-    // Factory's live Ed25519 key.
-    let live = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAw9mZmfVwfUmnKg5T1Rzz8huXxbGE08wGo6+Sq3qYRk";
-    for name in ["git.zt", "factory.zt"] {
-        crate::commands::git_ssh::host_check(home.path(), name, live).unwrap();
-    }
-}
-
 #[test]
 fn hanzo_link_status_parses_cleanly_and_is_not_rejected_as_unknown_target() {
     use clap::Parser;
@@ -704,95 +651,6 @@ fn tunnels_parses_both_legacy_and_unified_flags_first_zt_proxies() {
             },
         ]
     );
-}
-
-#[tokio::test]
-async fn link_status_reports_git_zt_proxy_health_and_redacted_ssh_cert_window() {
-    use std::time::{Duration, UNIX_EPOCH};
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
-
-    // Spin up a local loopback mock SSH banner server to simulate a healthy git ZT proxy.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let _ = sock.write_all(b"SSH-2.0-OpenSSH_9.9 HanzoZT\r\n").await;
-        }
-    });
-
-    // Prepare an isolated home directory with an Ed25519 keypair + valid IAM user cert.
-    let home = tempfile::tempdir().unwrap();
-    let ssh_dir = home.path().join(".ssh");
-    std::fs::create_dir_all(&ssh_dir).unwrap();
-    let now_secs = 1_798_700_000u64;
-    let now = UNIX_EPOCH + Duration::from_secs(now_secs);
-    let (ca_sk, _, _) =
-        crate::commands::git_ssh::tests::make_test_openssh_ed25519_key([11u8; 32], "ca");
-    let (user_sk, user_pem, _) =
-        crate::commands::git_ssh::tests::make_test_openssh_ed25519_key([12u8; 32], "z@hanzo.ai");
-    std::fs::write(ssh_dir.join("hanzo_ed25519"), &user_pem).unwrap();
-    let cert_line = crate::commands::git_ssh::tests::make_test_user_cert(
-        &ca_sk,
-        &user_sk.verifying_key().to_bytes(),
-        crate::commands::git_ssh::SSH_CERT_TYPE_USER,
-        "hanzo:hanzo/z:2d4d67ab",
-        now_secs - 300,
-        now_secs + 7200,
-    );
-    std::fs::write(ssh_dir.join("hanzo_ed25519-cert.pub"), &cert_line).unwrap();
-
-    let mut cfg = Config::default();
-    let env_addr = addr.to_string();
-    let report = fabric::collect_status_with(
-        &mut cfg,
-        &Signer::default(),
-        Some(home.path()),
-        Some(&env_addr),
-        Duration::from_secs(2),
-        now,
-        false,
-    )
-    .await;
-    srv.await.unwrap();
-
-    assert_eq!(report.git_zt.addr, env_addr);
-    assert_eq!(report.git_zt.source, "HANZO_GIT_ZT_ADDR");
-    assert!(!report.git_zt.managed);
-    assert_eq!(report.git_zt.state, "healthy");
-    assert!(report.git_zt.tcp_reachable);
-    assert_eq!(
-        report.git_zt.ssh_banner.as_deref(),
-        Some("SSH-2.0-OpenSSH_9.9 HanzoZT")
-    );
-
-    assert_eq!(report.ssh_cert.state, "valid");
-    assert_eq!(report.ssh_cert.remaining_secs, Some(7200));
-    assert_eq!(report.ssh_cert.key_matches, Some(true));
-    assert_eq!(
-        report.ssh_cert.key_id.as_deref(),
-        Some("hanzo:hanzo/z:2d4d67ab")
-    );
-
-    let text = fabric::render_status_text(&report);
-    let json = fabric::render_status_json(&report).unwrap();
-    let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
-
-    assert!(text.contains("git zt proxy"), "{text}");
-    assert!(text.contains("healthy (SSH-2.0-OpenSSH_9.9 HanzoZT)"), "{text}");
-    assert!(text.contains("iam ssh cert"), "{text}");
-    assert!(text.contains("valid (2h 0m remaining"), "{text}");
-    assert_eq!(parsed_json["git_zt"]["state"], "healthy");
-    assert_eq!(parsed_json["ssh_cert"]["state"], "valid");
-    assert_eq!(parsed_json["ssh_cert"]["remaining_secs"], 7200);
-
-    // Zero secret/key/cert-blob leakage in BOTH text and JSON output.
-    let cert_b64 = cert_line.split_whitespace().nth(1).unwrap();
-    for rendered in [&text, &json] {
-        assert!(!rendered.contains("OPENSSH PRIVATE KEY"));
-        assert!(!rendered.contains(&user_pem));
-        assert!(!rendered.contains(cert_b64));
-    }
 }
 
 #[test]

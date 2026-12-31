@@ -7,10 +7,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
 use hanzo_gen::Root;
 use serde::Serialize;
-use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{instructions, network, stopped, zt, Caller};
@@ -75,52 +74,28 @@ pub async fn connect_ssh(
     tunnel(cfg, &signer, zt::Mode::Host).await
 }
 
-/// Default local SSH port when hosting `git.zt` (`hanzo link git --host`).
-pub(super) const DEFAULT_GIT_HOST_PORT: u16 = 2222;
-
-/// Default local port for `hanzo link git`: `2224` for client proxy (avoids
-/// colliding with the git server's `127.0.0.1:2222`), `2222` for `--host`.
-pub(super) fn default_git_port(host_mode: bool) -> u16 {
-    if host_mode {
-        DEFAULT_GIT_HOST_PORT
-    } else {
-        crate::commands::git_ssh::DEFAULT_ZT_PORT
-    }
-}
-
-/// `hanzo link git [--port PORT] [--host]` — configure and connect PQ `git.zt`
-/// automatically over Hanzo ZT (or host local git over ZT with `--host`).
-pub async fn connect_git(
-    cfg: &mut Config,
-    port: Option<u16>,
-    host_mode: bool,
-    signer: Signer,
-) -> Result<()> {
-    let port = port.unwrap_or_else(|| default_git_port(host_mode));
-    if host_mode {
-        let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
-        let target = format!("127.0.0.1:{port}");
-        let dns = self::publish(&caller, "git", &target).await?;
-        println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
-        return tunnel(cfg, &signer, zt::Mode::Host).await;
-    }
-    ensure_git_zt_ssh_config(port)?;
+/// `hanzo link git` — point git's Factory URLs at `zap://git.zt/` and keep Hanzo
+/// ZT's SOCKS5 listener up for `git-remote-zap`.
+pub async fn connect_git(cfg: &mut Config, signer: Signer) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine home directory")?;
-    crate::commands::git_ssh::ensure_known_host(&home, port)?;
-    let exe = std::env::current_exe().context("resolving our own binary")?;
-    crate::commands::git_ssh::ensure_git_ssh_config(&home, &exe)?;
+    crate::commands::remote::configure(&home)?;
+    ensure_ssh_config()?;
+    println!("{} git reaches the Factory at zap://git.zt/", "✓".green());
+    let port = zt::DEFAULT_SOCKS_PORT;
     if loopback_port_ready(port) {
-        println!(
-            "{} git.zt is already live via unified tunnel on 127.0.0.1:{port}",
-            "✓".green()
-        );
+        println!("{} Hanzo ZT is up on 127.0.0.1:{port}", "✓".green());
         return Ok(());
     }
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
-    let fqn = caller.scope("git.hanzo")?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
     let caps = zt::proxy_caps(&bin)?;
+    if !caps.socks {
+        bail!(
+            "{} has no `tunnel proxy --socks`: upgrade zt",
+            bin.display()
+        );
+    }
     let mut session = zt::Session::open(&caller.token).await?;
     if session.is_none() {
         // A first link: put this identity on the fabric, as `hanzo link` does.
@@ -137,7 +112,16 @@ pub async fn connect_git(
     };
     session.close().await;
     checked?;
-    tunnel(cfg, &signer, zt::Mode::Proxy { service: fqn, port }).await
+    tunnel(
+        cfg,
+        &signer,
+        zt::Mode::Unified {
+            proxies: Vec::new(),
+            socks_port: Some(port),
+            dial_only: true,
+        },
+    )
+    .await
 }
 
 const MANAGED_LINK_HEADER: &str = "# Managed by hanzo link";
@@ -170,26 +154,14 @@ fn is_managed_wildcard_zt(line: &str) -> bool {
         && words.next().is_none()
 }
 
-/// The `Host` line of the managed Factory stanza: every name of the Factory on Hanzo ZT.
-fn git_host_line() -> String {
-    format!("Host {}", crate::commands::git_ssh::ZT_NAMES.join(" "))
-}
-
 fn quote_ssh_path(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
 }
 
-fn render_managed_ssh_block(git_port: u16, hanzo_bin: &str) -> String {
-    let host = git_host_line();
+fn render_managed_ssh_block(hanzo_bin: &str) -> String {
     let bin = quote_ssh_path(hanzo_bin);
     [
         MANAGED_LINK_HEADER.to_string(),
-        host,
-        "  HostName 127.0.0.1".to_string(),
-        format!("  Port {git_port}"),
-        "  User git".to_string(),
-        "  ProxyCommand none".to_string(),
-        "  StrictHostKeyChecking accept-new".to_string(),
         "Host *.zt".to_string(),
         format!("  ProxyCommand {bin} link dial-stdio %h %p"),
         "  CheckHostIP no".to_string(),
@@ -227,17 +199,11 @@ fn managed_block_end(lines: &[&str], start: usize, unified: bool) -> usize {
     i
 }
 
-/// Add or update the single `# Managed by hanzo link` block configuring BOTH
-/// `Host git.zt ...` (`127.0.0.1:<git_port>`) and `Host *.zt` (`ProxyCommand`
-/// via `hanzo link dial-stdio %h %p`). Upgrades any legacy `# Managed by hanzo
-/// link git` block cleanly in-place. Returns `None` when already up to date or
-/// when an unmanaged `Host git.zt` block is present.
-pub(super) fn update_unified_ssh_config(
-    existing: &str,
-    git_port: u16,
-    hanzo_bin: &str,
-) -> Option<String> {
-    let block = render_managed_ssh_block(git_port, hanzo_bin);
+/// Add or update the `# Managed by hanzo link` block: `Host *.zt` through
+/// `hanzo link dial-stdio %h %p`. Replaces the older `git.zt` stanzas. Returns
+/// `None` when already up to date.
+pub(super) fn update_unified_ssh_config(existing: &str, hanzo_bin: &str) -> Option<String> {
+    let block = render_managed_ssh_block(hanzo_bin);
     let lines: Vec<&str> = existing.lines().collect();
     let managed = lines
         .iter()
@@ -258,9 +224,6 @@ pub(super) fn update_unified_ssh_config(
         let updated = format!("{}\n", out.join("\n"));
         return (updated != existing).then_some(updated);
     }
-    if lines.iter().any(|l| names_git_zt(l)) {
-        return None;
-    }
     if existing.trim().is_empty() {
         return Some(format!("{block}\n"));
     }
@@ -274,15 +237,9 @@ pub(super) fn update_unified_ssh_config(
     Some(format!("{existing}{sep}{block}\n"))
 }
 
-#[cfg(test)]
-pub(super) fn update_git_zt_ssh_config(existing: &str, port: u16) -> Option<String> {
-    update_unified_ssh_config(existing, port, "hanzo")
-}
-
-/// Idempotently ensure the unified `# Managed by hanzo link` block (`Host git.zt`
-/// and `Host *.zt`) exists in `~/.ssh/config` so both `git@git.zt:...` and
-/// `ssh <machine>.zt` work with zero ceremony.
-pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
+/// Idempotently write the managed block to `~/.ssh/config`, so `ssh <machine>.zt`
+/// works.
+pub(crate) fn ensure_ssh_config() -> Result<()> {
     let Some(home) = dirs::home_dir() else {
         return Ok(());
     };
@@ -299,7 +256,7 @@ pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
         .ok()
         .and_then(|p| p.into_os_string().into_string().ok())
         .unwrap_or_else(|| "hanzo".to_string());
-    let Some(updated) = update_unified_ssh_config(&existing, port, &hanzo_bin) else {
+    let Some(updated) = update_unified_ssh_config(&existing, &hanzo_bin) else {
         return Ok(());
     };
     std::fs::write(&cfg_path, updated).context("writing ~/.ssh/config")?;
@@ -326,7 +283,6 @@ pub(crate) fn unified_socks_ready(port: u16) -> bool {
 /// Kills the child process on drop so an ended link leaves no orphan tunnel.
 pub(crate) struct UnifiedTunnel {
     child: Option<tokio::process::Child>,
-    pub(crate) git_port: u16,
     pub(crate) socks_port: Option<u16>,
     pub(crate) reused: bool,
 }
@@ -339,38 +295,27 @@ impl Drop for UnifiedTunnel {
     }
 }
 
-/// Ensure `~/.ssh/config`, `~/.ssh/known_hosts`, `~/.gitconfig` (`core.sshCommand`),
-/// and ONE unified `zt` tunnel are live for `git.zt` (`127.0.0.1:2224`), `*.zt`
-/// SSH/SOCKS5 (`127.0.0.1:1085`), and bound service hosting (unless `dial_only`).
-/// Reuses an existing listener on `1085` or `2224` without spawning a duplicate.
+/// Ensure `~/.ssh/config`, git's Factory URLs and ONE unified `zt` tunnel: `*.zt`
+/// SOCKS5 (`127.0.0.1:1085`) and bound service hosting (unless `dial_only`).
+/// Reuses an existing listener without spawning a duplicate.
 pub(crate) async fn ensure_unified_tunnel(
     cfg: &Config,
-    caller: &Caller,
     signer: &Signer,
     dial_only: bool,
 ) -> Result<UnifiedTunnel> {
-    let git_port = crate::commands::git_ssh::DEFAULT_ZT_PORT;
     let socks_port = zt::DEFAULT_SOCKS_PORT;
 
-    ensure_git_zt_ssh_config(git_port)?;
+    ensure_ssh_config()?;
     if let Some(home) = dirs::home_dir() {
-        if let Err(e) = crate::commands::git_ssh::ensure_known_host(&home, git_port) {
-            tracing::debug!("could not record Factory host key in known_hosts: {e:#}");
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Err(e) = crate::commands::git_ssh::ensure_git_ssh_config(&home, &exe) {
-                tracing::debug!("keeping existing git core.sshCommand: {e:#}");
-            }
+        if let Err(e) = crate::commands::remote::configure(&home) {
+            crate::warn(&format!("git is not set up for zap://git.zt/: {e:#}"));
         }
     }
 
-    let socks_up = unified_socks_ready(socks_port);
-    let git_up = loopback_port_ready(git_port);
-    if socks_up || git_up {
+    if unified_socks_ready(socks_port) {
         return Ok(UnifiedTunnel {
             child: None,
-            git_port,
-            socks_port: socks_up.then_some(socks_port),
+            socks_port: Some(socks_port),
             reused: true,
         });
     }
@@ -383,23 +328,9 @@ pub(crate) async fn ensure_unified_tunnel(
             bin.display()
         );
     }
-    let fqn = caller.scope("git.hanzo")?;
     let command = signer.tunnel_command(cfg)?;
     let active_socks = caps.socks.then_some(socks_port);
-    let mode = zt::Mode::Unified {
-        proxies: vec![(fqn, git_port)],
-        socks_port: active_socks,
-        dial_only,
-    };
-    let zt::Mode::Unified {
-        proxies,
-        socks_port: mode_socks,
-        dial_only: mode_dial_only,
-    } = &mode
-    else {
-        unreachable!();
-    };
-    let argv = zt::unified_args(proxies, *mode_socks, *mode_dial_only, &command, caps);
+    let argv = zt::unified_args(&[], active_socks, dial_only, &command, caps);
     let child = tokio::process::Command::from(hanzo_gen::exe::command(&bin))
         .args(&argv)
         .stdin(std::process::Stdio::null())
@@ -410,7 +341,6 @@ pub(crate) async fn ensure_unified_tunnel(
         .with_context(|| format!("starting unified {}", bin.display()))?;
     Ok(UnifiedTunnel {
         child: Some(child),
-        git_port,
         socks_port: active_socks,
         reused: false,
     })
@@ -541,10 +471,9 @@ impl AsyncWrite for StdioStream {
     }
 }
 
-/// `hanzo link dial-stdio <HOST> [PORT]` — connect to `HOST:PORT` through the
-/// unified Hanzo ZT SOCKS5 listener (`127.0.0.1:1085` or `HANZO_ZT_SOCKS_ADDR`)
-/// and bidirectionally proxy stdin/stdout to the socket (used by SSH `ProxyCommand`).
-pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
+/// `HOST:PORT` through the unified Hanzo ZT SOCKS5 listener (`127.0.0.1:1085` or
+/// `HANZO_ZT_SOCKS_ADDR`).
+pub(crate) async fn socks(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
     let connect_req = encode_socks5_connect(host, port)?;
     let addr = socks_addr();
     let mut stream = match tokio::time::timeout(
@@ -590,7 +519,13 @@ pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
     })
     .await
     .map_err(|_| anyhow!("timed out completing SOCKS5 handshake to {host}:{port} via {addr}"))??;
+    Ok(stream)
+}
 
+/// `hanzo link dial-stdio <HOST> [PORT]` — proxy stdin/stdout to `HOST:PORT` over
+/// Hanzo ZT (SSH `ProxyCommand`).
+pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
+    let mut stream = socks(host, port).await?;
     let mut stdio = StdioStream {
         stdin: tokio::io::stdin(),
         stdout: tokio::io::stdout(),
@@ -758,17 +693,11 @@ async fn tunnel(cfg: &Config, signer: &Signer, mode: zt::Mode) -> Result<()> {
     };
     let guard = match &mode {
         zt::Mode::Host => Guard::Host(zt::Watch::new(&command)),
-        zt::Mode::Proxy { service, port } if service.starts_with("git.") => Guard::Git(*port),
         zt::Mode::Proxy { port, .. } => Guard::Proxy(*port),
-        zt::Mode::Unified { proxies, .. } => {
-            if let Some((_, port)) = proxies.iter().find(|(s, _)| s.starts_with("git.")) {
-                Guard::Git(*port)
-            } else if let Some((_, port)) = proxies.first() {
-                Guard::Proxy(*port)
-            } else {
-                Guard::Host(zt::Watch::new(&command))
-            }
-        }
+        zt::Mode::Unified { socks_port, .. } => match socks_port {
+            Some(port) => Guard::Proxy(*port),
+            None => Guard::Host(zt::Watch::new(&command)),
+        },
     };
     let argv = match &mode {
         zt::Mode::Host => zt::args(&mode, &command),
@@ -783,14 +712,11 @@ async fn tunnel(cfg: &Config, signer: &Signer, mode: zt::Mode) -> Result<()> {
 }
 
 /// How long zt is given to come up before its guard starts asking.
-const GRACE: Duration = crate::commands::git_ssh::SUPERVISOR_GRACE;
+const GRACE: Duration = Duration::from_secs(20);
 /// How often a guard asks.
 const POLL: Duration = Duration::from_secs(20);
 /// The first wait before zt starts again, doubled per failure up to the last.
-const BACKOFF: (Duration, Duration) = (
-    Duration::from_secs(1),
-    crate::commands::git_ssh::SUPERVISOR_MAX_BACKOFF,
-);
+const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 /// A run this long was healthy, so the next failure starts the backoff over.
 const STEADY: Duration = Duration::from_secs(300);
 
@@ -805,17 +731,13 @@ enum Guard {
     Host(zt::Watch),
     /// The local port still listens.
     Proxy(u16),
-    /// The local port still answers with an SSH banner: after the fabric's
-    /// routers restart, a proxy can accept a connection and deliver nothing.
-    Git(u16),
 }
 
 impl Guard {
     /// Resolve with the reason to start zt again: after [`GRACE`], two failed
     /// checks in a row, [`POLL`] apart. A check that could not be made decides
     /// nothing.
-    /// With it, for the git tunnel, the hold that keeps sessions off while zt is ended.
-    async fn lost(&mut self) -> (String, Option<std::fs::File>) {
+    async fn lost(&mut self) -> String {
         tokio::time::sleep(GRACE).await;
         let mut misses = 0;
         loop {
@@ -828,10 +750,6 @@ impl Guard {
                         None
                     }
                 },
-                Guard::Git(port) => Some(
-                    (!crate::commands::git_ssh::answers_ssh(*port).await)
-                        .then(|| format!(":{port} gives no SSH banner")),
-                ),
                 Guard::Proxy(port) => {
                     listening(*port).map(|up| (!up).then(|| format!(":{port} stopped listening")))
                 }
@@ -840,16 +758,7 @@ impl Guard {
                 Some(Some(why)) => {
                     misses += 1;
                     if misses >= 2 {
-                        // Never under a session: ask again at the next check.
-                        let Guard::Git(port) = *self else {
-                            return (why, None);
-                        };
-                        match dirs::home_dir()
-                            .and_then(|h| crate::commands::git_ssh::claim(&h, port))
-                        {
-                            Some(held) => return (why, Some(held)),
-                            None => misses = 1,
-                        }
+                        return why;
                     }
                 }
                 Some(None) => misses = 0,
@@ -873,23 +782,19 @@ async fn supervise(bin: &std::path::Path, args: &[String], mut guard: Guard) -> 
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
-        let (why, held) = tokio::select! {
+        let why = tokio::select! {
             biased;
             _ = &mut stop => {
                 let _ = child.kill().await;
                 return Ok(());
             }
-            status = child.wait() => (
-                match status {
-                    Ok(s) => format!("zt exited ({s})"),
-                    Err(e) => format!("zt could not be waited on ({e})"),
-                },
-                None,
-            ),
+            status = child.wait() => match status {
+                Ok(s) => format!("zt exited ({s})"),
+                Err(e) => format!("zt could not be waited on ({e})"),
+            },
             lost = guard.lost() => lost,
         };
         let _ = child.kill().await;
-        drop(held);
         if started.elapsed() >= STEADY {
             backoff = BACKOFF.0;
         }
@@ -991,29 +896,15 @@ pub(crate) struct LinkStatusReport {
     pub identity: IdentityStatus,
     pub services: ServicesStatus,
     pub tunnels: Vec<TunnelStatus>,
-    pub git_zt: crate::commands::git_ssh::GitZtProxyStatus,
-    pub ssh_cert: crate::commands::git_ssh::SshCertStatus,
     pub browser_proxy: BrowserProxyStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<InstructionsStatus>,
 }
 
 /// `hanzo link status` / `hanzo link ls` — this identity on the network,
-/// active linked services, local ZT tunnels, `git.zt` proxy health, and
-/// redacted IAM SSH certificate validity window.
+/// active linked services and local ZT tunnels.
 pub async fn status(cfg: &mut Config, signer: Signer, json: bool) -> Result<()> {
-    let home = crate::commands::git_ssh::resolved_home_for_status();
-    let env_addr = std::env::var("HANZO_GIT_ZT_ADDR").ok();
-    let report = collect_status_with(
-        cfg,
-        &signer,
-        home.as_deref(),
-        env_addr.as_deref(),
-        crate::commands::git_ssh::STATUS_PROBE_TIMEOUT,
-        SystemTime::now(),
-        true,
-    )
-    .await;
+    let report = collect_status_with(cfg, &signer, true).await;
     if json {
         println!("{}", render_status_json(&report)?);
     } else {
@@ -1025,10 +916,6 @@ pub async fn status(cfg: &mut Config, signer: Signer, json: bool) -> Result<()> 
 pub(super) async fn collect_status_with(
     cfg: &mut Config,
     signer: &Signer,
-    home: Option<&Path>,
-    env_git_zt_addr: Option<&str>,
-    git_probe_timeout: Duration,
-    now: SystemTime,
     include_cloud_and_local_procs: bool,
 ) -> LinkStatusReport {
     let caller = if include_cloud_and_local_procs {
@@ -1126,24 +1013,6 @@ pub(super) async fn collect_status_with(
         Vec::new()
     };
 
-    let git_target = crate::commands::git_ssh::resolve_git_zt_target(home, env_git_zt_addr);
-    let git_zt = crate::commands::git_ssh::probe_git_zt_proxy(git_target, git_probe_timeout).await;
-
-    let ssh_cert = match home {
-        Some(h) => crate::commands::git_ssh::inspect_ssh_cert(h, now),
-        None => crate::commands::git_ssh::SshCertStatus {
-            state: "missing",
-            path: None,
-            key_id: None,
-            valid_after_utc: None,
-            valid_before_utc: None,
-            remaining_secs: None,
-            key_present: false,
-            key_matches: None,
-            detail: Some("cannot determine home directory".to_string()),
-        },
-    };
-
     let proxy = if include_cloud_and_local_procs {
         super::browser::probe_status(super::browser::DEFAULT_BIND, super::browser::DEFAULT_PORT)
             .await
@@ -1186,8 +1055,6 @@ pub(super) async fn collect_status_with(
         identity,
         services,
         tunnels: tunnel_rows,
-        git_zt,
-        ssh_cert,
         browser_proxy,
         instructions,
     }
@@ -1253,129 +1120,6 @@ pub(super) fn render_status_text(report: &LinkStatusReport) -> String {
                 _ => String::new(),
             };
             let _ = writeln!(out, "  pid {}  {}{}", t.pid, t.what, listening);
-        }
-    }
-
-    let _ = writeln!(out, "{}", "git zt proxy".bold());
-    let git = &report.git_zt;
-    match git.state {
-        "healthy" => {
-            let banner = git.ssh_banner.as_deref().unwrap_or("SSH-2.0");
-            let _ = writeln!(
-                out,
-                "  {} ({})  {}",
-                git.addr.cyan(),
-                git.source,
-                format!("healthy ({banner})").green()
-            );
-        }
-        "no_banner" => {
-            let detail = git.detail.as_deref().unwrap_or("no SSH banner");
-            let _ = writeln!(
-                out,
-                "  {} ({})  {}",
-                git.addr.cyan(),
-                git.source,
-                format!("stalled — {detail}").yellow()
-            );
-        }
-        _ => {
-            let detail = git.detail.as_deref().unwrap_or("unreachable");
-            let _ = writeln!(
-                out,
-                "  {} ({})  {}",
-                git.addr.cyan(),
-                git.source,
-                format!("unreachable — {detail}").red()
-            );
-        }
-    }
-
-    let _ = writeln!(out, "{}", "iam ssh cert".bold());
-    let cert = &report.ssh_cert;
-    let window = match (&cert.valid_after_utc, &cert.valid_before_utc) {
-        (Some(a), Some(b)) => format!("; {a} .. {b}"),
-        (None, Some(b)) => format!("; valid until {b}"),
-        _ => String::new(),
-    };
-    let key_id_suffix = cert
-        .key_id
-        .as_deref()
-        .map(|id| format!("  key_id={id}"))
-        .unwrap_or_default();
-    match cert.state {
-        "valid" => {
-            let rem = cert
-                .remaining_secs
-                .and_then(|r| u64::try_from(r).ok())
-                .map(crate::commands::git_ssh::format_duration_compact)
-                .unwrap_or_else(|| "unknown".into());
-            let _ = writeln!(
-                out,
-                "  {}{}",
-                format!("valid ({rem} remaining{window})").green(),
-                key_id_suffix
-            );
-            if let Some(detail) = &cert.detail {
-                let _ = writeln!(out, "  {}", detail.yellow());
-            }
-        }
-        "expiring_soon" => {
-            let rem = cert
-                .remaining_secs
-                .and_then(|r| u64::try_from(r).ok())
-                .map(crate::commands::git_ssh::format_duration_compact)
-                .unwrap_or_else(|| "0s".into());
-            let _ = writeln!(
-                out,
-                "  {}{}",
-                format!("expiring soon ({rem} remaining{window})").yellow(),
-                key_id_suffix
-            );
-            if let Some(detail) = &cert.detail {
-                let _ = writeln!(out, "  {}", detail.dimmed());
-            }
-        }
-        "expired" => {
-            let ago = cert
-                .remaining_secs
-                .map(|r| crate::commands::git_ssh::format_duration_compact(r.unsigned_abs()))
-                .unwrap_or_else(|| "unknown".into());
-            let _ = writeln!(
-                out,
-                "  {}{}",
-                format!("expired ({ago} ago{window})").red(),
-                key_id_suffix
-            );
-            if let Some(detail) = &cert.detail {
-                let _ = writeln!(out, "  {}", detail.dimmed());
-            }
-        }
-        "not_yet_valid" => {
-            let _ = writeln!(
-                out,
-                "  {}{}",
-                format!("not yet valid ({})", window.trim_start_matches("; ")).yellow(),
-                key_id_suffix
-            );
-            if let Some(detail) = &cert.detail {
-                let _ = writeln!(out, "  {}", detail.dimmed());
-            }
-        }
-        "key_mismatch" => {
-            let detail = cert
-                .detail
-                .as_deref()
-                .unwrap_or("certificate does not match local key");
-            let _ = writeln!(out, "  {}{}", format!("key mismatch — {detail}").red(), key_id_suffix);
-        }
-        "invalid" => {
-            let detail = cert.detail.as_deref().unwrap_or("invalid certificate");
-            let _ = writeln!(out, "  {}", format!("invalid — {detail}").red());
-        }
-        _ => {
-            let detail = cert.detail.as_deref().unwrap_or("missing");
-            let _ = writeln!(out, "  {}", format!("missing — {detail}").yellow());
         }
     }
 

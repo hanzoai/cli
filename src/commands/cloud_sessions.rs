@@ -594,7 +594,7 @@ fn repository(remote: &str) -> Result<String> {
         }
         match url.host_str() {
             Some("github.com") => format!("github.com{}", url.path()),
-            Some("git.hanzo.ai") => url.path().trim_start_matches('/').to_owned(),
+            Some("git.hanzo.ai" | "git.zt") => url.path().trim_start_matches('/').to_owned(),
             _ => bail!(
                 "origin is not on GitHub or git.hanzo.ai; use --repo with a supported repository"
             ),
@@ -697,6 +697,7 @@ mod tests {
         ] {
             assert_eq!(repository(input).unwrap(), "github.com/acme/app");
         }
+        assert_eq!(repository("zap://git.zt/acme/app.git").unwrap(), "acme/app");
         assert_eq!(
             repository("git@git.hanzo.ai:acme/app.git").unwrap(),
             "acme/app"

@@ -340,14 +340,8 @@ pub(crate) enum LinkCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Configure and connect PQ `git.zt` automatically over Hanzo ZT
+    /// Point git's Factory URLs at `zap://git.zt/` and connect Hanzo ZT
     Git {
-        /// Local tunnel port for `git.zt` (default 2224 for client, 2222 for --host)
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: Option<u16>,
-        /// Host local git over Hanzo ZT instead of connecting as client
-        #[arg(long)]
-        host: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
     },
@@ -366,7 +360,7 @@ pub(crate) enum LinkCommands {
         #[command(flatten)]
         signer: commands::link::Signer,
     },
-    /// Show active Hanzo ZT linked services, local tunnels, git ZT proxy health, and IAM SSH cert validity
+    /// Show active Hanzo ZT linked services, and local tunnels
     Status {
         /// Emit structured JSON (redacted; never prints secrets or tokens)
         #[arg(long)]
@@ -972,7 +966,7 @@ pub(crate) enum AuthCommands {
         /// Override the IAM issuer origin (defaults to Hanzo IAM)
         #[arg(long, value_name = "URL")]
         issuer: Option<String>,
-        /// Upsert a managed PQ SSH stanza for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo` in `~/.ssh/config`
+        /// Upsert a managed PQ SSH stanza for `ssh.hanzo.ai` and `ssh.*.hanzo` in `~/.ssh/config`
         #[arg(long)]
         configure_ssh: bool,
         /// Print the certificate issuance metadata as JSON

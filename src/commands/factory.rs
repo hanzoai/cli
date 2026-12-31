@@ -475,6 +475,12 @@ fn standing(body: &Value) -> Result<Standing> {
 /// URL never go further than this function.
 fn clone_url(remote: &str) -> Result<String> {
     let remote = remote.trim();
+    // `link git` rewrites Factory remotes to the ZAP URL.
+    let remote = match remote.strip_prefix("zap://git.zt/") {
+        Some(path) => format!("https://git.hanzo.ai/{path}"),
+        None => remote.to_string(),
+    };
+    let remote = remote.as_str();
     let (authority, path) = if let Some(rest) = remote.strip_prefix("https://") {
         rest.split_once('/')
     } else if let Some(rest) = remote.strip_prefix("ssh://") {
@@ -928,6 +934,10 @@ mod tests {
             (
                 "git@github.com:example/repo.git",
                 "https://github.com/example/repo",
+            ),
+            (
+                "zap://git.zt/hanzoai/cloud.git",
+                "https://git.hanzo.ai/hanzoai/cloud",
             ),
             (
                 "ssh://git@git.hanzo.ai/hanzoai/cloud.git",

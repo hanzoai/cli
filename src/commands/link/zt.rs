@@ -50,7 +50,7 @@ pub enum Mode {
     Host,
     /// Listen on `port` and carry each connection to `service`.
     Proxy { service: String, port: u16 },
-    /// Single unified tunnel: fixed `service:port` proxies (e.g. `git.hanzo:2224`),
+    /// Single unified tunnel: fixed `service:port` proxies (e.g. `ssh.hanzo:2225`),
     /// optional loopback SOCKS5 listener for `*.zt` dialing, and bound service
     /// hosting (unless `dial_only`).
     Unified {

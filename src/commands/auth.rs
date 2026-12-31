@@ -156,13 +156,8 @@ fn asks_for_factory<R: BufRead>(reader: R) -> Result<bool> {
     Ok(https && host)
 }
 
-/// `hanzo auth git-credential <get|store|erase>` — git credential helper for the
-/// Factory, which takes the IAM access token as the password. Every other host is
-/// ignored, and nothing is written to disk or git config.
-pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) -> Result<()> {
-    if op != GitCredentialOp::Get || !asks_for_factory(std::io::stdin().lock())? {
-        return Ok(());
-    }
+/// The acting identity's name and unexpired IAM access token: what git presents.
+pub(crate) async fn bearer(cfg: &mut Config, brand: &str) -> Result<(String, String)> {
     store::pin(cfg, brand)?;
     if !context_switch::is_saved_org_override(cfg, brand) {
         store::within(cfg, brand)?;
@@ -173,9 +168,20 @@ pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) 
     if store::spent(&tok.access_token) {
         bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
+    Ok((id.name, tok.access_token))
+}
+
+/// `hanzo auth git-credential <get|store|erase>` — git credential helper for the
+/// Factory, which takes the IAM access token as the password. Every other host is
+/// ignored, and nothing is written to disk or git config.
+pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) -> Result<()> {
+    if op != GitCredentialOp::Get || !asks_for_factory(std::io::stdin().lock())? {
+        return Ok(());
+    }
+    let (name, token) = bearer(cfg, brand).await?;
     let mut out = std::io::stdout().lock();
-    writeln!(out, "username={}", id.name)?;
-    writeln!(out, "password={}", tok.access_token)?;
+    writeln!(out, "username={name}")?;
+    writeln!(out, "password={token}")?;
     Ok(())
 }
 
@@ -366,7 +372,7 @@ async fn write_ssh_certificates_locked(
 }
 
 /// `hanzo auth ssh-cert` — [`mint_ssh_cert`], report it, and optionally
-/// configure `~/.ssh/config` for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo`.
+/// configure `~/.ssh/config` for `ssh.hanzo.ai` and `ssh.*.hanzo`.
 pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Result<()> {
     let Minted {
         id,
@@ -1156,7 +1162,7 @@ pub(crate) fn write_certificate_atomic(cert_path: &Path, certificate: &str) -> R
 fn render_ssh_config_block(key_path: &Path, cert_path: &Path) -> String {
     format!(
         "{SSH_CONFIG_BEGIN}\n\
-Host ssh.hanzo.ai git.zt ssh.*.hanzo\n\
+Host ssh.hanzo.ai ssh.*.hanzo\n\
     IdentityFile {key}\n\
     CertificateFile {cert}\n\
     IdentitiesOnly yes\n\
@@ -1294,7 +1300,7 @@ mod tests {
         let after_first = fs::read_to_string(&cfg_path).unwrap();
         assert!(after_first.contains("Host github.com"));
         assert!(after_first.contains("IdentityFile ~/.ssh/id_github"));
-        assert!(after_first.contains("Host ssh.hanzo.ai git.zt ssh.*.hanzo"));
+        assert!(after_first.contains("Host ssh.hanzo.ai ssh.*.hanzo"));
         assert!(after_first.contains("KexAlgorithms mlkem768x25519-sha256"));
         assert_eq!(after_first.matches(SSH_CONFIG_BEGIN).count(), 1);
 

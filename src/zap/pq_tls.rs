@@ -1035,9 +1035,28 @@ pub(crate) async fn connect_pure_pq_tcp(
         .with_context(|| format!("timed out connecting to Pure-PQ ZAP endpoint {addr}"))?
         .with_context(|| format!("connecting TCP to Pure-PQ ZAP endpoint {addr}"))?;
     let _ = tcp.set_nodelay(true);
+    handshake(tcp, cfg, &bundle.server_name, addr, timeout).await
+}
 
-    let sni = ServerName::try_from(bundle.server_name.clone())
-        .map_err(|_| anyhow!("invalid Pure-PQ TLS server name {:?}", bundle.server_name))?;
+/// The same handshake over an open `tcp`.
+pub(crate) async fn connect_pure_pq(
+    tcp: TcpStream,
+    bundle: &PurePqTlsBundle,
+    timeout: Duration,
+) -> Result<TlsStream<TcpStream>> {
+    let cfg = build_pure_pq_client_config(bundle)?;
+    handshake(tcp, cfg, &bundle.server_name, &bundle.server_name, timeout).await
+}
+
+async fn handshake(
+    tcp: TcpStream,
+    cfg: Arc<ClientConfig>,
+    server_name: &str,
+    addr: &str,
+    timeout: Duration,
+) -> Result<TlsStream<TcpStream>> {
+    let sni = ServerName::try_from(server_name.to_string())
+        .map_err(|_| anyhow!("invalid Pure-PQ TLS server name {server_name:?}"))?;
     let connector = TlsConnector::from(cfg);
     let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, tcp))
         .await

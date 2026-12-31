@@ -531,24 +531,22 @@ fn main() -> std::process::ExitCode {
 
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // Early busybox / subcommand intercept for embedded pure-Rust `hanzo git-ssh`
-    // (and `hanzo-git-ssh -> hanzo` symlink) so SSH flags (`-o`, `-p`, `-i`, `-G`,
-    // `-v`, `-4`, `-6`, `--`) never collide with clap global flags and remote
-    // exit codes propagate byte-for-byte.
-    let argv0_name = raw_args
+    // git's `zap://` helper, run as `git-remote-zap` or `hanzo git-remote-zap`. It
+    // exits without joining the thread still blocked reading git.
+    let argv0 = raw_args
         .first()
-        .and_then(|s| std::path::Path::new(s).file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if matches!(argv0_name, "hanzo-git-ssh" | "hanzo-git-ssh.exe") {
-        let args = raw_args[1..].to_vec();
-        let code = run_async(move || async move { commands::git_ssh::run_cli(&args).await });
-        return std::process::ExitCode::from((code & 0xff) as u8);
-    }
-    if raw_args.get(1).map(String::as_str) == Some("git-ssh") {
-        let args = raw_args[2..].to_vec();
-        let code = run_async(move || async move { commands::git_ssh::run_cli(&args).await });
-        return std::process::ExitCode::from((code & 0xff) as u8);
+        .and_then(|s| std::path::Path::new(s).file_stem())
+        .and_then(|n| n.to_str());
+    let helper = if argv0 == Some(commands::remote::HELPER) {
+        Some(1)
+    } else if raw_args.get(1).map(String::as_str) == Some(commands::remote::HELPER) {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(skip) = helper {
+        let args = raw_args[skip..].to_vec();
+        run_async(move || async move { std::process::exit(commands::remote::run(&args).await) });
     }
 
     let tail = &raw_args[1..];

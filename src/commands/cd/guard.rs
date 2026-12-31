@@ -2098,53 +2098,13 @@ async fn try_ghcr_push(
 // ── Pre-push ZT-only Factory guard + JSONL audit log ─────────────────────────
 
 pub fn validate_pre_push_url(url: &str) -> Result<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        bail!("refusing git push: empty remote URL");
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("git://") {
-        bail!(
-            "refusing unencrypted git push to `{trimmed}`: plaintext http:// and git:// transports are forbidden; use PQ ZT SSH (git@git.hanzo.zt:<org>/<repo>.git)"
-        );
-    }
-    let host = extract_git_host(trimmed)
-        .ok_or_else(|| anyhow::anyhow!("refusing git push: cannot parse host from `{trimmed}`"))?;
-    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lc == "github.com" || host_lc.ends_with(".github.com") {
-        bail!("refusing to push to GitHub ({host_lc}): Hanzo Factory over ZT (`*.hanzo.zt` / `git.zt`) is the only permitted push destination");
-    }
-    if host_lc == "git.zt"
-        || host_lc == "factory.hanzo.zt"
-        || host_lc.ends_with(".hanzo.zt")
-        || host_lc == "git-ssh.hanzo.svc"
-    {
-        return Ok(host_lc);
+    if url.trim().starts_with("zap://git.zt/") {
+        return Ok("git.zt".to_string());
     }
     bail!(
-        "refusing to push to non-ZT remote (`{trimmed}` -> `{host_lc}`): only Hanzo Zero Trust native fabric (`git.hanzo.zt` / `ssh.hanzo.zt` / `git.zt`) is permitted"
+        "refusing git push to `{}`: the Factory (zap://git.zt/<org>/<repo>) is the only destination; `hanzo link git` sets it up",
+        url.trim()
     )
-}
-
-fn extract_git_host(url: &str) -> Option<String> {
-    if let Some(rest) = url
-        .strip_prefix("ssh://")
-        .or_else(|| url.strip_prefix("https://"))
-    {
-        let authority = rest.split('/').next()?;
-        let hostport = authority.rsplit('@').next()?;
-        let host = hostport.split(':').next()?;
-        if !host.is_empty() {
-            return Some(host.to_string());
-        }
-    } else if let Some((lhs, _)) = url.split_once(':') {
-        if !lhs.contains('/') {
-            let host = lhs.rsplit('@').next()?;
-            if !host.is_empty() {
-                return Some(host.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn run_pre_push(root: &Path, remote: &str, url: &str, as_json: bool) -> Result<()> {
@@ -2327,13 +2287,17 @@ mod tests {
 
     #[test]
     fn pre_push_url_validation_allows_only_zt_factory() {
-        assert!(validate_pre_push_url("git@git.hanzo.zt:hanzoai/cli.git").is_ok());
-        assert!(validate_pre_push_url("ssh://git@ssh.hanzo.zt:2222/hanzo-inc/universe.git").is_ok());
-        assert!(validate_pre_push_url("git@git.zt:hanzoai/cli.git").is_ok());
-        assert!(validate_pre_push_url("git@github.com:example/repo.git").is_err());
-        assert!(validate_pre_push_url("https://github.com/example/repo.git").is_err());
-        assert!(validate_pre_push_url("http://git.hanzo.zt/hanzoai/cli.git").is_err());
-        assert!(validate_pre_push_url("git://git.hanzo.zt/hanzoai/cli.git").is_err());
+        assert!(validate_pre_push_url("zap://git.zt/hanzoai/cli.git").is_ok());
+        for bad in [
+            "",
+            "git@git.zt:hanzoai/cli.git",
+            "git@github.com:example/repo.git",
+            "https://github.com/example/repo.git",
+            "http://git.hanzo.zt/hanzoai/cli.git",
+            "zap://git.zt.evil.com/hanzoai/cli.git",
+        ] {
+            assert!(validate_pre_push_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -32,11 +32,15 @@ const MSG_OP_REQUEST: u16 = 0x82;
 const MSG_OP_RESPONSE: u16 = 0x83;
 const MSG_STREAM_FRAME: u16 = 0x84;
 
-const EDGE_FLAG_STREAMING: u32 = 1 << 2;
-const STREAM_FLAG_END: u32 = 1 << 1;
+pub(crate) const EDGE_FLAG_STREAMING: u32 = 1 << 2;
+pub(crate) const STREAM_FLAG_DATA: u32 = 1 << 0;
+pub(crate) const STREAM_FLAG_END: u32 = 1 << 1;
+pub(crate) const STREAM_FLAG_CANCEL: u32 = 1 << 2;
 
 /// Fixed root object layouts (matching `lux.network/zap` / `zap-proto.io/zip`).
+const OP_REQ_EDGE_FLAGS: usize = 4;
 const OP_REQ_OP_ID: usize = 16;
+const OP_REQ_STREAM_ID: usize = 40;
 const OP_REQ_HEADERS: usize = 48;
 const OP_REQ_PAYLOAD: usize = 56;
 const OP_REQ_SLOTS: usize = 64;
@@ -46,7 +50,9 @@ const OP_RESP_EDGE_FLAGS: usize = 4;
 const OP_RESP_PAYLOAD: usize = 16;
 const OP_RESP_SLOTS: usize = 24;
 
+const SF_SEQ: usize = 0;
 const SF_FLAGS: usize = 8;
+const SF_STREAM_ID: usize = 16;
 const SF_DATA: usize = 24;
 const SF_SLOTS: usize = 32;
 
@@ -707,14 +713,14 @@ where
     Ok((status, first_payload.to_vec()))
 }
 
-async fn write_frame<S: AsyncWrite + Unpin>(conn: &mut S, frame: &[u8]) -> Result<()> {
+pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(conn: &mut S, frame: &[u8]) -> Result<()> {
     conn.write_all(&(frame.len() as u32).to_be_bytes()).await?;
     conn.write_all(frame).await?;
     conn.flush().await?;
     Ok(())
 }
 
-async fn read_frame<S: AsyncRead + Unpin>(conn: &mut S) -> Result<Vec<u8>> {
+pub(crate) async fn read_frame<S: AsyncRead + Unpin>(conn: &mut S) -> Result<Vec<u8>> {
     let mut prefix = [0u8; 4];
     conn.read_exact(&mut prefix).await?;
     let n = u32::from_be_bytes(prefix);
@@ -753,6 +759,17 @@ pub(crate) fn encode_op_request(
     payload: &[u8],
 ) -> Vec<u8> {
     let op_id = format!("{method} {target}");
+    encode_op(&op_id, "", 0, headers, payload)
+}
+
+/// An `OpRequest (0x82)` for `op_id`; `stream` names its `StreamFrame`s.
+pub(crate) fn encode_op(
+    op_id: &str,
+    stream: &str,
+    edge_flags: u32,
+    headers: &[(&str, String)],
+    payload: &[u8],
+) -> Vec<u8> {
     let hdr_bytes = encode_binary_headers(headers);
 
     let mut f =
@@ -765,11 +782,37 @@ pub(crate) fn encode_op_request(
 
     let obj = f.len();
     f.resize(obj + OP_REQ_SLOTS, 0);
+    f[obj + OP_REQ_EDGE_FLAGS..obj + OP_REQ_EDGE_FLAGS + 4]
+        .copy_from_slice(&edge_flags.to_le_bytes());
 
     put_var(&mut f, obj + OP_REQ_OP_ID, op_id.as_bytes());
+    put_var(&mut f, obj + OP_REQ_STREAM_ID, stream.as_bytes());
     put_var(&mut f, obj + OP_REQ_HEADERS, &hdr_bytes);
     put_var(&mut f, obj + OP_REQ_PAYLOAD, payload);
+    seal(f)
+}
 
+/// A `StreamFrame (0x84)`.
+pub(crate) fn encode_stream_frame(stream: &str, seq: u64, flags: u32, data: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(HEADER + SF_SLOTS + stream.len() + data.len() + 8);
+    f.extend_from_slice(MAGIC);
+    f.extend_from_slice(&VERSION_2.to_le_bytes());
+    f.extend_from_slice(&(MSG_STREAM_FRAME << 8).to_le_bytes());
+    f.extend_from_slice(&(HEADER as u32).to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes());
+
+    let obj = f.len();
+    f.resize(obj + SF_SLOTS, 0);
+    f[obj + SF_SEQ..obj + SF_SEQ + 8].copy_from_slice(&seq.to_le_bytes());
+    f[obj + SF_FLAGS..obj + SF_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+
+    put_var(&mut f, obj + SF_STREAM_ID, stream.as_bytes());
+    put_var(&mut f, obj + SF_DATA, data);
+    seal(f)
+}
+
+/// Pad to 8 bytes and write the frame size into the header.
+fn seal(mut f: Vec<u8>) -> Vec<u8> {
     let padded = (f.len() + 7) & !7;
     f.resize(padded, 0);
     let size = f.len() as u32;
@@ -824,7 +867,7 @@ pub(crate) fn decode_op_response(f: &[u8]) -> Result<(u16, u32, &[u8])> {
 }
 
 /// Zero-copy decode of a `StreamFrame (0x84)` into `(flags, data)`.
-fn decode_stream_frame(f: &[u8]) -> Result<(u32, &[u8])> {
+pub(crate) fn decode_stream_frame(f: &[u8]) -> Result<(u32, &[u8])> {
     let (root, size) = parse_op_header(f, MSG_STREAM_FRAME, SF_SLOTS)?;
     let flags = u32::from_le_bytes([
         f[root + SF_FLAGS],

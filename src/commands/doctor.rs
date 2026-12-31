@@ -530,52 +530,40 @@ pub(crate) fn check_permissions_and_state(
     checks
 }
 
-/// Inspect (and optionally configure with `--fix`) `git-ssh` as git's
-/// `core.sshCommand`, the PQ transport to the Factory.
-pub(crate) fn check_git_ssh_config(home: &Path, fix: bool) -> DiagnosticCheck {
-    if crate::commands::git_ssh::is_git_ssh_configured(home) {
-        return DiagnosticCheck {
-            id: "permissions.git_ssh_config".into(),
-            category: "permissions".into(),
-            status: DiagnosticStatus::Pass,
-            summary: "PQ Git SSH transport ready (core.sshCommand)".into(),
-            fixable: false,
-            fixed: false,
-            detail: "git runs `hanzo git-ssh` for SSH remotes".into(),
-        };
+/// Whether git reaches the Factory over ZAP; `--fix` sets it up.
+pub(crate) fn check_git_remote(home: &Path, fix: bool) -> DiagnosticCheck {
+    use crate::commands::remote;
+    let mut fixed = false;
+    let mut error = None;
+    if fix && !remote::configured(home) {
+        match remote::configure(home) {
+            Ok(()) => fixed = true,
+            Err(e) => error = Some(format!("{e:#}")),
+        }
     }
-    if fix {
-        let hanzo_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hanzo"));
-        match crate::commands::git_ssh::ensure_git_ssh_config(home, &hanzo_bin) {
-            Ok(_) => DiagnosticCheck {
-                id: "permissions.git_ssh_config".into(),
-                category: "permissions".into(),
-                status: DiagnosticStatus::Pass,
-                summary: "Configured PQ Git SSH transport (core.sshCommand)".into(),
-                fixable: true,
-                fixed: true,
-                detail: "Set core.sshCommand to `hanzo git-ssh` in ~/.gitconfig".into(),
-            },
-            Err(e) => DiagnosticCheck {
-                id: "permissions.git_ssh_config".into(),
-                category: "permissions".into(),
-                status: DiagnosticStatus::Fail,
-                summary: "Failed to configure PQ Git SSH transport".into(),
-                fixable: true,
-                fixed: false,
-                detail: format!("{e:#}"),
-            },
-        }
-    } else {
-        DiagnosticCheck {
-            id: "permissions.git_ssh_config".into(),
-            category: "permissions".into(),
-            status: DiagnosticStatus::Warn,
-            summary: "git does not run `hanzo git-ssh`".into(),
-            fixable: true,
-            fixed: false,
-            detail: "Run 'hanzo doctor --fix' (or `hanzo link git`) to set core.sshCommand".into(),
-        }
+    let ready = remote::configured(home);
+    let (status, summary) = match (ready, &error) {
+        (true, _) => (DiagnosticStatus::Pass, "git reaches zap://git.zt/"),
+        (false, Some(_)) => (
+            DiagnosticStatus::Fail,
+            "git could not be set up for zap://git.zt/",
+        ),
+        (false, None) => (DiagnosticStatus::Warn, "git does not reach zap://git.zt/"),
+    };
+    DiagnosticCheck {
+        id: "permissions.git_remote".into(),
+        category: "permissions".into(),
+        status,
+        summary: summary.into(),
+        fixable: !ready || fixed,
+        fixed,
+        detail: error.unwrap_or_else(|| {
+            if ready {
+                format!("insteadOf rules set; {} is on PATH", remote::HELPER)
+            } else {
+                format!("run 'hanzo link git'; {} must be on PATH", remote::HELPER)
+            }
+        }),
     }
 }
 
@@ -1291,7 +1279,7 @@ pub async fn run(
     let hanzo_home = home.join(".hanzo");
     let state_dir = runtime::jobs::state_dir();
     checks.extend(check_permissions_and_state(&hanzo_home, &state_dir, fix));
-    checks.push(check_git_ssh_config(&home, fix));
+    checks.push(check_git_remote(&home, fix));
 
     // Local 3-layer lifecycle diagnostics
     if let Ok(local_diag) = crate::commands::lifecycle::doctor_checks(cfg).await {
@@ -1737,21 +1725,6 @@ mod tests {
         assert_eq!(cur_after[1].status, DiagnosticStatus::Pass);
         assert!(cur_after[1].fixed);
         assert!(!cursor.exists());
-
-        // git-ssh config check before & after --fix.
-        let git_before = check_git_ssh_config(dir.path(), false);
-        assert_eq!(git_before.status, DiagnosticStatus::Warn);
-        assert!(git_before.fixable && !git_before.fixed);
-
-        let git_after = check_git_ssh_config(dir.path(), true);
-        assert_eq!(git_after.status, DiagnosticStatus::Pass);
-        assert!(git_after.fixed);
-
-        let git_again = check_git_ssh_config(dir.path(), false);
-        assert_eq!(git_again.status, DiagnosticStatus::Pass);
-        assert!(!git_again.fixable);
-        let global_cfg = std::fs::read_to_string(dir.path().join(".gitconfig")).unwrap();
-        assert!(global_cfg.contains("git-ssh"));
     }
 
     #[tokio::test]

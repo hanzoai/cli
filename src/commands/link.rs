@@ -334,27 +334,15 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     // shell with it.
     join_zt(&caller, opts.json).await;
 
-    // One unified ZT tunnel for git.zt (127.0.0.1:2224), *.zt SSH/SOCKS5
-    // (127.0.0.1:1085), and bound service hosting — reuses an existing listener
-    // if already up. Held for the lifetime of `hanzo link`.
-    let _unified_tunnel = match fabric::ensure_unified_tunnel(
-        cfg,
-        &caller,
-        &Signer::default(),
-        false,
-    )
-    .await
+    // One unified ZT tunnel: *.zt SOCKS5 (127.0.0.1:1085) and bound service
+    // hosting — reuses an existing listener if already up. Held for the lifetime of `hanzo link`.
+    let _unified_tunnel = match fabric::ensure_unified_tunnel(cfg, &Signer::default(), false).await
     {
         Ok(t) => {
             if !opts.json {
                 let suffix = if t.reused { " (reused)" } else { "" };
-                match t.socks_port {
-                    Some(socks) => println!(
-                        "{} git.zt (127.0.0.1:{}) + *.zt SSH/SOCKS5 (127.0.0.1:{socks}){suffix}",
-                        "→".green(),
-                        t.git_port,
-                    ),
-                    None => println!("{} git.zt (127.0.0.1:{}){suffix}", "→".green(), t.git_port,),
+                if let Some(socks) = t.socks_port {
+                    println!("{} *.zt SOCKS5 (127.0.0.1:{socks}){suffix}", "→".green());
                 }
             }
             Some(t)
@@ -943,6 +931,7 @@ pub(super) async fn stopped() {
 
 pub(crate) mod fabric;
 use fabric::join;
+pub(crate) use fabric::socks;
 pub use fabric::{connect_git, connect_ssh, dial_stdio, publish, rm, status, Signer};
 
 #[cfg(test)]

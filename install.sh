@@ -544,6 +544,12 @@ if [ -n "$DELEGATE" ]; then
   printf '%s: installed %s (the same build, second name)\n' "$BIN" "$PREFIX/$DELEGATE$ext"
 fi
 
+# git finds its zap:// helper by name on PATH; the binary answers to it.
+if [ "$BIN" = hanzo ]; then
+  ln -sf "$BIN$ext" "$PREFIX/git-remote-zap$ext" 2>/dev/null \
+    || cp "$PREFIX/$BIN$ext" "$PREFIX/git-remote-zap$ext"
+fi
+
 # Retire only the symlink this installer used to create for the CLI. A real
 # network-node executable (or a link to hanzod) is never removed.
 if [ "$BIN" = hanzo ] && [ "$DELEGATE" = hanzo-cli ] && [ -L "$PREFIX/hanzo-node$ext" ]; then

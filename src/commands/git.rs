@@ -929,6 +929,7 @@ pub(crate) fn resolve_repo_name(
 }
 
 /// Extract the repository name from any git remote URL:
+/// - `zap://git.zt/hanzoai/cli.git`
 /// - `git@git.zt:hanzoai/cli.git`
 /// - `ssh://git@git.hanzo.zt:2222/hanzoai/cli.git`
 /// - `https://factory.hanzo.ai/hanzoai/cli.git`
