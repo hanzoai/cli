@@ -144,7 +144,7 @@ impl Default for CloudArgs {
     }
 }
 
-pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> Result<()> {
+pub(crate) async fn run(cfg: &mut Config, input: SessionArgs) -> Result<()> {
     let SessionArgs {
         local: args,
         remote,
@@ -207,7 +207,6 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs, desktop: bool) -> 
     let mut body = json!({
         "prompt": task,
         "tool": backend.as_str(),
-        "desktop": desktop,
         "requestId": remote
             .idempotency_key
             .clone()
@@ -776,7 +775,6 @@ mod tests {
         let mut body = json!({
             "prompt": "fix the tests",
             "tool": "gen",
-            "desktop": false,
             "requestId": "auto-placeholder",
         });
         apply_cloud_create_controls(&mut body, &parsed.session.remote, None, None).unwrap();
@@ -790,7 +788,6 @@ mod tests {
         let mut unset_body = json!({
             "prompt": "fix the tests",
             "tool": "gen",
-            "desktop": false,
             "requestId": "cli-default",
         });
         apply_cloud_create_controls(&mut unset_body, &unset.session.remote, None, None).unwrap();

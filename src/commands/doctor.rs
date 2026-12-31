@@ -1597,7 +1597,7 @@ pub(crate) fn diagnose_beat_log(
         if let Some((beat_org, _)) = beat_id.split_once('/') {
             if beat_org != active_org {
                 out.push(format!(
-                    "WARN Machine Link: background beat is running under `{beat_id}` (org `{beat_org}`), which differs from active org `{active_org}` ({}) — machines only appear in the org they beat into; sign in to `{active_org}` and restart beat/hanzod",
+                    "WARN Machine Link: background beat is running under `{beat_id}` (org `{beat_org}`), which differs from active org `{active_org}` ({}) — machines only appear in the org they beat into; sign in to `{active_org}` and restart `hanzo link`/hanzod",
                     active_identity.unwrap_or(active_org),
                 ));
                 return out;

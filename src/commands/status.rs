@@ -7,7 +7,7 @@
 //!
 //! | surface        | route                              | rows       | the command it is |
 //! |----------------|------------------------------------|------------|-------------------|
-//! | clusters       | `GET /v1/compute/k8s/clusters`     | `clusters` | `hanzo compute k8s clusters list` |
+//! | clusters       | `GET /v1/compute/k8s/clusters`     | `clusters` | `hanzo cloud compute k8s clusters list` |
 //! | applications   | `GET /v1/cd/applications`          | `items` (argocd) | `hanzo cd applications list`     |
 //! | compute nodes  | `GET /v1/fleet/workers`            | `workers`  | `hanzo devices` |
 //!

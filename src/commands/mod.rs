@@ -60,7 +60,7 @@ pub mod zoo_open_render;
 pub mod zoo_render;
 pub mod zoo_types;
 
-// The one coding/agent orchestrator, behind `hanzo dev` and `hanzo agent desktop`.
+// The one coding/agent orchestrator, behind bare `hanzo` and `hanzo dev`.
 pub mod cloud_sessions;
 pub mod daemon;
 pub mod dev;

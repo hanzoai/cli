@@ -158,10 +158,10 @@ fn generated_cloud_products_resolve_under_cloud_and_absorbed_canonical_nouns() {
     let hand = Cli::command();
     let merged = commands::product::augment(hand.clone());
 
-    // Absorbed under canonical noun `agent`
+    // Mounted under `cloud`, like every product no local command owns
     let m = merged
         .clone()
-        .try_get_matches_from(["hanzo", "agent", "list"])
+        .try_get_matches_from(["hanzo", "cloud", "agent", "list"])
         .unwrap();
     assert!(commands::product::resolve(&hand, &m).is_some());
 
@@ -321,7 +321,7 @@ fn mcp_rsi_bot_inbox_prompt_are_top_level() {
         ["hanzo", "mcp", "--transport", "stdio"].as_slice(),
         ["hanzo", "mcp", "doctor", "--fix"].as_slice(),
         ["hanzo", "mcp", "install", "all", "--dry-run"].as_slice(),
-        ["hanzo", "agent", "autopilot", "schema"].as_slice(),
+        ["hanzo", "autopilot", "schema"].as_slice(),
         ["hanzo", "rsi", "matrix", "--json"].as_slice(),
         ["hanzo", "bot", "status"].as_slice(),
         ["hanzo", "inbox", "list", "--json"].as_slice(),
@@ -393,13 +393,13 @@ fn devices_gpus_vm_runner_and_link_are_top_level() {
         );
     }
 
-    // Absorbed generated `/v1/compute/clusters` resolves directly under `hanzo compute`.
+    // Absorbed generated `/v1/compute/clusters` resolves under `hanzo cloud compute`.
     let m = merged
-        .try_get_matches_from(["hanzo", "compute", "clusters", "list"])
-        .expect("absorbed `hanzo compute clusters list` parses");
+        .try_get_matches_from(["hanzo", "cloud", "compute", "clusters", "list"])
+        .expect("absorbed `hanzo cloud compute clusters list` parses");
     let Some(commands::product::Resolved::Leaf { op, .. }) = commands::product::resolve(&hand, &m)
     else {
-        panic!("`hanzo compute clusters list` must resolve to /v1/compute/clusters")
+        panic!("`hanzo cloud compute clusters list` must resolve to /v1/compute/clusters")
     };
     assert_eq!(op.path, "/v1/compute/clusters");
 }

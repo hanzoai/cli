@@ -420,12 +420,7 @@ pub async fn run_target(cfg: &mut Config, target: String, args: Vec<String>) -> 
         if t == "dev" {
             session_args.local.backend = None;
         }
-        return crate::commands::dev::session(
-            cfg,
-            session_args,
-            crate::commands::dev::Target::Repo,
-        )
-        .await;
+        return crate::commands::dev::session(cfg, session_args).await;
     }
 
     // 5. Local executable on PATH (`hanzo run make test`, `hanzo run kubectl logs -f deploy/api`)

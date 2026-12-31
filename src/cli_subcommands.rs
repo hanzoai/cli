@@ -193,17 +193,6 @@ pub(crate) enum MemoryCommands {
     },
 }
 
-// ── `hanzo agent` ────────────────────────────────────────────────────────────
-
-#[derive(Subcommand)]
-pub(crate) enum AgentCommands {
-    /// Surgical autopilot (`decontam`, `cache-key`, `verify-budget`, `schema`)
-    #[command(disable_help_flag = true)]
-    Autopilot(commands::forward::Forward),
-    /// Point an agent at the desktop and browser instead of the repo
-    Desktop(Box<commands::cloud_sessions::SessionArgs>),
-}
-
 #[derive(Subcommand)]
 pub(crate) enum McpCommands {
     /// Diagnose MCP clients, native computer control, ZAP router, and browser extension
@@ -298,15 +287,7 @@ pub(crate) enum BotCommands {
     },
 }
 
-// ── `hanzo compute`, `runner` ──────────────────────────────────────────────────────────
-
-#[derive(Subcommand)]
-pub(crate) enum ComputeCommands {
-    /// Live telemetry inspector and cluster dashboard for GPU inference cluster & models
-    Monitor(commands::monitor::Args),
-    /// Keep this machine present in the fleet: one beat every 30s, no shell, no session
-    Beat,
-}
+// ── `hanzo runner` ───────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
 pub(crate) enum RunnerCommands {
