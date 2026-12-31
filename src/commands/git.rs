@@ -931,7 +931,6 @@ pub(crate) fn resolve_repo_name(
 /// Extract the repository name from any git remote URL:
 /// - `zap://git.zt/hanzoai/cli.git`
 /// - `git@git.zt:hanzoai/cli.git`
-/// - `ssh://git@git.hanzo.zt:2222/hanzoai/cli.git`
 /// - `https://factory.hanzo.ai/hanzoai/cli.git`
 /// - `https://api.hanzo.ai/v1/git/hanzoai/project/cli.git`
 pub(crate) fn parse_repo_from_remote_url(remote: &str) -> Result<String> {
@@ -1244,7 +1243,6 @@ mod tests {
         for (url, expected) in [
             ("git@git.zt:hanzoai/cli.git", "cli"),
             ("git@git.hanzo.ai:hanzoai/cli", "cli"),
-            ("ssh://git@git.hanzo.zt:2222/hanzoai/cloud.git", "cloud"),
             ("https://factory.hanzo.ai/hanzoai/engine.git", "engine"),
             ("https://api.hanzo.ai/v1/git/hanzoai/proj/widgets.git", "widgets"),
             ("https://factory.hanzo.ai/hanzoai/.github.git", ".github"),

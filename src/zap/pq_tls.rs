@@ -46,6 +46,7 @@ const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0
 const OID_ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
 
 /// Resolved Pure-PQ mTLS 1.3 bundle paths for Hanzo's ONE PQ CA.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,6 +535,8 @@ struct ParsedMlDsaCert {
     not_before_unix: i64,
     not_after_unix: i64,
     public_key: MlDsaPublicKey,
+    /// basicConstraints `cA` (RFC 5280 4.2.1.9).
+    ca: bool,
 }
 
 fn parse_mldsa_cert_der(der: &[u8]) -> Result<ParsedMlDsaCert> {
@@ -588,11 +591,13 @@ fn parse_mldsa_cert_der(der: &[u8]) -> Result<ParsedMlDsaCert> {
 
     // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3].
     let mut san_dns_names = Vec::new();
+    let mut ca = false;
     while !cur.is_empty() {
         let (field, next) = read_der_tlv(cur)?;
         cur = next;
         if field.tag == 0xA3 {
             extract_san_dns_names(field.value, &mut san_dns_names);
+            ca = is_ca(field.value);
         }
     }
 
@@ -607,6 +612,7 @@ fn parse_mldsa_cert_der(der: &[u8]) -> Result<ParsedMlDsaCert> {
         not_before_unix,
         not_after_unix,
         public_key,
+        ca,
     })
 }
 
@@ -687,50 +693,54 @@ fn extract_common_name(name_val: &[u8]) -> Option<String> {
     None
 }
 
-fn extract_san_dns_names(ext_wrapper: &[u8], out: &mut Vec<String>) {
-    let Ok((exts_seq, _)) = read_der_tlv(ext_wrapper) else {
-        return;
-    };
+/// The `extnValue` contents of extension `id` in a `[3] Extensions` wrapper.
+fn extension<'a>(ext_wrapper: &'a [u8], id: &[u8]) -> Option<&'a [u8]> {
+    let (exts_seq, _) = read_der_tlv(ext_wrapper).ok()?;
     let mut cur = exts_seq.value;
     while !cur.is_empty() {
-        let Ok((ext_seq, next)) = read_der_tlv(cur) else {
-            break;
-        };
+        let (ext_seq, next) = read_der_tlv(cur).ok()?;
         cur = next;
         let Ok((oid, rem)) = read_der_tlv(ext_seq.value) else {
             continue;
         };
-        if oid.tag != 0x06 || oid.value != OID_SUBJECT_ALT_NAME {
+        if oid.tag != 0x06 || oid.value != id {
             continue;
         }
-        let Ok((maybe_crit, rem2)) = read_der_tlv(rem) else {
-            continue;
-        };
+        let (maybe_crit, rem2) = read_der_tlv(rem).ok()?;
         let oct = if maybe_crit.tag == 0x01 {
-            match read_der_tlv(rem2) {
-                Ok((v, _)) => v,
-                Err(_) => continue,
-            }
+            read_der_tlv(rem2).ok()?.0
         } else {
             maybe_crit
         };
-        if oct.tag != 0x04 {
-            continue;
-        }
-        let Ok((gn_seq, _)) = read_der_tlv(oct.value) else {
-            continue;
+        return (oct.tag == 0x04).then_some(oct.value);
+    }
+    None
+}
+
+fn is_ca(ext_wrapper: &[u8]) -> bool {
+    extension(ext_wrapper, OID_BASIC_CONSTRAINTS)
+        .and_then(|v| read_der_tlv(v).ok())
+        .and_then(|(seq, _)| read_der_tlv(seq.value).ok())
+        .is_some_and(|(flag, _)| flag.tag == 0x01 && flag.value != [0])
+}
+
+fn extract_san_dns_names(ext_wrapper: &[u8], out: &mut Vec<String>) {
+    let Some(value) = extension(ext_wrapper, OID_SUBJECT_ALT_NAME) else {
+        return;
+    };
+    let Ok((gn_seq, _)) = read_der_tlv(value) else {
+        return;
+    };
+    let mut cur = gn_seq.value;
+    while !cur.is_empty() {
+        let Ok((gn, next)) = read_der_tlv(cur) else {
+            break;
         };
-        let mut gcur = gn_seq.value;
-        while !gcur.is_empty() {
-            let Ok((gn, gnext)) = read_der_tlv(gcur) else {
-                break;
-            };
-            gcur = gnext;
-            // GeneralName [2] IMPLICIT IA5String (dNSName)
-            if gn.tag == 0x82 {
-                if let Ok(dns) = std::str::from_utf8(gn.value) {
-                    out.push(dns.to_ascii_lowercase());
-                }
+        cur = next;
+        // GeneralName [2] IMPLICIT IA5String (dNSName)
+        if gn.tag == 0x82 {
+            if let Ok(dns) = std::str::from_utf8(gn.value) {
+                out.push(dns.to_ascii_lowercase());
             }
         }
     }
@@ -802,7 +812,8 @@ impl MlDsaServerCertVerifier {
                 break;
             }
             let Some(next) = intermediates.iter().find(|inter| {
-                current.issuer_raw == inter.subject_raw
+                inter.ca
+                    && current.issuer_raw == inter.subject_raw
                     && current.sig_alg == inter.public_key.alg()
                     && inter
                         .public_key
@@ -1072,4 +1083,57 @@ async fn handshake(
         bail!("Pure-PQ mTLS 1.3 requires MLKEM1024; peer {addr} negotiated {negotiated:?}");
     }
     Ok(tls_stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cert(name: u8, ca: bool, issuer: u8) -> ParsedMlDsaCert {
+        let key = |n: u8| ml_dsa_65::KG::keygen_from_seed(&[n; 32]);
+        let tbs_raw = vec![name, issuer];
+        let sig_bytes = MlDsaPrivateKey::Dsa65(key(issuer).1)
+            .sign_pure(&tbs_raw)
+            .unwrap();
+        ParsedMlDsaCert {
+            tbs_raw,
+            sig_alg: MlDsaAlg::Dsa65,
+            sig_bytes,
+            issuer_raw: vec![issuer],
+            subject_raw: vec![name],
+            subject_cn: None,
+            san_dns_names: Vec::new(),
+            not_before_unix: 0,
+            not_after_unix: i64::MAX,
+            public_key: MlDsaPublicKey::Dsa65(key(name).0),
+            ca,
+        }
+    }
+
+    #[test]
+    fn only_a_ca_signs_a_certificate() {
+        let v = MlDsaServerCertVerifier {
+            roots: vec![cert(1, true, 1)],
+        };
+        let leaf = cert(3, false, 2);
+        v.verify_chain_to_root(&leaf, &[cert(2, true, 1)], 1)
+            .unwrap();
+        assert!(v
+            .verify_chain_to_root(&leaf, &[cert(2, false, 1)], 1)
+            .is_err());
+    }
+
+    #[test]
+    fn basic_constraints_names_a_ca() {
+        // [3] contents: SEQUENCE { SEQUENCE { OID, OCTET STRING { SEQUENCE { TRUE } } } }
+        let ext = [
+            0x30, 0x0E, 0x30, 0x0C, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x04, 0x05, 0x30, 0x03, 0x01,
+            0x01, 0xFF,
+        ];
+        assert!(is_ca(&ext));
+        let empty = [
+            0x30, 0x0B, 0x30, 0x09, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x04, 0x02, 0x30, 0x00,
+        ];
+        assert!(!is_ca(&empty));
+    }
 }

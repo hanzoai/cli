@@ -27,6 +27,9 @@ const HOST: &str = "git.zt";
 const SERVICE: &str = "git.hanzo.zt";
 /// Cloud's native ZAP listener.
 const PORT: u16 = 9653;
+/// The longest a stream lasts (cloud `sdk/plane/duplex.go`).
+const LIMIT: Duration = Duration::from_secs(30 * 60);
+const NO_BUNDLE: &str = "no Hanzo PQ mTLS bundle: set HANZO_PQ_TLS_DIR to tls.crt, tls.key, ca.crt";
 const BASE: &str = "zap://git.zt/";
 const INSTEAD: &str = "url.zap://git.zt/.insteadOf";
 /// Factory URLs git rewrites to [`BASE`].
@@ -56,7 +59,7 @@ async fn serve(args: &[String]) -> Result<()> {
         .get(1)
         .or_else(|| args.first())
         .ok_or_else(|| anyhow!("usage: {HELPER} <remote> <url>"))?;
-    let target = Target::parse(url)?;
+    let repo = repository(url)?;
     loop {
         // std's buffer is the one tokio's stdin drains, so nothing git sends is lost.
         let mut line = String::new();
@@ -73,48 +76,31 @@ async fn serve(args: &[String]) -> Result<()> {
                     Some("git-receive-pack") => "git.receive",
                     _ => bail!("unsupported command `{command}`"),
                 };
-                let conn = open(&target, op).await?;
+                let conn = open(&repo, op).await?;
                 out.write_all(b"\n")?;
                 out.flush()?;
-                return pump(conn, tokio::io::stdin(), tokio::io::stdout()).await;
+                let stream = pump(conn, tokio::io::stdin(), tokio::io::stdout());
+                return tokio::time::timeout(LIMIT, stream)
+                    .await
+                    .with_context(|| format!("{op}: no end from {HOST} in {LIMIT:?}"))?;
             }
         }
         out.flush()?;
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Target {
-    port: u16,
-    repo: String,
-}
-
-impl Target {
-    fn parse(url: &str) -> Result<Self> {
-        let rest = url
-            .strip_prefix("zap://")
-            .ok_or_else(|| anyhow!("not a zap:// URL: {url}"))?;
-        let (authority, path) = rest
-            .split_once('/')
-            .ok_or_else(|| anyhow!("no repository in {url}"))?;
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) => (h, p.parse().context("port")?),
-            None => (authority, PORT),
-        };
-        if host != HOST {
-            bail!("refusing {host}: the Factory is {HOST}");
-        }
-        let path = path.trim_matches('/');
-        let repo = path.strip_suffix(".git").unwrap_or(path);
-        let parts: Vec<&str> = repo.split('/').collect();
-        if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
-            bail!("expected {BASE}<org>[/<project>]/<repo>, got {url}");
-        }
-        Ok(Self {
-            port,
-            repo: repo.to_string(),
-        })
+/// The repository a `zap://git.zt/` URL names. The URL carries no port.
+fn repository(url: &str) -> Result<String> {
+    let path = url
+        .strip_prefix(BASE)
+        .ok_or_else(|| anyhow!("refusing {url}: the Factory is {BASE}"))?
+        .trim_matches('/');
+    let repo = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = repo.split('/').collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
+        bail!("expected {BASE}<org>[/<project>]/<repo>, got {url}");
     }
+    Ok(repo.to_string())
 }
 
 /// The open's payload: each of `repo` and `token` behind its `u16` LE length.
@@ -130,17 +116,18 @@ fn payload(repo: &str, token: &str) -> Result<Vec<u8>> {
 
 /// Dial the Factory, send the op, and return the stream once it is accepted.
 async fn open(
-    target: &Target,
+    repo: &str,
     op: &str,
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-    let bundle = pq_tls::discover_pq_tls_bundle()
-        .context("no Hanzo PQ mTLS bundle: set HANZO_PQ_TLS_DIR to tls.crt, tls.key, ca.crt")?;
+    let mut bundle = pq_tls::discover_pq_tls_bundle().context(NO_BUNDLE)?;
+    // The token goes only to a certificate naming the Factory, never the shared mesh name.
+    bundle.server_name = SERVICE.to_string();
     let mut cfg = Config::load(None)?;
     let (_, token) = auth::bearer(&mut cfg, DEFAULT_BRAND).await?;
-    let tcp = link::socks(SERVICE, target.port).await?;
+    let tcp = link::socks(SERVICE, PORT).await?;
     let mut conn = pq_tls::connect_pure_pq(tcp, &bundle, TIMEOUT).await?;
 
-    let body = payload(&target.repo, &token)?;
+    let body = payload(repo, &token)?;
     let request = zap::encode_op(op, STREAM, zap::EDGE_FLAG_STREAMING, &[], &body);
     zap::write_frame(&mut conn, &request).await?;
 
@@ -149,11 +136,7 @@ async fn open(
         .with_context(|| format!("{op}: no answer from {HOST}"))??;
     let (status, _, payload) = zap::decode_op_response(&reply)?;
     if status != 200 {
-        bail!(
-            "{op} {}: {status} {}",
-            target.repo,
-            String::from_utf8_lossy(payload)
-        );
+        bail!("{op} {repo}: {status} {}", String::from_utf8_lossy(payload));
     }
     Ok(conn)
 }
@@ -207,7 +190,7 @@ where
     }
 }
 
-fn gitconfig(home: &Path, args: &[&str]) -> Result<(bool, String)> {
+fn config(home: &Path, args: &[&str]) -> Result<(bool, String)> {
     let out = Command::new("git")
         .args(["config", "--file"])
         .arg(home.join(".gitconfig"))
@@ -222,11 +205,11 @@ fn gitconfig(home: &Path, args: &[&str]) -> Result<(bool, String)> {
 
 /// Whether `core.sshCommand` still names the removed `git-ssh`.
 fn stale(home: &Path) -> bool {
-    gitconfig(home, &["--get", "core.sshCommand"]).is_ok_and(|(ok, v)| ok && v.contains("git-ssh"))
+    config(home, &["--get", "core.sshCommand"]).is_ok_and(|(ok, v)| ok && v.contains("git-ssh"))
 }
 
 fn missing(home: &Path) -> Vec<&'static str> {
-    let have = gitconfig(home, &["--get-all", INSTEAD])
+    let have = config(home, &["--get-all", INSTEAD])
         .map(|(_, v)| v)
         .unwrap_or_default();
     PREFIXES
@@ -237,19 +220,31 @@ fn missing(home: &Path) -> Vec<&'static str> {
 
 /// Whether git in `home` reaches the Factory over ZAP.
 pub(crate) fn configured(home: &Path) -> bool {
-    missing(home).is_empty() && !stale(home) && hanzo_gen::exe::find(HELPER).is_some()
+    missing(home).is_empty()
+        && !stale(home)
+        && hanzo_gen::exe::find(HELPER).is_some()
+        && pq_tls::discover_pq_tls_bundle().is_some()
 }
 
 /// Put [`HELPER`] beside `hanzo` and point git's Factory URLs at [`BASE`].
 pub(crate) fn configure(home: &Path) -> Result<()> {
     install()?;
+    rewrite(home, pq_tls::discover_pq_tls_bundle().is_some())
+}
+
+/// Drop `git-ssh`, then add the rewrites. Without a bundle the helper cannot
+/// connect, so Factory URLs stay as they are.
+fn rewrite(home: &Path, bundle: bool) -> Result<()> {
+    if stale(home) && !config(home, &["--unset-all", "core.sshCommand"])?.0 {
+        bail!("git config could not unset core.sshCommand");
+    }
+    if !bundle {
+        bail!(NO_BUNDLE);
+    }
     for prefix in missing(home) {
-        if !gitconfig(home, &["--add", INSTEAD, prefix])?.0 {
+        if !config(home, &["--add", INSTEAD, prefix])?.0 {
             bail!("git config could not add {INSTEAD} {prefix}");
         }
-    }
-    if stale(home) && !gitconfig(home, &["--unset-all", "core.sshCommand"])?.0 {
-        bail!("git config could not unset core.sshCommand");
     }
     Ok(())
 }
@@ -281,18 +276,20 @@ mod tests {
 
     #[test]
     fn urls_name_one_org_and_repo_on_the_factory() {
-        let t = Target::parse("zap://git.zt/hanzoai/cli.git").unwrap();
-        assert_eq!((t.repo.as_str(), t.port), ("hanzoai/cli", 9653));
-        assert_eq!(Target::parse("zap://git.zt:9999/a/b/c").unwrap().port, 9999);
+        assert_eq!(
+            repository("zap://git.zt/hanzoai/cli.git").unwrap(),
+            "hanzoai/cli"
+        );
         assert_eq!(payload("a/b", "t").unwrap(), b"\x03\0a/b\x01\0t");
         for bad in [
             "zap://evil.example/a/b",
+            "zap://git.zt:9999/a/b",
             "zap://git.zt/a",
             "zap://git.zt/a/b/c/d",
             "zap://git.zt/a/..",
             "https://git.zt/a/b",
         ] {
-            assert!(Target::parse(bad).is_err(), "{bad}");
+            assert!(repository(bad).is_err(), "{bad}");
         }
     }
 
@@ -322,10 +319,14 @@ mod tests {
     }
 
     #[test]
-    fn configure_replaces_git_ssh() {
+    fn rewrite_replaces_git_ssh_only_with_a_bundle() {
         let home = tempfile::tempdir().unwrap();
-        gitconfig(home.path(), &["core.sshCommand", "'hanzo' git-ssh"]).unwrap();
+        config(home.path(), &["core.sshCommand", "'hanzo' git-ssh"]).unwrap();
         assert!(stale(home.path()));
+        assert!(rewrite(home.path(), false).is_err());
+        assert!(!stale(home.path()));
         assert_eq!(missing(home.path()), PREFIXES);
+        rewrite(home.path(), true).unwrap();
+        assert!(missing(home.path()).is_empty());
     }
 }

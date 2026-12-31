@@ -561,7 +561,10 @@ pub(crate) fn check_git_remote(home: &Path, fix: bool) -> DiagnosticCheck {
             if ready {
                 format!("insteadOf rules set; {} is on PATH", remote::HELPER)
             } else {
-                format!("run 'hanzo link git'; {} must be on PATH", remote::HELPER)
+                format!(
+                    "run 'hanzo link git'; needs {} on PATH and the PQ mTLS bundle",
+                    remote::HELPER
+                )
             }
         }),
     }

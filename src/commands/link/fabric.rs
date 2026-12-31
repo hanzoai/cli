@@ -79,7 +79,6 @@ pub async fn connect_ssh(
 pub async fn connect_git(cfg: &mut Config, signer: Signer) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine home directory")?;
     crate::commands::remote::configure(&home)?;
-    ensure_ssh_config()?;
     println!("{} git reaches the Factory at zap://git.zt/", "✓".green());
     let port = zt::DEFAULT_SOCKS_PORT;
     if loopback_port_ready(port) {
