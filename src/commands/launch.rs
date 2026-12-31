@@ -5,7 +5,6 @@
 //! `message`).
 
 use anyhow::{Context, Result};
-use std::future::Future;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -185,58 +184,6 @@ pub async fn exec_linked(
         .into());
     }
     Ok(())
-}
-
-/// Link an in-process async server (`hanzo serve`) into Hanzo Cloud so it appears
-/// in the live process list and stops cleanly when a remote `Stop` arrives.
-pub async fn with_session_link<F>(
-    cfg: &Config,
-    agent: &str,
-    title: &str,
-    cwd: Option<&Path>,
-    fut: F,
-) -> Result<()>
-where
-    F: Future<Output = Result<()>>,
-{
-    if crate::commands::lifecycle::client::hermetic_test_mode() {
-        return fut.await;
-    }
-    let resolved_cwd = cwd
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let link = match hanzo_gen::Root::need() {
-        Ok(root) => {
-            hanzo_gen::proc::SessionLink::start(
-                crate::commands::dev::Store::host(cfg.clone()),
-                &root,
-                crate::iam::paths::DEFAULT_BRAND,
-                agent,
-                title,
-                &resolved_cwd,
-                false,
-                false,
-            )
-            .await
-        }
-        Err(_) => None,
-    };
-
-    let Some(mut link) = link else {
-        return fut.await;
-    };
-
-    let res = tokio::select! {
-        r = fut => r,
-        _ = link.wait_stop() => {
-            eprintln!("stopped from Hanzo Cloud");
-            Ok(())
-        }
-    };
-    let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
-    link.close(res.is_ok(), err_msg.as_deref()).await;
-    res
 }
 
 #[cfg(test)]

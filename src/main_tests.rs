@@ -13,113 +13,34 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
+fn the_top_level_grammar_is_the_hand_written_commands() {
     let hand = Cli::command();
-    let merged = commands::product::augment(Cli::command());
 
+    #[rustfmt::skip]
     let expected = [
-        // 29 canonical nouns
-        "dev",
-        "console",
-        "factory",
-        "git",
-        "ci",
-        "cd",
-        "science",
-        "benchmarks",
-        "zoo",
-        "model",
-        "dataset",
-        "memory",
-        "autopilot",
-        "mcp",
-        "bot",
-        "inbox",
-        "prompt",
-        "rsi",
-        "monitor",
-        "devices",
-        "gpus",
-        "vm",
-        "runners",
-        "sandbox",
-        "k8s",
-        "shell",
-        "cloud",
-        "auth",
-        "config",
-        // 13 universal lifecycle verbs
-        "up",
-        "down",
-        "build",
-        "test",
-        "serve",
-        "run",
-        "ps",
-        "logs",
-        "watch",
-        "stop",
-        "resume",
-        "retry",
-        "inspect",
-        // 7 onboarding, connection and upgrade verbs
-        "login",
-        "logout",
-        "init",
-        "link",
-        "contribute",
-        "upgrade",
-        "doctor",
+        "dev", "console", "factory", "ci", "cd", "science", "benchmarks", "zoo", "model", "dataset", "memory", "autopilot", "mcp", "bot", "prompt", "rsi", "monitor", "devices", "gpus", "vm", "runners", "sandbox", "k8s", "shell", "auth", "config",
+        "start", "restart", "reset", "service", "app", "host", "network", "wallet", "chain", "kms", "release", "status", "rollback", "reconcile", "verify", "ssh", "scan", "preview", "validate", "mine", "prove", "earnings", "knowledge",
+        "up", "down", "build", "test", "serve", "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
+        "login", "logout", "init", "link", "contribute", "upgrade", "doctor",
     ];
-    assert_eq!(expected.len(), 49);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
         .map(clap::Command::get_name)
         .collect();
-    let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
-    let merged_set: std::collections::BTreeSet<&str> = merged
-        .get_subcommands()
-        .map(clap::Command::get_name)
-        .collect();
-    assert_eq!(
-        hand_names, expected,
-        "hand-written top-level commands must match exact 49"
-    );
-    assert_eq!(
-        merged_set, expected_set,
-        "augmented top-level commands must stay strictly 49 (generated cloud products live under `hanzo cloud`)"
-    );
-    assert_eq!(merged.get_subcommands().count(), 49);
+    assert_eq!(hand_names, expected);
 
-    // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
-    let factory = merged.find_subcommand("factory").expect("factory");
-    assert!(
-        factory.find_subcommand("git").is_none(),
-        "nested `hanzo factory git` must not exist"
-    );
-    assert!(
-        factory.find_subcommand("ci").is_none(),
-        "nested `hanzo factory ci` must not exist"
-    );
-    assert!(merged
-        .find_subcommand("git")
-        .expect("git")
-        .find_subcommand("repos")
-        .is_some());
-    assert!(merged
+    let factory = hand.find_subcommand("factory").expect("factory");
+    assert!(factory.find_subcommand("git").is_none());
+    assert!(factory.find_subcommand("ci").is_none());
+    assert!(hand
         .find_subcommand("ci")
         .expect("ci")
         .find_subcommand("runs")
         .is_some());
-    assert!(merged
-        .find_subcommand("cd")
-        .expect("cd")
-        .find_subcommand("applications")
-        .is_some());
 
     // Zero top-level aliases and zero hidden legacy shims.
-    for sub in merged.get_subcommands() {
+    for sub in hand.get_subcommands() {
         assert!(
             !sub.is_hide_set(),
             "top-level command `{}` must not be hidden",
@@ -142,52 +63,23 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
 
     // Legacy top-level duplicates/shims must NOT exist.
     for gone in [
-        "gen",
-        "daemon",
-        "research",
-        "eval",
-        "learn",
-        "weights",
-        "engine",
-        "pull",
-        "start",
-        "restart",
-        "reset",
-        "status",
-        "version",
-        "service",
-        "app",
-        "wsp",
-        "agent",
-        "compute",
-        "desktop",
-        "code",
-        "network",
-        "wallet",
-        "chain",
-        "kms",
-        "release",
-        "pr",
-        "issue",
-        "data",
-        "gpu",
-        "deploy",
-        "machines",
-        "universe",
+        "gen", "daemon", "research", "eval", "learn", "weights", "engine", "pull", "version",
+        "wsp", "agent", "compute", "desktop", "code", "pr", "issue", "data", "gpu", "deploy",
+        "machines", "universe", "cloud", "git", "inbox",
     ] {
         assert!(
-            merged.find_subcommand(gone).is_none(),
-            "legacy top-level command `{gone}` must be gone"
+            hand.find_subcommand(gone).is_none(),
+            "top-level command `{gone}` must be gone"
         );
     }
-    // `hanzo watch` is the SOLE watch command — no `science watch` or `science curve watch`.
-    let science = merged.find_subcommand("science").expect("science");
+    // `hanzo watch` is the only watch command.
+    let science = hand.find_subcommand("science").expect("science");
     assert!(science.find_subcommand("watch").is_none());
     let curve = science.find_subcommand("curve").expect("science curve");
     assert!(curve.find_subcommand("watch").is_none());
-    assert!(merged.find_subcommand("watch").is_some());
+    assert!(hand.find_subcommand("watch").is_some());
 
-    // User-facing help text never exposes compound `gpu-jobs` (strictly `runs`).
+    // Help text says `runs`, never `gpu-jobs`.
     fn assert_no_compound_gpu_jobs(cmd: &clap::Command) {
         let mut c = cmd.clone();
         let help = c.render_help().to_string();
@@ -197,9 +89,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
             cmd.get_name()
         );
         for sub in cmd.get_subcommands() {
-            if sub.get_name() != "cloud" {
-                assert_no_compound_gpu_jobs(sub);
-            }
+            assert_no_compound_gpu_jobs(sub);
         }
     }
     assert_no_compound_gpu_jobs(&hand);
@@ -225,7 +115,7 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
 
     for file in files {
         let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "generated.rs" || name == "tests.rs" {
+        if name == "tests.rs" {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
@@ -307,8 +197,8 @@ fn lifecycle_verbs_parse() {
         "bun run start"
     ])
     .is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "build", "-t", "app:dev"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "serve", "--port", "3300"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "build", "-t", "app:dev"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "serve", "--port", "3300"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ci", "runs", "list"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
@@ -460,7 +350,7 @@ fn every_entry_spelling_resolves_to_one_session() {
         assert_eq!(resolved(argv).as_str(), "agy", "{argv:?}");
     }
 
-    let merged = commands::product::augment(Cli::command());
+    let merged = Cli::command();
     for name in [
         "gemini",
         "qwen",
@@ -538,7 +428,7 @@ fn contradictory_backend_spellings_are_refused() {
 
 #[test]
 fn a_lone_near_miss_names_the_command_and_a_task_still_runs() {
-    let merged = commands::product::augment(Cli::command());
+    let merged = Cli::command();
     let line = |words: &[&str]| -> Vec<String> {
         std::iter::once("hanzo")
             .chain(words.iter().copied())
@@ -550,38 +440,6 @@ fn a_lone_near_miss_names_the_command_and_a_task_still_runs() {
     assert!(misspelled(&merged, &line(&["claude"])).is_none());
     assert!(misspelled(&merged, &line(&["fix the failing test"])).is_none());
     assert!(misspelled(&merged, &line(&["doctr", "--cloud"])).is_none());
-}
-
-#[test]
-fn a_lone_word_that_is_one_nested_command_names_its_path() {
-    let merged = commands::product::augment(Cli::command());
-    let line = |words: &[&str]| -> Vec<String> {
-        std::iter::once("hanzo")
-            .chain(words.iter().copied())
-            .map(String::from)
-            .collect()
-    };
-    let e = misspelled(&merged, &line(&["balance"])).expect("a nested command");
-    assert!(
-        e.contains("did you mean `hanzo cloud billing balance`?"),
-        "{e}"
-    );
-    assert!(e.contains("`hanzo dev \"balance\"`"), "{e}");
-    let e = misspelled(&merged, &line(&["undeploy"])).expect("a nested command");
-    assert!(
-        e.contains("did you mean `hanzo cloud ai deployments owner undeploy`"),
-        "{e}"
-    );
-    // `create` matches multiple nested commands: never fall through silently to `hanzo dev`.
-    let e = misspelled(&merged, &line(&["create"]))
-        .expect("multiple nested matches must suggest commands rather than launch coding agent");
-    assert!(
-        e.contains("no command `create`: did you mean `hanzo "),
-        "{e}"
-    );
-    assert!(e.contains("`hanzo dev \"create\"`"), "{e}");
-    assert!(misspelled(&merged, &line(&["dev", "balance"])).is_none());
-    assert!(misspelled(&merged, &line(&["nowhere-in-the-tree"])).is_none());
 }
 
 #[test]
@@ -647,8 +505,7 @@ fn misspelled_handles_zero_one_and_multiple_nested_matches() {
 
 #[test]
 fn core_top_level_commands_parse_and_never_fall_through() {
-    let hand = Cli::command();
-    let merged = commands::product::augment(hand.clone());
+    let tree = Cli::command();
 
     for argv in [
         ["hanzo", "doctor"].as_slice(),
@@ -658,17 +515,13 @@ fn core_top_level_commands_parse_and_never_fall_through() {
     ] {
         let vec_argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         assert!(
-            misspelled(&merged, &vec_argv).is_none(),
+            misspelled(&tree, &vec_argv).is_none(),
             "{argv:?} must not be intercepted by misspelled"
         );
-        let m = merged
+        let m = tree
             .clone()
             .try_get_matches_from(argv)
             .unwrap_or_else(|e| panic!("{argv:?} must parse cleanly: {e}"));
-        assert!(
-            commands::product::resolve(&hand, &m).is_none(),
-            "{argv:?} must resolve to native CLI command"
-        );
         let cli = Cli::from_arg_matches(&m).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         assert!(
             cli.command.is_some(),
@@ -775,7 +628,7 @@ fn a_word_that_is_no_verb_is_refused_in_one_line_naming_the_verb() {
     assert!(!e.contains("use `"), "{e}");
     assert!(e.contains("Verbs: whoami"), "{e}");
 
-    let merged = commands::product::augment(Cli::command());
+    let merged = Cli::command();
     for word in ["whoami", "switch"] {
         let e = misspelled(&merged, &["hanzo".to_string(), word.to_string()])
             .unwrap_or_else(|| panic!("`hanzo {word}` must not start a coding task"));
@@ -785,7 +638,7 @@ fn a_word_that_is_no_verb_is_refused_in_one_line_naming_the_verb() {
 
 #[test]
 fn leading_globals_and_compute_vm_and_link_parse() {
-    let merged = commands::product::augment(Cli::command());
+    let merged = Cli::command();
     let parse = |line: &str| {
         let argv = std::iter::once("hanzo")
             .chain(line.split(' '))
@@ -1043,67 +896,4 @@ fn upgrade_is_a_top_level_command() {
         .command
         .unwrap();
     assert_eq!(telemetry::label(&command), "upgrade");
-    let argv: Vec<String> = ["hanzo", "cloud", "upgrade", "mcp"]
-        .map(String::from)
-        .into();
-    let e = misspelled(&Cli::command(), &argv).unwrap();
-    assert!(e.contains("did you mean `hanzo upgrade`?"), "{e}");
-}
-
-#[test]
-fn git_pulls_and_issues_parse_cleanly() {
-    for argv in [
-        ["hanzo", "git", "pulls", "list", "--state", "open", "--json"].as_slice(),
-        ["hanzo", "git", "pulls", "get", "4", "--repo", "cli"].as_slice(),
-        [
-            "hanzo", "git", "pulls", "open", "--title", "Add PR CLI", "--head", "feat/pr", "--base", "main",
-        ]
-        .as_slice(),
-        [
-            "hanzo", "git", "pulls", "update", "4", "--title", "Updated", "--state", "closed",
-        ]
-        .as_slice(),
-        ["hanzo", "git", "pulls", "close", "4"].as_slice(),
-        ["hanzo", "git", "pulls", "reopen", "4"].as_slice(),
-        ["hanzo", "git", "pulls", "merge", "4"].as_slice(),
-        ["hanzo", "git", "pulls", "diff", "4"].as_slice(),
-        ["hanzo", "git", "pulls", "comment", "4", "--body", "LGTM"].as_slice(),
-        ["hanzo", "git", "pulls", "comments", "4"].as_slice(),
-        [
-            "hanzo", "git", "pulls", "review", "4", "--state", "approved", "--body", "Ship it",
-        ]
-        .as_slice(),
-        ["hanzo", "git", "pulls", "reviews", "4"].as_slice(),
-        [
-            "hanzo",
-            "git",
-            "pulls",
-            "ref",
-            "delete",
-            "refs/heads/feat/old",
-            "--repo",
-            "cli",
-        ]
-        .as_slice(),
-        ["hanzo", "git", "issues", "list", "--state", "open", "--label", "bug"].as_slice(),
-        ["hanzo", "git", "issues", "get", "1"].as_slice(),
-        [
-            "hanzo", "git", "issues", "open", "--title", "Bug", "--body", "Repro", "--label", "bug",
-            "--label", "cli",
-        ]
-        .as_slice(),
-        [
-            "hanzo", "git", "issues", "update", "1", "--state", "closed", "--label", "resolved",
-        ]
-        .as_slice(),
-        ["hanzo", "git", "issues", "close", "1"].as_slice(),
-        ["hanzo", "git", "issues", "reopen", "1"].as_slice(),
-        ["hanzo", "git", "issues", "comment", "1", "--body", "Fixed"].as_slice(),
-        ["hanzo", "git", "issues", "comments", "1"].as_slice(),
-    ] {
-        let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
-        let cmd = cli.command.expect("subcommand");
-        let expected_label = argv[1];
-        assert_eq!(telemetry::label(&cmd), expected_label);
-    }
 }

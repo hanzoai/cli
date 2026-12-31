@@ -1,21 +1,17 @@
-//! `hanzo cloud` subcommand definitions (re-exported via `crate::cli_subcommands`).
+//! Local runtime, node, wallet and custody commands.
 
 use clap::Subcommand;
 use std::path::PathBuf;
 
 use crate::cli_subcommands::{
-    AppCommands, ChainCommands, ContributeCommands, DownArgs, HostCommands, MineCommands,
-    NetworkCommands, ProofCommands, ServiceCommands, TopUpArgs, ValidateCommands, WalletCommands,
+    AppCommands, ChainCommands, HostCommands, MineCommands, NetworkCommands, ProofCommands,
+    ServiceCommands, ValidateCommands, WalletCommands,
 };
 use crate::commands;
 use crate::commands::lifecycle::units::{parse_cpus, parse_disk_mb, parse_memory_mb};
 
 #[derive(Subcommand)]
-pub(crate) enum CloudCommands {
-    /// Bring up the local Hanzo Cloud environment
-    Up(Box<TopUpArgs>),
-    /// Stop workloads in the selected environment while keeping the local runtime warm
-    Down(DownArgs),
+pub(crate) enum LocalCommands {
     /// Start the local Hanzo runtime without deploying Cloud or apps
     Start {
         #[arg(long, default_value = "4", value_parser = parse_cpus)]
@@ -99,8 +95,6 @@ pub(crate) enum CloudCommands {
         #[command(subcommand)]
         command: commands::release::ReleaseCommands,
     },
-    /// Open the unified Hanzo operations console
-    Console(commands::console::ConsoleArgs),
     /// Show local 3-layer system status and cloud fleet health
     Status {
         #[arg(long)]
@@ -164,66 +158,6 @@ pub(crate) enum CloudCommands {
         #[arg(long)]
         tui: bool,
     },
-    /// Serve, bundle, and preview local web SPAs and static sites
-    Serve(commands::serve::Args),
-    /// Build a container image with BuildKit inside a `hanzo-vm` microVM
-    Build(commands::build::Args),
-    /// Collect and share a redacted coding session & diagnostic report
-    Report {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Discover this machine's unified cryptographic node identity and capabilities
-    Discover {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Configure opt-in resource contribution limits, schedule, and signed consent (compat alias for `hanzo contribute`)
-    #[command(hide = true)]
-    Contribute {
-        /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
-        #[arg(long)]
-        zen8_beta: bool,
-        /// Optional Stake-for-SI amount (LUX/AI/ZOO) for concave sub-linear SI weight preview/recording
-        #[arg(long, value_name = "AMOUNT")]
-        stake: Option<f64>,
-        /// Show contribution & Zen 8 Beta status without modifying local policy
-        #[arg(long)]
-        status: bool,
-        /// Authorize sharing idle local compute limits
-        #[arg(long, visible_alias = "yes")]
-        consent: bool,
-        /// Push the signed policy to local hanzod immediately (fail if unavailable)
-        #[arg(long)]
-        sync: bool,
-        /// Emit structured JSON
-        #[arg(long)]
-        json: bool,
-        #[command(subcommand)]
-        command: Option<ContributeCommands>,
-    },
-    /// Join the `hanzo` org OSS/free-tier compute mesh (`trustTier=community`, `workloadTier=oss-free`) with a signed ML-DSA-65 admission envelope, or attach an admin-owned production `hanzod` node (`admin` org owner only)
-    Join {
-        network: Option<String>,
-        #[arg(long = "class", value_name = "CLASS")]
-        classes: Vec<String>,
-        #[arg(long)]
-        hours_per_day: Option<f64>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Gracefully drain and leave a Hanzo decentralized cloud network
-    Leave {
-        network: Option<String>,
-        #[arg(long)]
-        no_drain: bool,
-        #[arg(long)]
-        revoke_key: bool,
-        #[arg(long)]
-        json: bool,
-    },
     /// Participate as a production `hanzod` blockchain validator (`start`, `stop`, `status`, `stake`; `admin` org owner only on mainnet/testnet/devnet)
     Validate {
         #[command(subcommand)]
@@ -250,22 +184,9 @@ pub(crate) enum CloudCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Personal & organization knowledge graph
-    Graph {
+    /// Read this machine's knowledge graph and sync it to `/v1/knowledge`
+    Knowledge {
         #[command(subcommand)]
         command: commands::graph::GraphCommands,
     },
-    /// List and manage connected social & messaging channels
-    Channels(commands::channels::ChannelsArgs),
-    /// Connect a social or messaging channel via OAuth
-    Connect(commands::channels::ConnectArgs),
-    /// Create, schedule, publish, and inspect social posts & RSS autoposts
-    Post(commands::channels::PostArgs),
-    /// Manage org-scoped plugins (`native`, `oauth`, `key`, `channel`, `mcp`) (`/v1/plugins`)
-    Plugins(commands::cloud_os::PluginsArgs),
-    /// Manage event-driven sync links and webhooks (`/v1/sync`)
-    Sync(commands::cloud_os::SyncArgs),
-    /// Reconcile the Zero-Trust network registry (`POST /v1/admin/network/registry/reconcile`)
-    #[command(name = "network-reconcile")]
-    NetworkReconcile(commands::network_reconcile::NetworkReconcileArgs),
 }

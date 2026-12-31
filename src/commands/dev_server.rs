@@ -1517,9 +1517,7 @@ async fn handle_conn(mut client: TcpStream, state: Arc<ServerState>) -> Result<(
             let status = collect_stack_status(&state).await;
             write_json_response(&mut client, 200, &status).await
         }
-        // Inbound local HanzoBot bridge route (matched via strip_prefix so driftgate's
-        // outbound cloud client path scanner does not treat this local server handler
-        // as an outbound call to hanzoai/cloud).
+        // Inbound local HanzoBot bridge route.
         ("POST", p) if p.strip_prefix("/v1/") == Some("bot/ask") => {
             let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
             let prompt = req_json
@@ -2175,7 +2173,7 @@ if sub == "dev":
 
     #[test]
     fn cli_grammar_supports_dev_serve_and_explicit_vite_fallback() {
-        let cmd = crate::commands::product::augment(crate::Cli::command());
+        let cmd = <crate::Cli as clap::CommandFactory>::command();
         for argv in [
             vec!["hanzo", "dev", "--serve"],
             vec!["hanzo", "dev", "--serve", "--port", "4173"],

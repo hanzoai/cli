@@ -621,7 +621,7 @@ pub fn ca(env_only: bool, path_only: bool, json: bool) -> Result<()> {
 }
 
 pub(crate) fn supervisor_args(boot: &Boot, org: Option<&str>, runtime_only: bool) -> Vec<String> {
-    let mut args = vec!["cloud".to_string(), "up".to_string()];
+    let mut args = vec!["up".to_string()];
     if let Some(org) = org {
         args.extend(["--as".to_string(), org.to_string()]);
     }

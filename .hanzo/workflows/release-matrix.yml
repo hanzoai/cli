@@ -24,10 +24,9 @@ name: Release Matrix (CLI)
 # deliberately after an upstream workflow wedged all 10 runners; a job asking for
 # it queues for its full 24h timeout and reports NO error. Use the fleet labels:
 # `heavy-linux-amd64` (about 8 GiB) for all five build legs, `linux-amd64`
-# (about 4 GiB) for the jobs that only publish. Each leg compiles the 1.9 MB
-# `generated.rs` in release mode, its peak memory is unmeasured, and an
-# out-of-memory kill costs a whole queued attempt. There is one amd64 slot, so a
-# label changes the memory a job gets, not how many run.
+# (about 4 GiB) for the jobs that only publish. Release-mode peak memory is
+# unmeasured, and an out-of-memory kill costs a whole queued attempt. There is one
+# amd64 slot, so a label changes the memory a job gets, not how many run.
 #
 # Every `hanzo` platform binary is cross-built from that ONE Linux pool — no
 # macOS or Windows runner exists, or is needed. `cargo-zigbuild` uses Zig as the
@@ -265,36 +264,10 @@ jobs:
       # compiles. This prevents accidents and casual reads, NOT a determined
       # dependency: steps share a user with the runner, which holds the token.
       #
-      # Tests GATE the artifact, and THE DRIFT GATE IS ONE OF THEM. The command
-      # tree is a CLAIM about what the server serves, and a release is the moment
-      # that claim reaches users — so `tests/spec_drift.rs` puts it to the evidence
-      # in BOTH directions before one artifact is minted: no command addressing a
-      # route the server denies, no served product no command reaches, and no
-      # hand-edited artifact anywhere in the derivation chain. v1.7.2 shipped 149
-      # `/v1/cloud/<verb-noun>` commands the server has never served, a later spec
-      # carried 129 more, and 46 served products shipped with no command at all.
-      #
-      # There was a separate `make verify` step here, ahead of this one, from when
-      # that gate needed the network and could not live in a test. It is hermetic
-      # now — it rules on the checked-in `spec/live.json` — so it runs HERE, once.
-      # Two steps running one predicate is two places to keep it true.
-      #
-      # HOST arch only: a cross-built binary cannot execute here, and the cross
-      # targets are the same source through the same compiler.
-      #
-      # ALL targets, not `--bin hanzo`: that selector runs only the binary's unit
-      # tests, so `tests/spec_drift.rs` compiled here and never once executed.
-      #
-      # `make test`, not `cargo test` — and that is not a style choice. The gates
-      # in `tests/` EXEC `driftgate` and `genproduct`, which sit behind
-      # `required-features = ["maintainer"]`, so a bare `cargo test` never builds
-      # them and both gates die on `NotFound` instead of ruling. Measured: under a
-      # hand-edit to `generated.rs`, `cargo test --locked` printed the identical
-      # two NotFound panics it prints on a CLEAN tree — its verdict did not depend
-      # on its subject at all. The Makefile owns the one invocation that builds the
-      # tools first and runs the whole workspace; a second spelling here is a
-      # second thing to keep true, and this is the copy that guards the artifact.
-      - name: Test (linux-amd64, drift gate included) and build
+      # Tests gate the artifact. HOST arch only: a cross-built binary cannot
+      # execute here. `make test` runs the whole workspace and the installer
+      # scripts.
+      - name: Test (linux-amd64) and build
         env:
           # Left alone, cargo follows the host's cores, not the pod's memory.
           CARGO_BUILD_JOBS: '4'
@@ -452,22 +425,17 @@ jobs:
             [ "$code" = 200 ] || { echo "::error::could not point the draft at $sha ($code)"; exit 1; }
           fi
 
-          # What this release says about itself comes from what was committed at the
-          # built commit: its release-notes file and, if the gate was waived for this
-          # version, the waiver. Nothing the build wrote is read. The marked block is
-          # replaced whole, so a re-run adds it once and a pasted one does not last.
+          # The notes are the release-notes file committed at the built commit.
+          # The marked block is replaced whole, so a re-run adds it once.
           committed() { git --no-replace-objects show "$sha:$1"; }
-          entries="$(committed release-waivers.txt)" || { echo "::error::cannot read release-waivers.txt at $sha"; exit 1; }
-          rows="$(awk -F ' [|] ' -v v="${TAG#v}" '/^[[:space:]]*(#|$)/ { next } NF == 5 && ($2 "") == (v "") { printf "- `%s` fails and is waived for %s. Approved by %s on %s. Reason: %s\n", $1, $2, $3, $4, $5 }' <<<"$entries")"
           notes=
           if git --no-replace-objects cat-file -e "$sha:release-notes/${TAG#v}.md" 2>/dev/null; then
             notes="$(committed "release-notes/${TAG#v}.md")"
           fi
           call 200 "$HOME/one.json" "$api/releases/$id"
-          jq --arg t "$TAG" --arg w "$rows" --arg n "$notes" '(.body // "") as $old
+          jq --arg t "$TAG" --arg n "$notes" '(.body // "") as $old
             | ($old | gsub("\n*<!-- committed-notes -->[\\s\\S]*?<!-- /committed-notes -->"; "")) as $kept
-            | ([$n, (if $w == "" then "" else "## This release ships with a known red gate\n\n" + $w end)] | map(select(. != "")) | join("\n\n")) as $said
-            | (if $said == "" then $kept else [$kept, "<!-- committed-notes -->\n" + $said + "\n<!-- /committed-notes -->"] | map(select(. != "")) | join("\n\n") end) as $new
+            | (if $n == "" then $kept else [$kept, "<!-- committed-notes -->\n" + $n + "\n<!-- /committed-notes -->"] | map(select(. != "")) | join("\n\n") end) as $new
             | {tag_name:$t, draft:.draft, body:$new, changed: ($new != $old)}' "$HOME/one.json" > "$HOME/notes.json"
           if [ "$(jq -r .changed "$HOME/notes.json")" = true ]; then
             jq 'del(.changed)' "$HOME/notes.json" > "$HOME/patch-notes.json"

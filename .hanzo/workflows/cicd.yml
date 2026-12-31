@@ -15,43 +15,11 @@
 # the control: `.github/workflows/build.yml` resolves at 182,611 bytes and
 # `.hanzo/workflows/build.yml` answers Not Found, identically to the control.
 # The tag carries `.hanzo/workflows/cicd.yml` and no build.yml beside it.
-#
-# `repository_dispatch: spec-update` used to be here, described as the coupling
-# that carries a hanzoai/cloud release into this repo. It never carried one. The
-# CLI had no `.github/workflows` at the time, so GitHub recorded the event and ran
-# nothing; Hanzo Git has no repository_dispatch endpoint to send it to; and the
-# pin's whole history is one hand-typed commit against 104 runs. A trigger that
-# is undeliverable in both directions is not a coupling, it is a story about one,
-# so it is gone. The pin moves by PULLING, on the side that has runners —
-# `.hanzo/workflows/drift.yml`, which runs on a schedule with the network
-# it needs.
 name: CI/CD
 on:
   push: { branches: [main] }
   pull_request:
-  # A DISPATCH THAT NAMES NO DOCUMENT MOVES NOTHING. hanzoai/ci's client lane
-  # moves this projection's pin only when handed a ref, and it read that from
-  # `client_payload` -- which `repository_dispatch` populates and Hanzo Git does
-  # not serve. So a bare poke re-read the LOCKED ref, asserted its digest and
-  # exited before any write: every release could poke this forever and the pin
-  # would never move.
-  #
-  # ci v1.0.75 takes the ref as an input. Omit it and this is a check that writes
-  # nothing, exactly as before.
   workflow_dispatch:
-    inputs:
-      spec-ref:
-        description: "cloud commit to move .spec-lock to. Empty = check the locked ref, write nothing."
-        required: false
-        default: ''
-      spec-version:
-        description: "Version to cut this projection at. Empty = derive the next patch."
-        required: false
-        default: ''
-      spec-sha256:
-        description: "Expected sha256 of openapi.yaml at that ref. Empty = do not verify."
-        required: false
-        default: ''
 jobs:
   cicd:
     uses: hanzoai/ci/.github/workflows/build.yml@7b62029b1f2e3557a4499e4c3b9c85589995d48a
@@ -61,7 +29,4 @@ jobs:
       id-token: write
     with:
       class: heavy
-      spec-ref: ${{ github.event.inputs.spec-ref || '' }}
-      spec-version: ${{ github.event.inputs.spec-version || '' }}
-      spec-sha256: ${{ github.event.inputs.spec-sha256 || '' }}
     secrets: inherit

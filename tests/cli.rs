@@ -154,42 +154,6 @@ fn tmp() -> tempfile::TempDir {
 
 // ── What gen reads ───────────────────────────────────────────────────────────
 
-/// A one-shot bot must be able to leave the gateway before the run does. The
-/// async controls live on `agent run` only; the default still names the
-/// synchronous POST in its help.
-#[test]
-fn agent_run_offers_an_async_path_without_changing_the_default() {
-    let out = hanzo()
-        .args(["cloud", "agent", "run", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let help = String::from_utf8(out).expect("utf8 help");
-    for flag in ["--async", "--wait", "--timeout <SECONDS>"] {
-        assert!(help.contains(flag), "`{flag}` missing from agent run help");
-    }
-    assert!(
-        help.contains("POST /v1/agent/{ref}/run"),
-        "the default route must stay visible"
-    );
-
-    hanzo()
-        .args(["cloud", "agent", "run", "agt_1", "--wait"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("--async"));
-
-    // A control that leaked to every generated write would invent a shape the
-    // document never declared.
-    hanzo()
-        .args(["dev", "create", "--async"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("--async"));
-}
-
 /// `gen` reads what this CLI has on file through `hanzo config profile` — the one
 /// reader of the config, so there is no second parser to drift — and holds it to
 /// its own `Profile`. A `code.link = false` here keeps a gen session local. The
@@ -249,8 +213,7 @@ fn every_version_spelling_prints_the_one_line() {
 }
 
 /// ONE product name, ONE command. The crate ships one binary a person types,
-/// `hanzo` (the `[[bin]]`s behind the `maintainer` feature are build tools), and
-/// neither npm package links a second name to the launcher: `hanzo-dev`, `dev`
+/// `hanzo`, and neither npm package links a second name to the launcher: `hanzo-dev`, `dev`
 /// and `hz` were three spellings of the same coding session. `hanzo-mcp`,
 /// `hanzo-engine` and `hanzo-node` stay: they are other programs, not other
 /// names for this one.
@@ -265,7 +228,6 @@ fn one_command_ships_under_one_name() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|b| b.get("required-features").is_none())
         .map(|b| b["name"].as_str().unwrap())
         .collect();
     assert_eq!(shipped, ["hanzo"]);
@@ -308,18 +270,13 @@ fn no_screen_names_a_second_product() {
 }
 
 #[test]
-fn upgrade_is_top_level_and_no_longer_under_cloud() {
+fn upgrade_is_top_level() {
     hanzo()
         .args(["upgrade", "--help"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Usage: hanzo upgrade"))
         .stdout(predicate::str::contains("to its current release"));
-    hanzo()
-        .args(["cloud", "upgrade"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("did you mean `hanzo upgrade`?"));
     hanzo()
         .args(["upgrade", "nope"])
         .assert()
@@ -332,10 +289,10 @@ fn upgrade_is_top_level_and_no_longer_under_cloud() {
 #[test]
 fn status_is_a_command_not_a_coding_session() {
     hanzo()
-        .args(["cloud", "status", "--help"])
+        .args(["status", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Usage: hanzo cloud status"));
+        .stdout(predicate::str::contains("Usage: hanzo status"));
 }
 
 #[test]
@@ -366,7 +323,7 @@ fn pull_is_a_command_and_model_lists_cached_models() {
 fn status_signed_out_shows_local_layers_and_never_shows_an_empty_fleet() {
     let cfg = tmp();
     hanzo()
-        .args(["cloud", "status"])
+        .args(["status"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
@@ -431,8 +388,8 @@ fn help_lists_the_resource_nouns() {
     let out = hanzo().arg("--help").assert().success();
     let help = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     for surface in [
-        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
-        "mcp", "devices", "gpus", "monitor", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
+        "dev", "factory", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
+        "mcp", "devices", "gpus", "monitor", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
         "watch", "stop", "resume", "retry", "inspect", "login", "init", "link", "doctor",
     ] {
         assert!(
@@ -444,69 +401,6 @@ fn help_lists_the_resource_nouns() {
         assert!(
             !help.contains(&format!("     {gone}\n")),
             "`hanzo --help` must not list legacy `{gone}` at top level"
-        );
-    }
-}
-
-/// Every graph operation lives under `hanzo cloud graph`.
-#[test]
-fn graph_asks_at_both_times() {
-    let help = |args: &[&str]| {
-        let out = hanzo().args(args).arg("--help").assert().success();
-        String::from_utf8_lossy(&out.get_output().stdout).to_string()
-    };
-    let top = help(&["cloud", "graph"]);
-    let listed = |verb: &str| {
-        top.lines()
-            .any(|l| l.split_whitespace().next() == Some(verb))
-    };
-    for verb in [
-        "create",
-        "get",
-        "search",
-        "resolve",
-        "neighbors",
-        "path",
-        "diff",
-        "communities",
-        "answer",
-        "vocabulary",
-        "extract",
-        "ingest",
-        "erase",
-        "ontology",
-        "entity",
-        "apple",
-        "convo",
-        "local",
-        "sync",
-    ] {
-        assert!(
-            listed(verb),
-            "`hanzo cloud graph` does not list `{verb}`:\n{top}"
-        );
-    }
-    for verb in [
-        "get",
-        "search",
-        "resolve",
-        "neighbors",
-        "path",
-        "communities",
-        "answer",
-        "entity",
-    ] {
-        let h = help(&["cloud", "graph", verb]);
-        assert!(
-            h.contains("--as-of") && h.contains("--as-known"),
-            "`hanzo cloud graph {verb}` lacks a time:\n{h}"
-        );
-    }
-    let h = help(&["cloud", "graph", "diff"]);
-    for flag in ["--from", "--to", "--from-known", "--to-known"] {
-        assert!(
-            h.contains(flag),
-            "`hanzo cloud graph diff` lacks {flag}:\n{h}"
         );
     }
 }
@@ -545,7 +439,7 @@ fn vm_passes_through_to_a_resolved_binary() {
 fn network_list_shows_builtins_with_mainnet_active() {
     let cfg = tmp();
     hanzo()
-        .args(["cloud", "network", "list"])
+        .args(["network", "list"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
@@ -565,12 +459,12 @@ fn network_list_shows_builtins_with_mainnet_active() {
 fn network_use_persists_across_invocations() {
     let cfg = tmp();
     hanzo()
-        .args(["cloud", "network", "use", "testnet"])
+        .args(["network", "use", "testnet"])
         .args(cfg_args(&cfg))
         .assert()
         .success();
     hanzo()
-        .args(["cloud", "network", "current"])
+        .args(["network", "current"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
@@ -597,12 +491,12 @@ fn network_sandboxes_name_their_own_api() {
     ] {
         let cfg = tmp();
         hanzo()
-            .args(["cloud", "network", "use", name])
+            .args(["network", "use", name])
             .args(cfg_args(&cfg))
             .assert()
             .success();
         hanzo()
-            .args(["cloud", "network", "current"])
+            .args(["network", "current"])
             .args(cfg_args(&cfg))
             .assert()
             .success()
@@ -663,7 +557,7 @@ fn identities_never_cross_networks() {
     let dev = issued("https://id-dev.hanzo.ai", "hanzo", "net");
 
     run(&login, Some(&prod)).success();
-    run(&["cloud", "network", "use", "devnet"], None).success();
+    run(&["network", "use", "devnet"], None).success();
     run(&["auth", "token"], None)
         .failure()
         .stderr(predicate::str::contains("not signed in"));
@@ -691,11 +585,11 @@ fn identities_never_cross_networks() {
     .failure()
     .stderr(predicate::str::contains("lux does not sign in"));
 
-    run(&["cloud", "network", "use", "mainnet"], None).success();
+    run(&["network", "use", "mainnet"], None).success();
     run(&["auth", "token"], None)
         .success()
         .stdout(format!("{prod}\n"));
-    run(&["cloud", "network", "use", "testnet"], None).success();
+    run(&["network", "use", "testnet"], None).success();
     run(&["auth", "token"], None)
         .success()
         .stdout(format!("{prod}\n"));
@@ -724,7 +618,7 @@ fn identities_never_cross_networks() {
 fn network_use_unknown_fails_with_hint() {
     let cfg = tmp();
     hanzo()
-        .args(["cloud", "network", "use", "bogus"])
+        .args(["network", "use", "bogus"])
         .args(cfg_args(&cfg))
         .assert()
         .failure()
@@ -741,7 +635,6 @@ fn network_add_sovereign_roundtrip() {
     let cfg = tmp();
     hanzo()
         .args([
-            "cloud",
             "network",
             "add",
             "my-l1",
@@ -757,7 +650,7 @@ fn network_add_sovereign_roundtrip() {
         .assert()
         .success();
     hanzo()
-        .args(["cloud", "network", "current"])
+        .args(["network", "current"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
@@ -822,7 +715,7 @@ fn login_rejects_a_garbage_token_from_stdin() {
 fn wallet_list_empty_state() {
     let cfg = tmp();
     hanzo()
-        .args(["cloud", "wallet", "list"])
+        .args(["wallet", "list"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
@@ -874,7 +767,7 @@ fn live_login_whoami_usage_with_env_token() {
     // Exercise the published command and verify that the response belongs to
     // an authenticated account, rather than accepting an HTML page or empty JSON.
     let usage = hanzo()
-        .args(["cloud", "usage", "summary"])
+        .args(["usage", "summary"])
         .args(cfg_args(&cfg))
         .assert()
         .success();
@@ -886,18 +779,6 @@ fn live_login_whoami_usage_with_env_token() {
     assert!(summary["scope"]["user"]
         .as_str()
         .is_some_and(|v| !v.is_empty()));
-}
-
-#[test]
-fn shipped_binary_intercepts_unique_nested_subcommand_typo() {
-    hanzo()
-        .arg("balance")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "did you mean `hanzo cloud billing balance`?",
-        ))
-        .stderr(predicate::str::contains("`hanzo dev \"balance\"`"));
 }
 
 #[test]
@@ -920,7 +801,7 @@ fn up_ca_generates_local_root_ca_and_prints_env_without_touching_keychains() {
     let out = hanzo()
         .env("HOME", home.path())
         .env("SHELL", "/bin/bash")
-        .args(["cloud", "up", "ca"])
+        .args(["up", "ca"])
         .assert()
         .success()
         .get_output()
@@ -955,7 +836,7 @@ fn up_ca_generates_local_root_ca_and_prints_env_without_touching_keychains() {
     let path_out = String::from_utf8(
         hanzo()
             .env("HOME", home.path())
-            .args(["cloud", "up", "ca", "--path"])
+            .args(["up", "ca", "--path"])
             .assert()
             .success()
             .get_output()
@@ -970,7 +851,7 @@ fn up_ca_generates_local_root_ca_and_prints_env_without_touching_keychains() {
         hanzo()
             .env("HOME", home.path())
             .env("SHELL", "/bin/zsh")
-            .args(["cloud", "up", "ca", "--env"])
+            .args(["up", "ca", "--env"])
             .assert()
             .success()
             .get_output()
@@ -993,7 +874,7 @@ fn up_ca_generates_local_root_ca_and_prints_env_without_touching_keychains() {
     let json_out = String::from_utf8(
         hanzo()
             .env("HOME", home.path())
-            .args(["cloud", "up", "ca", "--json"])
+            .args(["up", "ca", "--json"])
             .assert()
             .success()
             .get_output()

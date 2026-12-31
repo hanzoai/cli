@@ -1,19 +1,15 @@
 //! Canonical CLI Lifecycle Specification conformance tests under the
-//! consolidated 22-command grammar (`hanzo cloud up|down|start|restart|reset`,
-//! `hanzo model ...`, `hanzo compute ...`, and top-level lifecycle verbs
+//! grammar (`hanzo up|down|start|restart|reset`, `hanzo model ...`, and the verbs
 //! `run`, `ps`, `logs`, `watch`, `stop`, `resume`, `retry`, `inspect`).
 
 use crate::*;
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 
 #[test]
 fn canonical_runtime_and_environment_commands_parse_with_human_units() {
-    let cli = Cli::try_parse_from(["hanzo", "cloud", "up"]).expect("cloud up parses");
-    let Some(Commands::Cloud {
-        command: Some(CloudCommands::Up(up)),
-    }) = cli.command
-    else {
-        panic!("expected cloud up")
+    let cli = Cli::try_parse_from(["hanzo", "up"]).expect("up parses");
+    let Some(Commands::Up(up)) = cli.command else {
+        panic!("expected up")
     };
     assert!(up.command.is_none());
     assert_eq!((up.cpus, up.memory, up.disk_size), (4, 4096, 32768));
@@ -35,7 +31,6 @@ fn canonical_runtime_and_environment_commands_parse_with_human_units() {
 
     let cli = Cli::try_parse_from([
         "hanzo",
-        "cloud",
         "start",
         "--disk-size",
         "32GiB",
@@ -45,59 +40,51 @@ fn canonical_runtime_and_environment_commands_parse_with_human_units() {
         "8",
         "--native",
     ])
-    .expect("cloud start with 32GiB/8GiB parses");
+    .expect("start with 32GiB/8GiB parses");
+    let Some(Commands::Local(local)) = cli.command else {
+        panic!("expected start")
+    };
     assert!(matches!(
-        cli.command,
-        Some(Commands::Cloud {
-            command: Some(CloudCommands::Start {
-                cpus: 8,
-                memory: 8192,
-                disk_size: 32768,
-                native: true,
-                ..
-            })
-        })
+        *local,
+        LocalCommands::Start {
+            cpus: 8,
+            memory: 8192,
+            disk_size: 32768,
+            native: true,
+            ..
+        }
     ));
 
     assert!(matches!(
         Cli::try_parse_from(["hanzo", "stop"]).unwrap().command,
         Some(Commands::Stop { target: None, .. })
     ));
-    assert!(matches!(
-        Cli::try_parse_from(["hanzo", "cloud", "reset", "--all"])
-            .unwrap()
-            .command,
-        Some(Commands::Cloud {
-            command: Some(CloudCommands::Reset { all: true })
-        })
-    ));
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "up", "--ui", "--no-ui"]).is_err());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "up", "--ai-only", "--cloud-only"]).is_err());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "down", "--vm", "--cloud"]).is_err());
+    let Some(Commands::Local(local)) = Cli::try_parse_from(["hanzo", "reset", "--all"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected reset")
+    };
+    assert!(matches!(*local, LocalCommands::Reset { all: true }));
+    assert!(Cli::try_parse_from(["hanzo", "up", "--ui", "--no-ui"]).is_err());
+    assert!(Cli::try_parse_from(["hanzo", "up", "--ai-only", "--cloud-only"]).is_err());
+    assert!(Cli::try_parse_from(["hanzo", "down", "--vm", "--cloud"]).is_err());
 }
 
 #[test]
 fn canonical_resource_vocabulary_parses_cleanly() {
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "service", "start", "cloud"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "service", "stop", "cloud"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "service", "list"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "service", "start", "cloud"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "service", "stop", "cloud"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "service", "list"]).is_ok());
 
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "app", "start", "solar"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "app", "stop", "solar"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "app", "list"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "app", "logs", "solar", "-f"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "app", "start", "solar"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "app", "stop", "solar"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "app", "list"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "app", "logs", "solar", "-f"]).is_ok());
 
     assert!(Cli::try_parse_from(["hanzo", "model", "pull", "zenlm/zen-nano-0.6b"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "model", "list"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "model", "serve", "zen7"]).is_ok());
-
-    // Generated cloud `/v1/models` catalog lives under `hanzo cloud models list`.
-    let hand = Cli::command();
-    let merged = commands::product::augment(hand.clone());
-    let m = merged
-        .try_get_matches_from(["hanzo", "cloud", "models", "list"])
-        .expect("`hanzo cloud models list` resolves to generated cloud product");
-    assert!(commands::product::resolve(&hand, &m).is_some());
 
     // Compute sandboxes, fleet, devices, link, vm, runner, status
     assert!(Cli::try_parse_from([
@@ -110,7 +97,7 @@ fn canonical_resource_vocabulary_parses_cleanly() {
     ])
     .is_ok());
     assert!(Cli::try_parse_from(["hanzo", "devices", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "cloud", "status", "--local"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "status", "--local"]).is_ok());
 
     // Top-level lifecycle verbs
     let run_cmd =
@@ -136,20 +123,20 @@ fn canonical_resource_vocabulary_parses_cleanly() {
 #[test]
 fn lifecycle_resource_flags_validate_cleanly() {
     for bad in ["0", "257", "abc"] {
-        let err = Cli::try_parse_from(["hanzo", "cloud", "start", "--cpus", bad])
+        let err = Cli::try_parse_from(["hanzo", "start", "--cpus", bad])
             .err()
             .expect("invalid --cpus must fail")
             .to_string();
         assert!(err.contains("--cpus"), "{err}");
     }
 
-    let low_up_mem = Cli::try_parse_from(["hanzo", "cloud", "up", "--memory", "2GiB"])
+    let low_up_mem = Cli::try_parse_from(["hanzo", "up", "--memory", "2GiB"])
         .err()
         .expect("under-minimum up memory must fail")
         .to_string();
     assert!(low_up_mem.contains("3840 MiB"), "{low_up_mem}");
 
-    let low_up_disk = Cli::try_parse_from(["hanzo", "cloud", "up", "--disk-size", "8GiB"])
+    let low_up_disk = Cli::try_parse_from(["hanzo", "up", "--disk-size", "8GiB"])
         .err()
         .expect("under-minimum up disk must fail")
         .to_string();
@@ -157,7 +144,7 @@ fn lifecycle_resource_flags_validate_cleanly() {
 }
 
 #[test]
-fn supervisor_args_parse_directly_as_cloud_up_supervise() {
+fn supervisor_args_parse_directly_as_up_supervise() {
     let boot = commands::up::Boot {
         cpus: 4,
         memory_mb: 4096,
@@ -178,9 +165,7 @@ fn supervisor_args_parse_directly_as_cloud_up_supervise() {
         assert_eq!(cli.org.as_deref(), org);
         assert!(matches!(
             cli.command,
-            Some(Commands::Cloud {
-                command: Some(CloudCommands::Up(ref up))
-            }) if up.cpus == 4
+            Some(Commands::Up(ref up)) if up.cpus == 4
                 && up.memory == 4096
                 && up.disk_size == 32768
                 && matches!(up.command, Some(UpCommands::Supervise { runtime_only: rt }) if rt == runtime_only)

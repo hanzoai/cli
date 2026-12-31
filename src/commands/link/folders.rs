@@ -5,10 +5,6 @@
 //! the machine's owner grants or revokes; cloud answers anyone else 403. A folder
 //! goes over as its absolute real path, the spelling the machine's runner checks a
 //! run's folder against, and a revoke reaches the runner on its next beat.
-//!
-//! The routes are served (hanzo-inc/cloud f5831678ae) and not yet in the document
-//! `spec/cloud.json` pins, so their urls are built from the origin, as `unpublish`
-//! does; the next re-pin makes `hanzo cloud agent targets folders` too.
 
 use super::network::url_id;
 use super::Caller;

@@ -445,7 +445,7 @@ fn case1_existing_daemon_reused_pid_unchanged_no_duplicate_spawn() {
     for _ in 0..2 {
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status", "--json"])
+            .args(["network", "status", "--json"])
             .output()
             .unwrap();
         assert!(
@@ -498,7 +498,7 @@ fn case2_missing_daemon_reports_not_running_with_no_rogue_spawn() {
 
     let out_json = env
         .hanzo()
-        .args(["cloud", "network", "status", "--json"])
+        .args(["network", "status", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -520,7 +520,7 @@ fn case2_missing_daemon_reports_not_running_with_no_rogue_spawn() {
 
     let out_human = env
         .hanzo()
-        .args(["cloud", "network", "status"])
+        .args(["network", "status"])
         .output()
         .unwrap();
     assert!(out_human.status.success());
@@ -552,7 +552,7 @@ fn case3_stale_socket_detected_and_cleaned_safely_without_spawning() {
 
     let out = env
         .hanzo()
-        .args(["cloud", "network", "status", "--json"])
+        .args(["network", "status", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -594,7 +594,7 @@ fn case3b_socket_refusing_connections_with_live_pid_is_not_deleted() {
 
     let out = env
         .hanzo()
-        .args(["cloud", "network", "status"])
+        .args(["network", "status"])
         .output()
         .unwrap();
     assert!(
@@ -633,7 +633,7 @@ fn case4_concurrent_network_status_reuses_single_daemon_and_handles_stale_race()
             let env = env.clone();
             thread::spawn(move || {
                 env.hanzo()
-                    .args(["cloud", "network", "status", "--json"])
+                    .args(["network", "status", "--json"])
                     .output()
                     .unwrap()
             })
@@ -670,7 +670,7 @@ fn case4_concurrent_network_status_reuses_single_daemon_and_handles_stale_race()
             let env = env_stale.clone();
             thread::spawn(move || {
                 env.hanzo()
-                    .args(["cloud", "network", "status", "--json"])
+                    .args(["network", "status", "--json"])
                     .output()
                     .unwrap()
             })
@@ -701,7 +701,7 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
         let _daemon = MockZapDaemon::start(&env.data_dir, MockMode::BadWireVersion(99));
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status"])
+            .args(["network", "status"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "bad wire version must fail");
@@ -717,7 +717,7 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
         let _daemon = MockZapDaemon::start(&env.data_dir, MockMode::GarbageBytes);
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status"])
+            .args(["network", "status"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "non-ZAP peer must fail");
@@ -739,7 +739,7 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
         );
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status"])
+            .args(["network", "status"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "legacy v0.2.5 daemon must fail");
@@ -762,7 +762,7 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
         );
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status"])
+            .args(["network", "status"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "major v2.0.0 daemon must fail");
@@ -785,7 +785,7 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
         );
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status"])
+            .args(["network", "status"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "wrong service name must fail");
@@ -804,7 +804,7 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
         );
         let out = env
             .hanzo()
-            .args(["cloud", "network", "status"])
+            .args(["network", "status"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "missing routes table must fail");
@@ -838,7 +838,7 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     // 1. Discover node identity & capabilities
     let disc = operator
         .hanzo()
-        .args(["cloud", "discover", "--json"])
+        .args(["network", "discover", "--json"])
         .output()
         .unwrap();
     assert!(disc.status.success());
@@ -851,7 +851,6 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     let join = operator
         .hanzo()
         .args([
-            "cloud",
             "network",
             "join",
             "testnet",
@@ -876,7 +875,6 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     let contrib = operator
         .hanzo()
         .args([
-            "cloud",
             "contribute",
             "enable",
             "--consent",
@@ -899,7 +897,6 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     let gen = operator
         .hanzo()
         .args([
-            "cloud",
             "prove",
             "generate",
             "--network",
@@ -926,7 +923,7 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     //    node_operator=true, compute_provider=true, prover=true, consensus_validator=false
     let status = operator
         .hanzo()
-        .args(["cloud", "network", "status", "--json"])
+        .args(["network", "status", "--json"])
         .output()
         .unwrap();
     assert!(status.status.success());
@@ -946,7 +943,6 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     let v1 = verifier
         .hanzo()
         .args([
-            "cloud",
             "prove",
             "verify",
             receipt_path.to_str().unwrap(),
@@ -967,7 +963,7 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     // 7. Replay protection: re-verifying identical receipt on verifier fails
     let v2 = verifier
         .hanzo()
-        .args(["cloud", "prove", "verify", receipt_path.to_str().unwrap()])
+        .args(["prove", "verify", receipt_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!v2.status.success(), "replayed receipt must be rejected");
@@ -986,7 +982,6 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     let vt = verifier
         .hanzo()
         .args([
-            "cloud",
             "prove",
             "verify",
             tampered_path.to_str().unwrap(),
@@ -1000,14 +995,13 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     // 9. Clean leave & contribution disable
     let disable = operator
         .hanzo()
-        .args(["cloud", "contribute", "disable", "--json"])
+        .args(["contribute", "disable", "--json"])
         .output()
         .unwrap();
     assert!(disable.status.success());
     let leave = operator
         .hanzo()
         .args([
-            "cloud",
             "network",
             "leave",
             "testnet",

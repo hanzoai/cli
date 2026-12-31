@@ -1,8 +1,5 @@
 //! `hanzo mcp` — local Hanzo MCP server & client setup (`doctor`, `install`, `pair`,
 //! `index`, `share`, `kai`), forwarding directly to the native `hanzo-mcp` binary.
-//!
-//! Cloud `/v1/mcp` (`hanzo mcp create`) is automatically absorbed beneath this
-//! group by `commands::product::augment`.
 
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;

@@ -82,5 +82,6 @@ if [ "$target" != "$host" ]; then
   rm -f "$file"
 fi
 
-if [ "$mode" = test ]; then bash scripts/release-test.sh; fi
+# The runner image exports HANZO_DATA_DIR, which drops the suite's isolation.
+if [ "$mode" = test ]; then env -u HANZO_DATA_DIR -u MAKEFLAGS -u GNUMAKEFLAGS -u MAKEFILES make test; fi
 cargo zigbuild --release --bin hanzo --locked --target "$target"

@@ -4,9 +4,9 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 
-mod cli_cloud_subcommands;
 mod cli_dispatch;
 mod cli_dispatch_extra;
+mod cli_local;
 mod cli_subcommands;
 mod commands;
 mod config;
@@ -20,8 +20,6 @@ mod zap;
 
 #[cfg(test)]
 mod main_lifecycle_tests;
-#[cfg(test)]
-mod main_product_tests;
 #[cfg(test)]
 mod main_tests;
 
@@ -61,12 +59,10 @@ struct Cli {
     command: Option<Commands>,
 }
 
-/// Strictly consolidated top-level CLI grammar:
-/// 29 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (49 total).
-/// Zero aliases, zero hidden shims, zero duplicate verbs.
+/// Local commands. Every other `<svc> <verb>` is dispatched by [`commands::door`].
 #[derive(Subcommand)]
 enum Commands {
-    // ── 29 Canonical Nouns ───────────────────────────────────────────────────
+    // ── Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -79,11 +75,6 @@ enum Commands {
         command: commands::factory::FactoryCommands,
     },
 
-    /// Repositories, commits, branches, pull requests, issues, keys, and PQ `.zt` Git operations
-    Git {
-        #[command(subcommand)]
-        command: Option<GitCommands>,
-    },
 
     /// CI runs, workflows, attestations, dependencies and events
     Ci {
@@ -127,8 +118,11 @@ enum Commands {
         command: MemoryCommands,
     },
 
-    /// Autopilot rules, flows and runs (`/v1/autopilot`), and the surgical engine
-    Autopilot(commands::cloud_os::AutopilotArgs),
+    /// The surgical evaluation engine
+    Autopilot {
+        #[command(subcommand)]
+        command: AutopilotCommands,
+    },
 
     /// Run or configure the Hanzo MCP server (bare `hanzo mcp` serves stdio)
     #[command(args_conflicts_with_subcommands = true)]
@@ -145,8 +139,6 @@ enum Commands {
         command: BotCommands,
     },
 
-    /// Hanzo inbox, execution requests, and approval workflows
-    Inbox(commands::inbox::InboxArgs),
 
     /// Canonical unified Hanzo system prompt and progressive `hanzoskills.com` discovery
     Prompt(commands::prompt::PromptArgs),
@@ -196,11 +188,6 @@ enum Commands {
         command: commands::shell::Action,
     },
 
-    /// Cloud infrastructure, local runtime, deployments, services, and generated cloud products
-    Cloud {
-        #[command(subcommand)]
-        command: Option<CloudCommands>,
-    },
 
 
     /// Hanzo IAM identities, org context, SSH keys, and credentials
@@ -214,6 +201,9 @@ enum Commands {
         #[command(subcommand)]
         command: ConfigCommands,
     },
+
+    #[command(flatten)]
+    Local(Box<LocalCommands>),
 
     // ── 13 Universal Lifecycle Verbs ─────────────────────────────────────────
     /// Bring up the local Hanzo Cloud environment (microVM + k3s + Cloud)
@@ -586,15 +576,68 @@ fn main() -> std::process::ExitCode {
     report_outcome(run_parsed(raw_args))
 }
 
+/// Load the config and settle the acting org.
+fn load(path: Option<PathBuf>, org: Option<String>) -> Result<config::Config> {
+    let mut config = config::Config::load(path)?;
+    (config.org, config.org_from) = match (
+        org,
+        config.default_org.clone(),
+        std::env::var("HANZO_ORG").ok(),
+    ) {
+        (Some(org), _, _) => (Some(org), Some("--as")),
+        (None, Some(org), _) => (Some(org), Some("default_org in the config file")),
+        (None, None, Some(org)) => (Some(org), Some("HANZO_ORG")),
+        (None, None, None) => (None, None),
+    };
+    config.network.bound = Some(commands::network::active(&config).name);
+    Ok(config)
+}
+
+/// Dispatch a capability call. `None` when the argv names no published one.
+fn run_door(claim: commands::door::Claim) -> Result<Option<Result<()>>> {
+    let mut config = load(claim.config.clone(), claim.org.clone())?;
+    Ok(run_async(move || async move {
+        let telemetry = if hanzo_event::opted_out() {
+            hanzo_event::Telemetry::disabled()
+        } else {
+            let t = telemetry::build(&config);
+            telemetry::install_panic_hook(&t);
+            t
+        };
+        let started = std::time::Instant::now();
+        let outcome = commands::door::run(&mut config, &claim).await;
+        if matches!(outcome, Ok(false)) {
+            return None;
+        }
+        if let Err(ref err) = outcome {
+            if telemetry::should_capture_error(err) {
+                telemetry.capture_error(
+                    "CommandError",
+                    &err.to_string(),
+                    None,
+                    true,
+                    Some("door"),
+                );
+            }
+        }
+        telemetry.command("door", started.elapsed(), outcome.is_ok());
+        telemetry.flush().await;
+        Some(outcome.map(|_| ()))
+    }))
+}
+
 fn run_parsed(raw_args: Vec<String>) -> Result<()> {
-    let hand = Cli::command();
-    let first_non_global = leading_globals(&raw_args);
-    let merged = commands::product::augment_for_argv(hand.clone(), &raw_args, first_non_global);
-    let argv = backend_flags(&merged, hoist(&merged, raw_args));
-    if let Some(message) = misspelled(&merged, &argv) {
+    let tree = Cli::command();
+    if let Some(claim) = commands::door::claim(&tree, &raw_args) {
+        if let Some(outcome) = run_door(claim)? {
+            return outcome;
+        }
+    }
+    let argv = backend_flags(&tree, hoist(&tree, raw_args));
+    if let Some(message) = misspelled(&tree, &argv) {
         clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, message).exit();
     }
-    let matches = merged.get_matches_from(argv);
+    let matches = tree.get_matches_from(argv);
 
     if matches.get_flag("version") {
         commands::version::run();
@@ -612,50 +655,14 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
         commands::host::retire_shared();
     }
 
-    let mut config = config::Config::load(matches.get_one::<PathBuf>("config").cloned())?;
-    (config.org, config.org_from) = match (
+    let mut config = load(
+        matches.get_one::<PathBuf>("config").cloned(),
         matches.get_one::<String>("org").cloned(),
-        config.default_org.clone(),
-        std::env::var("HANZO_ORG").ok(),
-    ) {
-        (Some(org), _, _) => (Some(org), Some("--as")),
-        (None, Some(org), _) => (Some(org), Some("default_org in the config file")),
-        (None, None, Some(org)) => (Some(org), Some("HANZO_ORG")),
-        (None, None, None) => (None, None),
-    };
-    config.network.bound = Some(commands::network::active(&config).name);
+    )?;
     let telemetry_disabled = hanzo_event::opted_out()
         || matches
             .subcommand_matches("doctor")
             .is_some_and(|args| args.get_flag("offline"));
-
-    if let Some(resolved) = commands::product::resolve(&hand, &matches) {
-        return run_async(move || async move {
-            let telemetry = if telemetry_disabled {
-                hanzo_event::Telemetry::disabled()
-            } else {
-                let t = telemetry::build(&config);
-                telemetry::install_panic_hook(&t);
-                t
-            };
-            let started = std::time::Instant::now();
-            let outcome = commands::product::dispatch(&mut config, resolved).await;
-            if let Err(ref err) = outcome {
-                if telemetry::should_capture_error(err) {
-                    telemetry.capture_error(
-                        "CommandError",
-                        &err.to_string(),
-                        None,
-                        true,
-                        Some("product"),
-                    );
-                }
-            }
-            telemetry.command("product", started.elapsed(), outcome.is_ok());
-            telemetry.flush().await;
-            outcome
-        });
-    }
 
     let cli = Cli::from_arg_matches(&matches)?;
     // Purely synchronous config subcommands with telemetry disabled skip Tokio startup entirely.
@@ -665,10 +672,6 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                 ConfigCommands::List => commands::config::list(&config),
                 ConfigCommands::Get { key } => commands::config::get(&config, &key),
                 ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value),
-                ConfigCommands::Schema {
-                    format,
-                    capabilities,
-                } => commands::config::schema(format, &capabilities),
                 ConfigCommands::Profile => commands::dev::profile(&config),
             };
         }
@@ -775,17 +778,14 @@ fn format_suggestions(paths: &[String], extra: usize) -> String {
 }
 
 /// A lone unquoted word that is no top-level command but nearly one (`hanzo stauts`),
-/// or matches one or more commands deeper in the tree (`hanzo balance` for `hanzo cloud
-/// billing balance`, or ambiguous nested verbs), is a command mistake, not a coding
+/// or matches one or more commands deeper in the tree (`hanzo receipts` for `hanzo prove
+/// receipts`, or ambiguous nested verbs), is a command mistake, not a coding
 /// task: the flattened session positional would otherwise start an agent on it. A
 /// one-word task meant as one runs explicitly as `hanzo dev "<task>"`. When both
 /// fit, exact nested paths are named first and the near top-level command second.
 pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String> {
     let at = leading_globals(argv);
     let word = argv.get(at)?;
-    if word == "cloud" && argv.get(at + 1).is_some_and(|w| w == "upgrade") {
-        return Some("no command `cloud upgrade`: did you mean `hanzo upgrade`?".into());
-    }
     let lone =
         argv.len() == at + 1 && !word.starts_with('-') && !word.contains(char::is_whitespace);
     if !lone || cmd.find_subcommand(word).is_some() || hanzo_gen::backend::BackendKind::names(word)

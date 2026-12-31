@@ -2,9 +2,6 @@
 //! local `hanzo-engine` (`zen-nano` / `zenlm/zen-nano-0.6b`), kernel-sandboxed command
 //! execution (`hanzo sandbox exec`), and sandboxed headless browser computer use
 //! (`hanzo sandbox computer`).
-//!
-//! Cloud `/v1/bot/*` operations (`members`, `runs`) remain mounted on `hanzo bot` via
-//! `commands::product::augment`'s collision law.
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;

@@ -32,9 +32,9 @@ fn host_k3s_is_refused_before_any_desired_state_write() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     for argv in [
-        &["cloud", "up"][..],
-        &["cloud", "start"],
-        &["cloud", "restart"],
+        &["up"][..],
+        &["start"],
+        &["restart"],
         &["vm", "start"],
     ] {
         for env in [false, true] {
@@ -62,7 +62,7 @@ fn plan_and_apply_share_the_native_request_without_persisting_consent() {
     let plan = |args: &[&str]| -> Value {
         let result = cli(dir.path())
             .env("HANZO_RUNTIME", "native")
-            .args(["cloud", "up"])
+            .args(["up"])
             .args(args)
             .args(["plan", "--json"])
             .assert()
@@ -125,9 +125,9 @@ esac
     for argv in [
         &["vm", "run", "--", "true"][..],
         &["sandbox", "exec", "--vm", "--", "true"],
-        &["cloud", "start"],
-        &["cloud", "restart"],
-        &["cloud", "service", "restart", "cloud"],
+        &["start"],
+        &["restart"],
+        &["service", "restart", "cloud"],
     ] {
         cli(dir.path())
             .args(argv)

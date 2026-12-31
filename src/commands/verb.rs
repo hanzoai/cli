@@ -40,7 +40,7 @@ const MEANT: &[(&str, &str, &str)] = &[
 /// One line: the word is no verb; the verb to use when it names one; every verb the group has.
 pub fn refuse(group: &str, words: &[String]) -> anyhow::Error {
     let word = words.first().map(String::as_str).unwrap_or_default();
-    let tree = crate::commands::product::augment(crate::Cli::command());
+    let tree = crate::Cli::command();
     let verbs: Vec<String> = tree
         .find_subcommand(group)
         .map(|g| {
@@ -64,8 +64,6 @@ pub fn moved(word: &str) -> Option<&'static str> {
         "whoami" => Some("auth whoami"),
         "switch" => Some("auth switch"),
         "eval" => Some("science eval"),
-        "pr" => Some("git pulls"),
-        "issue" => Some("git issues"),
         "gpu" => Some("gpus"),
         "learn" => Some("model learn"),
         "weights" => Some("model weights"),

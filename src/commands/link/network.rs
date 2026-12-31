@@ -149,10 +149,6 @@ impl Caller {
     }
 
     /// Take a published service off the org's network, by id.
-    ///
-    /// `DELETE /v1/network/services/{id}` is served (cloud f4a951db74) and not yet
-    /// in the document `spec/cloud.json` pins, so the url is built from the origin
-    /// rather than read by driftgate as a route that document declares.
     pub async fn unpublish(&self, id: &str) -> Result<()> {
         if !url_id(id) {
             bail!("{id:?} is not an id this command will put in a url");

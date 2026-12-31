@@ -145,13 +145,10 @@ remain on disk.
 
 ## Commands
 
-The CLI is a resource-noun tree — `hanzo <resource> <command>`. Cloud capabilities
-beyond the hand-written resources appear as first-class **generated product
-subcommands** (`hanzo <product> <resource…> <verb>`, typed from the OpenAPI specs) —
-the one interface to `api.hanzo.ai/v1`. There is no `hanzo api` verb and no raw-path
-escape.
+Local work is hand-written. `hanzo <svc> <verb>` is read from `api.hanzo.ai/v1`
+at run time, so there is no raw-path escape and nothing to regenerate.
 
-### Identity & billing
+### Identity
 
 Multi-identity, like `gh auth switch` — hold many principals at once and switch
 between them; a second login never clobbers the first.
@@ -164,11 +161,6 @@ hanzo auth switch [owner/name]  # make an identity the active one, everywhere
 hanzo auth token [--ttl 15m]    # the active access token, or a new one that ends sooner
 hanzo auth link list            # AI provider accounts signed in on your machines
 hanzo logout [identity] [--all]
-hanzo usage summary             # your own footprint over a window
-hanzo usage samples             # per-provider: one linked account's own plan
-hanzo billing balance | topup
-hanzo provider connect|verify|disconnect <provider>  # add / re-check / drop a connector (e.g. cloudflare)
-hanzo connection list|rm [id]                        # your connectors across providers, and forget one
 ```
 
 `login` asks hanzo.ai for its account chooser every time (the accounts
@@ -186,13 +178,13 @@ Windows) or an owner-only `0600` file otherwise.
 ### Cloud
 
 ```bash
-hanzo cloud agent run <ref>                    # run one of your org's agents, keep the run
-hanzo cloud compute clusters create|list|rm    # the compute you rent, and BYO clusters
-hanzo cloud compute clusters pools create|rm|scale   # node pools on a cluster
-hanzo cloud compute fleet get                  # everything you bring: BYO machines + clusters (DO / AWS / GCP)
+hanzo list                               # capabilities (GET /v1)
+hanzo <svc>                              # its verbs (GET /v1/<svc>)
+hanzo <svc> <verb> --help                # what it takes and returns
+hanzo <svc> <verb> --name value          # call it; --args '<json>' or --args - for the whole input
 hanzo engine serve <model>               # serve a model locally on an OpenAI-compatible endpoint
 hanzo up [--link <cluster>]     # local k3s in a microVM; writes ~/.hanzo/kube.yml
-hanzo host serve [service]      # the Hanzo Cloud API from this machine (was `hanzo up`)
+hanzo host serve [service]      # the Hanzo Cloud API from this machine
 ```
 
 `engine serve` needs the Hanzo engine binary on PATH (or `HANZO_ENGINE_BIN`); it is not
@@ -241,28 +233,6 @@ hanzo frame generations --model iro --prompt 'A white canvas with a soft dot-gri
 hanzo frame edits --background-b64 "$BG_B64" --layout split-right --theme glass --headline "Ship it." --accent "Zero drift."
 hanzo images generations --data '{"model":"iro","prompt":"minimal monochrome architectural contours on a white dot-grid"}'
 hanzo videos generations --data '{"model":"koma","prompt":"slow camera push across monochrome contour lines"}'
-```
-
-### Graph
-
-Your org's statements with their sources and two times: `--as-of` is when a thing was
-so, `--as-known` is how much the graph had heard. The model is at
-[docs.hanzo.ai/docs/openapi/graph](https://docs.hanzo.ai/docs/openapi/graph).
-
-```bash
-hanzo graph create --assertions '{"entity":"acme/svc/api","relation":"owner","value":"acme/team/core","names":true,"at":"2026-09-01T00:00:00Z","source":"wiki/api"}'
-hanzo graph get --entity acme/svc/api --as-known 2026-09-15T00:00:00Z    # every version, oldest first
-hanzo graph search --q 'billing owner'
-hanzo graph resolve --entity acme/svc/api --relation owner --as-of 2026-09-01T00:00:00Z --as-known 2026-09-15T00:00:00Z
-hanzo graph neighbors --seeds acme/svc/api --relation depends --depth 2 --as-of 2026-09-01T00:00:00Z
-hanzo graph path --from acme/svc/api --to acme/team/core --direction both
-hanzo graph diff --entity acme/svc/api --from 2026-08-01T00:00:00Z --to 2026-09-01T00:00:00Z
-hanzo graph communities --as-of 2026-09-01T00:00:00Z
-hanzo graph answer --question 'Which teams own the billing services?'
-hanzo graph vocabulary                                                    # relations, schema, the rule
-hanzo graph extract --source wiki/api --text "$(cat page.md)"             # what it states, recording nothing
-hanzo graph ingest --source wiki/api --at 2026-09-01T00:00:00Z --text "$(cat page.md)"
-hanzo graph erase --entity acme/person/42 --reason 'DSR-1187'            # org admin only
 ```
 
 ### Network & wallet

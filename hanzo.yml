@@ -1,10 +1,5 @@
-# Canonical CI config for hanzoai/cli — read by the hanzoai/ci reusable
-# (.hanzo/workflows/cicd.yml) and by platform.hanzo.ai. This repo had neither
-# this file nor a Makefile, which is why `genspec` — the one thing that keeps
-# the CLI's command surface honest — was reachable only by a maintainer typing
-# it. A capture nothing re-asks goes stale silently, and this one did: it was
-# 7 operations short and 8 operations wrong against the document cloud had
-# already committed.
+# CI config for hanzoai/cli, read by the hanzoai/ci reusable
+# (.hanzo/workflows/cicd.yml) and by platform.hanzo.ai.
 #
 # NO images: the CLI is a binary a person installs, not a container a cluster
 # runs. NO binaries: this repo's binaries are the five-target cross-build in
@@ -17,51 +12,8 @@
 # building. Both CI files in this repo live under `.hanzo/workflows/` for that
 # one reason.
 #
-# What CI owns for this repo is the two gates below and the client lane.
-
-client:
-  # The document, by value at a pinned ref: the lane fetches openapi.yaml at the
-  # ref .spec-lock names and refuses on a digest mismatch. It does not choose the
-  # ref and does not write the lock — on a push it is check-only at the locked
-  # one. What MOVES the pin is the nightly re-pin in .hanzo/workflows/drift.yml,
-  # which reads hanzo-inc/cloud's main and commits the result once `make verify`
-  # rules on it. Reading api.hanzo.ai here would name whatever is serving now
-  # rather than a release.
-  spec: { repo: hanzo-inc/cloud, path: openapi.yaml }
-  generate: ./scripts/generate.sh
-  # PATCH only, derived. The command surface is the document's; this crate only
-  # restates it, so it never earns a minor or a major.
-  version: "Cargo.toml:grep -m1 '^version' Cargo.toml | sed -E 's/.*\"(.*)\".*/\\1/'"
-
-# THE CAPTURE GATE is NOT here, and that is the point: hanzoai/ci's `client:` lane
-# asks it for all eight client repos in one place, on every push — fetch the
-# document .spec-lock names, refuse if the ref moved under it, re-run the
-# derivation, refuse any delta, write nothing. `make spec-check` is the same
-# question a human asks locally, through the same script.
-#
-# THE DRIFT GATE is a different question — a capture can equal its inputs exactly
-# and still describe a surface production stopped serving, or miss a product
-# production started — and it IS here, inside `cargo test`, because it stopped
-# needing the network. It rules on `spec/live.json`: the raw answers the live
-# server gave to every probe and to a nonsense-sibling CONTROL for each, captured
-# by `make live` and committed. So the push gate asks both directions on every
-# push, in the one lane, with nothing to fail for a reason that is not drift.
-#
-# It used to need the wire, and that is what made it fragile: a gate needing the
-# network in CI gets switched off, and this one first sat in the list below where
-# a failure in the client step or the KMS login meant it was never reached at all.
-# It was never asked once that way.
-#
-# What still needs the wire is the OTHER half — has production moved under the
-# committed evidence? — and that has its own job, its own triggers and nothing
-# else in it: `.hanzo/workflows/drift.yml`, nightly and on a click, `make
-# live-check`. One predicate per place, and neither shares its fate with anything.
-#
-# `make test`, never a bare `cargo test`: it also runs the installer and
-# generator scripts, every workspace member and the test cache outside HOME. The
-# gates below exec maintainer binaries `cargo test` does not build; they build
-# them themselves now (hanzoai/cli#71), and `make test` builds them first too.
-# One invocation, in the Makefile.
+# `make test`, never a bare `cargo test`: it also runs the installer scripts,
+# every workspace member and the test cache outside HOME.
 #
 # THE LINT GATE HAS TO INSTALL WHAT IT LINTS WITH. The minimal toolchain is
 # rustc and cargo and no components, so `cargo clippy` answered
@@ -91,11 +43,6 @@ test:
       HOME="$tmp" make test
       left=$(find "$tmp" -mindepth 1 | head -20)
       [ -z "$left" ] || { echo "::error::the test suite wrote into HOME:"; echo "$left"; exit 1; }
-  - name: operation-parity
-    run: |
-      set -euo pipefail
-      . scripts/rust.sh
-      cargo test --locked --test release5_operation_parity
   - name: clippy
     run: |
       set -euo pipefail

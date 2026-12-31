@@ -188,7 +188,7 @@ async fn hanzod(
             let primary = crate::paths::node_dir_path().join(SOCKET_FILE);
             let root = crate::paths::hanzo_home().join(SOCKET_FILE);
             anyhow!(
-                "hanzod is not running (checked {}, {}, and {base_url}: {http_err}); start it with `hanzo cloud up`",
+                "hanzod is not running (checked {}, {}, and {base_url}: {http_err}); start it with `hanzo up`",
                 primary.display(),
                 root.display()
             )

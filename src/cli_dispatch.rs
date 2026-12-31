@@ -1,12 +1,12 @@
-//! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
+//! Top-level `Commands` dispatcher.
 
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, runtime};
 use crate::{
-    AppCommands, BenchmarksCommands, BotCommands, CdCommands, ChainCommands, CiCommands, CiRunsCommands, Cli,
-    CloudCommands, Commands, ConfigCommands, GitCommands, HostCommands,
-    LinkCommands,
+    AppCommands, AutopilotCommands, BenchmarksCommands, BotCommands, CdCommands, ChainCommands,
+    CiCommands, CiRunsCommands, Cli, Commands, ConfigCommands, HostCommands, LinkCommands,
+    LocalCommands,
     MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
     UpCommands, ValidateCommands, WalletCommands,
 };
@@ -14,12 +14,7 @@ use anyhow::Result;
 use clap::CommandFactory;
 
 fn print_subcommand_help(name: &str) -> Result<()> {
-    let merged = if name == "cloud" {
-        commands::product::augment(Cli::command())
-    } else {
-        commands::product::augment_for_product(Cli::command(), name)
-    };
-    if let Some(mut sub) = merged.find_subcommand(name).cloned() {
+    if let Some(mut sub) = Cli::command().find_subcommand(name).cloned() {
         sub.print_help()?;
         println!();
     }
@@ -34,15 +29,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         }
         Commands::Console(args) => commands::console::run(args).await?,
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
-        Commands::Git { command } => match command {
-            Some(GitCommands::Pulls(args)) => {
-                commands::git::run_pr(args.command, &mut config).await?
-            }
-            Some(GitCommands::Issues(args)) => {
-                commands::git::run_issue(args.command, &mut config).await?
-            }
-            None => print_subcommand_help("git")?,
-        },
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
@@ -58,10 +44,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
         Commands::Dataset { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
-        Commands::Autopilot(args) => dispatch_autopilot(args, &mut config).await?,
+        Commands::Autopilot { command } => dispatch_autopilot(command).await?,
         Commands::Mcp { command, args } => commands::mcp::run(command, args)?,
         Commands::Bot { command } => dispatch_bot(command, &config).await?,
-        Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
         Commands::Prompt(args) => commands::prompt::run(args).await?,
         Commands::Rsi(args) => commands::forward::rsi(args).await?,
         Commands::Monitor(args) => commands::monitor::run(&args).await?,
@@ -74,7 +59,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Sandbox { command } => dispatch_sandbox(command, &mut config).await?,
         Commands::K8s { args } => commands::k8s::run(args).await?,
         Commands::Shell { command } => commands::shell::run(&config, command).await?,
-        Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
+        Commands::Local(command) => dispatch_local(*command, &mut config).await?,
         Commands::Auth { command } => {
             crate::cli_dispatch_extra::dispatch_auth(command, &mut config).await?
         }
@@ -82,10 +67,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::List => commands::config::list(&config)?,
             ConfigCommands::Get { key } => commands::config::get(&config, &key)?,
             ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value)?,
-            ConfigCommands::Schema {
-                format,
-                capabilities,
-            } => commands::config::schema(format, &capabilities)?,
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
@@ -433,24 +414,14 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
     }
 }
 
-/// The engine verbs run in `hanzo-gen`; the rest are `/v1/autopilot`.
-async fn dispatch_autopilot(
-    args: commands::cloud_os::AutopilotArgs,
-    config: &mut config::Config,
-) -> Result<()> {
-    use commands::cloud_os::AutopilotCommand as A;
-    let (verb, rest) = match args.command {
-        Some(A::Decontam(f)) => ("decontam", f),
-        Some(A::CacheKey(f)) => ("cache-key", f),
-        Some(A::VerifyBudget(f)) => ("verify-budget", f),
-        Some(A::Schema(f)) => ("schema", f),
-        command => {
-            let args = commands::cloud_os::AutopilotArgs {
-                command,
-                json: args.json,
-            };
-            return commands::cloud_os::run_autopilot(config, args).await;
-        }
+/// The engine verbs run in `hanzo-gen`.
+async fn dispatch_autopilot(command: AutopilotCommands) -> Result<()> {
+    use AutopilotCommands as A;
+    let (verb, rest) = match command {
+        A::Decontam(f) => ("decontam", f),
+        A::CacheKey(f) => ("cache-key", f),
+        A::VerifyBudget(f) => ("verify-budget", f),
+        A::Schema(f) => ("schema", f),
     };
     let args = std::iter::once(verb.to_string()).chain(rest.args).collect();
     commands::forward::autopilot(commands::forward::Forward { args }).await
@@ -586,40 +557,9 @@ async fn dispatch_up(
     }
 }
 
-async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Config) -> Result<()> {
-    let Some(command) = command else {
-        return commands::status::run(config, false, false).await;
-    };
+async fn dispatch_local(command: LocalCommands, config: &mut config::Config) -> Result<()> {
     match command {
-        CloudCommands::Up(args) => {
-            let a = *args;
-            dispatch_up(
-                config,
-                a.command,
-                a.cpus,
-                a.memory,
-                a.disk_size,
-                a.cloud,
-                a.local,
-                a.staged,
-                a.iam_issuer,
-                a.ai_base_url,
-                a.strict_registry,
-                a.attest,
-                a.link,
-                a.ui,
-                a.no_ui,
-                a.full,
-                a.ai_only,
-                a.cloud_only,
-                a.mainnet,
-                a.native,
-                a.allow_runc,
-            )
-            .await
-        }
-        CloudCommands::Down(d) => lifecycle::env_down(config, d.vm, d.cloud, d.all_workloads).await,
-        CloudCommands::Start {
+        LocalCommands::Start {
             cpus,
             memory,
             disk_size,
@@ -637,7 +577,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
             )
             .await
         }
-        CloudCommands::Restart {
+        LocalCommands::Restart {
             cpus,
             memory,
             disk_size,
@@ -663,8 +603,8 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
             };
             lifecycle::runtime_restart(config, boot, runtime).await
         }
-        CloudCommands::Reset { all } => lifecycle::reset(config, all).await,
-        CloudCommands::Service { command } => {
+        LocalCommands::Reset { all } => lifecycle::reset(config, all).await,
+        LocalCommands::Service { command } => {
             match command.unwrap_or(ServiceCommands::List { json: false }) {
                 ServiceCommands::Start { name } => {
                     resources::service_action(config, "start", Some(&name), false).await
@@ -680,7 +620,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 }
             }
         }
-        CloudCommands::App { command } => {
+        LocalCommands::App { command } => {
             match command.unwrap_or(AppCommands::List { json: false }) {
                 AppCommands::Start { name } => resources::app_start(config, name.as_deref()).await,
                 AppCommands::Stop { name } => resources::app_stop(config, name.as_deref()).await,
@@ -690,7 +630,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 }
             }
         }
-        CloudCommands::Host { command } => match command {
+        LocalCommands::Host { command } => match command {
             HostCommands::Start => commands::host::start(config).await,
             HostCommands::Status => commands::host::status(config).await,
             HostCommands::Stop => commands::host::stop(config).await,
@@ -699,7 +639,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 passthrough,
             } => commands::host::serve(service, passthrough).await,
         },
-        CloudCommands::Network { command } => match command {
+        LocalCommands::Network { command } => match command {
             NetworkCommands::List => commands::network::list(config),
             NetworkCommands::Current => commands::network::current(config),
             NetworkCommands::Use { name } => commands::network::use_network(config, name),
@@ -780,7 +720,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 json,
             } => commands::participation::leave(config, network, !no_drain, revoke_key, json).await,
         },
-        CloudCommands::Wallet { command } => match command {
+        LocalCommands::Wallet { command } => match command {
             WalletCommands::Show => commands::wallet::show(config),
             WalletCommands::Address => commands::wallet::address(config),
             WalletCommands::Create {
@@ -794,27 +734,26 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
             WalletCommands::Use { address } => commands::wallet::use_wallet(config, address),
             WalletCommands::List => commands::wallet::list(config),
         },
-        CloudCommands::Chain { command } => match command {
+        LocalCommands::Chain { command } => match command {
             ChainCommands::Up { network } => commands::chain::up(config, network).await,
             ChainCommands::Status => commands::chain::status(config).await,
             ChainCommands::Down => commands::chain::down(config).await,
         },
-        CloudCommands::Kms { command } => commands::kms::run(config, command).await,
-        CloudCommands::Release { command } => commands::release::run(config, command).await,
-        CloudCommands::Console(args) => commands::console::run(args).await,
-        CloudCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
-        CloudCommands::Rollback {
+        LocalCommands::Kms { command } => commands::kms::run(config, command).await,
+        LocalCommands::Release { command } => commands::release::run(config, command).await,
+        LocalCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
+        LocalCommands::Rollback {
             dry_run,
             json,
             allow_runc,
         } => commands::genesis::rollback(config, dry_run, json, allow_runc).await,
-        CloudCommands::Reconcile {
+        LocalCommands::Reconcile {
             dry_run,
             native,
             allow_runc,
             json,
         } => commands::genesis::reconcile(config, dry_run, native, allow_runc, json).await,
-        CloudCommands::Verify {
+        LocalCommands::Verify {
             file,
             releases,
             attest,
@@ -835,75 +774,16 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
             )
             .await
         }
-        CloudCommands::Ssh {
+        LocalCommands::Ssh {
             machine,
             user,
             via,
             signer,
             args,
         } => commands::ssh::run(config, machine, user, via, signer, args).await,
-        CloudCommands::Scan { path } => commands::scan::scan(path).await,
-        CloudCommands::Preview { path, tui } => commands::preview::preview(path, tui),
-        CloudCommands::Serve(args) => {
-            if matches!(
-                args.command,
-                Some(commands::serve::ServeCommand::Build { .. })
-            ) {
-                commands::serve::run(args, config).await
-            } else {
-                let port = match &args.command {
-                    Some(commands::serve::ServeCommand::Preview { port, .. }) => *port,
-                    _ => args.port,
-                };
-                let dir = match &args.command {
-                    Some(commands::serve::ServeCommand::Preview { dir, .. }) => dir.clone(),
-                    _ => args.dir.clone(),
-                };
-                let title = format!("hanzo cloud serve :{port}");
-                commands::launch::with_session_link(
-                    config,
-                    "serve",
-                    &title,
-                    dir.as_deref(),
-                    commands::serve::run(args, config),
-                )
-                .await
-            }
-        }
-        CloudCommands::Build(args) => commands::build::run(args).await,
-        CloudCommands::Report { args } => commands::doctor::share_report(&args).await,
-        CloudCommands::Discover { json } => commands::participation::discover(json),
-        CloudCommands::Contribute {
-            zen8_beta,
-            stake,
-            status,
-            consent,
-            sync,
-            json,
-            command,
-        } => {
-            crate::cli_dispatch_extra::dispatch_contribute(
-                config, zen8_beta, stake, status, consent, sync, json, command,
-            )
-            .await
-        }
-        CloudCommands::Join {
-            network,
-            classes,
-            hours_per_day,
-            dry_run,
-            json,
-        } => {
-            commands::participation::join(config, network, classes, hours_per_day, dry_run, json)
-                .await
-        }
-        CloudCommands::Leave {
-            network,
-            no_drain,
-            revoke_key,
-            json,
-        } => commands::participation::leave(config, network, !no_drain, revoke_key, json).await,
-        CloudCommands::Validate { command } => match command {
+        LocalCommands::Scan { path } => commands::scan::scan(path).await,
+        LocalCommands::Preview { path, tui } => commands::preview::preview(path, tui),
+        LocalCommands::Validate { command } => match command {
             ValidateCommands::Start {
                 network,
                 commission_bps,
@@ -931,7 +811,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 .await
             }
         },
-        CloudCommands::Mine { command } => match command {
+        LocalCommands::Mine { command } => match command {
             MineCommands::Start {
                 model,
                 network,
@@ -944,7 +824,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
             MineCommands::Stop { json } => commands::participation::mine_stop(json).await,
             MineCommands::Status { json } => commands::participation::mine_status(json).await,
         },
-        CloudCommands::Prove { command } => match command {
+        LocalCommands::Prove { command } => match command {
             ProofCommands::Generate {
                 workload_id,
                 model,
@@ -976,21 +856,13 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 commands::participation::proof_receipts(limit, json)
             }
         },
-        CloudCommands::Earnings {
+        LocalCommands::Earnings {
             network,
             limit,
             local,
             json,
         } => commands::genesis::earnings(config, network, limit, local, json).await,
-        CloudCommands::Graph { command } => commands::graph::run(command, config).await,
-        CloudCommands::Channels(args) => commands::channels::run_channels(config, args).await,
-        CloudCommands::Connect(args) => commands::channels::run_connect(config, args).await,
-        CloudCommands::Post(args) => commands::channels::run_post(config, args).await,
-        CloudCommands::Plugins(args) => commands::cloud_os::run_plugins(config, args).await,
-        CloudCommands::Sync(args) => commands::cloud_os::run_sync(config, args).await,
-        CloudCommands::NetworkReconcile(args) => {
-            commands::network_reconcile::run(config, args).await
-        }
+        LocalCommands::Knowledge { command } => commands::graph::run(command, config).await,
     }
 }
 

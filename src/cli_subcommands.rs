@@ -3,14 +3,22 @@ use std::path::PathBuf;
 
 use crate::{commands, iam};
 
-// ── `hanzo git` ──────────────────────────────────────────────────────────────
+// ── `hanzo autopilot` ────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
-pub(crate) enum GitCommands {
-    /// Pull requests, diffs, comments, reviews, and remote ref deletion (`/v1/git`)
-    Pulls(Box<commands::git::PrArgs>),
-    /// Repository issues, labels, state transitions, and comments (`/v1/git`)
-    Issues(Box<commands::git::IssueArgs>),
+pub(crate) enum AutopilotCommands {
+    /// Verify decontamination and split disjointness of a dev and a reserved set
+    #[command(disable_help_flag = true)]
+    Decontam(commands::forward::Forward),
+    /// Digest the 7-tuple key of a surgical evaluation
+    #[command(name = "cache-key", disable_help_flag = true)]
+    CacheKey(commands::forward::Forward),
+    /// Validate a budget and protocol configuration, failing closed
+    #[command(name = "verify-budget", disable_help_flag = true)]
+    VerifyBudget(commands::forward::Forward),
+    /// Print the `surgical-1by1-autopilot-v1` protocol schema
+    #[command(disable_help_flag = true)]
+    Schema(commands::forward::Forward),
 }
 
 // ── `hanzo ci` ───────────────────────────────────────────────────────────────
@@ -472,9 +480,7 @@ pub(crate) enum SandboxCommands {
     Ui,
 }
 
-// ── `hanzo cloud` ────────────────────────────────────────────────────────────
-
-pub(crate) use crate::cli_cloud_subcommands::CloudCommands;
+pub(crate) use crate::cli_local::LocalCommands;
 
 #[derive(Subcommand)]
 pub(crate) enum ServiceCommands {
@@ -1047,15 +1053,6 @@ pub(crate) enum ConfigCommands {
     Get { key: String },
     /// Set a configuration value by key
     Set { key: String, value: String },
-    /// Emit unified Operation Registry schemas (`mcp`, `json-schema`, `openapi`, `python-sdk`, `desktop`, `docs`)
-    Schema {
-        /// Output surface format
-        #[arg(long, value_enum, default_value_t = commands::config::SchemaFormat::JsonSchema)]
-        format: commands::config::SchemaFormat,
-        /// Optional comma-separated backend capabilities to surface flat at top level (e.g. `kms,s3`)
-        #[arg(long, value_delimiter = ',')]
-        capabilities: Vec<String>,
-    },
     #[command(hide = true)]
     Profile,
 }

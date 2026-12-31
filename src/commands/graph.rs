@@ -1,11 +1,5 @@
-//! `hanzo graph` — local Apple Personal Knowledge Graph (`~/Library/IntelligencePlatform`)
-//! reader, entity/kinship decoder, conversational state extractor, and cloud sync
-//! into `/v1/graph/{ontology,entity,apple,convo}`.
-//!
-//! Coexists with the generated `/v1/graph` cloud subcommands (`search`, `resolve`,
-//! `neighbors`, `path`, `communities`, `answer`, `diff`, `derive`, `extract`,
-//! `ingest`, `erase`, `vocabulary`, `graphql`, `create`, `get`) via the collision
-//! law in `commands::product::augment`.
+//! `hanzo knowledge local|sync`: read the macOS Apple Personal Knowledge Graph
+//! (`~/Library/IntelligencePlatform`) and send it to `/v1/knowledge/facts/apple`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -43,7 +37,7 @@ pub const KINSHIP_COLUMNS: [&str; 17] = [
 ];
 
 fn graph_route(endpoint: &str) -> String {
-    format!("/{}/{}/{endpoint}", "v1", "graph")
+    format!("/{}/{}/{endpoint}", "v1", "knowledge/facts")
 }
 
 #[derive(Subcommand)]
@@ -59,11 +53,11 @@ pub enum GraphCommands {
         /// Maximum number of triples to read from stable_graph (0 = all)
         #[arg(long, default_value_t = 5000)]
         limit: usize,
-        /// Emit the full decoded snapshot + `/v1/graph/apple` payload as JSON
+        /// Emit the full decoded snapshot + `/v1/knowledge/facts/apple` payload as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Read the local Apple Personal Knowledge Graph and sync it to `/v1/graph/apple`
+    /// Read the local Apple Personal Knowledge Graph and sync it to `/v1/knowledge/facts/apple`
     Sync {
         /// Path to the IntelligencePlatform directory (defaults to ~/Library/IntelligencePlatform)
         #[arg(long)]
@@ -77,82 +71,7 @@ pub enum GraphCommands {
         /// Maximum number of triples to sync per batch
         #[arg(long, default_value_t = 5000)]
         limit: usize,
-        /// Build and validate the `/v1/graph/apple` payload without sending it
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// List the Personal Knowledge Graph ontology (181 entity classes, 278 predicates, 17 kinship columns)
-    Ontology {
-        /// Filter classes and predicates by group (e.g. core, person, relationship_type, kinship)
-        #[arg(long)]
-        group: Option<String>,
-        /// Case-insensitive substring search across IDs, labels, and descriptions
-        #[arg(long)]
-        q: Option<String>,
-        /// Print the built-in ontology summary locally without calling the cloud
-        #[arg(long)]
-        local: bool,
-    },
-    /// Resolve the complete state of an entity (type, properties, edges, kinship scorecard, expired facts)
-    Entity {
-        /// Entity identifier or name to inspect
-        #[arg(long)]
-        entity: String,
-        /// Point in world time (RFC 3339) at which to evaluate holding facts
-        #[arg(long)]
-        as_of: Option<String>,
-        /// Point in knowledge time (RFC 3339) ceiling for recorded assertions
-        #[arg(long)]
-        as_known: Option<String>,
-        /// Resolve against the local macOS `~/Library/IntelligencePlatform` database
-        #[arg(long)]
-        local: bool,
-        /// Path to the IntelligencePlatform directory when `--local` is used
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
-    /// Ingest an Apple Personal Knowledge Graph snapshot into `/v1/graph/apple`
-    Apple {
-        /// Path to the IntelligencePlatform directory (defaults to ~/Library/IntelligencePlatform)
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        /// Canonical entity ID for the device owner ("me")
-        #[arg(long, default_value = "me")]
-        owner: String,
-        /// Provenance tag recorded on ingested assertions
-        #[arg(long, default_value = "apple/intelligenceplatform")]
-        source: String,
-        /// RFC 3339 timestamp for the snapshot (defaults to current UTC time)
-        #[arg(long)]
-        at: Option<String>,
-        /// Maximum number of triples to read from stable_graph
-        #[arg(long, default_value_t = 5000)]
-        limit: usize,
-        /// Build and validate the payload without sending it
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Extract entity state and relationship assertions from conversation turns (`/v1/graph/convo`)
-    Convo {
-        /// Utterance or dialogue text to extract entity state from
-        #[arg(long, required_unless_present = "turns")]
-        text: Option<String>,
-        /// Structured JSON turn objects (repeatable, or a JSON array) for `/v1/graph/convo`
-        #[arg(long)]
-        turns: Vec<String>,
-        /// Speaker entity identifier (defaults to "me")
-        #[arg(long, default_value = "me")]
-        speaker: String,
-        /// Addressed conversation partner entity identifier
-        #[arg(long)]
-        partner: Option<String>,
-        /// Provenance tag for the conversation (e.g. chat/session-1)
-        #[arg(long, default_value = "cli/convo")]
-        source: String,
-        /// RFC 3339 timestamp for the turn (defaults to current UTC time)
-        #[arg(long)]
-        at: Option<String>,
-        /// Extract assertions without persisting them (`dry_run: true`)
+        /// Build and validate the `/v1/knowledge/facts/apple` payload without sending it
         #[arg(long)]
         dry_run: bool,
     },
@@ -809,155 +728,6 @@ pub async fn run(cmd: GraphCommands, cfg: &mut Config) -> Result<()> {
                 Method::POST,
                 graph_route("apple"),
                 Some(snap.apple_payload),
-                Vec::new(),
-                None,
-            )
-            .await
-        }
-        GraphCommands::Ontology { group, q, local } => {
-            if local {
-                let payload = json!({
-                    "classes_count": 181,
-                    "predicates_count": 278,
-                    "features_count": 144,
-                    "scorecard_columns": KINSHIP_COLUMNS,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-                return Ok(());
-            }
-            let mut query = Vec::new();
-            if let Some(g) = group {
-                query.push(format!("group={g}"));
-            }
-            if let Some(q_str) = q {
-                query.push(format!("q={q_str}"));
-            }
-            crate::commands::product::call(
-                cfg,
-                Method::GET,
-                graph_route("ontology"),
-                None,
-                query,
-                None,
-            )
-            .await
-        }
-        GraphCommands::Entity {
-            entity,
-            as_of,
-            as_known,
-            local,
-            dir,
-        } => {
-            if local {
-                let path = match dir {
-                    Some(d) => d,
-                    None => default_intelligence_platform_dir()?,
-                };
-                let snap = read_local_apple_store(
-                    &path,
-                    "me",
-                    "apple/intelligenceplatform",
-                    0,
-                    Some(&entity),
-                )?;
-                print_local_snapshot(&snap, 10);
-                return Ok(());
-            }
-            let mut body = serde_json::Map::new();
-            body.insert("entity".to_string(), Value::String(entity));
-            if let Some(t) = as_of {
-                body.insert("as_of".to_string(), Value::String(t));
-            }
-            if let Some(t) = as_known {
-                body.insert("as_known".to_string(), Value::String(t));
-            }
-            crate::commands::product::call(
-                cfg,
-                Method::POST,
-                graph_route("entity"),
-                Some(Value::Object(body)),
-                Vec::new(),
-                None,
-            )
-            .await
-        }
-        GraphCommands::Apple {
-            dir,
-            owner,
-            source,
-            at,
-            limit,
-            dry_run,
-        } => {
-            let path = match dir {
-                Some(d) => d,
-                None => default_intelligence_platform_dir()?,
-            };
-            let mut snap = read_local_apple_store(&path, &owner, &source, limit, None)?;
-            if let Some(at_str) = at {
-                if let Some(obj) = snap.apple_payload.as_object_mut() {
-                    obj.insert("at".to_string(), Value::String(at_str));
-                }
-            }
-            if dry_run {
-                println!("{}", serde_json::to_string_pretty(&snap.apple_payload)?);
-                return Ok(());
-            }
-            crate::commands::product::call(
-                cfg,
-                Method::POST,
-                graph_route("apple"),
-                Some(snap.apple_payload),
-                Vec::new(),
-                None,
-            )
-            .await
-        }
-        GraphCommands::Convo {
-            text,
-            turns,
-            speaker,
-            partner,
-            source,
-            at,
-            dry_run,
-        } => {
-            let now = at.unwrap_or_else(|| Utc::now().to_rfc3339());
-            let turns_val = if !turns.is_empty() {
-                let mut parsed = Vec::new();
-                for raw in turns {
-                    let v: Value = serde_json::from_str(&raw)
-                        .with_context(|| format!("invalid JSON for --turns: {raw}"))?;
-                    match v {
-                        Value::Array(items) => parsed.extend(items),
-                        other => parsed.push(other),
-                    }
-                }
-                parsed
-            } else {
-                let text = text.context("--text or --turns is required")?;
-                let mut turn = serde_json::Map::new();
-                turn.insert("id".to_string(), Value::String("1".to_string()));
-                turn.insert("speaker".to_string(), Value::String(speaker));
-                if let Some(p) = partner {
-                    turn.insert("partner".to_string(), Value::String(p));
-                }
-                turn.insert("text".to_string(), Value::String(text));
-                turn.insert("at".to_string(), Value::String(now.clone()));
-                vec![Value::Object(turn)]
-            };
-            let payload = json!({
-                "source": source,
-                "at": now,
-                "dry_run": dry_run,
-                "turns": turns_val,
-            });
-            crate::commands::product::call(
-                cfg,
-                Method::POST,
-                graph_route("convo"),
-                Some(payload),
                 Vec::new(),
                 None,
             )

@@ -1745,7 +1745,7 @@ pub async fn mine(cfg: &mut Config, opts: MineOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cli, CloudCommands, Commands, ContributeCommands};
+    use crate::{Cli, Commands, ContributeCommands};
     use clap::Parser;
     use ml_dsa::{MlDsa65, Seed, SigningKey};
     use std::ffi::OsStr;
@@ -1936,20 +1936,6 @@ mod tests {
                 assert!(once);
             }
             _ => panic!("expected ContributeCommands::Mine"),
-        }
-
-        // Compat alias `hanzo cloud contribute credits --proof` also parses cleanly.
-        let cli_cloud = Cli::try_parse_from(["hanzo", "cloud", "contribute", "credits", "--proof"])
-            .expect("parse `hanzo cloud contribute credits`");
-        match cli_cloud.command {
-            Some(Commands::Cloud {
-                command:
-                    Some(CloudCommands::Contribute {
-                        command: Some(ContributeCommands::Credits { proof, .. }),
-                        ..
-                    }),
-            }) => assert!(proof),
-            _ => panic!("expected CloudCommands::Contribute -> Credits"),
         }
     }
 

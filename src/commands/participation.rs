@@ -540,7 +540,7 @@ fn local_failure_domain(hostname: &str) -> String {
     derive_failure_domain(hostname, explicit.as_deref(), region.as_deref())
 }
 
-/// Resolve the target organization for `hanzo cloud join`, defaulting to the
+/// Resolve the target organization for `hanzo network join`, defaulting to the
 /// `hanzo` community OSS/free-tier org when `--as` / `cfg.org` is unset.
 pub fn resolve_join_org(cfg_org: Option<&str>) -> String {
     cfg_org
@@ -550,7 +550,7 @@ pub fn resolve_join_org(cfg_org: Option<&str>) -> String {
         .to_string()
 }
 
-/// Resolve the target organization for `hanzo cloud leave`:
+/// Resolve the target organization for `hanzo network leave`:
 /// explicit `--as` / `cfg.org` takes precedence, then the org recorded in local
 /// `participation.json` from `join`, falling back to [`resolve_join_org`] (`"hanzo"`).
 pub fn resolve_leave_org(cfg_org: Option<&str>, recorded_org: Option<&str>) -> String {

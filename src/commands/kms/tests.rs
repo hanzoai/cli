@@ -1283,13 +1283,12 @@ async fn kms_and_release_sign_updater_decouple_account_bearer_from_x_org_id() {
 
 #[test]
 fn cli_parses_account_and_as_flags_on_release_and_kms_commands() {
-    use crate::{Cli, CloudCommands, Commands};
+    use crate::{Cli, Commands, LocalCommands};
     use clap::Parser;
 
-    // 1. `hanzo cloud release sign-updater --account admin/a --as hanzo ...`
+    // 1. `hanzo release sign-updater --account admin/a --as hanzo ...`
     let cli = Cli::try_parse_from([
         "hanzo",
-        "cloud",
         "release",
         "sign-updater",
         "--account",
@@ -1302,19 +1301,20 @@ fn cli_parses_account_and_as_flags_on_release_and_kms_commands() {
     ])
     .expect("parse sign-updater with --account and --as");
     assert_eq!(cli.org.as_deref(), Some("hanzo"));
-    match cli.command {
-        Some(Commands::Cloud {
-            command: Some(CloudCommands::Release {
-                command: release::ReleaseCommands::SignUpdater(args),
-            }),
-        }) => {
+    let Some(Commands::Local(local)) = cli.command else {
+        panic!("expected release")
+    };
+    match *local {
+        LocalCommands::Release {
+            command: release::ReleaseCommands::SignUpdater(args),
+        } => {
             assert_eq!(args.account.as_deref(), Some("admin/a"));
             assert_eq!(args.key.as_deref(), Some("desktop-updater"));
         }
-        _ => panic!("expected Cloud::Release::SignUpdater"),
+        _ => panic!("expected release sign-updater"),
     }
 
-    // 2. `hanzo --as hanzo cloud release sign-updater --account admin/a ...`
+    // 2. `hanzo --as hanzo release sign-updater --account admin/a ...`
     //    (hoisted through `crate::hoist` exactly as `main()` processes leading globals).
     let hoisted = crate::hoist(
         &<Cli as clap::CommandFactory>::command(),
@@ -1322,7 +1322,6 @@ fn cli_parses_account_and_as_flags_on_release_and_kms_commands() {
             "hanzo",
             "--as",
             "hanzo",
-            "cloud",
             "release",
             "sign-updater",
             "--account",
@@ -1339,10 +1338,9 @@ fn cli_parses_account_and_as_flags_on_release_and_kms_commands() {
         .expect("parse sign-updater with hoisted leading --as and --account");
     assert_eq!(cli2.org.as_deref(), Some("hanzo"));
 
-    // 3. `hanzo cloud kms sign --account admin/a --as hanzo ...`
+    // 3. `hanzo kms sign --account admin/a --as hanzo ...`
     let cli3 = Cli::try_parse_from([
         "hanzo",
-        "cloud",
         "kms",
         "sign",
         "--account",
@@ -1355,27 +1353,28 @@ fn cli_parses_account_and_as_flags_on_release_and_kms_commands() {
     ])
     .expect("parse kms sign with --account and --as");
     assert_eq!(cli3.org.as_deref(), Some("hanzo"));
-    match cli3.command {
-        Some(Commands::Cloud {
-            command: Some(CloudCommands::Kms {
-                command: KmsCommands::Sign(args),
-            }),
-        }) => assert_eq!(args.account.as_deref(), Some("admin/a")),
-        _ => panic!("expected Cloud::Kms::Sign"),
+    let Some(Commands::Local(local)) = cli3.command else {
+        panic!("expected kms")
+    };
+    match *local {
+        LocalCommands::Kms {
+            command: KmsCommands::Sign(args),
+        } => assert_eq!(args.account.as_deref(), Some("admin/a")),
+        _ => panic!("expected kms sign"),
     }
 
-    // 4. `hanzo cloud kms verify`, `keys public`, and `keys import` with `--account` + `--as`
+    // 4. `hanzo kms verify`, `keys public`, and `keys import` with `--account` + `--as`
     for argv in [
         vec![
-            "hanzo", "cloud", "kms", "verify", "--account", "admin/a", "--as", "hanzo", "--key",
+            "hanzo", "kms", "verify", "--account", "admin/a", "--as", "hanzo", "--key",
             "desktop-updater", "artifact.bin",
         ],
         vec![
-            "hanzo", "cloud", "kms", "keys", "public", "desktop-updater", "--account", "admin/a",
+            "hanzo", "kms", "keys", "public", "desktop-updater", "--account", "admin/a",
             "--as", "hanzo",
         ],
         vec![
-            "hanzo", "cloud", "kms", "keys", "import", "--key", "desktop-updater", "--algorithm",
+            "hanzo", "kms", "keys", "import", "--key", "desktop-updater", "--algorithm",
             "ed25519-minisign", "--from-stdin", "--account", "admin/a", "--as", "hanzo",
         ],
     ] {

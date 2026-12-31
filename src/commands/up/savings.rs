@@ -347,7 +347,7 @@ fn render_cloud(f: &mut Frame, area: Rect, b: &Board) {
             .unwrap_or(RANGES[b.range]),
         _ => RANGES[b.range],
     };
-    let block = panel(format!(" hanzo cloud · {range} "));
+    let block = panel(format!(" hanzo · {range} "));
     let mut lines: Vec<Line> = Vec::new();
     match &b.cloud {
         None => lines.push(Line::from(dim("  reading /v1/usage/summary…"))),
@@ -606,7 +606,7 @@ mod tests {
         }))));
         let text = screen(&b);
         for want in [
-            "hanzo cloud · 24h",
+            "hanzo · 24h",
             "calls",
             "41",
             "in 412,310 · out 18,204",
@@ -641,7 +641,7 @@ mod tests {
             "kai": {"decisions": 12, "costCents": 3.5}}}))));
         let text = screen(&b);
         for want in [
-            "hanzo cloud · 7d",
+            "hanzo · 7d",
             "86.0% of input · read 354,000 · written 12,000",
             "cache saved",
             "$0.40",

@@ -2160,13 +2160,12 @@ mod tests {
 
     #[test]
     fn zen8_beta_cli_parsing_supports_direct_and_subcommand_forms() {
-        use crate::{Cli, CloudCommands, Commands, ContributeCommands};
+        use crate::{Cli, Commands, ContributeCommands};
         use clap::Parser;
 
-        // 1. Direct `hanzo cloud contribute --zen8-beta --stake 1000 --consent`
+        // 1. Direct `hanzo contribute --zen8-beta --stake 1000 --consent`
         let cli = Cli::try_parse_from([
             "hanzo",
-            "cloud",
             "contribute",
             "--zen8-beta",
             "--stake",
@@ -2175,16 +2174,13 @@ mod tests {
         ])
         .expect("parse direct --zen8-beta");
         match cli.command {
-            Some(Commands::Cloud {
-                command:
-                    Some(CloudCommands::Contribute {
-                        zen8_beta,
-                        stake,
-                        status,
-                        consent,
-                        command,
-                        ..
-                    }),
+            Some(Commands::Contribute {
+                zen8_beta,
+                stake,
+                status,
+                consent,
+                command,
+                ..
             }) => {
                 assert!(zen8_beta);
                 assert_eq!(stake, Some(1000.0));
@@ -2195,10 +2191,9 @@ mod tests {
             _ => panic!("unexpected parsed command for direct --zen8-beta"),
         }
 
-        // 2. Direct status `hanzo cloud contribute --status --zen8-beta --stake 5000`
+        // 2. Direct status `hanzo contribute --status --zen8-beta --stake 5000`
         let cli_status = Cli::try_parse_from([
             "hanzo",
-            "cloud",
             "contribute",
             "--status",
             "--zen8-beta",
@@ -2207,15 +2202,12 @@ mod tests {
         ])
         .expect("parse --status --zen8-beta");
         match cli_status.command {
-            Some(Commands::Cloud {
-                command:
-                    Some(CloudCommands::Contribute {
-                        zen8_beta,
-                        stake,
-                        status,
-                        command,
-                        ..
-                    }),
+            Some(Commands::Contribute {
+                zen8_beta,
+                stake,
+                status,
+                command,
+                ..
             }) => {
                 assert!(zen8_beta);
                 assert!(status);
@@ -2225,10 +2217,9 @@ mod tests {
             _ => panic!("unexpected parsed command for --status --zen8-beta"),
         }
 
-        // 3. Subcommand `hanzo cloud contribute enable --consent --zen8-beta --stake 2500`
+        // 3. Subcommand `hanzo contribute enable --consent --zen8-beta --stake 2500`
         let cli_enable = Cli::try_parse_from([
             "hanzo",
-            "cloud",
             "contribute",
             "enable",
             "--consent",
@@ -2238,18 +2229,15 @@ mod tests {
         ])
         .expect("parse enable --zen8-beta");
         match cli_enable.command {
-            Some(Commands::Cloud {
+            Some(Commands::Contribute {
                 command:
-                    Some(CloudCommands::Contribute {
-                        command:
-                            Some(ContributeCommands::Enable {
-                                zen8_beta,
-                                stake,
-                                consent,
-                                ..
-                            }),
+                    Some(ContributeCommands::Enable {
+                        zen8_beta,
+                        stake,
+                        consent,
                         ..
                     }),
+                ..
             }) => {
                 assert!(zen8_beta);
                 assert!(consent);

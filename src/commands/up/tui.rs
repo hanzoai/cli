@@ -2919,7 +2919,7 @@ mod tests {
             .collect();
         for want in [
             "6: Savings",
-            "hanzo cloud · 24h",
+            "hanzo · 24h",
             "local kai-gateway",
             " range ",
             " refresh",

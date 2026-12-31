@@ -1,289 +1,19 @@
-//! Request dispatch, stdin secret injection, authenticated Cloud seam, and output rendering.
+//! The authenticated seam into cloud and how its answers are printed.
 
 use anyhow::{anyhow, bail, Context, Result};
 use hanzo_client::{Http, Method, Reply, Request, Transport};
-use serde_json::{json, Map, Value};
-use std::io::{IsTerminal, Read};
+use serde_json::{Map, Value};
+use std::io::IsTerminal;
 
-use crate::commands::cloud_sessions::finished;
 use crate::commands::host::{self, Origin};
 use crate::config::Config;
 use crate::iam::{paths, store};
 use crate::zap;
 
-use super::{
-    command_words, flags_not_data, insert_path, memberships_query_ok, Field, HttpStatusError,
-    LeafBody, Op, Output, Resolved, Submit,
-};
+use super::{HttpStatusError, Output};
 
-pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
-    let Resolved::Leaf {
-        op,
-        values,
-        body,
-        query,
-        output,
-        submit,
-    } = resolved;
-    if op.product == "iam"
-        && op.nodes == ["memberships"]
-        && op.verb == "get"
-        && !memberships_query_ok(&query)
-    {
-        anyhow::bail!("iam memberships get needs exactly one of --user or --org");
-    }
-    let owner = store::acting(cfg, paths::DEFAULT_BRAND).map(|i| i.owner);
-    let path = fill_path(op.path, op.rest, owner.as_deref(), &values)?;
-    let method = parse_method(op.method)?;
-    let body = match body {
-        // A typed body may carry a stdin-secret field, read here (the IO layer)
-        // so `resolve` stays pure and the value never passes through argv.
-        LeafBody::Typed(v) => Some(named(op, inject_secret(op, v)?)),
-        LeafBody::Data(d) => read_body(d, &method)?,
-        LeafBody::Misused => bail!("{}", flags_not_data(op)),
-        LeafBody::None => None,
-    };
-    match submit {
-        Submit::Sync => call(cfg, method, path, body, query, output).await,
-        Submit::Async | Submit::Wait(..) => {
-            // `agent run` has exactly one path parameter: the ref the run is of.
-            let r = values.first().ok_or_else(|| anyhow!("missing agent ref"))?;
-            let async_body = async_body(r, body)?;
-            let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
-            let reply = seam
-                .send(Method::POST, "/v1/agent/coding", &[], Some(async_body))
-                .await?;
-            let id = accepted_session(reply)?;
-            println!("Agent run started: {id}");
-            println!(
-                "Follow: hanzo dev sessions get {id}  ·  hanzo dev sessions events get {id}"
-            );
-            match submit {
-                Submit::Wait(seconds) => follow_session(&seam, &id, seconds).await,
-                _ => Ok(()),
-            }
-        }
-    }
-}
-
-/// The async route's body: the caller's `--data` object, addressed to the SAME
-/// agent, with an idempotency key when the caller gave none. A non-object body
-/// is refused — the coding route takes a typed object, not an array or scalar.
-pub(super) fn async_body(r: &str, body: Option<Value>) -> Result<Value> {
-    let mut obj = match body {
-        Some(Value::Object(m)) => m,
-        Some(_) => bail!("--async needs a JSON object in --data (the /v1/agent/coding body)"),
-        None => Map::new(),
-    };
-    if r.trim().is_empty() {
-        bail!("an agent run needs a ref");
-    }
-    if let Some(budget) = obj.get("budget_micro_usd") {
-        let valid = budget.as_u64().is_some_and(|v| v > 0);
-        if !valid {
-            bail!("budget_micro_usd must be a positive integer (> 0)");
-        }
-    }
-    let idem = match obj.get("idempotency_key") {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(_) => bail!("idempotency_key must be a non-empty string"),
-        None => None,
-    };
-    obj.entry("agentRef".to_string())
-        .or_insert_with(|| json!(r));
-    obj.entry("requestId".to_string())
-        .or_insert_with(|| json!(idem.unwrap_or_else(request_id)));
-    Ok(Value::Object(obj))
-}
-
-/// Unwrap the async route's 202 the same way `call` unwraps any other answer,
-/// and validate the session id BEFORE it is put into a follow-up URL.
-pub(super) fn accepted_session(Reply { status, body }: Reply) -> Result<String> {
-    if !(200..300).contains(&status) {
-        let shown = match &body {
-            Value::Null => String::new(),
-            Value::String(s) => s.trim().to_string(),
-            v => v.to_string(),
-        };
-        let hint = auth_hint(status, &shown);
-        return Err(HttpStatusError {
-            path: "/v1/agent/coding".to_string(),
-            status,
-            detail: shown,
-            hint,
-        }
-        .into());
-    }
-    if let Some(msg) = envelope_error(&body) {
-        bail!("/v1/agent/coding: {msg}");
-    }
-    let value = body.get("data").cloned().unwrap_or(body);
-    let id = value.get("sessionId").and_then(Value::as_str).unwrap_or("");
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        bail!("the async route answered no usable session id: {value}");
-    }
-    Ok(id.to_owned())
-}
-
-/// Poll the same session GET `hanzo dev sessions get` uses until the run ends
-/// or the deadline. Each request is short and independent, so losing this
-/// terminal costs the FOLLOW, never the run itself.
-async fn follow_session(seam: &Seam, id: &str, seconds: u64) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
-    let mut last = String::new();
-    loop {
-        let Reply { status: code, body } = seam
-            .send(Method::GET, &format!("/v1/agent/sessions/{id}"), &[], None)
-            .await?;
-        if !(200..300).contains(&code) {
-            return Err(HttpStatusError {
-                path: format!("polling session {id}"),
-                status: code,
-                detail: body.to_string(),
-                hint: None,
-            }
-            .into());
-        }
-        let value = body.get("data").cloned().unwrap_or(body);
-        let current = value.get("status").and_then(Value::as_str).unwrap_or("");
-        if current != last {
-            println!("Session {id}: {current}");
-            last = current.to_owned();
-        }
-        if finished(current) {
-            if current == "error" {
-                bail!("agent run {id} failed");
-            }
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("agent run {id} is still {current} after {seconds}s; follow it with `hanzo dev sessions get {id}`");
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
-}
-
-/// A fresh id for one invocation: the platform answers a request that carries it once, so a request made
-/// again after a failure cannot do its work twice.
 pub(crate) fn request_id() -> String {
     format!("cli-{:032x}", rand::random::<u128>())
-}
-
-/// The body of an operation that declares a `requestId`, with one given when the caller gave none.
-pub(super) fn named(op: &Op, mut body: Value) -> Value {
-    if op.fields.iter().any(|f| f.key == "requestId" && !f.query) {
-        if let Some(map) = body.as_object_mut() {
-            let idem = map
-                .get("idempotency_key")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            map.entry("requestId")
-                .or_insert_with(|| json!(idem.unwrap_or_else(request_id)));
-        }
-    }
-    body
-}
-
-/// Fill a secret body field (`kms secrets create`'s `value`, `integrations
-/// connect`'s `token`) through the ONE secret law (`iam::secret`). Because the
-/// field has no flag and no positional, this is the ONLY way a secret enters the
-/// body — it can never come from argv, and a value-bearing argv is a parse error
-/// rather than a matter of discipline. A single op reads stdin at most once:
-/// when an op declares a single secret field, it is read from stdin/prompt; when
-/// an op declares multiple secret fields (e.g. `POST /v1/iam/applications` with
-/// optional `clientSecret`, `certObj.accessSecret`, etc.), optional secret fields
-/// are left omitted so callers aren't blocked when no secret is required, and the
-/// single-stdin ambiguity error is only raised if more than one secret field is
-/// required.
-///
-/// A PIPE is read; a TERMINAL is PROMPTED, hidden. It used to read stdin either
-/// way, so a person running this at a terminal typed their credential in the
-/// clear — the reason a hand-written `hanzo connector add` survived beside the
-/// generated command for the same four routes.
-pub(super) fn inject_secret(op: &Op, mut body: Value) -> Result<Value> {
-    use crate::iam::secret;
-    let secrets: Vec<&Field> = op.fields.iter().filter(|f| f.secret).collect();
-    let f = match secrets.as_slice() {
-        [] => return Ok(body),
-        [only] => *only,
-        many => {
-            let required: Vec<&Field> = many.iter().copied().filter(|f| f.required).collect();
-            match required.as_slice() {
-                [] => return Ok(body),
-                [only] => *only,
-                _ => anyhow::bail!(
-                    "{} declares more than one secret field — an op reads stdin once",
-                    op.path
-                ),
-            }
-        }
-    };
-    // A secret field has no flag, so `None` is the only question that can be
-    // asked: nothing could have carried a literal here for the law to refuse.
-    let value = match secret::secret_source(None, secret::stdin_is_tty()) {
-        secret::SecretSource::Prompt => secret::prompt(&prompt_label(op, f))?,
-        _ => secret::read_secret(std::io::stdin().lock())?,
-    };
-    let obj = body
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("a typed body must be a JSON object"))?;
-    insert_path(obj, f.key, Value::String(value));
-    Ok(body)
-}
-
-/// What the hidden prompt asks for, and for which command.
-pub(super) fn prompt_label(op: &Op, f: &Field) -> String {
-    format!("{} for `hanzo {}`", f.flag, command_words(op))
-}
-
-/// Fill a `/v1` template: a param preceded by `orgs` is the tenant scope, bound
-/// to `owner` (refused when signed out); every other param takes the next
-/// positional. Values are percent-encoded so a value cannot re-address a
-/// different route — the same rule `kms` uses. This mirrors the generator's
-/// scope predicate; their agreement is pinned by `every_op_fills_to_a_path`.
-pub(super) fn fill_path(
-    template: &str,
-    rest: &[&str],
-    owner: Option<&str>,
-    values: &[String],
-) -> Result<String> {
-    let raw: Vec<&str> = template.split('/').collect();
-    let mut out = String::new();
-    let mut it = values.iter();
-    for (i, seg) in raw.iter().enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        match seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            Some(name) => {
-                let prev = if i > 0 { raw[i - 1] } else { "" };
-                if prev == "orgs" {
-                    let o =
-                        owner.ok_or_else(|| anyhow!("not signed in — run `hanzo login`"))?;
-                    out.push_str(&enc(o));
-                } else {
-                    let v = it
-                        .next()
-                        .ok_or_else(|| anyhow!("missing value for {{{name}}}"))?;
-                    // A MULTI-SEGMENT (catch-all) param keeps its slashes raw so the
-                    // server route resolves; a single-segment one `%2F`-escapes them.
-                    if rest.contains(&name) {
-                        out.push_str(&enc_path(v)?);
-                    } else {
-                        out.push_str(&enc(v));
-                    }
-                }
-            }
-            None => out.push_str(seg),
-        }
-    }
-    Ok(out)
 }
 
 /// Encode a MULTI-SEGMENT path value whose `/` are STRUCTURAL — a server catch-all
@@ -298,7 +28,7 @@ pub(super) fn fill_path(
 /// bare "invalid path segment \"\"" left the person guessing
 /// (hanzo-inc/cloud#1309). It is not dropped silently: KMS stores a leading-slash
 /// path where a read without one does not find it.
-pub(super) fn enc_path(s: &str) -> Result<String> {
+pub(crate) fn enc_path(s: &str) -> Result<String> {
     if let Some(rel) = s.strip_prefix('/') {
         if !rel
             .split('/')
@@ -509,6 +239,7 @@ pub(super) fn replace_project(query: Vec<String>, id: &str) -> Vec<String> {
 #[cfg(test)]
 mod sentinel_project_tests {
     use super::*;
+    use serde_json::json;
 
     const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
@@ -1022,7 +753,7 @@ pub(super) fn machine_key(var: Option<std::ffi::OsString>) -> Option<String> {
 }
 
 /// Map an op's method string to a `reqwest::Method`.
-pub(super) fn parse_method(m: &str) -> Result<Method> {
+pub(crate) fn parse_method(m: &str) -> Result<Method> {
     match m {
         "GET" => Ok(Method::GET),
         "POST" => Ok(Method::POST),
@@ -1032,28 +763,6 @@ pub(super) fn parse_method(m: &str) -> Result<Method> {
         "HEAD" => Ok(Method::HEAD),
         other => anyhow::bail!("unsupported method {other:?}"),
     }
-}
-
-/// `--data` is JSON; `-` reads stdin so a secret in a body never lands in argv,
-/// `ps` or shell history — the same rule as `kms set`. A body on a GET/HEAD is a
-/// named error, not silently sent.
-pub(super) fn read_body(data: Option<String>, method: &Method) -> Result<Option<Value>> {
-    let Some(d) = data else { return Ok(None) };
-    if matches!(*method, Method::GET | Method::HEAD) {
-        anyhow::bail!("--data is not sent on a {method} — this verb takes no body");
-    }
-    let raw = if d == "-" {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .context("reading --data from stdin")?;
-        s
-    } else {
-        d
-    };
-    let value: Value = serde_json::from_str(raw.trim())
-        .context("--data must be valid JSON (use `-` to read a JSON body from stdin)")?;
-    Ok(Some(value))
 }
 
 /// The origin-form request target: `/path` plus any `--query k=v`, percent-

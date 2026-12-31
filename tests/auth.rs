@@ -471,8 +471,18 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
                 }
                 headers.push(line.trim().to_ascii_lowercase());
             }
+            let request = headers.first().cloned().unwrap_or_default();
             let _ = tx.send(headers);
-            let body = r#"{"balance":0}"#;
+            let op = r#"{"verb":"balance","kind":"unary","method":"GET","href":"/v1/billing/balance"}"#;
+            let body = if request.contains("/v1/billing/balance ") {
+                r#"{"balance":0}"#.to_string()
+            } else if request.contains("/v1/billing?verb=balance ") {
+                op.to_string()
+            } else if request.contains("/v1/billing ") {
+                format!(r#"{{"name":"billing","operations":[{op}]}}"#)
+            } else {
+                r#"{"capabilities":[{"name":"billing"}]}"#.to_string()
+            };
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -483,7 +493,6 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
 
     hanzo(&home)
         .args([
-            "cloud",
             "network",
             "add",
             "ctx-net",
@@ -501,7 +510,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         .success();
 
     hanzo(&home)
-        .args(["cloud", "billing", "balance"])
+        .args(["billing", "balance"])
         .env("HTTP_PROXY", &proxy)
         .env("http_proxy", &proxy)
         .env_remove("NO_PROXY")
@@ -509,7 +518,12 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         .assert()
         .success();
 
-    let headers = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let called = || {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok())
+            .find(|h| h.first().is_some_and(|r| r.contains("/v1/billing/balance ")))
+            .expect("the balance call")
+    };
+    let headers = called();
     assert!(
         headers.iter().any(|h| h == "x-org-id: carbon-district"),
         "expected x-org-id: carbon-district in headers: {headers:?}"
@@ -553,7 +567,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         .success();
 
     hanzo(&home)
-        .args(["cloud", "billing", "balance"])
+        .args(["billing", "balance"])
         .env("HTTP_PROXY", &proxy)
         .env("http_proxy", &proxy)
         .env_remove("NO_PROXY")
@@ -561,7 +575,7 @@ fn switch_persists_org_context_for_subsequent_commands_without_as_flag() {
         .assert()
         .success();
 
-    let headers = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let headers = called();
     assert!(
         !headers.iter().any(|h| h.starts_with("x-org-id:")),
         "expected no x-org-id after --clear-org, got: {headers:?}"
