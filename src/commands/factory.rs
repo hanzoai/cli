@@ -4,14 +4,13 @@
 //! Every verb is a route cloud already serves, sent as the person signed in
 //! (`product::Seam`): no token to paste, no org to name, no host to configure.
 //!
-//! | verb         | routes                                                  |
-//! |--------------|---------------------------------------------------------|
-//! | `status`     | `GET /v1/git/runners`, `GET /v1/ci/runs`                |
-//! | `runs list`  | `GET /v1/ci/runs`                                       |
-//! | `runs watch` | `GET /v1/build/{id}` until the accepted build finishes  |
+//! | command             | routes                                          |
+//! |---------------------|-------------------------------------------------|
+//! | `factory status`    | `GET /v1/git/runners`, `GET /v1/ci/runs`        |
+//! | `ci runs list`      | `GET /v1/ci/runs`                               |
+//! | `ci runs watch`     | `GET /v1/build/{id}` until the build finishes   |
 //!
-//! The generated operations of `/v1/ci` and of `/v1/git`'s runs, runners, pools
-//! and workflows mount beside these. `build --cloud` starts a run.
+//! `build --cloud` starts a run; the other run verbs are generated under `ci`.
 //!
 //! `status` is a view, and its law is the one `hanzo status` keeps: what is
 //! broken leads, and a surface that did not answer is UNAVAILABLE, never zero. A
@@ -47,50 +46,18 @@ pub enum FactoryCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Runs: list and watch here, get, logs, cancel, rerun, jobs and artifacts beside them
-    Runs {
-        #[command(subcommand)]
-        command: RunsCommands,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum RunsCommands {
-    /// Recent runs, newest first
-    List {
-        /// Only this repository, owner/name
-        #[arg(long)]
-        repo: Option<String>,
-        /// How many runs to show
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Print the runs as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resume tracking an accepted image build without submitting another build
-    Watch {
-        /// Build job ID printed by `build --cloud`
-        id: String,
-        /// Print the finished build as JSON
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 pub async fn run(cmd: FactoryCommands, cfg: &mut Config) -> Result<()> {
     match cmd {
         FactoryCommands::Status { json } => status(cfg, json).await,
-        FactoryCommands::Runs {
-            command: RunsCommands::List { repo, limit, json },
-        } => runs(cfg, repo.as_deref(), limit, json).await,
-        FactoryCommands::Runs {
-            command: RunsCommands::Watch { id, json },
-        } => {
-            validate_build_id(&id)?;
-            watch(&open(cfg).await?, &id, None, json).await
-        }
     }
+}
+
+/// Resume tracking an accepted image build.
+pub(crate) async fn watch_build(cfg: &mut Config, id: &str, json: bool) -> Result<()> {
+    validate_build_id(id)?;
+    watch(&open(cfg).await?, id, None, json).await
 }
 
 /// The seam as the person signed in, or as the run's own identity inside one.
@@ -408,7 +375,7 @@ fn run_line(run: &Value) -> String {
 
 // ---- runs -------------------------------------------------------------------
 
-async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) -> Result<()> {
+pub(crate) async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) -> Result<()> {
     let repo = repo.map(owner_name).transpose()?;
     let seam = open(cfg).await?;
     let mut query = vec![format!("limit={}", limit.clamp(20, 200))];
@@ -601,7 +568,7 @@ pub(crate) async fn build(
         .ok_or_else(|| anyhow!("{BUILD_ROUTE} accepted the build and named no id"))?
         .to_string();
     validate_build_id(&id)?;
-    eprintln!("build {id} queued for {tag}. Resume with `hanzo factory runs watch {id}`");
+    eprintln!("build {id} queued for {tag}. Resume with `hanzo ci runs watch {id}`");
     watch(&seam, &id, Some((tag, &accepted)), json).await
 }
 
@@ -622,7 +589,7 @@ async fn watch(seam: &Seam, id: &str, submitted: Option<(&str, &Value)>, json: b
     let mut interval = POLL;
     loop {
         let answer = get(seam, &path, &[]).await.map_err(|e| {
-            anyhow!("Could not read build {id} ({e}). Resume with `hanzo factory runs watch {id}`")
+            anyhow!("Could not read build {id} ({e}). Resume with `hanzo ci runs watch {id}`")
         })?;
         match standing(&answer).with_context(|| format!("build {id}"))? {
             Standing::Going(s) => {

@@ -36,6 +36,7 @@ use crate::iam::paths::DEFAULT_BRAND;
 const HEALTH_ROUTE: &str = "/v1/cd/health";
 const PLANE_ROUTE: &str = "/v1/cd";
 const DEPLOY_ROUTE: &str = "/v1/cd/deploy";
+const CI_RELEASES_ROUTE: &str = "/v1/ci/releases";
 
 /// Arguments for `hanzo cd deploy`.
 ///
@@ -837,9 +838,22 @@ pub async fn deploy(cfg: &mut Config, args: DeployArgs) -> Result<()> {
 }
 
 /// `hanzo cd releases <name> [--json]` — list release history from `GET /v1/cd/applications/{name}/releases`.
-pub async fn releases(cfg: &mut Config, name: &str, json_out: bool) -> Result<()> {
-    let path = releases_path(name)?;
+pub async fn releases(
+    cfg: &mut Config,
+    name: Option<&str>,
+    commit: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
     let seam = open(cfg).await?;
+    let Some(name) = name else {
+        let query: Vec<String> = commit.map(|c| format!("commit={c}")).into_iter().collect();
+        let data = call(&seam, Method::GET, CI_RELEASES_ROUTE, &query, None)
+            .await
+            .map_err(|e| anyhow!("GET {CI_RELEASES_ROUTE}: {e}"))?;
+        println!("{}", serde_json::to_string_pretty(&data)?);
+        return Ok(());
+    };
+    let path = releases_path(name)?;
     let data = call(&seam, Method::GET, &path, &[], None)
         .await
         .map_err(|e| anyhow!("GET {path}: {e}"))?;

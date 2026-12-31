@@ -4,7 +4,7 @@ use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, runtime};
 use crate::{
-    AppCommands, BotCommands, CdCommands, ChainCommands, Cli,
+    AppCommands, BenchmarksCommands, BotCommands, CdCommands, ChainCommands, CiCommands, CiRunsCommands, Cli,
     CloudCommands, Commands, ConfigCommands, GitCommands, HostCommands,
     LinkCommands,
     MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
@@ -43,8 +43,17 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             }
             None => print_subcommand_help("git")?,
         },
+        Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
+        Commands::Benchmarks { command } => match command {
+            BenchmarksCommands::Run(args) => {
+                commands::model::bench::run(&mut config, *args).await?
+            }
+            BenchmarksCommands::Mock { args } => {
+                commands::eval::run_gen_subcommand("bench", args).await?
+            }
+        },
         Commands::Zoo(args) => commands::zoo::run(&mut config, *args).await?,
         Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
         Commands::Dataset { command } => commands::data::run(&mut config, command).await?,
@@ -59,7 +68,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Devices(args) => commands::machines::run(&mut config, args).await?,
         Commands::Gpus(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
-        Commands::Runner { command } => match command {
+        Commands::Runners { command } => match command {
             RunnerCommands::Start => commands::runner::start(&config).await?,
         },
         Commands::Sandbox { command } => dispatch_sandbox(command, &mut config).await?,
@@ -357,6 +366,20 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
     Ok(())
 }
 
+async fn dispatch_ci(command: Option<CiCommands>, config: &mut config::Config) -> Result<()> {
+    let Some(command) = command else {
+        return print_subcommand_help("ci");
+    };
+    match command {
+        CiCommands::Runs {
+            command: CiRunsCommands::List { repo, limit, json },
+        } => commands::factory::runs(config, repo.as_deref(), limit, json).await,
+        CiCommands::Runs {
+            command: CiRunsCommands::Watch { id, json },
+        } => commands::factory::watch_build(config, &id, json).await,
+    }
+}
+
 async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -> Result<()> {
     let Some(command) = command else {
         return print_subcommand_help("cd");
@@ -370,7 +393,9 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
         CdCommands::Status { json, .. } => commands::cd::status(config, json).await,
         CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
         CdCommands::Deploy(args) => commands::cd::deploy(config, *args).await,
-        CdCommands::Releases { name, json } => commands::cd::releases(config, &name, json).await,
+        CdCommands::Releases { name, commit, json } => {
+            commands::cd::releases(config, name.as_deref(), commit.as_deref(), json).await
+        }
         CdCommands::Adopt(args) => commands::cd::adopt(config, args).await,
         CdCommands::Sync {
             name,

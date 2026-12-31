@@ -198,7 +198,8 @@ fn main() {
             if let Some(parent) = curation::under(&product) {
                 nodes.insert(0, std::mem::replace(&mut product, parent.to_string()));
             }
-            curation::place(&mut product, &mut nodes, &f.verb);
+            let mut verb = f.verb;
+            curation::place(&mut product, &mut nodes, &mut verb);
             // Typed flags: body properties (writes) + query parameters (all ops).
             let write = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
             let schema = write.then(|| body_schema(&spec, op)).flatten();
@@ -274,11 +275,11 @@ fn main() {
                 tunnels += 1;
                 continue;
             }
-            let coord = (product.clone(), nodes.clone(), f.verb.clone());
+            let coord = (product.clone(), nodes.clone(), verb.clone());
             raw.entry(coord).or_default().push(Op {
                 product,
                 nodes,
-                verb: f.verb,
+                verb,
                 method,
                 path: curation::served_at(path).to_string(),
                 params: f.params,

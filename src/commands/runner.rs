@@ -1,4 +1,4 @@
-//! `hanzo runner` — provide THIS machine as a Hanzo CI runner.
+//! `hanzo runners` — provide THIS machine as a Hanzo CI runner.
 //!
 //! The runner is the cloud binary's own `runner` command, so this is a
 //! transparent launcher over it rather than a reimplementation. It runs in the
@@ -21,12 +21,12 @@ fn cloud() -> Result<PathBuf> {
     })
 }
 
-/// `hanzo runner start` — register + run this machine as a CI runner.
+/// `hanzo runners start` — register + run this machine as a CI runner.
 pub async fn start(cfg: &Config) -> Result<()> {
     launch::exec_linked(
         cfg,
         "runner",
-        "hanzo runner start",
+        "hanzo runners start",
         &cloud()?,
         &["runner".to_string()],
         Vec::new(),

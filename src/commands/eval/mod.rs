@@ -612,7 +612,7 @@ pub(crate) async fn run_gen_subcommand(verb: &str, rest: Vec<String>) -> Result<
     hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await
 }
 
-/// Entrypoint for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen|wedge>` and
+/// Entrypoint for `hanzo eval <run|suites|results|inspect|fhe-keygen|wedge>` and
 /// `hanzo eval <model> [--study <id>] [--manifest <file>] [--submit [--public] [--share-raw] [--trainable]]`.
 pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
     if let Some(sub) = args.subcommand {
@@ -621,7 +621,6 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             EvalSubcommand::Suites { args } => ("suites", args),
             EvalSubcommand::Results { args } => ("results", args),
             EvalSubcommand::Inspect { args } => ("inspect", args),
-            EvalSubcommand::Bench { args } => ("bench", args),
             EvalSubcommand::FheKeygen { args } => ("fhe-keygen", args),
             EvalSubcommand::Wedge { args } => ("wedge", args),
         };

@@ -13,6 +13,55 @@ pub(crate) enum GitCommands {
     Issues(Box<commands::git::IssueArgs>),
 }
 
+// ── `hanzo ci` ───────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum CiCommands {
+    /// Runs: list and watch here; get, logs, jobs, artifacts, cancel and rerun beside them
+    Runs {
+        #[command(subcommand)]
+        command: CiRunsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CiRunsCommands {
+    /// Recent runs, newest first
+    List {
+        /// Only this repository, owner/name
+        #[arg(long)]
+        repo: Option<String>,
+        /// How many runs to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Print the runs as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume tracking an accepted image build without submitting another build
+    Watch {
+        /// Build job ID printed by `build --cloud`
+        id: String,
+        /// Print the finished build as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+// ── `hanzo benchmarks` ───────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum BenchmarksCommands {
+    /// Benchmark a model on `hanzo-engine` and seal a Science receipt
+    Run(Box<commands::model::bench::ModelBenchArgs>),
+    /// Compare the minimal and structured harnesses against a local mock
+    #[command(disable_help_flag = true)]
+    Mock {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
 // ── `hanzo cd` ───────────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
@@ -36,10 +85,13 @@ pub(crate) enum CdCommands {
     },
     /// Deploy a workload via `/v1/cd/deploy` or trigger rapid GitOps publish + sync + health wait + auto-rollback
     Deploy(Box<commands::cd::DeployArgs>),
-    /// List release history for an application (`GET /v1/cd/applications/{name}/releases`)
+    /// Releases linked to CI builds, or one application's release history
     Releases {
         /// Application name (DNS-1123 label, e.g. `cloud`, `api`)
-        name: String,
+        name: Option<String>,
+        /// Only releases of this commit
+        #[arg(long, conflicts_with = "name")]
+        commit: Option<String>,
         /// Print as JSON
         #[arg(long)]
         json: bool,
@@ -242,7 +294,7 @@ pub(crate) enum BotCommands {
     },
 }
 
-// ── `hanzo runner` ───────────────────────────────────────────────────────────
+// ── `hanzo runners` ──────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
 pub(crate) enum RunnerCommands {

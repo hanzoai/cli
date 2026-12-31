@@ -133,8 +133,8 @@ fn cli_parses_all_unified_model_lifecycle_subcommands() {
         .as_slice(),
         [
             "hanzo",
-            "model",
-            "bench",
+            "benchmarks",
+            "run",
             "zen7",
             "--prompt-len",
             "512",
@@ -191,7 +191,7 @@ fn model_help_lists_entire_unified_lifecycle() {
     let help = model.render_help().to_string();
     for expected in [
         "train", "finetune", "distill", "edit", "quantize", "qat", "soup", "merge", "autotune",
-        "eval", "bench", "pack", "publish", "learn", "weights", "serve", "list", "pull",
+        "eval", "pack", "publish", "learn", "weights", "serve", "list", "pull",
         "inspect", "status", "load", "unload", "swap",
     ] {
         assert!(

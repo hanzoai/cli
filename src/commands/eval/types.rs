@@ -47,12 +47,6 @@ pub enum EvalSubcommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run local Hanzo Gen minimal vs structured mock benchmark
-    #[command(disable_help_flag = true)]
-    Bench {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// Generate a Lux BFV keypair for blind FHE cohort submissions
     #[command(name = "fhe-keygen", disable_help_flag = true)]
     FheKeygen {
