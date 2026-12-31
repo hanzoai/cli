@@ -1924,6 +1924,14 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["monitor"],
+            "Show live GPU cluster and model telemetry",
+            obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
+            &["compute:read"],
+            true,
+            true,
+        ),
+        builtin(
             &["devices"],
             "List and select linked devices",
             obj_schema(
