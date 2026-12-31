@@ -601,7 +601,7 @@ fn format_join_refusal(via: &str, status: u16, target_org: &str, detail: &str) -
     if status == 403 {
         anyhow!(
             "network admission refused{via} (403) for org '{target_org}' (tier={OSS_FREE_WORKLOAD_TIER}): {detail}\n\
-             hint: join the '{COMMUNITY_MESH_ORG}' org at https://hanzo.ai and sign in with `hanzo --as {COMMUNITY_MESH_ORG} auth login` to run an OSS/free-tier compute node (production `hanzod` nodes require `admin` org owner authority)"
+             hint: join the '{COMMUNITY_MESH_ORG}' org at https://hanzo.ai and sign in with `hanzo --as {COMMUNITY_MESH_ORG} login` to run an OSS/free-tier compute node (production `hanzod` nodes require `admin` org owner authority)"
         )
     } else {
         anyhow!("network admission refused{via} ({status}): {detail}")
@@ -676,7 +676,7 @@ pub async fn join(
     let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
         .await?
         .ok_or_else(|| {
-            anyhow!("not signed in — run `hanzo auth login` first (or pass `--dry-run`)")
+            anyhow!("not signed in — run `hanzo login` first (or pass `--dry-run`)")
         })?;
 
     let route = format!("/v1/network/mesh/nodes/{}", envelope.node_id);
@@ -1690,7 +1690,7 @@ mod tests {
         assert!(msg.contains("403"), "{msg}");
         assert!(msg.contains("hanzo"), "{msg}");
         assert!(msg.contains("oss-free"), "{msg}");
-        assert!(msg.contains("hanzo --as hanzo auth login"), "{msg}");
+        assert!(msg.contains("hanzo --as hanzo login"), "{msg}");
     }
 
     #[test]

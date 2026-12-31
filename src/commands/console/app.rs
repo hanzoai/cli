@@ -1868,7 +1868,7 @@ fn copy(text: &str) -> String {
     }
 }
 
-/// `hanzo auth login`, in the terminal the console was in: the console steps aside
+/// `hanzo login`, in the terminal the console was in: the console steps aside
 /// for the device login and comes back when it is done.
 async fn sign_in(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> String {
     let _ = raw::leave(&mut io::stdout());

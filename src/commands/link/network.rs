@@ -46,7 +46,7 @@ impl Caller {
             None => {
                 store::active_token(cfg, paths::DEFAULT_BRAND)
                     .await?
-                    .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login` first"))?
+                    .ok_or_else(|| anyhow!("not signed in — run `hanzo login` first"))?
                     .1
                     .access_token
             }

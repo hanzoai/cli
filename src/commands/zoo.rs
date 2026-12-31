@@ -70,7 +70,7 @@ fn build_client(
 fn require_auth(client: &ZooClient<Http>, op: &str) -> Result<()> {
     if !client.has_token() {
         bail!(
-            "authentication required for `{op}` — run `hanzo auth login` or set HANZO_API_TOKEN"
+            "authentication required for `{op}` — run `hanzo login` or set HANZO_API_TOKEN"
         );
     }
     Ok(())
@@ -116,7 +116,7 @@ fn map_zoo_err(err: ClientError, target: &str) -> anyhow::Error {
             let detail = api_error_detail(&body);
             match status {
                 401 => anyhow!(
-                    "HTTP 401 Unauthorized ({target}): {detail} — run `hanzo auth login` or set HANZO_API_TOKEN"
+                    "HTTP 401 Unauthorized ({target}): {detail} — run `hanzo login` or set HANZO_API_TOKEN"
                 ),
                 403 => anyhow!("HTTP 403 Forbidden ({target}): {detail}"),
                 404 => anyhow!("HTTP 404 Not Found ({target}): {detail}"),

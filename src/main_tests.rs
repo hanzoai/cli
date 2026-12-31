@@ -18,7 +18,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 29 canonical nouns
+        // 28 canonical nouns
         "dev",
         "console",
         "factory",
@@ -61,8 +61,9 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "resume",
         "retry",
         "inspect",
-        // 6 onboarding, connection and upgrade verbs
+        // 7 onboarding, connection and upgrade verbs
         "login",
+        "logout",
         "init",
         "link",
         "contribute",
@@ -702,8 +703,8 @@ fn dev_takes_the_tool_as_a_flag() {
 fn auth_owns_the_identity_verbs() {
     Cli::command().debug_assert();
     for line in [
-        &["hanzo", "auth", "login"][..],
-        &["hanzo", "auth", "logout"],
+        &["hanzo", "login"][..],
+        &["hanzo", "logout", "--all"],
         &["hanzo", "auth", "whoami"],
         &["hanzo", "auth", "whoami", "--json"],
         &["hanzo", "auth", "list"],
@@ -765,16 +766,16 @@ fn a_word_that_is_no_verb_is_refused_in_one_line_naming_the_verb() {
         assert!(e.contains(&format!("no verb `{word}`")), "{e}");
         assert!(e.contains(&format!("use `{verb}`")), "{e}");
         assert!(
-            e.contains("Verbs: login, logout, whoami, list, switch, token"),
+            e.contains("Verbs: whoami, list, switch, token"),
             "{e}"
         );
     }
     let e = said("auth", "frobnicate");
     assert!(!e.contains("use `"), "{e}");
-    assert!(e.contains("Verbs: login"), "{e}");
+    assert!(e.contains("Verbs: whoami"), "{e}");
 
     let merged = commands::product::augment(Cli::command());
-    for word in ["logout", "whoami", "switch"] {
+    for word in ["whoami", "switch"] {
         let e = misspelled(&merged, &["hanzo".to_string(), word.to_string()])
             .unwrap_or_else(|| panic!("`hanzo {word}` must not start a coding task"));
         assert!(e.contains(&format!("`hanzo auth {word}`")), "{e}");
@@ -803,8 +804,8 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         }
         out
     };
-    let m = parse("--as admin auth login");
-    assert_eq!(path(&m), ["auth", "login"]);
+    let m = parse("--as admin login");
+    assert_eq!(path(&m), ["login"]);
     assert_eq!(
         m.get_one::<String>("org").map(String::as_str),
         Some("admin")

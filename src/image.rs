@@ -255,7 +255,7 @@ pub async fn pull_secret_for(http: &Client, reference: &str, cfg: &mut Config) -
 ///    `GH_TOKEN`, `GITHUB_TOKEN`).
 /// 3. Native CLI credentials:
 ///    - `oci.hanzo.ai` / `pkg.hanzo.ai`: stored Hanzo `sk-*` key, then the
-///      active `hanzo auth login` OIDC access token (accepted for pull-only
+///      active `hanzo login` OIDC access token (accepted for pull-only
 ///      registry tokens at `hanzo.ai/v1/iam/registry/token`).
 ///    - `factory.hanzo.ai` / `git.hanzo.ai`: active Hanzo identity token.
 ///    - `ghcr.io`: `gh auth token`.
@@ -516,7 +516,7 @@ fn gh_cli_token() -> Option<String> {
 fn auth_hint(registry: &str) -> String {
     match registry_host(registry) {
         "oci.hanzo.ai" | "pkg.hanzo.ai" => {
-            format!("sign in with `hanzo auth login` (or `docker login {registry}`)")
+            format!("sign in with `hanzo login` (or `docker login {registry}`)")
         }
         "factory.hanzo.ai" | "git.hanzo.ai" => {
             format!("run `docker login {registry}` or set GIT_TOKEN (with read:package scope)")

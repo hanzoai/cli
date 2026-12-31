@@ -5,7 +5,7 @@
 //!      only on an interactive terminal (never piped/CI), theme-aware
 //!      (`NO_COLOR`, dumb terminals) — then the login picker.
 //!   2. The login DISPATCH — interactive (arrow-key picker) or non-interactive
-//!      (`hanzo auth login --provider hanzo|claude|chatgpt|agy|cursor|openai|anthropic [--token -]`). A secret
+//!      (`hanzo login --provider hanzo|claude|chatgpt|agy|cursor|openai|anthropic [--token -]`). A secret
 //!      only ever arrives on stdin or an interactive hidden prompt, NEVER argv.
 //!
 //! WHERE credentials land is not reinvented: a Hanzo sign-in is the existing
@@ -169,7 +169,7 @@ fn read_key(token: Option<String>, prompt: &str) -> Result<String> {
         SecretSource::Prompt => crate::iam::secret::prompt(prompt),
         SecretSource::ArgvRefused => bail!(
             "a key must never be passed on the command line (it would land in `ps` and shell history) \
-             — pipe it on stdin with `--token -`, or run `hanzo auth login` interactively"
+             — pipe it on stdin with `--token -`, or run `hanzo login` interactively"
         ),
     }
 }
@@ -185,7 +185,7 @@ fn read_identity_token(token: String) -> Result<String> {
         // `Some(_)` never resolves to `Prompt`; a literal is refused exactly as a key is.
         SecretSource::Prompt | SecretSource::ArgvRefused => bail!(
             "a token must never be passed on the command line (it would land in `ps` and shell \
-             history) — pipe it on stdin with `--token -`, or run `hanzo auth login` for the browser flow"
+             history) — pipe it on stdin with `--token -`, or run `hanzo login` for the browser flow"
         ),
     }
 }
@@ -229,7 +229,7 @@ fn confirm_provider(provider: Provider) {
     );
     println!(
         "{}",
-        "  (`hanzo auth login` → Hanzo to route every model through the gateway with unified billing)".dimmed()
+        "  (`hanzo login` → Hanzo to route every model through the gateway with unified billing)".dimmed()
     );
 }
 
@@ -291,7 +291,7 @@ fn refuse_provider_mismatch(provider: Provider, key: &str) -> Result<()> {
                 "that looks like a {} key, but `--provider {}` was requested. A key is filed under \
                  the provider it authenticates and a coding session sends it there, so storing a {} \
                  key as {} would transmit it to the wrong API. Re-run with `--provider {}`, or run \
-                 `hanzo auth login` and let the key's prefix pick the provider.",
+                 `hanzo login` and let the key's prefix pick the provider.",
                 detected.label(),
                 provider.slug(),
                 detected.label(),
@@ -359,7 +359,7 @@ async fn native_login(cfg: &mut Config, agent: &NativeAgent) -> Result<()> {
     );
     println!(
         "{}",
-        "  (`hanzo auth login` → Hanzo to route every model through the gateway with unified billing)".dimmed()
+        "  (`hanzo login` → Hanzo to route every model through the gateway with unified billing)".dimmed()
     );
     Ok(())
 }
@@ -373,7 +373,7 @@ fn login_invocation(agent: &NativeAgent) -> Result<(String, Vec<String>)> {
         .copied()
         .ok_or_else(|| {
             anyhow!(
-                "`{}` is not installed — install {} and run `hanzo auth login` again",
+                "`{}` is not installed — install {} and run `hanzo login` again",
                 agent.programs.join("` or `"),
                 agent.title
             )
@@ -401,7 +401,7 @@ fn login_invocation(agent: &NativeAgent) -> Result<(String, Vec<String>)> {
     Ok((program.to_string(), args))
 }
 
-/// Resolved sign-in dispatch for `hanzo auth login`.
+/// Resolved sign-in dispatch for `hanzo login`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginPlan {
     /// Sign in to Hanzo IAM (default when `--provider` is omitted or `hanzo`).
@@ -416,7 +416,7 @@ enum LoginPlan {
 
 fn plan_login(provider: Option<&str>, has_account: bool) -> Result<LoginPlan> {
     let Some(p) = provider else {
-        // Hanzo is the default provider — never block `hanzo auth login` on a picker.
+        // Hanzo is the default provider — never block `hanzo login` on a picker.
         return Ok(LoginPlan::Hanzo);
     };
     if matches!(p.trim().to_ascii_lowercase().as_str(), "pick" | "choose") {
@@ -447,7 +447,7 @@ fn plan_login(provider: Option<&str>, has_account: bool) -> Result<LoginPlan> {
     }
 }
 
-/// `hanzo auth login` — the command entrypoint. Defaults directly to Hanzo
+/// `hanzo login` — the command entrypoint. Defaults directly to Hanzo
 /// OIDC sign-in; pass `--provider <name>` for another provider (`claude`,
 /// `chatgpt`, `agy`, `cursor`, `openai`, `anthropic`) or `--provider pick` for
 /// the interactive menu.
@@ -506,7 +506,7 @@ pub async fn first_run(cfg: &mut Config, brand: &str) {
         }
         Ok(None) => println!(
             "{}",
-            "Skipped — continuing locally. Run `hanzo auth login` any time to connect.".dimmed()
+            "Skipped — continuing locally. Run `hanzo login` any time to connect.".dimmed()
         ),
         Err(e) => crate::warn(&format!(
             "could not show the sign-in picker ({e}) — continuing locally."
@@ -586,7 +586,7 @@ mod tests {
             "names the requested provider: {err}"
         );
         assert!(
-            err.contains("hanzo auth login") || err.contains("--provider"),
+            err.contains("hanzo login") || err.contains("--provider"),
             "actionable remedy: {err}"
         );
 

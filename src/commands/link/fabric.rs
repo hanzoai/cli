@@ -1226,7 +1226,7 @@ pub(super) fn render_status_text(report: &LinkStatusReport) -> String {
             .identity
             .error
             .as_deref()
-            .unwrap_or("not signed in (run `hanzo auth login`)");
+            .unwrap_or("not signed in (run `hanzo login`)");
         let _ = writeln!(out, "  {} {reason}", "unavailable:".yellow());
     }
 

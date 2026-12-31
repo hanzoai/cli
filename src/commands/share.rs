@@ -4,7 +4,7 @@
 //! is exposed to the network the machine sits on.
 //!
 //! DX: the per-org zrok account is provisioned SERVER-SIDE from your
-//! `hanzo auth login` identity (`POST /v1/share/enable`) — no separate signup, no
+//! `hanzo login` identity (`POST /v1/share/enable`) — no separate signup, no
 //! manual `zrok enable`, no config file. `hanzo share 3000` provisions, runs the
 //! fabric tunnel, and prints the public URL. The command sends only the bearer;
 //! the org is the gateway's to derive from the JWT (never a client field), the
@@ -131,7 +131,7 @@ pub async fn start(
     let api = network::active(cfg).api.trim_end_matches('/').to_string();
     let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
         .await?
-        .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login` first"))?;
+        .ok_or_else(|| anyhow!("not signed in — run `hanzo login` first"))?;
     let pr = enable(&api, &tok.access_token, cfg.org.as_deref()).await?;
 
     // 2. Locate the hrok fabric helper (falls back to zrok2/zrok during cutover).

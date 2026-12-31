@@ -52,7 +52,7 @@ session branch, and creates `cloud/SESSION_ID`. It never forces a checkout or
 overwrites an existing branch. The transcript remains linked in the browser;
 native harness conversation import is not implemented.
 
-Cloud runs use the authenticated identity from `hanzo auth login`. Repository
+Cloud runs use the authenticated identity from `hanzo login`. Repository
 access, environments, sandbox isolation, credentials, execution limits and pull
 request creation are enforced by the service. An accepted session means queued
 or started, not successfully completed: use `--watch` and inspect its result.

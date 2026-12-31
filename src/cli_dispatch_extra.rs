@@ -7,18 +7,6 @@ use crate::{AuthCommands, ContributeCommands, SshKeyCommands};
 
 pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Config) -> Result<()> {
     match command {
-        AuthCommands::Login {
-            brand,
-            provider,
-            token,
-            account,
-            ttl,
-        } => commands::auth::login(config, &brand, provider, token, account, ttl).await,
-        AuthCommands::Logout {
-            identity,
-            brand,
-            all,
-        } => commands::auth::logout(config, &brand, identity, all).await,
         AuthCommands::Whoami { brand, json } => commands::auth::whoami(config, &brand, json).await,
         AuthCommands::List { brand, json } => commands::auth::list(config, &brand, json).await,
         AuthCommands::Switch {

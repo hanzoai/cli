@@ -265,7 +265,7 @@ pub(super) fn fill_path(
                 let prev = if i > 0 { raw[i - 1] } else { "" };
                 if prev == "orgs" {
                     let o =
-                        owner.ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
+                        owner.ok_or_else(|| anyhow!("not signed in — run `hanzo login`"))?;
                     out.push_str(&enc(o));
                 } else {
                     let v = it
@@ -565,7 +565,7 @@ fn public(path: &str) -> Option<&'static str> {
 }
 
 /// A 401 for any identity, said once: [`status::SIGNED_OUT`] and the one command that signs in.
-pub(crate) const SIGNED_OUT_HINT: &str = "signed out — sign in: `hanzo auth login`";
+pub(crate) const SIGNED_OUT_HINT: &str = "signed out — sign in: `hanzo login`";
 
 /// Actionable auth guidance for 401/403 refusals caused by missing/expired
 /// logins, model-only delegated tokens, or machine tokens on personal routes.
@@ -582,7 +582,7 @@ pub(crate) fn auth_hint(status: u16, detail: &str) -> Option<&'static str> {
         }
         if lower.contains("machine token cannot") || lower.contains("sources belong to a person") {
             return Some(
-                "this endpoint requires a personal login, not a machine token (check HANZO_API_KEY); unset it or sign in with `hanzo auth login`",
+                "this endpoint requires a personal login, not a machine token (check HANZO_API_KEY); unset it or sign in with `hanzo login`",
             );
         }
     }
@@ -1371,7 +1371,7 @@ mod auth_hint_tests {
     #[test]
     fn the_hint_says_the_one_sentence_and_the_one_command() {
         assert!(SIGNED_OUT_HINT.starts_with(crate::commands::status::SIGNED_OUT));
-        assert!(SIGNED_OUT_HINT.ends_with("`hanzo auth login`"));
+        assert!(SIGNED_OUT_HINT.ends_with("`hanzo login`"));
     }
 
     #[test]
@@ -1385,7 +1385,7 @@ mod auth_hint_tests {
     fn gives_actionable_hints_for_401_and_scoped_token_403() {
         assert_eq!(
             auth_hint(401, "a validated principal is required"),
-            Some("signed out — sign in: `hanzo auth login`")
+            Some("signed out — sign in: `hanzo login`")
         );
         assert!(auth_hint(
             403,

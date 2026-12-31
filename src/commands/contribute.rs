@@ -1126,7 +1126,7 @@ async fn resolve_contributor_token(cfg: &mut Config) -> Result<String> {
         }
     }
 
-    bail!("not signed in — run `hanzo auth login` (or set {HANZO_RLVR_TOKEN_ENV}) first")
+    bail!("not signed in — run `hanzo login` (or set {HANZO_RLVR_TOKEN_ENV}) first")
 }
 
 fn build_rlvr_http_client() -> Result<reqwest::Client> {
@@ -1187,7 +1187,7 @@ async fn get_rlvr_json<T: serde::de::DeserializeOwned>(
         let truncated = truncate_utf8_snippet(snippet, 240);
         if status.as_u16() == 401 {
             bail!(
-                "HTTP 401 Unauthorized from {url}: {truncated} — run `hanzo auth login` or set {HANZO_RLVR_TOKEN_ENV}"
+                "HTTP 401 Unauthorized from {url}: {truncated} — run `hanzo login` or set {HANZO_RLVR_TOKEN_ENV}"
             );
         }
         bail!("HTTP {} from {url}: {truncated}", status.as_u16());

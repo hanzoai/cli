@@ -153,7 +153,7 @@ async fn cloud_provision(cfg: &mut Config, name: &str, custody: &str) -> Result<
         .await?
         .ok_or_else(|| {
             anyhow!(
-                "not signed in — run `hanzo auth login` first (or `hanzo wallet create --local`)"
+                "not signed in — run `hanzo login` first (or `hanzo wallet create --local`)"
             )
         })?;
     let client = hanzo_client::shared_http_client();

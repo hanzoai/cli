@@ -889,7 +889,7 @@ fn detects_401_auth_failure_for_heartbeat_refresh() {
     )));
     assert!(is_auth_failure(&anyhow!("401 Unauthorized")));
     assert!(is_auth_failure(&anyhow!(
-        "machine heartbeat: signed out — sign in: `hanzo auth login`"
+        "machine heartbeat: signed out — sign in: `hanzo login`"
     )));
     assert!(!is_auth_failure(&anyhow!(
         "machine heartbeat failed (503): no instance running"

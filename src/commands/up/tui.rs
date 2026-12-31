@@ -3067,9 +3067,9 @@ mod tests {
         );
 
         // A failed read lists nothing and says why, in its own words.
-        app.apply_telemetry(Err("signed out — sign in: `hanzo auth login`".into()));
+        app.apply_telemetry(Err("signed out — sign in: `hanzo login`".into()));
         assert!(app.local_models.is_empty());
-        assert_eq!(app.fleet_note(), "signed out — sign in: `hanzo auth login`");
+        assert_eq!(app.fleet_note(), "signed out — sign in: `hanzo login`");
     }
 
     #[test]

@@ -132,7 +132,7 @@ pub fn resolve_local_principal(
             bail!(
                 "no {DEFAULT_BRAND} identity `{id}` is signed in on this machine; \
                  run `hanzo auth list` to inspect stored accounts or \
-                 `hanzo --as {} auth login --account {id}` to sign in",
+                 `hanzo --as {} login --account {id}` to sign in",
                 id.owner
             );
         }
@@ -183,7 +183,7 @@ async fn load_local_principal_token(config: &Config, id: &Identity) -> Result<Ac
     let Some((resolved, tokens)) = store::active_token(&mut pinned, DEFAULT_BRAND).await? else {
         bail!(
             "credential for {DEFAULT_BRAND} identity `{id}` is missing from the local vault — \
-             run `hanzo --as {} auth login --account {id}` to sign in",
+             run `hanzo --as {} login --account {id}` to sign in",
             id.owner
         );
     };
@@ -191,7 +191,7 @@ async fn load_local_principal_token(config: &Config, id: &Identity) -> Result<Ac
     if access.is_empty() {
         bail!(
             "stored credential for {DEFAULT_BRAND} identity `{resolved}` has an empty access token — \
-             run `hanzo --as {} auth login --account {resolved}`",
+             run `hanzo --as {} login --account {resolved}`",
             resolved.owner
         );
     }
@@ -249,7 +249,7 @@ pub async fn acquire_bearer_token(
 
     bail!(
         "KMS authentication required: enable GitHub Actions OIDC (`permissions: {{ id-token: write }}`), \
-         set HANZO_TOKEN, pass --account <owner/name>, or sign in with `hanzo auth login`"
+         set HANZO_TOKEN, pass --account <owner/name>, or sign in with `hanzo login`"
     )
 }
 

@@ -150,6 +150,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Retry { .. } => "retry",
         Commands::Inspect { .. } => "inspect",
         Commands::Login { .. } => "login",
+        Commands::Logout { .. } => "logout",
         Commands::Init { .. } => "init",
         Commands::Link { .. } => "link",
         Commands::Contribute { .. } => "contribute",

@@ -218,7 +218,7 @@ pub(super) fn pick_for(
             board
                 .accounts
                 .is_empty()
-                .then(|| "not signed in — `hanzo auth login`".to_string()),
+                .then(|| "not signed in — `hanzo login`".to_string()),
             anchor,
         ),
         Of::Namespace => {
@@ -328,7 +328,7 @@ pub(super) enum Intent {
     /// An act on a thing already chosen: from a menu opened on it.
     Do(Act, Box<Subject>),
     Confirmed(Act, Box<Subject>),
-    /// Sign in again: the same device login as `hanzo auth login`.
+    /// Sign in again: the same device login as `hanzo login`.
     SignIn,
     /// A drag let go of a border: keep the split.
     Keep,
