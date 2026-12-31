@@ -457,7 +457,7 @@ fn exactly_one_agent_run_has_the_async_controls() {
     assert!(
         merged
             .clone()
-            .try_get_matches_from(["hanzo", "dev",  "create", "--async"])
+            .try_get_matches_from(["hanzo", "dev", "create", "--async"])
             .is_err(),
         "--async must not leak to another op"
     );
@@ -682,7 +682,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     assert_eq!(wire["timeoutSeconds"], json!(900));
 
     // Omitted when unset
-    let m_unset = matches_of(&["hanzo", "dev",  "create", "--prompt", "hi"]);
+    let m_unset = matches_of(&["hanzo", "dev", "create", "--prompt", "hi"]);
     let Some(Resolved::Leaf {
         body: LeafBody::Typed(unset),
         ..

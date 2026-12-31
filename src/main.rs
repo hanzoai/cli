@@ -62,18 +62,18 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 27 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (47 total).
+/// 29 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (49 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 27 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 29 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
     /// Unified infrastructure operations CLI and 9-view TUI (`pods`, `nodes`, `models`, `workloads`)
     Console(commands::console::ConsoleArgs),
 
-    /// CI on Hanzo Factory: status, runs, runners, pools, workflows and releases
+    /// Factory status: its runners, queue, and the latest run of each repository
     Factory {
         #[command(subcommand)]
         command: commands::factory::FactoryCommands,
@@ -85,6 +85,12 @@ enum Commands {
         command: Option<GitCommands>,
     },
 
+    /// CI runs, workflows, attestations, dependencies and events
+    Ci {
+        #[command(subcommand)]
+        command: Option<CiCommands>,
+    },
+
     /// Deployments, releases, rollouts, immutable pins, and delivery environments
     Cd {
         #[command(subcommand)]
@@ -93,6 +99,12 @@ enum Commands {
 
     /// Experiments, benchmarks, research artifacts, evals, and reproducibility
     Science(commands::science::ScienceArgs),
+
+    /// Benchmarks: run one here, or read the catalog, leaderboard and history
+    Benchmarks {
+        #[command(subcommand)]
+        command: BenchmarksCommands,
+    },
 
     /// Global AI Zoo Open Intelligence surface — models, families, generations, lineage, gates, receipts, research, fleet, network, commons, chain, SSE watch, and ZAP v2 streaming (`/v1/zoo/*`)
     Zoo(Box<commands::zoo_types::ZooArgs>),
@@ -159,8 +171,8 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Provide this machine as a CI runner
-    Runner {
+    /// CI runners: list, declare, or provide this machine as one
+    Runners {
         #[command(subcommand)]
         command: RunnerCommands,
     },

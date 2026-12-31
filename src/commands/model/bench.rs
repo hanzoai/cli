@@ -1,4 +1,4 @@
-//! `hanzo model bench` — Pure-Rust wrapper around `hanzo-engine bench` with automatic
+//! `hanzo benchmarks run` — Pure-Rust wrapper around `hanzo-engine bench` with automatic
 //! unified-memory `--pa-context-len` safety guard and SHA-256-sealed Science receipt
 //! recording.
 
@@ -337,7 +337,7 @@ pub fn build_remote_bench_command(
     pa_ctx: Option<u64>,
 ) -> String {
     let mut cmd = format!(
-        "hanzo model bench {} --prompt-len {} --gen-len {} --repetitions {} --concurrency {}",
+        "hanzo benchmarks run {} --prompt-len {} --gen-len {} --repetitions {} --concurrency {}",
         model.trim(),
         args.prompt_len,
         args.gen_len,
@@ -392,7 +392,7 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            anyhow!("model ID or checkpoint path is required (e.g. `hanzo model bench zen7`)")
+            anyhow!("model ID or checkpoint path is required (e.g. `hanzo benchmarks run zen7`)")
         })?;
 
     let mut eff_exec = args.exec.clone();
@@ -468,7 +468,7 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
     let pa_guard = guard_pa_context_len(args.pa_context_len, &mem, args.no_pa_guard, &args.passthrough);
     if let Some(ref note) = pa_guard.note {
         if !args.exec.json {
-            eprintln!("[model bench] {note}");
+            eprintln!("[benchmarks run] {note}");
         }
     }
 

@@ -101,8 +101,6 @@ pub(crate) enum ModelCommands {
     /// Pure-Rust `hanzo-gate` 12/12 + 803-prompt Propaganda_Eval release gate emitting `eval_report.json`
     #[command(visible_alias = "gate")]
     Eval(Box<eval::ModelEvalArgs>),
-    /// Native `hanzo-engine bench` with unified-memory `--pa-context-len` safety guard & Science receipt recording
-    Bench(Box<bench::ModelBenchArgs>),
     /// Pure-Rust packaging, strict audit, SHA256SUMS, specialist proof, and HF release
     #[command(disable_help_flag = true)]
     Pack {
@@ -375,7 +373,6 @@ pub(crate) async fn dispatch(command: ModelCommands, config: &mut config::Config
         ModelCommands::Merge { args } => commands::native_tools::model_merge(args),
         ModelCommands::Autotune(args) => autotune::run(config, *args).await,
         ModelCommands::Eval(args) => eval::run(config, *args).await,
-        ModelCommands::Bench(args) => bench::run(config, *args).await,
         ModelCommands::Pack { args } => commands::native_tools::model_pack(args),
         ModelCommands::Publish(args) => publish::run(*args).await,
         ModelCommands::Learn(args) => commands::learn::run(config, args).await,

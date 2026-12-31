@@ -1968,8 +1968,12 @@ level, and the generated `/v1/agent` and `/v1/compute` operations sit under `clo
 hooks|review|up|down`, `cd status <env>`; the commit SHA check is `cd verify`).
 Sign in and out with `login` and `logout`; `auth` keeps the identity verbs.
 
-`factory` is the one home for CI: `factory status`, `factory runs
-list|watch|get|logs|cancel|rerun|jobs|artifacts`, `factory runners|pools|workflows|releases`.
-There is no `ci` command, and `git` is source only. `dev` holds coding sessions, runs,
-turns and artifacts (`/v1/dev`, `/v1/agent/coding`, `/v1/agent/sessions`). Placement is
+CI is split by server capability. `ci` holds runs (`list|get|logs|jobs|artifacts|
+watch|cancel|rerun`), workflows, attestations, dependencies and events; `runners`
+is `list|create|start`; `cd releases [name]` lists releases; `factory` is status
+only; `git` is source only. `dev` holds coding sessions, runs, turns and artifacts
+(`/v1/dev`, `/v1/agent/coding`, `/v1/agent/sessions`). Placement is
 `curation::place`; the operations left out are `curation::OMITTED`.
+
+`benchmarks` is one command: the `/v1/benchmark` operations, `benchmarks run
+<model>` (engine) and `benchmarks mock`. `eval` stays evaluation.

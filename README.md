@@ -283,7 +283,7 @@ hanzo k8s helm list             # run helm against the ZT-tunneled cluster (defa
 hanzo k8s tunnel                # ensure k8s.hanzo (:26443) and hanzo-sql (:5433) tunnels are up
 hanzo k8s zt                    # inspect Hanzo ZT identity, published services, and active tunnels
 hanzo chain …                   # run/join the L1 chain node (hanzod); `fabric` is a deprecated alias
-hanzo runner …                  # provide this machine as a CI runner
+hanzo runners list|create|start  # CI runners; `start` provides this machine
 hanzo link                      # link this machine: org network, fleet, a shell the console drives
 hanzo link host [name host:port] [--install]   # host services on Hanzo ZT; a name publishes it first
 hanzo link dial <service> <port> [--install]   # a local port onto a service on Hanzo ZT
@@ -301,10 +301,10 @@ hanzo init NAME --template rust # scaffold a new project
 hanzo init --learn .            # enable Gen memory in an existing trusted project
 hanzo build [path] -t <ref> --push  # an image built by BuildKit in its own microVM; -o <file> for an OCI archive
 hanzo factory status            # the Factory's runners, its queue, the latest run of each repository
-hanzo factory runs list [--repo owner/name]   # recent runs
-hanzo factory runs get|logs|cancel|rerun <id>  # one run
+hanzo ci runs list [--repo owner/name]   # recent runs
+hanzo ci runs get|logs|cancel|rerun <id>  # one run
 hanzo build --cloud             # build the pushed commit on the Factory's runners
-hanzo factory runs watch <build-id> # reconnect to an accepted image build after disconnecting
+hanzo ci runs watch <build-id>  # reconnect to an accepted image build after disconnecting
 hanzo share <port|host:port|url># public https://<token>.share.hanzo.ai URL on the zero-trust fabric
 hanzo scan <path>               # find exposed secrets before you commit (non-zero on a find)
 hanzo mcp                       # every tool your org can call, in one list

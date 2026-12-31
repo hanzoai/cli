@@ -18,13 +18,15 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 27 canonical nouns
+        // 29 canonical nouns
         "dev",
         "console",
         "factory",
         "git",
+        "ci",
         "cd",
         "science",
+        "benchmarks",
         "zoo",
         "model",
         "dataset",
@@ -39,7 +41,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "devices",
         "gpus",
         "vm",
-        "runner",
+        "runners",
         "sandbox",
         "k8s",
         "shell",
@@ -69,7 +71,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 47);
+    assert_eq!(expected.len(), 49);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -82,13 +84,13 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 47"
+        "hand-written top-level commands must match exact 49"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 47 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 49 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 47);
+    assert_eq!(merged.get_subcommands().count(), 49);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -106,8 +108,8 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         .find_subcommand("repos")
         .is_some());
     assert!(merged
-        .find_subcommand("factory")
-        .expect("factory")
+        .find_subcommand("ci")
+        .expect("ci")
         .find_subcommand("runs")
         .is_some());
     assert!(merged
@@ -172,7 +174,6 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "deploy",
         "machines",
         "universe",
-        "ci",
     ] {
         assert!(
             merged.find_subcommand(gone).is_none(),
@@ -308,6 +309,7 @@ fn lifecycle_verbs_parse() {
     .is_ok());
     assert!(Cli::try_parse_from(["hanzo", "cloud", "build", "-t", "app:dev"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "cloud", "serve", "--port", "3300"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "ci", "runs", "list"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());

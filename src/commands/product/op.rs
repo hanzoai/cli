@@ -400,7 +400,7 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "factory" | "cd" | "autopilot" | "auth" | "cloud" | "build"
+        "dev" | "git" | "ci" | "cd" | "benchmarks" | "runners" | "autopilot" | "auth" | "cloud" | "build"
     )
 }
 
@@ -921,8 +921,8 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["factory", "runs", "list"],
-            "List recent Hanzo Factory pipeline runs",
+            &["ci", "runs", "list"],
+            "List recent CI runs",
             obj_schema(
                 json!({
                     "limit": { "type": "integer" },
@@ -930,10 +930,11 @@ fn builtin_operations() -> Vec<OperationSpec> {
                 }),
                 &[],
             ),
-            &["factory:read"],
+            &["ci:read"],
             false,
             true,
         ),
+        // ── `hanzo git pulls` & `hanzo git issues` (`/v1/git`) ──────────────────────
         builtin(
             &["git", "pulls", "list"],
             "List pull requests for a repository",
@@ -1890,7 +1891,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["runner"],
+            &["runners", "start"],
             "Start this machine as a managed Hanzo compute runner",
             obj_schema(json!({}), &[]),
             &["compute:write"],
