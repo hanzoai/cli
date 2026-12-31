@@ -28,9 +28,9 @@ use tokio_tungstenite::{
 use crate::error::Error;
 use crate::http::{local_ca_path, tls_builder};
 use crate::zap::{
-    http_base_for, router_request, router_response, router_response_parts, METHOD_ZAP_ACK,
-    METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH, METHOD_ZAP_PING, METHOD_ZAP_SUBSCRIBE,
-    METHOD_ZAP_UNSUBSCRIBE,
+    http_base_for, is_forbidden_plaintext_zap_scheme, router_request, router_response,
+    router_response_parts, strip_pq_zap_scheme, METHOD_ZAP_ACK, METHOD_ZAP_AUTH,
+    METHOD_ZAP_EVENT_PUSH, METHOD_ZAP_PING, METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_UNSUBSCRIBE,
 };
 pub use crate::zap::{CANONICAL_ZAP_PATH, ZAP_CODEC_V1, ZAP_CONTENT_TYPE};
 use crate::zoo::is_loopback_url;
@@ -326,7 +326,10 @@ pub fn decode_zap_http_envelopes(raw: &[u8]) -> io::Result<Vec<&[u8]>> {
     decode_length_prefixed_envelopes(raw)
 }
 
-/// Canonical unary/replay binary ZAP URL (`{http_base}/v1/zap`), rejecting plain `zap://`.
+/// Canonical unary/replay binary ZAP URL (`{http_base}/v1/zap`).
+///
+/// `zap://` defaults unconditionally to Pure-PQ TLS 1.3 (`ML-KEM-1024 + ML-DSA-65`,
+/// identical to `zap+pq://`, fail-closed — never plaintext).
 pub fn zap_url_for(api_base: &str) -> Result<String, Error> {
     let base = http_base_for(api_base).map_err(|e| Error::Transport {
         url: api_base.to_string(),
@@ -340,46 +343,57 @@ pub fn zap_url_for(api_base: &str) -> Result<String, Error> {
     }
 }
 
-/// Canonical full-duplex binary WebSocket ZAP URL (`ws(s)://{host}/v1/ws`), rejecting plain `zap://`.
+/// Canonical full-duplex binary WebSocket ZAP URL (`ws(s)://{host}/v1/ws`).
+///
+/// `zap://`, `zap+pq://`, and `zap+native+pq://` all resolve unconditionally to
+/// TLS (`wss://`, fail-closed — never plaintext).
 pub fn ws_url_for(api_base: &str) -> Result<String, Error> {
-    let raw = api_base.trim().trim_end_matches('/');
+    let raw = api_base.trim();
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("zap://") {
+    if is_forbidden_plaintext_zap_scheme(&lower) {
         return Err(Error::Transport {
             url: raw.to_string(),
-            cause: format!("fail-closed: plain zap:// is forbidden ({raw}); use zap+pq://"),
+            cause: format!(
+                "fail-closed: plaintext ZAP is forbidden ({raw}); use zap:// (Pure-PQ TLS 1.3)"
+            ),
         });
     }
-    let ws_base = if let Some(rest) = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("HTTPS://"))
-    {
-        format!("wss://{rest}")
-    } else if let Some(rest) = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("HTTP://"))
-    {
-        format!("ws://{rest}")
-    } else if let Some(rest) = raw
-        .strip_prefix("zap+pq://")
-        .or_else(|| raw.strip_prefix("ZAP+PQ://"))
-    {
-        if rest.is_empty() {
+    let ws_base = if let Some((scheme, after)) = strip_pq_zap_scheme(raw, &lower) {
+        let rest = after.trim_end_matches('/');
+        if rest.is_empty() || rest.starts_with('/') {
             return Err(Error::Transport {
                 url: raw.to_string(),
-                cause: "zap+pq:// endpoint is missing host".to_string(),
+                cause: format!("{scheme} endpoint is missing host"),
             });
         }
         format!("wss://{rest}")
+    } else if lower.starts_with("https://") {
+        let rest = raw["https://".len()..].trim_end_matches('/');
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err(Error::Transport {
+                url: raw.to_string(),
+                cause: "https:// endpoint is missing host".to_string(),
+            });
+        }
+        format!("wss://{rest}")
+    } else if lower.starts_with("http://") {
+        let rest = raw["http://".len()..].trim_end_matches('/');
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err(Error::Transport {
+                url: raw.to_string(),
+                cause: "http:// endpoint is missing host".to_string(),
+            });
+        }
+        format!("ws://{rest}")
     } else if lower.starts_with("ws://") || lower.starts_with("wss://") {
-        raw.to_string()
+        raw.trim_end_matches('/').to_string()
     } else if raw.is_empty() {
         return Err(Error::Transport {
             url: String::new(),
             cause: "empty API base URL".to_string(),
         });
     } else {
-        format!("wss://{raw}")
+        format!("wss://{}", raw.trim_end_matches('/'))
     };
     let trimmed = ws_base.trim_end_matches('/');
     if trimmed.ends_with(CANONICAL_WS_PATH) {

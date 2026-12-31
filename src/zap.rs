@@ -2,10 +2,11 @@
 //!
 //! Powered by `hanzoai/zap` (`::zap::ws::tokio_ws`) — zero duplicate SHA-1, Base64,
 //! or RFC 6455 WebSocket code, zero `ZAP-HTTP`, zero `"HTTP/1.1"` inside ZAP frames:
-//! - Connects to local `hanzod.zap.sock` Unix socket, loopback TCP (`zap://127.0.0.1[:port]`),
-//!   or Pure-PQ TLS 1.3 (`zap+pq://host[:port]`), upgrades to an RFC 6455 Binary WebSocket
-//!   (`Sec-WebSocket-Protocol: zap`), and exchanges pure binary `ZAP\0` v2
-//!   `FRAME_RPC_REQ (0x10)` / `FRAME_RPC_RESP (0x11)` frames inside `OP_BIN (0x2)`.
+//! - Connects to local `hanzod.zap.sock` Unix socket, Pure-PQ TLS 1.3 (`zap://host[:port]`,
+//!   `zap+pq://`, `zap+native+pq://`), or explicit loopback TCP (`zap+tcp://127.0.0.1[:port]`),
+//!   upgrades to an RFC 6455 Binary WebSocket (`Sec-WebSocket-Protocol: zap`), and exchanges
+//!   pure binary `ZAP\0` v2 `FRAME_RPC_REQ (0x10)` / `FRAME_RPC_RESP (0x11)` frames inside
+//!   `OP_BIN (0x2)`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use hanzo_client::{Method, Reply};
@@ -72,9 +73,9 @@ const RESP_PAYLOAD: usize = 16;
 #[cfg(test)]
 const WS_OP_BIN: u8 = ::zap::ws::OP_BIN;
 
-/// Default port for remote TLS Pure-PQ ZAP endpoints (`zap+pq://host`).
+/// Default port for TLS Pure-PQ ZAP endpoints (`zap://host`).
 pub(crate) const DEFAULT_ZAP_TLS_PORT: u16 = 9651;
-/// Default port for loopback plaintext ZAP endpoints (`zap://127.0.0.1`).
+/// Default port for explicit loopback plaintext ZAP endpoints (`zap+tcp://127.0.0.1`).
 pub(crate) const DEFAULT_ZAP_TCP_PORT: u16 = 9650;
 
 /// A validated ZAP transport endpoint (cross-platform, Windows-safe).
@@ -82,9 +83,9 @@ pub(crate) const DEFAULT_ZAP_TCP_PORT: u16 = 9650;
 pub enum ZapEndpoint {
     #[cfg(unix)]
     Unix(PathBuf),
-    /// Loopback-only TCP Binary ZAP WebSocket (cross-platform local daemon transport).
+    /// Loopback-only TCP Binary ZAP WebSocket (`zap+tcp://127.0.0.1[:port]`).
     TcpLoopback { host: String, port: u16 },
-    /// Remote or local TLS 1.3 Pure-PQ Binary ZAP WebSocket (`zap+pq://`, `zaps://`, `zap+tls://`).
+    /// Remote or local TLS 1.3 Pure-PQ Binary ZAP WebSocket (`zap://`, `zap+pq://`, `zap+native+pq://`, `zaps://`, `zap+tls://`).
     Tls {
         host: String,
         port: u16,
@@ -98,8 +99,8 @@ impl ZapEndpoint {
         match self {
             #[cfg(unix)]
             Self::Unix(p) => format!("unix://{}", p.display()),
-            Self::TcpLoopback { host, port } => format!("zap://{host}:{port}"),
-            Self::Tls { host, port, .. } => format!("zap+pq://{host}:{port}"),
+            Self::TcpLoopback { host, port } => format!("zap+tcp://{host}:{port}"),
+            Self::Tls { host, port, .. } => format!("zap://{host}:{port}"),
         }
     }
 
@@ -160,15 +161,23 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> 
     Ok((authority.to_string(), default_port))
 }
 
-/// Parse a ZAP endpoint URI (`zap+pq://`, `zaps://`, `zap+tls://`, loopback `zap://`,
-/// or `unix://` / filesystem path on Unix). Rejects remote plaintext `zap://` fail-closed.
+/// Parse a ZAP endpoint URI (`zap://`, `zap+pq://`, `zap+native+pq://`, `zaps://`,
+/// `zap+tls://`, explicit loopback `zap+tcp://`, or `unix://` / filesystem path on Unix).
+///
+/// `zap://` defaults unconditionally to Pure-PQ TLS 1.3 (`ML-KEM-1024 + ML-DSA-65`,
+/// fail-closed — never plaintext).
 pub fn parse_endpoint(raw: &str) -> Result<ZapEndpoint> {
     let s = raw.trim();
     if s.is_empty() {
         bail!("ZAP endpoint cannot be empty");
     }
     let lower = s.to_ascii_lowercase();
-    if lower.starts_with("zap+pq://")
+    if lower.starts_with("zap+plain://") || lower.starts_with("zap+insecure://") {
+        bail!("fail-closed: plaintext ZAP endpoint `{s}` is forbidden; use `zap://` (Pure-PQ TLS 1.3)");
+    }
+    if lower.starts_with("zap://")
+        || lower.starts_with("zap+pq://")
+        || lower.starts_with("zap+native+pq://")
         || lower.starts_with("zaps://")
         || lower.starts_with("zap+tls://")
     {
@@ -177,12 +186,12 @@ pub fn parse_endpoint(raw: &str) -> Result<ZapEndpoint> {
         let sni = host.clone();
         return Ok(ZapEndpoint::Tls { host, port, sni });
     }
-    if lower.starts_with("zap://") || lower.starts_with("zap+tcp://") {
+    if lower.starts_with("zap+tcp://") {
         let rest = s.split_once("://").map(|(_, r)| r).unwrap_or_default();
         let (host, port) = parse_host_port(rest, DEFAULT_ZAP_TCP_PORT)?;
         if !is_loopback_host(&host) {
             bail!(
-                "fail-closed: remote plaintext ZAP endpoint `{s}` is forbidden; use `zap+pq://{host}:{port}`"
+                "fail-closed: remote plaintext ZAP endpoint `{s}` is forbidden; use `zap://{host}:{port}`"
             );
         }
         return Ok(ZapEndpoint::TcpLoopback { host, port });
@@ -198,7 +207,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ZapEndpoint> {
         }
         #[cfg(not(unix))]
         {
-            bail!("unix socket ZAP endpoints are not supported on this platform; use zap+pq:// or zap://127.0.0.1:PORT");
+            bail!("unix socket ZAP endpoints are not supported on this platform; use zap://host:PORT or loopback zap+tcp://127.0.0.1:PORT");
         }
     }
     #[cfg(unix)]
@@ -206,7 +215,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ZapEndpoint> {
         return Ok(ZapEndpoint::Unix(PathBuf::from(s)));
     }
     bail!(
-        "unsupported ZAP endpoint `{s}` (expected `zap+pq://host[:port]`, loopback `zap://127.0.0.1[:port]`, or `unix:///path`)"
+        "unsupported ZAP endpoint `{s}` (expected `zap://host[:port]`, loopback `zap+tcp://127.0.0.1[:port]`, or `unix:///path`)"
     )
 }
 

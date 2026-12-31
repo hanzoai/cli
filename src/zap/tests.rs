@@ -165,9 +165,41 @@ async fn send_bytes_with_org_streams_pure_binary_zap_over_websocket() {
 }
 
 #[test]
-fn parse_endpoint_accepts_pq_tls_and_loopback_and_rejects_remote_plaintext() {
+fn parse_endpoint_defaults_zap_to_pq_tls_and_rejects_plaintext_or_empty() {
+    assert_eq!(
+        parse_endpoint("zap://zap.hanzo.ai").unwrap(),
+        ZapEndpoint::Tls {
+            host: "zap.hanzo.ai".into(),
+            port: DEFAULT_ZAP_TLS_PORT,
+            sni: "zap.hanzo.ai".into(),
+        }
+    );
+    assert_eq!(
+        parse_endpoint("zap://api.hanzo.ai:9651").unwrap(),
+        ZapEndpoint::Tls {
+            host: "api.hanzo.ai".into(),
+            port: 9651,
+            sni: "api.hanzo.ai".into(),
+        }
+    );
+    assert_eq!(
+        parse_endpoint("zap://127.0.0.1:9650").unwrap(),
+        ZapEndpoint::Tls {
+            host: "127.0.0.1".into(),
+            port: 9650,
+            sni: "127.0.0.1".into(),
+        }
+    );
     assert_eq!(
         parse_endpoint("zap+pq://zap.hanzo.ai").unwrap(),
+        ZapEndpoint::Tls {
+            host: "zap.hanzo.ai".into(),
+            port: DEFAULT_ZAP_TLS_PORT,
+            sni: "zap.hanzo.ai".into(),
+        }
+    );
+    assert_eq!(
+        parse_endpoint("zap+native+pq://zap.hanzo.ai").unwrap(),
         ZapEndpoint::Tls {
             host: "zap.hanzo.ai".into(),
             port: DEFAULT_ZAP_TLS_PORT,
@@ -183,22 +215,30 @@ fn parse_endpoint_accepts_pq_tls_and_loopback_and_rejects_remote_plaintext() {
         }
     );
     assert_eq!(
-        parse_endpoint("zap://127.0.0.1:9650").unwrap(),
+        parse_endpoint("zap+tcp://127.0.0.1:9650").unwrap(),
         ZapEndpoint::TcpLoopback {
             host: "127.0.0.1".into(),
             port: 9650,
         }
     );
     assert_eq!(
-        parse_endpoint("zap://[::1]:9655").unwrap(),
+        parse_endpoint("zap+tcp://[::1]:9655").unwrap(),
         ZapEndpoint::TcpLoopback {
             host: "::1".into(),
             port: 9655,
         }
     );
     assert!(
-        parse_endpoint("zap://api.hanzo.ai:9650").is_err(),
-        "remote plaintext zap:// must fail closed"
+        parse_endpoint("zap://").is_err(),
+        "empty zap:// host must fail closed"
+    );
+    assert!(
+        parse_endpoint("zap+plain://api.hanzo.ai:9650").is_err(),
+        "explicit plaintext zap+plain:// must fail closed"
+    );
+    assert!(
+        parse_endpoint("zap+insecure://api.hanzo.ai:9650").is_err(),
+        "explicit plaintext zap+insecure:// must fail closed"
     );
     assert!(
         parse_endpoint("zap+tcp://10.0.0.5:9650").is_err(),
@@ -230,7 +270,7 @@ async fn send_endpoint_roundtrips_over_loopback_tcp() {
             .unwrap();
         req
     });
-    let ep = parse_endpoint(&format!("zap://127.0.0.1:{}", addr.port())).unwrap();
+    let ep = parse_endpoint(&format!("zap+tcp://127.0.0.1:{}", addr.port())).unwrap();
     let reply = send_endpoint_with_org(
         &ep,
         &Method::GET,

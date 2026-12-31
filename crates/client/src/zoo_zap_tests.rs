@@ -111,10 +111,34 @@ fn subjects_and_urls_match_canonical_contract() {
         "ws://127.0.0.1:8080/v1/ws"
     );
     assert_eq!(
+        zap_url_for("zap://api.hanzo.ai/").unwrap(),
+        "https://api.hanzo.ai/v1/zap"
+    );
+    assert_eq!(
+        zap_url_for("zap+pq://api.hanzo.ai/").unwrap(),
+        "https://api.hanzo.ai/v1/zap"
+    );
+    assert_eq!(
+        zap_url_for("zap+native+pq://api.hanzo.ai/").unwrap(),
+        "https://api.hanzo.ai/v1/zap"
+    );
+    assert_eq!(
+        ws_url_for("zap://api.hanzo.ai").unwrap(),
+        "wss://api.hanzo.ai/v1/ws"
+    );
+    assert_eq!(
         ws_url_for("zap+pq://api.hanzo.ai").unwrap(),
         "wss://api.hanzo.ai/v1/ws"
     );
-    assert!(ws_url_for("zap://api.hanzo.ai").is_err());
+    assert_eq!(
+        ws_url_for("zap+native+pq://api.hanzo.ai").unwrap(),
+        "wss://api.hanzo.ai/v1/ws"
+    );
+    assert!(ws_url_for("zap://").is_err());
+    assert!(ws_url_for("zap+pq://").is_err());
+    assert!(ws_url_for("zap+native+pq://").is_err());
+    assert!(ws_url_for("zap+plain://api.hanzo.ai").is_err());
+    assert!(ws_url_for("zap+insecure://api.hanzo.ai").is_err());
 }
 
 #[tokio::test]
