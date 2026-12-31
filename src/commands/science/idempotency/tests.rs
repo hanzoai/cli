@@ -661,6 +661,31 @@ fn set_command_slot(row: &mut Value, logical: &str) {
 }
 
 #[test]
+fn moving_clients_keeps_command_identity_and_detects_older_active_work() {
+    let (mut body, old) = command_row("gpu", None, None);
+    let original = body["_dedup_key"].as_str().unwrap().to_owned();
+    let portable = command_key("runs", "gpu", KIND, &body, None);
+    assert_ne!(portable, original);
+    body.insert("by".into(), json!("second computer"));
+    assert_eq!(portable, command_key("runs", "gpu", KIND, &body, None));
+    assert_eq!(
+        command_key("runs", "gpu", KIND, &body, Some(KEY)),
+        compute_dedup_key("runs", "gpu", KIND, &body, Some(KEY))
+    );
+    let lookup = Lookup::new("gpu", "gpu", KIND, None, &portable).with_legacy_input(&body);
+    assert!(lookup.matching(&old).is_err());
+    let mut terminal = old.clone();
+    terminal["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
+    assert!(lookup.matching(&terminal).unwrap().is_none());
+    let mut new = old;
+    new["input"]["_dedup_key"] = json!(portable);
+    set_command_slot(&mut new, &slot(&portable, false));
+    assert!(lookup.matching(&new).unwrap().is_some());
+    body.insert("agent_model".into(), json!("changed"));
+    assert_ne!(portable, command_key("runs", "gpu", KIND, &body, None));
+}
+
+#[test]
 fn science_auto_requires_the_original_physical_attempt_for_reattachment() {
     let (input, mut row) = command_row("gpu", Some(KEY), None);
     let digest = input["_dedup_key"].as_str().unwrap();
@@ -798,8 +823,15 @@ fn science_readback_rejects_unbound_and_changed_requests() {
     bad["input"].as_object_mut().unwrap().remove("target");
     bad["input"]["project"] = json!("different");
     let lookup = Lookup::new("gpu", "gpu", KIND, Some(KEY), digest);
-    assert!(lookup.matching(&bad).is_err());
+    // Named scope is structurally valid. A separate Science GET must prove
+    // the physical execution belongs to this caller's project before reuse.
+    assert!(lookup.matching(&bad).unwrap().is_some());
     assert!(read(&bad).is_ok());
+    for malformed in [Value::Null, json!(1), json!(" other ")] {
+        bad["input"]["project"] = malformed;
+        assert!(lookup.matching(&bad).is_err());
+        assert!(read(&bad).is_err());
+    }
     bad["input"].as_object_mut().unwrap().remove("project");
     assert!(lookup.matching(&bad).unwrap().is_some());
 }

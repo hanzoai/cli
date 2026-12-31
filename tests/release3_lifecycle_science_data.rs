@@ -227,6 +227,17 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 "factory_response":{"id":id, "runId":id, "gpu":DEVICE, "type":"research.bench", "namespace":"gpu", "status":"queued"}
             }))
         }
+        ("GET", p) if p.starts_with("/v1/science/runs/") => {
+            let job = p.trim_start_matches("/v1/science/runs/");
+            let rows = submitted.lock().unwrap();
+            let Some(row) = rows.get(&format!("{job}/{job}")) else {
+                return Resp::Json(404, json!({"error":"run not found"}));
+            };
+            Resp::Json(200, json!({
+                "run_id":row["input"]["run_id"], "job_id":row["execution"]["workflowId"],
+                "kind":row["input"]["kind"], "attempt":row["attempt"], "state":"paused"
+            }))
+        }
         ("GET", p) if p.starts_with(ACTIVITIES) => {
             let key = p.trim_start_matches(ACTIVITIES);
             match submitted.lock().unwrap().get(key) {
@@ -283,11 +294,8 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     };
     let run_out = cli(&["run", "zen7", "--on", "dgx", "--detach", "--json"]);
     let run_stdout = String::from_utf8_lossy(&run_out.stdout);
-    assert!(
-        run_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run_out.stderr)
-    );
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(run_out.status.success(), "{run_stderr}");
     assert_no_internal_leaks(&run_stdout);
     let bytes = std::fs::read(home.join(".hanzo/state/last-run.json")).unwrap();
     let last_run: Value = serde_json::from_slice(&bytes).unwrap();
@@ -312,9 +320,10 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         assert_eq!(body["idempotency_key"], format!("req-{logical}"));
         assert_ne!(logical, recorded_id);
         assert!(recorded_id.starts_with("science-"));
-        let readback = log.last().unwrap();
-        assert_eq!(readback.method, "GET");
-        assert_eq!(readback.path, path);
+        let scope = format!("/v1/science/runs/{recorded_id}");
+        let reads = &log[log.len() - 2..];
+        assert!(reads.iter().all(|r| r.method == "GET"));
+        assert_eq!([&reads[0].path, &reads[1].path], [&path, &scope]);
     }
     assert_eq!(last_run["namespace"], "gpu");
     assert_eq!(last_run["origin"], "workflow");

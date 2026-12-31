@@ -2643,7 +2643,8 @@ async fn dispatch_single_gpu_activity(
     } else {
         ns
     };
-    let dedup_key = compute_dedup_key(key_ns, &queue, act_type, &enriched_input, explicit_idem);
+    let dedup_key =
+        idempotency::command_key(key_ns, &queue, act_type, &enriched_input, explicit_idem);
     enriched_input.insert("_dedup_key".into(), json!(dedup_key));
 
     let jid = if opts.force_new {
@@ -4014,7 +4015,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 record_science_operation_best_effort(
                     &seam,
                     ScienceOperationRecord {
-                        run_id: &run_id,
+                        run_id: &accepted.run_id,
                         study_id: Some(&study),
                         benchmark_id: Some(&benchmark),
                         candidate_id: candidate_opt.as_deref(),
@@ -5599,6 +5600,8 @@ mod tests {
         input.insert("max_compute_seconds".into(), timeout);
         input.insert("runtime_class".into(), json!("kvm"));
         input.insert("target_machine".into(), json!(machine));
+        input.entry("target").or_insert(json!(""));
+        input.insert("project".into(), json!("default"));
         input.entry("required_backend").or_insert(json!("CUDA"));
         if let Some(gb) = input.get_mut("min_memory_gb") {
             *gb = json!(gb.as_f64().unwrap().ceil() as u64);
@@ -5620,6 +5623,13 @@ mod tests {
         (receipt, activity)
     }
 
+    fn command_scope(row: &Value) -> Value {
+        json!({
+            "job_id":row["execution"]["workflowId"], "run_id":row["input"]["run_id"],
+            "kind":row["input"]["kind"], "attempt":row["attempt"], "state":"queued"
+        })
+    }
+
     #[derive(Default)]
     struct CommandHistory(std::sync::Mutex<std::collections::BTreeMap<String, Value>>);
 
@@ -5637,6 +5647,12 @@ mod tests {
                     200,
                     json!({"activities":rows.values().collect::<Vec<_>>(),"nextCursor":""}),
                 ),
+                ("GET", p) if p.starts_with("/v1/science/runs/") => {
+                    match rows.get(p.trim_start_matches("/v1/science/runs/")) {
+                        Some(row) => (200, command_scope(row)),
+                        None => (404, json!({"error":"run not found"})),
+                    }
+                }
                 ("GET", p) if p.starts_with(ACTIVITIES) || p.starts_with(LEGACY_EXACT) => {
                     if let Some(row) = p
                         .strip_prefix(ACTIVITIES)
@@ -5787,10 +5803,19 @@ mod tests {
 
     #[tokio::test]
     async fn gpu_queue_deduplicates_by_idempotency_key_and_supports_dry_run_and_force_new() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let history = CommandHistory::default();
+        let unavailable = std::sync::Arc::new(AtomicBool::new(false));
+        let service_down = unavailable.clone();
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
+                ("GET", p)
+                    if p.starts_with("/v1/science/runs/")
+                        && service_down.load(Ordering::SeqCst) =>
+                {
+                    (503, json!({"error":"unavailable"}))
+                }
                 ("GET", "/v1/devices") => (
                     200,
                     json!({
@@ -5867,6 +5892,11 @@ mod tests {
         assert_eq!(dup["id"], json!(first_id));
         assert_eq!(dup["namespace"], "gpu");
         assert_eq!(dup["runId"], first["runId"]);
+        assert!(reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| { r.method == "GET" && r.path == format!("/v1/science/runs/{first_id}") }));
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -5876,6 +5906,14 @@ mod tests {
             0,
             "duplicate dispatch must never POST a second job"
         );
+
+        // An unavailable project check never turns a known job into a new slot.
+        reqs.lock().unwrap().clear();
+        unavailable.store(true, Ordering::SeqCst);
+        let err = dispatch_gpu_queue(&seam, &live_opts).await.unwrap_err();
+        assert!(err.to_string().contains("project read unavailable"));
+        assert!(!reqs.lock().unwrap().iter().any(|r| r.method == "POST"));
+        unavailable.store(false, Ordering::SeqCst);
 
         // 4. --dry-run while active detects duplicate with ZERO POSTs
         reqs.lock().unwrap().clear();
@@ -6014,6 +6052,16 @@ mod tests {
                             let (ack, row) = command_responses(&body);
                             *saved_id.lock().unwrap() = row;
                             (200, ack)
+                        }
+                        ("GET", p) if p.starts_with("/v1/science/runs/") => {
+                            let row = saved_id.lock().unwrap();
+                            if row["execution"]["workflowId"].as_str()
+                                == p.strip_prefix("/v1/science/runs/")
+                            {
+                                (200, command_scope(&row))
+                            } else {
+                                (404, json!({"error":"run not found"}))
+                            }
                         }
                         ("GET", p) if p.starts_with(ACTIVITIES) => {
                             let mut row = saved_id.lock().unwrap().clone();

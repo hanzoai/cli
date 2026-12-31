@@ -106,7 +106,11 @@ fn receipt_row(mut row: Value) -> Value {
 
 // An explicit key intentionally does not hash the payload. Independently
 // compare the request after only the documented server transformations.
-fn check_payload(raw: &Value, requested: &Map<String, Value>, science: bool) -> Result<()> {
+pub(super) fn check_payload(
+    raw: &Value,
+    requested: &Map<String, Value>,
+    science: bool,
+) -> Result<()> {
     let mut worker = raw.as_object().context("missing worker input")?.clone();
     let mut expected = requested.clone();
     strip_dispatch_metadata(&mut worker);
@@ -178,7 +182,25 @@ fn check_payload(raw: &Value, requested: &Map<String, Value>, science: bool) -> 
 
 type Execution = (String, String);
 
+// The legacy display string includes the submitting computer. Cloud receives
+// structured attribution, so changing CLI hosts must not create another job.
+pub(super) fn command_key(
+    ns: &str,
+    queue: &str,
+    kind: &str,
+    input: &Map<String, Value>,
+    key: Option<&str>,
+) -> String {
+    if key.is_some() || !input.contains_key("by") {
+        return compute_dedup_key(ns, queue, kind, input, key);
+    }
+    let mut stable = input.clone();
+    stable.remove("by");
+    compute_dedup_key(ns, queue, kind, &stable, key)
+}
+
 struct Lookup<'a> {
+    attributed: Option<Map<String, Value>>,
     ns: &'a str,
     queue: &'a str,
     kind: &'a str,
@@ -237,6 +259,7 @@ impl<'a> Lookup<'a> {
             kind,
             key,
             primary,
+            attributed: None,
             aliases: Vec::new(),
             prior_names: &[],
             prior_digests: Vec::new(),
@@ -280,6 +303,12 @@ impl<'a> Lookup<'a> {
     fn with_legacy_input(mut self, input: &Map<String, Value>) -> Self {
         if self.key.is_none() {
             self.index_aliases(input);
+            if input.contains_key("by") {
+                let mut stable = input.clone();
+                stable.remove("by");
+                self.index_aliases(&stable);
+                self.attributed = Some(stable);
+            }
         }
         self
     }
@@ -328,7 +357,7 @@ impl<'a> Lookup<'a> {
 
     // Science keeps the original placement request separate from its chosen
     // device. Its logical slot is in input.run_id, never the Tasks runId.
-    fn science_binding(&self, row: &Value, logical: &str, prior: bool) -> Result<()> {
+    fn science_binding(&self, row: &Value, logical: &str) -> Result<()> {
         let (id, run) = execution(row)?;
         let input = &row["input"];
         let device = required(input, &["/target_machine"])?;
@@ -338,15 +367,9 @@ impl<'a> Lookup<'a> {
             .map(|t| t.as_str().context("invalid Science target"))
             .transpose()?
             .unwrap_or("");
-        let project = input
-            .get("project")
-            .map(|s| s.as_str().context("invalid Science project"))
-            .transpose()?
-            .unwrap_or("");
-        ensure!(
-            !prior || matches!(project, "" | "default"),
-            "reconcile this Science execution in its original project"
-        );
+        // A structurally valid project still requires Science confirmation
+        // before it can authorize reuse or advancement to another generation.
+        super::managed::worker_project(input)?;
         ensure!(
             workflow_namespace(self.ns) == DEFAULT_WORKFLOW_NAMESPACE
                 && id == run
@@ -400,7 +423,35 @@ impl<'a> Lookup<'a> {
             }
         }
         let keyed = digest.is_some_and(|d| self.digests().any(|known| known == d));
+        // An older CLI included a host name in the digest. Do not infer
+        // ownership or redispatch while a matching job is still running.
+        if !keyed && kind == self.kind && !is_terminal_activity(row) {
+            if let Some(stable) = &self.attributed {
+                let older = if science {
+                    logical.is_some_and(|id| id.starts_with("job-"))
+                        && input["kind"] == "command"
+                        && check_payload(input, stable, true).is_ok()
+                } else {
+                    id.starts_with("job-")
+                        && queue == self.queue
+                        && input.as_object().is_some_and(|v| {
+                            let mut payload = v.clone();
+                            strip_dispatch_metadata(&mut payload);
+                            command_key(key_namespace(self.ns), queue, kind, &payload, None)
+                                == self.primary
+                        })
+                };
+                ensure!(!older, "matching activity {id} predates portable attribution. Reconcile its original ID");
+            }
+        }
         if science && keyed {
+            if !explicit
+                && digest != Some(self.primary)
+                && self.attributed.is_some()
+                && is_terminal_activity(row)
+            {
+                return Ok(None);
+            }
             let logical = logical.context("missing Science slot")?;
             let digest = digest.context("missing Science digest")?;
             let checked = checked_status(row, self.ns, id, run)?;
@@ -416,7 +467,7 @@ impl<'a> Lookup<'a> {
                 digest == self.primary && generation(logical, digest, explicit),
                 "Science command has an unexpected logical slot"
             );
-            self.science_binding(row, logical, true)?;
+            self.science_binding(row, logical)?;
             return Ok(Some(checked));
         }
 
@@ -728,7 +779,7 @@ fn science_receipt(
         "invalid Science command slot"
     );
     let lookup = Lookup::new(DEFAULT_WORKFLOW_NAMESPACE, queue, kind, key, digest);
-    lookup.science_binding(raw, logical, false)?;
+    lookup.science_binding(raw, logical)?;
     check_payload(&raw["input"], input, true)?;
     let assigned = required(raw, &["/taskQueue", "/task_queue"])?;
     acknowledge(
@@ -806,6 +857,9 @@ pub(super) async fn prior(
         while let Some((execution, response)) = reads.next().await {
             let checked = lookup.reconcile(&execution, response)?;
             if let Some(row) = checked {
+                if science_id(&execution.0) {
+                    super::managed::confirm_scope(seam, &row).await?;
+                }
                 if plan.prior.as_ref() == Some(&execution) {
                     ensure!(
                         existing.is_none(),
@@ -846,7 +900,9 @@ pub(super) async fn confirm_science(
         .map_err(|_| {
             anyhow::anyhow!("Science activity readback unavailable. Reconcile before retrying")
         })?;
-    science_receipt(&row, (logical, physical), queue, kind, key, digest, input)
+    let receipt = science_receipt(&row, (logical, physical), queue, kind, key, digest, input)?;
+    super::managed::confirm_scope(seam, &row).await?;
+    Ok(receipt)
 }
 
 #[cfg(test)]

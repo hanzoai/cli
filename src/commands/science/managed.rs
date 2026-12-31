@@ -4,10 +4,11 @@ use super::{describe_activity, jobs, Seam};
 use anyhow::{ensure, Context, Result};
 use hanzo_client::Method;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 const RUNS: &str = "/v1/science/runs";
+const DEFAULT_MEASURED_MODE: &str = "exploratory";
 
 #[derive(Deserialize)]
 struct Run {
@@ -33,9 +34,11 @@ struct Execution {
 
 pub(super) struct Submitted {
     pub(super) response: Value,
+    pub(super) run_id: String,
     pub(super) job: String,
     pub(super) machine: String,
     handler: String,
+    named: Option<Value>,
 }
 
 pub(super) fn run_id(id: Option<String>, key: Option<&str>) -> String {
@@ -93,8 +96,15 @@ pub(super) fn named_request(args: super::DispatchJobArgs) -> Result<Value> {
         validate_run_identity(
             study.as_deref().context("--study is required")?,
             benchmark.as_deref().context("--benchmark is required")?,
-            "confirmatory",
+            DEFAULT_MEASURED_MODE,
         )?;
+    } else {
+        ensure!(
+            args.hypothesis_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty()),
+            "a Science build or test cannot register --hypothesis-id"
+        );
     }
     let mut target = non_empty_opt(args.target);
     match args.exec.effective_on() {
@@ -142,13 +152,57 @@ fn keyed_id(key: &str) -> String {
     format!("run-{:x}", Sha256::digest(key.as_bytes()))
 }
 
+fn measured(kind: &str) -> bool {
+    matches!(kind, "bench" | "train" | "eval")
+}
+
+// Only Research can rename a colliding measured run. Its one-run receipt
+// carries the same mapping on replay, when recorded can be zero.
+fn check_registration(request: &Value, response: &Value, run: &Run) -> Result<()> {
+    let requested = jobs::activity::required(request, &["/run_id"])?;
+    jobs::activity::segment(&run.run_id)?;
+    if !measured(&run.kind) {
+        ensure!(
+            requested == run.run_id
+                && response
+                    .get("pre_registered")
+                    .is_none_or(|v| v.as_bool() == Some(false))
+                && response.get("research_response").is_none(),
+            "Science receipt does not match the requested run"
+        );
+        return Ok(());
+    }
+    let receipt = &response["research_response"];
+    let project = jobs::activity::required(receipt, &["/project"])?;
+    ensure!(
+        response["pre_registered"] == true
+            && project == project.trim()
+            && matches!(receipt["recorded"].as_u64(), Some(0 | 1)),
+        "missing scoped Research registration"
+    );
+    let resolved = receipt.get("resolved_ids");
+    ensure!(
+        if requested == run.run_id {
+            resolved.is_none_or(|v| v.as_object().is_some_and(Map::is_empty))
+        } else {
+            resolved.and_then(Value::as_object).is_some_and(|ids| {
+                ids.len() == 1
+                    && ids.get(requested).and_then(Value::as_str) == Some(run.run_id.as_str())
+            })
+        },
+        "Science run differs from the Research registration"
+    );
+    Ok(())
+}
+
 fn validate(response: Value, request: &Value) -> Result<Submitted> {
     let run: Run = serde_json::from_value(response.clone())
         .context("Science dispatch did not return an execution receipt")?;
     ensure!(
-        run.dispatched && request["run_id"] == run.run_id && request["kind"] == run.kind,
+        run.dispatched && request["kind"] == run.kind,
         "Science receipt does not match the requested run"
     );
+    check_registration(request, &response, &run)?;
     let execution = run.factory_response;
     let handler = match run.kind.as_str() {
         "build" | "test" | "serve" => "hanzod.run",
@@ -189,9 +243,11 @@ fn validate(response: Value, request: &Value) -> Result<Submitted> {
     }
     Ok(Submitted {
         response,
+        run_id: run.run_id,
         job: execution.id,
         machine: run.machine,
         handler: execution.kind,
+        named: (run.kind != "command").then(|| request.clone()),
     })
 }
 
@@ -219,14 +275,166 @@ pub(super) async fn submit(seam: &Seam, body: Value) -> Result<Submitted> {
     validate(response, &body).with_context(reconcile)
 }
 
+// Historical Tasks inputs omit the project or carry the empty default.
+pub(super) fn worker_project(worker: &Value) -> Result<&str> {
+    let Some(project) = worker.get("project") else {
+        return Ok("default");
+    };
+    let name = project.as_str().context("invalid Science project")?;
+    ensure!(name == name.trim(), "invalid Science project");
+    Ok(if name.is_empty() { "default" } else { name })
+}
+
+// The Tasks listing is authorized by org and device. For executions without
+// a Research receipt, Science resolves the physical ID in the caller's project.
+// A lineage-only response contains no job and cannot confirm an execution.
+fn check_scope(row: &Value, run: &Value) -> Result<()> {
+    let (job, execution) = jobs::activity::execution(row)?;
+    let input = &row["input"];
+    let logical = jobs::activity::required(input, &["/run_id"])?;
+    let kind = jobs::activity::required(input, &["/kind"])?;
+    // Both views read the persisted timestamp. It is never regenerated from
+    // this request, used to pick a retry, or compared against the local clock.
+    if input.get("submitted_at").is_some() || run.get("submitted_at").is_some() {
+        ensure!(
+            run["submitted_at"] == jobs::activity::required(input, &["/submitted_at"])?,
+            "Science submission time changed"
+        );
+    }
+    ensure!(
+        job == execution
+            && run["job_id"] == job
+            && run["run_id"] == logical
+            && run["kind"] == kind
+            && row["attempt"].as_u64().is_some_and(|n| n > 0)
+            && run["attempt"] == row["attempt"],
+        "Science did not confirm this execution in the active project"
+    );
+    Ok(())
+}
+
+pub(super) async fn confirm_scope(seam: &Seam, row: &Value) -> Result<()> {
+    let (job, _) = jobs::activity::execution(row)?;
+    ensure!(super::idempotency::science_id(job), "invalid Science job");
+    let run = seam
+        .send_json(
+            Method::GET,
+            &format!("{RUNS}/{job}"),
+            &[],
+            None,
+            "confirm Science project",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Science project read unavailable for job {job}"))?;
+    check_scope(row, &run).with_context(|| format!("Science job {job} unconfirmed"))
+}
+
+// Science derives the job ID from org, run ID and key, not the command.
+// Compare the original request to the stored workerInput, including on replay.
+fn check_named_input(request: &Value, response: &Value, worker: &Value) -> Result<()> {
+    let kind = request["kind"].as_str().context("missing run kind")?;
+    let measured = measured(kind);
+    let project = worker_project(worker)?;
+    ensure!(
+        worker["kind"] == kind
+            && worker["run_id"] == jobs::activity::required(response, &["/run_id"])?
+            && (!measured || response["research_response"]["project"] == project)
+            && worker.get("_dedup_key").is_none()
+            && worker.get("target").is_none_or(Value::is_string),
+        "Science execution scope differs from the requested run"
+    );
+    // api.go and run.go::command trim optional strings. fleet.go omits
+    // zero counts and supplies CPU for an unspecified build/test backend.
+    let field = |key: &str| {
+        request[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let echoes = |key: &str| match response.get(key) {
+        Some(v) => v.as_str().is_some_and(|s| s == field(key).unwrap_or("")),
+        None => field(key).is_none(),
+    };
+    ensure!(
+        echoes("study_id") && echoes("benchmark_id"),
+        "Science study or benchmark changed"
+    );
+    let mut expected = Map::new();
+    for key in [
+        "command",
+        "study_id",
+        "candidate_id",
+        "split",
+        "repo",
+        "ref",
+        "agent_model",
+        "agent_harness",
+        "mcp_client",
+        "experiment_group",
+    ] {
+        if let Some(s) = field(key) {
+            expected.insert(key.into(), Value::from(s));
+        }
+    }
+    if let Some(benchmark) = field("benchmark_id") {
+        expected.insert("benchmark".into(), Value::from(benchmark));
+    }
+    if let Some(target) = field("target") {
+        expected.insert("target_machine".into(), Value::from(target));
+    }
+    if measured {
+        let mode = field("mode").unwrap_or(DEFAULT_MEASURED_MODE);
+        ensure!(
+            response["mode"] == mode && echoes("candidate_id"),
+            "Science candidate or mode changed"
+        );
+        expected.insert("mode".into(), Value::from(mode));
+        if let Some(id) = field("hypothesis_id") {
+            ensure!(
+                response["hypothesis_id"] == id,
+                "Science hypothesis changed"
+            );
+        }
+    }
+    if let Some(n) = request["expected_questions"].as_i64().filter(|&n| n != 0) {
+        expected.insert("questions".into(), Value::from(n));
+    }
+    if let Some(backend) = field("required_backend") {
+        expected.insert(
+            "required_backend".into(),
+            Value::from(backend.to_ascii_uppercase()),
+        );
+    } else if matches!(kind, "build" | "test") {
+        expected.insert("required_backend".into(), Value::from("CPU"));
+    }
+    if let Some(idle) = request["when_idle_only"].as_bool() {
+        expected.insert("when_idle_only".into(), Value::from(idle));
+    }
+    let seconds = request["timeout_seconds"]
+        .as_u64()
+        .filter(|&s| s > 0)
+        .unwrap_or(3600);
+    expected.insert("max_compute_seconds".into(), Value::from(seconds));
+    if let Some(gb) = request["memory_gb"].as_u64().filter(|&gb| gb > 0) {
+        expected.insert("memory_gb".into(), Value::from(gb));
+    } else if ["repo", "study_id", "benchmark"]
+        .iter()
+        .any(|k| expected.contains_key(*k))
+    {
+        // Only these workloads can inherit a positive reservation from Cloud's
+        // prior usage estimate (view.reserve). It is not a caller declaration.
+        if let Some(gb) = worker["memory_gb"].as_u64().filter(|&gb| gb > 0) {
+            expected.insert("memory_gb".into(), Value::from(gb));
+        }
+    }
+    super::idempotency::check_payload(worker, &expected, true)
+}
+
 impl Submitted {
     pub(super) fn check_placement(&self, row: &Value) -> Result<()> {
         let queue = format!("gpu:{}", self.machine);
         ensure!(
-            row["taskQueue"]
-                .as_str()
-                .or_else(|| row["task_queue"].as_str())
-                == Some(queue.as_str())
+            jobs::activity::required(row, &["/taskQueue", "/task_queue"])? == queue
                 && row["input"]["target_machine"] == self.machine,
             "Science placement disagrees with the execution"
         );
@@ -243,12 +451,31 @@ impl Submitted {
                 )
             })?;
         self.check_placement(&row)?;
-        let actual = super::gpu_activity_kind(&row)?;
         ensure!(
-            actual == self.handler && row["input"]["run_id"] == self.response["run_id"],
+            super::gpu_activity_kind(&row)? == self.handler,
             "Science job {} does not match its registered execution",
             self.job
         );
+        check_named_input(
+            self.named
+                .as_ref()
+                .context("missing named Science request")?,
+            &self.response,
+            &row["input"],
+        )
+        .with_context(|| {
+            format!(
+                "Science job {} unconfirmed. Reconcile before retrying",
+                self.job
+            )
+        })?;
+        if !measured(
+            self.response["kind"]
+                .as_str()
+                .context("missing Science kind")?,
+        ) {
+            confirm_scope(seam, &row).await?;
+        }
         jobs::record_last_activity(
             &row,
             Some(&self.machine),
@@ -271,6 +498,223 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_a_scoped_research_receipt_can_resolve_one_measured_run() {
+        let device = "dev_11111111111111111111111111111111";
+        let job = format!("science-{}", "a".repeat(64));
+        let request = json!({
+            "kind":"bench","run_id":"run","command":"measure","dispatch":true,
+            "study_id":"study","benchmark_id":"suite","when_idle_only":true
+        });
+        let mut response = json!({
+            "kind":"bench","run_id":"run--agent","dispatched":true,"pre_registered":true,
+            "study_id":"study","benchmark_id":"suite",
+            "research_response":{"project":"study","recorded":1,"resolved_ids":{"run":"run--agent"}},
+            "machine":device,"factory_task_id":job,"mode":"exploratory",
+            "factory_response":{"id":job,"runId":job,"type":"research.bench","gpu":device,"status":"queued"}
+        });
+        let mut worker = json!({
+            "kind":"bench","run_id":"run--agent","project":"study","command":"measure",
+            "study_id":"study","benchmark":"suite","when_idle_only":true,
+            "required_backend":"CUDA","max_compute_seconds":3600,"runtime_class":"kvm",
+            "target":"","target_machine":device,"mode":"exploratory"
+        });
+        for recorded in [1, 0] {
+            response["research_response"]["recorded"] = json!(recorded);
+            let accepted = validate(response.clone(), &request).unwrap();
+            assert_eq!(accepted.run_id, "run--agent");
+            check_named_input(&request, &accepted.response, &worker).unwrap();
+        }
+        worker["run_id"] = json!("run");
+        assert!(check_named_input(&request, &response, &worker).is_err());
+        for (path, change) in [
+            ("/pre_registered", json!(false)),
+            ("/research_response/project", json!("")),
+            ("/research_response/recorded", json!(2)),
+            (
+                "/research_response/resolved_ids",
+                json!({"other":"run--agent"}),
+            ),
+            (
+                "/research_response/resolved_ids",
+                json!({"run":"unexpected"}),
+            ),
+            (
+                "/research_response/resolved_ids",
+                json!({"run":"run--agent","x":"other"}),
+            ),
+            ("/research_response/resolved_ids", Value::Null),
+        ] {
+            let mut changed = response.clone();
+            *changed.pointer_mut(path).unwrap() = change;
+            assert!(validate(changed, &request).is_err(), "accepted {path}");
+        }
+        response["research_response"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved_ids");
+        assert!(validate(response.clone(), &request).is_err());
+        response["run_id"] = json!("run");
+        validate(response, &request).unwrap();
+    }
+
+    #[test]
+    fn scoped_run_requires_the_same_tasks_execution_and_attempt() {
+        let job = format!("science-{}", "b".repeat(64));
+        let row = json!({
+            "execution":{"workflowId":job,"runId":job},"attempt":2,
+            "input":{"kind":"command","run_id":"logical","project":"study",
+                     "submitted_at":"2026-12-30T00:00:00Z"}
+        });
+        let run = json!({
+            "job_id":job,"kind":"command","run_id":"logical","attempt":2,
+            "state":"queued","submitted_at":"2026-12-30T00:00:00Z"
+        });
+        check_scope(&row, &run).unwrap();
+        let lineage = json!({"run_id":"logical","lineage":{"run_id":"logical"}});
+        assert!(check_scope(&row, &lineage).is_err());
+        for (key, value) in [
+            ("run_id", json!("other")),
+            ("job_id", json!("other")),
+            ("kind", json!("test")),
+            ("attempt", json!(3)),
+            ("submitted_at", json!("2026-12-30T00:00:01Z")),
+        ] {
+            let mut changed = run.clone();
+            changed[key] = value;
+            assert!(check_scope(&row, &changed).is_err(), "accepted {key}");
+        }
+    }
+
+    #[test]
+    fn named_build_cannot_claim_hypothesis_registration() {
+        let args = crate::commands::science::DispatchJobArgs {
+            kind: Some("build".into()),
+            command: Some("cargo check".into()),
+            hypothesis_id: Some("hypothesis".into()),
+            ..Default::default()
+        };
+        assert!(named_request(args)
+            .unwrap_err()
+            .to_string()
+            .contains("--hypothesis-id"));
+    }
+
+    #[test]
+    fn named_build_reuse_checks_the_stored_command_and_cpu_defaults() {
+        let request = json!({
+            "kind":"build", "run_id":"build", "command":"  cargo check  ",
+            "repo":"project", "ref":"main", "timeout_seconds":null,
+            "when_idle_only":null, "expected_questions":0, "mode":"confirmatory"
+        });
+        let worker = json!({
+            "kind":"build", "run_id":"build", "command":"cargo check",
+            "repo":"project", "ref":"main", "required_backend":"CPU",
+            "max_compute_seconds":3600, "runtime_class":"kvm", "target":""
+        });
+        let check = |input: &Value| check_named_input(&request, &json!({"run_id":"build"}), input);
+        check(&worker).unwrap();
+        for (key, value) in [
+            ("kind", json!("test")),
+            ("run_id", json!("test")),
+            ("command", json!("cargo test")),
+            ("repo", json!("other")),
+            ("ref", json!("other")),
+            ("required_backend", json!("CUDA")),
+            ("max_compute_seconds", json!(1800)),
+            ("when_idle_only", json!(false)),
+            ("runtime_class", json!("other")),
+            ("target", json!("other")),
+            ("project", json!(" other ")),
+            ("project", Value::Null),
+            ("memory_gb", json!(0)),
+            ("_dedup_key", json!("unexpected")),
+        ] {
+            let mut changed = worker.clone();
+            changed[key] = value;
+            assert!(check(&changed).is_err(), "accepted changed {key}");
+        }
+    }
+
+    #[test]
+    fn named_study_reuse_requires_the_same_scope_budget_and_admission() {
+        let mut request = json!({
+            "kind":"bench", "run_id":"bench", "command":"measure",
+            "study_id":"study", "benchmark_id":"suite", "candidate_id":"candidate",
+            "split":"all","expected_questions":2, "hypothesis_id":"hypothesis",
+            "agent_model":"controller", "agent_harness":"cli", "mcp_client":"local",
+            "experiment_group":"group", "required_backend":"metal", "target":"selected",
+            "timeout_seconds":60, "when_idle_only":true
+        });
+        let receipt = json!({
+            "run_id":"bench",
+            "research_response":{"project":"project"}, "hypothesis_id":"hypothesis",
+            "study_id":"study", "benchmark_id":"suite", "candidate_id":"candidate",
+            "mode":"exploratory"
+        });
+        let mut worker = json!({
+            "kind":"bench", "run_id":"bench", "command":"measure",
+            "study_id":"study", "benchmark":"suite", "candidate_id":"candidate",
+            "split":"all", "questions":2, "mode":"exploratory", "project":"project",
+            "agent_model":"controller", "agent_harness":"cli", "mcp_client":"local",
+            "experiment_group":"group", "required_backend":"METAL", "target":"selected",
+            "max_compute_seconds":60, "when_idle_only":true, "runtime_class":"kvm"
+        });
+        check_named_input(&request, &receipt, &worker).unwrap();
+        for key in [
+            "research_response",
+            "study_id",
+            "benchmark_id",
+            "candidate_id",
+            "mode",
+        ] {
+            let mut changed = receipt.clone();
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(
+                check_named_input(&request, &changed, &worker).is_err(),
+                "missing receipt field {key}"
+            );
+        }
+        for key in [
+            "command",
+            "kind",
+            "project",
+            "study_id",
+            "benchmark",
+            "candidate_id",
+            "split",
+            "questions",
+            "mode",
+            "agent_model",
+            "agent_harness",
+            "mcp_client",
+            "experiment_group",
+            "target",
+            "when_idle_only",
+            "max_compute_seconds",
+        ] {
+            let mut changed = worker.clone();
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(
+                check_named_input(&request, &receipt, &changed).is_err(),
+                "missing {key}"
+            );
+        }
+        worker["when_idle_only"] = json!(false);
+        assert!(check_named_input(&request, &receipt, &worker).is_err());
+        worker["when_idle_only"] = json!(true);
+        worker["required_backend"] = json!("CUDA");
+        assert!(check_named_input(&request, &receipt, &worker).is_err());
+        request["required_backend"] = Value::Null;
+        worker["memory_gb"] = json!(8);
+        check_named_input(&request, &receipt, &worker).unwrap();
+        request["memory_gb"] = json!(9);
+        assert!(check_named_input(&request, &receipt, &worker).is_err());
+        request["memory_gb"] = json!(8);
+        request["hypothesis_id"] = json!("other");
+        assert!(check_named_input(&request, &receipt, &worker).is_err());
+    }
+
+    #[test]
     fn admission_matches_logical_run_handler_and_device() {
         let device = "dev_11111111111111111111111111111111";
         let id = format!("science-{}", "a".repeat(64));
@@ -290,6 +734,8 @@ mod tests {
         let mut row =
             json!({"taskQueue":format!("gpu:{device}"),"input":{"target_machine":device}});
         submission.check_placement(&row).unwrap();
+        row["task_queue"] = json!("gpu");
+        assert!(submission.check_placement(&row).is_err());
         row["taskQueue"] = json!("gpu");
         assert!(submission.check_placement(&row).is_err());
         for (field, changed) in [
