@@ -1,6 +1,6 @@
 //! `hanzo cd` — production Hanzo CD operations over `/v1/cd/*`.
 //!
-//! Covers the SQL-backed `/v1/cd` release engine (`status`, `gitops`, `deploy`, `releases`,
+//! Covers the SQL-backed `/v1/cd` release engine (`status`, `deploy`, `releases`,
 //! `adopt`, `sync`, `upgrade`, `rollback`, `canary`, `gate`, `reconcile`, `diff`) shared cleanly
 //! with `guard`, `health`, `publish`, `pin`, `hooks`, `review`, `up` and `down`, alongside the generated `/v1/cd/*` read commands absorbed onto `hanzo cd`
 //! (`applications`, `clusters`, `health`, `live`, `projects`, `release`).
@@ -737,22 +737,6 @@ pub async fn status(cfg: &mut Config, json_out: bool) -> Result<()> {
             }
         }
         Err(e) => bail!("GET {PLANE_ROUTE}: {e}"),
-    }
-    Ok(())
-}
-
-/// `hanzo cd gitops [--json]` — list Hanzo CD applications from `GET /v1/cd`.
-pub async fn gitops(cfg: &mut Config, json_out: bool) -> Result<()> {
-    let seam = open(cfg).await?;
-    let data = call(&seam, Method::GET, PLANE_ROUTE, &[], None)
-        .await
-        .map_err(|e| anyhow!("GET {PLANE_ROUTE}: {e}"))?;
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&data)?);
-    } else {
-        for line in render_gitops_lines(&data) {
-            println!("{line}");
-        }
     }
     Ok(())
 }

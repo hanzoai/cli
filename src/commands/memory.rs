@@ -2,7 +2,7 @@
 //! local mount registry, and marketplace CLI.
 //!
 //! One verb per operation (zero aliases; zero Python bridges; `--json` only):
-//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`, `ple`.
+//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `ple`.
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -296,13 +296,6 @@ pub struct UnmountArgs {
     /// Optional tenant/engine namespace override
     #[arg(long)]
     pub namespace: Option<String>,
-    /// Emit raw JSON output
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-pub struct EarningsArgs {
     /// Emit raw JSON output
     #[arg(long)]
     pub json: bool,
@@ -1723,18 +1716,6 @@ pub(crate) async fn unmount_bank(seam: &Seam, args: &UnmountArgs) -> Result<Valu
     .await
 }
 
-/// Inspect creator memory bank earnings (`GET /v1/memory/banks/earnings`).
-pub(crate) async fn bank_earnings(seam: &Seam) -> Result<Value> {
-    seam.send_json(
-        Method::GET,
-        &format!("{MEMORY_BANKS_PATH}/earnings"),
-        &[],
-        None,
-        "fetch memory bank earnings",
-    )
-    .await
-}
-
 fn emit(val: &Value, as_json: bool, summary: impl FnOnce(&Value) -> String) -> Result<()> {
     if as_json {
         println!(
@@ -1991,15 +1972,6 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 mvcc(v)
             )
         }),
-        MemoryCommands::Earnings(a) => emit(&bank_earnings(&seam).await?, a.json, |v| {
-            let total = v
-                .get("total_micro_usd")
-                .or_else(|| v.get("data").and_then(|d| d.get("total_micro_usd")))
-                .and_then(Value::as_u64)
-                .map(|u| format!("${:.6}", u as f64 / 1_000_000.0))
-                .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
-            format!("Memory bank earnings: {total}")
-        }),
         MemoryCommands::Inspect(_)
         | MemoryCommands::Verify(_)
         | MemoryCommands::Ple { .. } => unreachable!(),
@@ -2155,12 +2127,12 @@ mod tests {
             names,
             vec![
                 "build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy",
-                "earnings", "ple"
+                "ple"
             ]
         );
 
         assert!(TestCli::try_parse_from(["hanzo", "list", "-o", "json"]).is_err());
-        assert!(TestCli::try_parse_from(["hanzo", "earnings", "--output", "yaml"]).is_err());
+        assert!(TestCli::try_parse_from(["hanzo", "list", "--output", "yaml"]).is_err());
 
         // Package-manager syntax with fp16/int8/int4
         let MemoryCommands::Build(pkg) = TestCli::try_parse_from([
@@ -2280,12 +2252,6 @@ mod tests {
             panic!("unmount")
         };
         assert_eq!(u.engine_url, DEFAULT_ENGINE_URL);
-        assert!(matches!(
-            TestCli::try_parse_from(["hanzo", "earnings", "--json"])
-                .unwrap()
-                .memory,
-            MemoryCommands::Earnings(EarningsArgs { json: true })
-        ));
     }
 
     #[tokio::test]
@@ -2565,7 +2531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_buy_mount_unmount_earnings_happy_paths_and_mount_fail_closed() {
+    async fn list_buy_mount_unmount_happy_paths_and_mount_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let hmem_bytes = make_valid_hmem(&json!({"bank_id": "bank-1", "namespace": "chem"}));
         let hmem_sha = sha256_hex(&hmem_bytes);
@@ -2581,7 +2547,6 @@ mod tests {
             ("GET", "/v1/memory/banks/bank-corrupt/download") => MockResp::Json(200, json!({"download_url": format!("{}/files/corrupt.hmem", cloud_url_ref.lock().unwrap()), "sha256": sha_ref})),
             ("GET", "/files/bank-1.hmem") => MockResp::Bytes(200, (*dl_bytes).clone()),
             ("GET", "/files/corrupt.hmem") => MockResp::Bytes(200, b"CORRUPTED_BYTES_0000".to_vec()),
-            ("GET", "/v1/memory/banks/earnings") => MockResp::Json(200, json!({"total_micro_usd": 1_250_000, "calls": 42})),
             _ => MockResp::Json(404, json!({"error": "not found"})),
         })
         .await;
@@ -2630,10 +2595,6 @@ mod tests {
             .await
             .unwrap()["mode"],
             json!("license")
-        );
-        assert_eq!(
-            bank_earnings(&seam).await.unwrap()["total_micro_usd"],
-            json!(1_250_000)
         );
         assert_eq!(
             mount_bank(

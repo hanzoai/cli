@@ -891,9 +891,4 @@ fn upgrade_is_a_top_level_command() {
         }
         _ => panic!("not the upgrade command with flags"),
     }
-    let command = Cli::try_parse_from(["hanzo", "upgrade"])
-        .unwrap()
-        .command
-        .unwrap();
-    assert_eq!(telemetry::label(&command), "upgrade");
 }

@@ -34,7 +34,6 @@ const MEANT: &[(&str, &str, &str)] = &[
     ("memory", "purchase", "buy"),
     ("memory", "load", "mount"),
     ("memory", "unload", "unmount"),
-    ("memory", "revenue", "earnings"),
 ];
 
 /// One line: the word is no verb; the verb to use when it names one; every verb the group has.

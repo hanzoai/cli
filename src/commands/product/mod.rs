@@ -40,7 +40,7 @@ pub(crate) fn http_status_error(err: &anyhow::Error) -> Option<&HttpStatusError>
         .find_map(|cause| cause.downcast_ref::<HttpStatusError>())
 }
 
-/// How an answer is printed: a table or JSON. One formatter serves every generated command.
+/// How an answer is printed: a table or JSON. One formatter serves every capability call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
     Table,

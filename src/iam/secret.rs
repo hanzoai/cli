@@ -12,8 +12,8 @@
 //!   for a KEY (no meaningful surrounding whitespace, so it trims). One law,
 //!   two encodings that differ only by what the secret's own bytes mean.
 //!
-//! The `hanzo <product>` generated tree honors the same law structurally: a
-//! `format: password` field gets no flag, and its value is read here at dispatch.
+//! Capability calls honor the same law: a secret argument takes only `-`, and
+//! its value is read here at dispatch.
 
 use anyhow::{bail, Context, Result};
 use std::io::{IsTerminal, Read};

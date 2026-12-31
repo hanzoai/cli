@@ -85,12 +85,6 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
-    /// List Hanzo CD applications, active releases, sync, and health (`GET /v1/cd`)
-    Gitops {
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
     /// Deploy a workload via `/v1/cd/deploy` or trigger rapid GitOps publish + sync + health wait + auto-rollback
     Deploy(Box<commands::cd::DeployArgs>),
     /// Releases linked to CI builds, or one application's release history
@@ -198,8 +192,6 @@ pub(crate) enum MemoryCommands {
     Verify(commands::memory::VerifyArgs),
     /// Purchase metered or license access to a memory bank (`POST /v1/memory/banks/{id}/purchase`)
     Buy(commands::memory::BuyArgs),
-    /// Inspect creator royalties and payouts (`GET /v1/memory/banks/earnings`)
-    Earnings(commands::memory::EarningsArgs),
     /// Zero-VRAM NVMe-mmap ML-DSA-65 signed `.plebank` construction, verification, and query
     #[command(disable_help_flag = true)]
     Ple {

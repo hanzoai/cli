@@ -11,7 +11,6 @@ use crate::commands::network;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::iam::store;
-use crate::Commands;
 
 /// Write-only Hanzo publishable key fallback when the caller is unsigned and
 /// has not opted out of telemetry (`HANZO_TELEMETRY=0` / `DO_NOT_TRACK`).
@@ -102,60 +101,6 @@ pub fn install_panic_hook(telemetry: &hanzo_event::Telemetry) {
         .join();
         prev(info);
     }));
-}
-
-/// The fixed dispatch label for a top-level command — the verb ONLY, never argv,
-/// paths, or user input, so the recorded property can carry no PII.
-pub fn label(command: &Commands) -> &'static str {
-    match command {
-        Commands::Dev(..) => "dev",
-        Commands::Console(..) => "console",
-        Commands::Factory { .. } => "factory",
-        Commands::Ci { .. } => "ci",
-        Commands::Cd { .. } => "cd",
-        Commands::Science(..) => "science",
-        Commands::Benchmarks { .. } => "benchmarks",
-        Commands::Zoo(..) => "zoo",
-        Commands::Model { .. } => "model",
-        Commands::Dataset { .. } => "dataset",
-        Commands::Memory { .. } => "memory",
-        Commands::Autopilot { .. } => "autopilot",
-        Commands::Mcp { .. } => "mcp",
-        Commands::Bot { .. } => "bot",
-        Commands::Prompt(..) => "prompt",
-        Commands::Rsi(..) => "rsi",
-        Commands::Monitor(_) => "monitor",
-        Commands::Devices(..) => "devices",
-        Commands::Gpus(..) => "gpus",
-        Commands::Vm { .. } => "vm",
-        Commands::Runners { .. } => "runners",
-        Commands::Sandbox { .. } => "sandbox",
-        Commands::K8s { .. } => "k8s",
-        Commands::Shell { .. } => "shell",
-        Commands::Local(..) => "local",
-        Commands::Auth { .. } => "auth",
-        Commands::Config { .. } => "config",
-        Commands::Up(..) => "up",
-        Commands::Down(..) => "down",
-        Commands::Build(..) => "build",
-        Commands::Test(..) => "test",
-        Commands::Serve(..) => "serve",
-        Commands::Run { .. } => "run",
-        Commands::Ps { .. } => "ps",
-        Commands::Logs { .. } => "logs",
-        Commands::Watch(..) => "watch",
-        Commands::Stop { .. } => "stop",
-        Commands::Resume { .. } => "resume",
-        Commands::Retry { .. } => "retry",
-        Commands::Inspect { .. } => "inspect",
-        Commands::Login { .. } => "login",
-        Commands::Logout { .. } => "logout",
-        Commands::Init { .. } => "init",
-        Commands::Link { .. } => "link",
-        Commands::Contribute { .. } => "contribute",
-        Commands::Doctor { .. } => "doctor",
-        Commands::Upgrade { .. } => "upgrade",
-    }
 }
 
 /// Decide whether a failed command should be filed as a `CommandError` exception

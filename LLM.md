@@ -64,11 +64,7 @@ codebase, and `hanzo-cli` is not a separate product.
 
 The trap that follows from it: a stale `hanzo-cli` is INVISIBLE. The user types
 `hanzo`, the Go binary delegates, and they get whatever old build is sitting
-under the other name — with no version in sight. That is not hypothetical: a
-v1.7.2 `hanzo-cli` served roughly 150 phantom `/v1/cloud/<verb-noun>` commands,
-because it predates `genspec.rs` and the registry refutation seam and was built
-from the vendored `spec/products.json` (since deleted). Nothing was wrong with
-the live code; the INSTALL was old. So:
+under the other name — with no version in sight. So:
 
 > Whatever installs `hanzo` MUST install `hanzo-cli` at the same version, and
 > both must be this crate. An installer that ships one name, or ships two
@@ -172,16 +168,14 @@ The remaining gaps are elsewhere:
   windows-amd64 and darwin-{amd64,arm64}. Anyone proposing per-arch runners to
   "fix" the release has misread the problem.
 
-**Command surface** — resource-noun tree `hanzo <resource> <command>`, plus generated
-product subcommands `hanzo <product> …` (derived from the spec, below — the ONE
-interface to cloud; no `hanzo api` verb, no raw-path escape). Bare `hanzo [flags] [task]`
-is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when signed in).
-Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
+**Command surface** — hand-written local commands, plus `hanzo <svc> <verb>` from the server (below).
+Bare `hanzo [flags] [task]` is an AI coding session (Hanzo MCP attached, routed + streamed to cloud
+when signed in).
 
 **The fleet job queue is `hanzo science jobs|machines|dispatch`** (and `science cancel`): the engine's
 `/v1/workflow/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
 artifacts get <sha256>` (`commands/research.rs`) writes a recorded artifact's bytes exactly, checked against the
-hash that named them; the collision law mounts every generated `/v1/research` operation beside it.
+hash that named them.
 
 **THE ROOT PAGE IS A PROJECTION OF THE PARSER, and it may not keep a list.**
 `commands/man.rs` held two hand-written tables of commands beside the generated
@@ -493,7 +487,7 @@ stop, start and verify the new engine against what it says about itself, and res
 one if it does not match; `--wait-memory` lets the start wait for unified memory instead of
 being refused. A swap waits as long as two engine boots, so it carries its own timeout, not
 the 10 s of the lifecycle calls. There is no top-level `engine` command (the grammar bans it);
-the fleet view is `hanzo cloud status --infer`.
+the fleet view is `hanzo status --infer`.
 
 **The fleet table** (`commands/monitor.rs`: `hanzo status --infer`,
 `hanzo sandbox models`, the `hanzo up` board's Models/Usage pages) is `GET /v1/devices` read
@@ -543,13 +537,12 @@ the document when present and omitted when not, so the console prints "cache: no
 reported by this cloud" rather than a zero. Console page 6 also scans kai-gateway's
 default ports 8787-8793 every 2s for `GET /dashboard/savings?format=json&from=` and
 keeps its MEASURED columns apart from its ESTIMATED counterfactual (own colour).
-`t` steps the range (24h, 7d, 30d), `r` reads again. `hanzo usage summary` is a generated
-command: it prints a table on a terminal and JSON on a pipe, or JSON with `--json`.
+`t` steps the range (24h, 7d, 30d), `r` reads again. `hanzo usage summary` is a capability
+call: it prints a table on a terminal and JSON on a pipe, or JSON with `--json`.
 
-**Every generated command takes `--json`** (`commands/product` `Output`, `render`): one formatter, one flag; `-o` and `--output` are not flags. A body field named `json` is spelled `body-json`/`query-json`. A list
+**Every capability call takes `--json`** (`commands/product` `Output`, `render`): one formatter, one flag; `-o` and `--output` are not flags. A body field named `json` goes in `--args`. A list
 (an array, or the one array an object carries) is a table on a terminal and JSON on a pipe; columns are the scalar keys,
-`id` and `name` first, as many as fit the terminal. `--data` on an operation that types its body is refused with the flags
-it takes. The HTTP wire (`crates/client` `Http`) makes a request again on a 429 (`Retry-After`, at most a minute, else a
+`id` and `name` first, as many as fit the terminal. The HTTP wire (`crates/client` `Http`) makes a request again on a 429 (`Retry-After`, at most a minute, else a
 jittered doubling wait) and on a 500, 502, 503, 504 or a connection that failed, four tries; a POST only when its body
 carries a `requestId`, which a cloud session start and every operation that declares one gets, fresh per invocation.
 
@@ -730,8 +723,20 @@ time from the server, the same contract as the MCP door.
   come from `GET /v1/openapi.json?capability=<svc>`.
 - A local command keeps its own subcommands and positionals; only a verb it lacks
   goes to the server.
-- `--k v` fills path, query or body; `--args JSON|-` passes the whole input. A
-  secret field is never taken from argv.
+- Discovery uses the caller's credential and `--as`, or none when signed out.
+- `--config`, `--as` and `-v` go before the verb; every word after it is the
+  operation's.
+- `--k v` fills path, query or body; `--args JSON|-` passes the whole input. An
+  `{org}` segment is the caller's own unless `--org` names it.
+- A secret is never taken from argv: `--k -` or `--args -`. Only a required body
+  secret is prompted for. A secret query parameter still travels in the URL.
+- A multi-word task is quoted or run as `hanzo dev` when its first word is a
+  capability.
+
+Local commands that keep a server route do local work: `memory list` (local
+registry), `memory buy` (checks the chain transaction), `kms keys public`
+(workload OIDC). `science`, `zoo`, `devices`, `gpus`, `factory`, `ci`, `sandbox`,
+`auth` and `cd` are not yet audited against `GET /v1/<svc>`.
 
 Nothing about a capability is compiled in. A wrong or missing operation is fixed in
 hanzoai/cloud.
@@ -894,7 +899,7 @@ reaps in `Drop`; one that is a static (`tests/cli.rs`) reaps in an `atexit` hand
 `tests/reaper.rs` is the proof.
 
 **Key entry points**: `src/main.rs` (clap tree + bare-`hanzo` flatten), `src/commands/`
-(one module per resource; `product/` = generated cloud tree), `src/iam/` (identity,
+(one module per resource; `product/` = the cloud seam), `src/iam/` (identity,
 token store, HIP-0111 OIDC PKCE), `gen:src/` (coding wrapper). Secrets arrive
 on stdin only, never argv; credentials in OS keychain or a `0600` file.
 
@@ -943,7 +948,7 @@ same acting identity (`store::acting`), not the default.
 
 **One verb per operation, on every surface.** `hanzo`, `hanzo-research` and the hanzo-mcp
 `research` and `hanzo` tools spell an operation one way, and `--json` is the one flag spelling
-(`auth list|whoami --json`, `science <verb> --json`, every generated product command). There are
+(`auth list|whoami --json`, `science <verb> --json`, every capability call). There are
 no aliases and no second spelling. `auth` has `login logout whoami list switch token` (a bare
 `hanzo login|logout|whoami|switch` is refused with the path, `commands::verb::moved`; `auth show`,
 `auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status
@@ -1242,17 +1247,9 @@ depends on the crate by path or pinned git rev and calls the same four things.
 
 ## `hanzo factory` is the one noun for the Factory
 
-`status`, `runs`, `cancel`, `rerun` and `build` are hand-written verbs over routes cloud already serves
-(`src/commands/factory.rs`); every one is sent as the person signed in, so there is nothing to configure. `status` is a view and keeps `hanzo status`'s law: a
-surface that did not answer is `unavailable (<reason>)`, never zero, and a pool with queued jobs and no
-runner online is named first. `build` is `POST /v1/build` followed to its end: it prints `image@digest` and
-fails if the door succeeded without one. Every verb takes `--json` and nothing else for output.
-
-`/v1/git` and `/v1/ci` are curated under it (`src/curation.rs`): their generated operations are
-`hanzo factory git …` and `hanzo factory ci …`, with their paths unchanged. `hanzo build --cloud` is gone;
-`hanzo build` is the local BuildKit build alone, and the build door's own operations (`hanzo build get ID`)
-stay where they were. `cancel` and `rerun` call `POST /v1/git/runs/{id}/cancel|rerun`, so they answer 404
-until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud.json` to it.
+`status` is the hand-written verb (`src/commands/factory.rs`), sent as the person signed in. It is a view
+and keeps `hanzo status`'s law: a surface that did not answer is `unavailable (<reason>)`, never zero, and
+a pool with queued jobs and no runner online is named first. `--json` prints the document.
 
 ## Eval receipts
 

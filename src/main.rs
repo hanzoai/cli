@@ -593,8 +593,19 @@ fn load(path: Option<PathBuf>, org: Option<String>) -> Result<config::Config> {
     Ok(config)
 }
 
+/// Start logging. A second call is a no-op.
+pub(crate) fn start(verbose: u8) {
+    let level = match verbose {
+        0 => "warn",
+        1 => "info",
+        2 => "debug",
+        _ => "trace",
+    };
+    let _ = tracing_subscriber::fmt().with_env_filter(level).try_init();
+}
+
 /// Dispatch a capability call. `None` when the argv names no published one.
-fn run_door(claim: commands::door::Claim) -> Result<Option<Result<()>>> {
+fn run_door(mut claim: commands::door::Claim) -> Result<Option<Result<()>>> {
     let mut config = load(claim.config.clone(), claim.org.clone())?;
     Ok(run_async(move || async move {
         let telemetry = if hanzo_event::opted_out() {
@@ -605,10 +616,12 @@ fn run_door(claim: commands::door::Claim) -> Result<Option<Result<()>>> {
             t
         };
         let started = std::time::Instant::now();
-        let outcome = commands::door::run(&mut config, &claim).await;
+        let outcome = commands::door::run(&mut config, &mut claim).await;
         if matches!(outcome, Ok(false)) {
             return None;
         }
+        // An unlisted word is user input and is never recorded.
+        let label = if claim.listed { claim.svc.as_str() } else { "door" };
         if let Err(ref err) = outcome {
             if telemetry::should_capture_error(err) {
                 telemetry.capture_error(
@@ -616,11 +629,11 @@ fn run_door(claim: commands::door::Claim) -> Result<Option<Result<()>>> {
                     &err.to_string(),
                     None,
                     true,
-                    Some("door"),
+                    Some(label),
                 );
             }
         }
-        telemetry.command("door", started.elapsed(), outcome.is_ok());
+        telemetry.command(label, started.elapsed(), outcome.is_ok());
         telemetry.flush().await;
         Some(outcome.map(|_| ()))
     }))
@@ -644,13 +657,7 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    let log_level = match matches.get_count("verbose") {
-        0 => "warn",
-        1 => "info",
-        2 => "debug",
-        _ => "trace",
-    };
-    tracing_subscriber::fmt().with_env_filter(log_level).init();
+    start(matches.get_count("verbose"));
     if matches.subcommand_name() != Some("doctor") {
         commands::host::retire_shared();
     }
@@ -664,6 +671,8 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
             .subcommand_matches("doctor")
             .is_some_and(|args| args.get_flag("offline"));
 
+    // The command's own name, never argv.
+    let command_label = matches.subcommand_name().unwrap_or("dev").to_string();
     let cli = Cli::from_arg_matches(&matches)?;
     // Purely synchronous config subcommands with telemetry disabled skip Tokio startup entirely.
     if telemetry_disabled {
@@ -687,7 +696,6 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
         };
         match cli.command {
             Some(command) => {
-                let command_label = telemetry::label(&command);
                 let started = std::time::Instant::now();
                 let outcome = cli_dispatch::dispatch(command, config).await;
                 if let Err(ref err) = outcome {
@@ -697,11 +705,11 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                             &err.to_string(),
                             None,
                             true,
-                            Some(command_label),
+                            Some(&command_label),
                         );
                     }
                 }
-                telemetry.command(command_label, started.elapsed(), outcome.is_ok());
+                telemetry.command(&command_label, started.elapsed(), outcome.is_ok());
                 telemetry.flush().await;
                 outcome
             }

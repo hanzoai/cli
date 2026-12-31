@@ -30,9 +30,27 @@ fn a_local_command_keeps_what_it_has() {
     assert!(claim(&tree, &argv("hanzo build dist")).is_none());
     assert!(claim(&tree, &argv("hanzo --cloud task")).is_none());
     assert!(claim(&tree, &argv("hanzo kms list")).is_some_and(|c| c.local));
-    let c = claim(&tree, &argv("hanzo billing get --as admin x")).unwrap();
+    let c = claim(&tree, &argv("hanzo --as admin billing get x")).unwrap();
     assert_eq!((c.svc.as_str(), c.org.as_deref()), ("billing", Some("admin")));
     assert_eq!(c.words, argv("get x"));
+}
+
+#[test]
+fn words_past_the_verb_belong_to_the_operation() {
+    let tree = clap::Command::new("hanzo");
+    let c = claim(&tree, &argv("hanzo -c f flows set --config {} --as x -v")).unwrap();
+    assert_eq!(c.config, Some(PathBuf::from("f")));
+    assert_eq!((c.org, c.verbose), (None, 0));
+    assert_eq!(c.words, argv("set --config {} --as x -v"));
+    let set = op(
+        "POST",
+        "/v1/flows",
+        json!({"type": "object", "properties": {"config": {"type": "object"}}}),
+    );
+    let got = planned(&set, r#"--config {"a":1}"#).unwrap().body.unwrap();
+    assert_eq!(got, json!({"config": {"a": 1}}));
+    assert!(planned(&set, "--as x").is_err());
+    assert!(planned(&set, "-v").is_err());
 }
 
 #[test]
@@ -40,7 +58,7 @@ fn a_secret_never_comes_from_argv() {
     let op = op(
         "POST",
         "/v1/kms/secrets",
-        json!({"type": "object", "properties": {
+        json!({"type": "object", "required": ["value"], "properties": {
             "name": {"type": "string"}, "value": {"type": "string"}}}),
     );
     for line in [
@@ -67,6 +85,62 @@ fn a_password_format_field_is_refused_inline_whatever_its_name() {
         let err = planned(&op, line).unwrap_err().to_string();
         assert!(!err.contains("1234"), "{err}");
     }
+}
+
+#[test]
+fn an_optional_secret_is_not_asked_for_and_a_cursor_is_not_one() {
+    let set = op(
+        "PATCH",
+        "/v1/iam/users",
+        json!({"type": "object", "properties": {
+            "password": {"type": "string"}, "pageToken": {"type": "string"}}}),
+    );
+    let got = planned(&set, "--pageToken abc").unwrap().body.unwrap();
+    assert_eq!(got, json!({"pageToken": "abc"}));
+    let got = planned(&set, "--password -").unwrap().body.unwrap();
+    assert_eq!(got, json!({"password": "piped"}));
+}
+
+#[test]
+fn a_query_secret_never_comes_from_argv() {
+    for method in ["GET", "DELETE"] {
+        let read = op(
+            method,
+            "/v1/iam/invites",
+            json!({"type": "object", "properties": {"token": {"type": "string"}}}),
+        );
+        for line in ["--token abc", r#"--args {"token":"abc"}"#] {
+            let err = planned(&read, line).unwrap_err().to_string();
+            assert!(!err.contains("abc"), "{err}");
+        }
+        assert_eq!(planned(&read, "--token -").unwrap().query, vec!["token=piped"]);
+    }
+}
+
+#[test]
+fn an_org_segment_never_takes_a_positional() {
+    let list = op("GET", "/v1/orgs/{org}/things", Value::Null);
+    assert_eq!(planned(&list, "").unwrap().path, "/v1/orgs/acme/things");
+    assert!(planned(&list, "7").is_err());
+    assert_eq!(planned(&list, "--org lux").unwrap().path, "/v1/orgs/lux/things");
+}
+
+#[test]
+fn a_composed_body_keeps_its_fields_and_headers_are_dropped() {
+    let doc = json!({"paths": {"/v1/iam/users/{id}": {"put": {
+        "operationId": "iam.set",
+        "parameters": [
+            {"name": "id", "in": "path", "schema": {"type": "string"}},
+            {"name": "X-Trace", "in": "header", "schema": {"type": "string"}}],
+        "requestBody": {"content": {"application/json": {"schema": {"allOf": [
+            {"required": ["pin"], "properties": {"pin": {"type": "string", "format": "password"}}},
+            {"oneOf": [{"properties": {"name": {"type": "string"}}}]}]}}}},
+        "responses": {"200": {}}}}}});
+    let ops = of_document("iam", &doc);
+    let got = planned(&ops[0], "7 --name a").unwrap();
+    assert_eq!(got.body.unwrap(), json!({"name": "a", "pin": "piped"}));
+    assert!(planned(&ops[0], "7 --pin 1234").is_err());
+    assert!(planned(&ops[0], "7 --X-Trace a").is_err());
 }
 
 #[test]

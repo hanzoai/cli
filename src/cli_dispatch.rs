@@ -372,7 +372,6 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
             json,
         } => commands::cd::ctl::status(&env, context.as_deref(), json),
         CdCommands::Status { json, .. } => commands::cd::status(config, json).await,
-        CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
         CdCommands::Deploy(args) => commands::cd::deploy(config, *args).await,
         CdCommands::Releases { name, commit, json } => {
             commands::cd::releases(config, name.as_deref(), commit.as_deref(), json).await
