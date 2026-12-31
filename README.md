@@ -377,9 +377,16 @@ If a request times out, check its existing ID with `hanzo science status` before
 doing anything else. Older jobs keep their execution IDs and appear in the
 same view until they finish. Never resubmit a job to move it between queues.
 
-An idle limit such as `--max-gpu-util-pct 5` measures GPU utilization at
-admission. Declare the full peak memory separately with `--peak-memory-gb`.
-Record experimental evidence through Science.
+A model can stay loaded while the GPU is idle. `hanzo science who` shows
+the primary engine's most recent report of loaded models. `unknown` means
+there is no current observation. An inventory entry alone cannot confirm
+residency.
+
+`hanzo gpu list` shows fleet status. Each job can impose a stricter limit.
+For example, `--max-gpu-util-pct 5` requires measured activity at or below
+5% at admission. A missing reading blocks a capped job. Resident weights
+still consume memory. Declare the job's full peak with `--peak-memory-gb`
+and let the worker check its reservation. Record evidence through Science.
 
 ## Configuration
 

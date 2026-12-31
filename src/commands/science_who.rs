@@ -51,8 +51,13 @@ pub struct FleetWorkerView {
     pub vram_gib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub util_pct: Option<f64>,
+    /// Host memory available after local leases. Distinct from free VRAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_headroom_bytes: Option<u64>,
     #[serde(default)]
     pub loaded_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency_observed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_heartbeat: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

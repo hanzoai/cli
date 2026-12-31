@@ -35,6 +35,41 @@ pub(super) fn is_online_status(status: &str) -> bool {
     )
 }
 
+// A worker's last registration advertises inventory and routing. Only the
+// current heartbeat can report what its primary engine still has in memory.
+fn recent(raw: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let at = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    (at <= now && now.signed_duration_since(at) <= chrono::Duration::seconds(90)).then_some(at)
+}
+
+fn residency(
+    w: &Value,
+    beat: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<(Vec<String>, String)> {
+    let report = w.get("residency")?;
+    let observed = report.get("observed_at")?.as_str()?;
+    if recent(observed, now)?.timestamp() > beat?.timestamp() {
+        return None;
+    }
+    let models = report.get("models")?.as_array()?;
+    if models.is_empty() || models.len() > 64 {
+        return None;
+    }
+    let mut labels = Vec::with_capacity(models.len());
+    for model in models {
+        let label = model.as_str()?;
+        if !is_model_label(label)
+            || label.matches('/').count() > 1
+            || labels.iter().any(|x| x == label)
+        {
+            return None;
+        }
+        labels.push(label.to_owned());
+    }
+    Some((labels, observed.to_string()))
+}
+
 pub fn parse_fleet_workers(
     raw: &Value,
     include_all: bool,
@@ -74,7 +109,6 @@ pub fn parse_fleet_workers(
             .and_then(Value::as_str)
             .unwrap_or("offline")
             .to_ascii_lowercase();
-        let busy = w.get("busy").and_then(Value::as_bool).unwrap_or(false);
 
         let gpus = w.get("gpus").and_then(Value::as_array);
         let (gpu, vram_gib) = if let Some(arr) = gpus.filter(|a| !a.is_empty()) {
@@ -111,41 +145,6 @@ pub fn parse_fleet_workers(
             .or_else(|| w.pointer("/details/gpu_util"))
             .and_then(Value::as_f64);
 
-        let mut loaded_models: Vec<String> = Vec::new();
-        let mut seen_m = HashSet::new();
-        if let Some(arr) = w.pointer("/engine/models").and_then(Value::as_array) {
-            for m in arr {
-                if let Some(s) = m.as_str().map(str::trim).filter(|s| is_model_label(s)) {
-                    if seen_m.insert(s.to_string()) {
-                        loaded_models.push(s.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(arr) = w.get("loaded_models").and_then(Value::as_array) {
-            for m in arr {
-                if let Some(s) = m.as_str().map(str::trim).filter(|s| is_model_label(s)) {
-                    if seen_m.insert(s.to_string()) {
-                        loaded_models.push(s.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(arr) = w.get("models").and_then(Value::as_array) {
-            for m in arr {
-                let s = m
-                    .as_str()
-                    .or_else(|| m.get("id").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| is_model_label(s));
-                if let Some(s) = s {
-                    if seen_m.insert(s.to_string()) {
-                        loaded_models.push(s.to_string());
-                    }
-                }
-            }
-        }
-
         let last_hb = w
             .get("lastHeartbeat")
             .or_else(|| w.get("last_heartbeat"))
@@ -157,6 +156,30 @@ pub fn parse_fleet_workers(
             .as_deref()
             .and_then(|ts| format_rfc3339_age(ts, now));
 
+        let live = is_online_status(&status);
+        let beat = last_hb
+            .as_deref()
+            .and_then(|ts| recent(ts, now))
+            .filter(|_| live);
+        let status = if live && beat.is_none() {
+            "unknown".to_owned()
+        } else {
+            status
+        };
+        let busy = beat.is_some()
+            && (matches!(status.as_str(), "busy" | "running" | "active")
+                || ["busy", "gpuBusy", "gpu_busy"]
+                    .iter()
+                    .any(|k| w.get(k).and_then(Value::as_bool) == Some(true))
+                || ["activeResearchRuns", "activeDevSessions"]
+                    .iter()
+                    .any(|k| w.get(k).and_then(Value::as_u64).is_some_and(|n| n > 0)));
+        let util_pct = util_pct.filter(|u| beat.is_some() && (0.0..=100.0).contains(u));
+        let host_headroom_bytes = beat.and_then(|_| w.get("memoryFree")?.as_u64());
+        let (loaded_models, residency_observed_at) = residency(w, beat, now)
+            .map(|(models, when)| (models, Some(when)))
+            .unwrap_or_default();
+
         let view = FleetWorkerView {
             host: host.clone(),
             id: if id.is_empty() { host.clone() } else { id },
@@ -165,7 +188,9 @@ pub fn parse_fleet_workers(
             gpu,
             vram_gib,
             util_pct,
+            host_headroom_bytes,
             loaded_models,
+            residency_observed_at,
             last_heartbeat: last_hb,
             heartbeat_age,
         };

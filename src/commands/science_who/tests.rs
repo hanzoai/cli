@@ -35,7 +35,8 @@ fn parses_fleet_workers_collapses_legacy_and_only_uses_reported_models() {
                 "busy": false,
                 "gpu_util": 12.0,
                 "gpus": [{ "name": "NVIDIA GB10", "memoryTotal": "124607 MiB" }],
-                "engine": { "models": ["zen7-35b-a3b-nvfp4"] },
+                "engine": { "models": ["registered-only"] },
+                "residency": { "models": ["zen7-35b-a3b-nvfp4"], "observed_at": "2026-12-27T23:29:44Z" },
                 "lastHeartbeat": "2026-12-27T23:29:45Z"
             },
             {
@@ -63,6 +64,60 @@ fn parses_fleet_workers_collapses_legacy_and_only_uses_reported_models() {
     assert_eq!(workers[0].heartbeat_age.as_deref(), Some("15s ago"));
     assert_eq!(workers[1].host, "ra");
     assert!(workers[1].loaded_models.is_empty());
+}
+
+#[test]
+fn engine_inventory_and_stale_worker_state_never_label_models_loaded() {
+    let now = DateTime::parse_from_rfc3339("2026-12-27T23:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let worker = json!({
+        "hostname": "worker", "status":"online", "gpuBusy":false,
+        "engine":{"models":["registered"]}, "models":[{"id":"studio-lane"}],
+        "loaded_models":["untimed"], "gpuUtil":0.0,
+        "lastHeartbeat":"2026-12-27T23:29:55Z"
+    });
+    let parse = |w| parse_fleet_workers(&json!({"workers":[w]}), false, now).remove(0);
+    for report in [
+        json!(null),
+        json!({"models":["served"], "observed_at":"2026-12-27T23:28:29Z"}),
+        json!({"models":["served"], "observed_at":"2026-12-27T23:29:57Z"}),
+        json!({"models":["/private/path"], "observed_at":"2026-12-27T23:29:55Z"}),
+        json!({"models":["duplicate","duplicate"], "observed_at":"2026-12-27T23:29:55Z"}),
+    ] {
+        let mut w = worker.clone();
+        w["residency"] = report;
+        let row = parse(w);
+        assert!(row.loaded_models.is_empty());
+        assert!(row.residency_observed_at.is_none());
+    }
+    let mut w = worker;
+    w["residency"] = json!({"models":["team/model"],"observed_at":"2026-12-27T23:29:54Z"});
+    w["memoryFree"] = json!(24_u64 << 30);
+    let idle = parse(w.clone());
+    assert_eq!(idle.host_headroom_bytes, Some(24_u64 << 30));
+    assert_eq!(idle.util_pct, Some(0.0));
+    assert!(!idle.busy);
+    assert_eq!(idle.loaded_models, ["team/model"]);
+    w["memoryFree"] = json!(0);
+    assert_eq!(parse(w.clone()).host_headroom_bytes, Some(0));
+    w["activeResearchRuns"] = json!(1);
+    assert!(parse(w.clone()).busy);
+    w["activeResearchRuns"] = json!(0);
+    w["gpuBusy"] = json!(true);
+    assert!(parse(w.clone()).busy);
+    w["status"] = json!("offline");
+    let old = parse(w.clone());
+    assert!(old.host_headroom_bytes.is_none());
+    assert!(old.loaded_models.is_empty() && old.util_pct.is_none() && !old.busy);
+    w["status"] = json!("online");
+    for bad in ["2026-12-27T23:28:29Z", "2026-12-27T23:30:01Z", ""] {
+        w["lastHeartbeat"] = json!(bad);
+        let old = parse(w.clone());
+        assert!(old.host_headroom_bytes.is_none());
+        assert_eq!(old.status, "unknown");
+        assert!(old.loaded_models.is_empty() && old.util_pct.is_none() && !old.busy);
+    }
 }
 
 #[test]

@@ -34,8 +34,8 @@ pub fn render_report(r: &ScienceWhoReport) -> String {
         out.push_str("  (no fleet workers reported)\n");
     } else {
         out.push_str(&format!(
-            "  {:<12} {:<10} {:<24} {:>6}  {:<28} {}\n",
-            "HOST", "STATUS", "GPU / VRAM", "UTIL", "LOADED MODELS", "HEARTBEAT"
+            "  {:<12} {:<10} {:<24} {:>6} {:>10}  {:<28} {}\n",
+            "HOST", "STATUS", "GPU / VRAM", "UTIL", "HOST AVAIL", "LOADED MODELS", "HEARTBEAT"
         ));
         for w in &r.fleet {
             let status_txt = if w.busy {
@@ -53,8 +53,12 @@ pub fn render_report(r: &ScienceWhoReport) -> String {
                 .util_pct
                 .map(|u| format!("{u:.0}%"))
                 .unwrap_or_else(|| "—".to_string());
+            let headroom = w
+                .host_headroom_bytes
+                .map(|bytes| format!("{:.1} GiB", bytes as f64 / 1_073_741_824.0))
+                .unwrap_or_else(|| "—".to_owned());
             let models = if w.loaded_models.is_empty() {
-                "—".to_string()
+                "unknown".to_string()
             } else {
                 clip(&w.loaded_models.join(", "), 28)
             };
@@ -63,11 +67,12 @@ pub fn render_report(r: &ScienceWhoReport) -> String {
             let raw_status = if w.busy { "busy" } else { w.status.as_str() };
             let pad = 10usize.saturating_sub(raw_status.len());
             out.push_str(&format!(
-                "  {:<12} {status_txt}{} {:<24} {:>6}  {:<28} {hb}\n",
+                "  {:<12} {status_txt}{} {:<24} {:>6} {:>10}  {:<28} {hb}\n",
                 clip(&w.host, 12),
                 " ".repeat(pad),
                 gpu_vram,
                 util,
+                headroom,
                 models,
             ));
         }

@@ -175,8 +175,7 @@ pub(super) async fn queue_listing(
     args: &super::JobsListArgs,
     cap: usize,
 ) -> anyhow::Result<Value> {
-    use crate::commands::gpu::{classify, fetch_queue, State};
-    let (_, jobs) = fetch_queue(seam, None, None, None).await?;
+    let (_, jobs) = crate::commands::gpu::fetch_queue(seam, None, None, None).await?;
     let target = args.target.as_deref().map(str::trim).unwrap_or("");
     let filter = if shared_target(target) {
         None
@@ -189,15 +188,26 @@ pub(super) async fn queue_listing(
                 .to_owned(),
         )
     };
+    queue_rows(jobs, args, cap, filter.as_deref())
+}
+
+fn queue_rows(
+    jobs: Vec<crate::commands::gpu::GpuJob>,
+    args: &super::JobsListArgs,
+    cap: usize,
+    filter: Option<&str>,
+) -> Result<Value> {
+    use crate::commands::gpu::{classify, State};
+    use crate::runtime::jobs::{workflow_namespace, workflow_read_namespaces};
+    let target = args.target.as_deref().map(str::trim).unwrap_or("");
     let mut results = Vec::new();
     let mut truncated = false;
-    use crate::runtime::jobs::workflow_read_namespaces;
     for job in jobs {
         if !workflow_read_namespaces(&args.namespace).any(|source| job.namespace == source) {
             continue;
         }
-        if let Some(id) = &filter {
-            if job.gpu != *id && job.device != *id {
+        if let Some(id) = filter {
+            if job.gpu != id && job.device != id {
                 continue;
             }
         } else if !target.is_empty()
@@ -221,7 +231,7 @@ pub(super) async fn queue_listing(
         results.push(job);
     }
     Ok(serde_json::json!({
-        "namespace": crate::runtime::jobs::DEFAULT_WORKFLOW_NAMESPACE,
+        "namespace": workflow_namespace(&args.namespace),
         "scope": if args.active { "active" } else { "active_and_recent" },
         "count": results.len(), "data": results, "truncated": truncated
     }))
@@ -299,6 +309,38 @@ mod tests {
     use super::*;
     use crate::commands::science::{extract_busy, normalize_machines};
     use serde_json::json;
+
+    #[test]
+    fn queue_listing_preserves_explicit_history_and_read_scope() {
+        use crate::commands::gpu::GpuJob;
+        use crate::commands::science::JobsListArgs;
+        for (requested, origin, expected) in [
+            ("runs", "gpu", vec!["gpu", "gpu-jobs"]),
+            ("gpu", "gpu", vec!["gpu"]),
+            (" gpu-jobs ", "gpu-jobs", vec!["gpu-jobs"]),
+        ] {
+            let args = JobsListArgs {
+                namespace: requested.into(),
+                ..Default::default()
+            };
+            let jobs = ["gpu", "gpu-jobs"]
+                .into_iter()
+                .map(|ns| GpuJob {
+                    namespace: ns.into(),
+                    ..Default::default()
+                })
+                .collect();
+            let result = queue_rows(jobs, &args, 10, None).unwrap();
+            assert_eq!(result["namespace"], origin);
+            assert_eq!(result["count"], expected.len());
+            for (i, ns) in expected.iter().enumerate() {
+                assert_eq!(result["data"][i]["namespace"], *ns);
+            }
+            let empty = queue_rows(Vec::new(), &args, 10, None).unwrap();
+            assert_eq!(empty["namespace"], origin);
+            assert_eq!(empty["count"], 0);
+        }
+    }
 
     #[test]
     fn pins_require_a_unique_registered_identity_before_dispatch() {
