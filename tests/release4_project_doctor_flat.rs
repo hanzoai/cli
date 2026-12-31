@@ -432,8 +432,8 @@ async fn hanzo_doctor_json_and_fix_covers_all_8_domains_and_repairs_safe_local_i
         "doctor --json failed:\nstdout={before_stdout}\nstderr={before_stderr}"
     );
     assert!(
-        !before_stdout.contains("/v1/workflow"),
-        "doctor must never reference /v1/workflow"
+        !before_stdout.contains("/v1/flows/engine"),
+        "doctor must never reference /v1/flows/engine"
     );
 
     let report_before: Value = serde_json::from_str(&before_stdout).expect("valid doctor JSON");

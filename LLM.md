@@ -180,7 +180,7 @@ is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when sig
 Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
 
 **The fleet job queue is `hanzo science jobs|machines|dispatch`** (and `science cancel`): the engine's
-`/v1/workflow/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
+`/v1/flows/engine/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
 artifacts get <sha256>` (`commands/research.rs`) writes a recorded artifact's bytes exactly, checked against the
 hash that named them; the collision law mounts every generated `/v1/research` operation beside it.
 
