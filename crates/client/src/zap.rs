@@ -56,31 +56,56 @@ pub fn is_session_ticket(raw: &[u8]) -> bool {
     raw.len() >= ZAP_TICKET_MIN_BYTES && raw.starts_with(ZAP_TICKET_MAGIC)
 }
 
-/// Normalizes an API base (`https://...`, `http://...`, or `zap+pq://...`) into
-/// an HTTP(S) base URL, rejecting plaintext `zap://` fail-closed.
+const PQ_ZAP_SCHEMES: &[&str] = &["zap://", "zap+pq://", "zap+native+pq://"];
+const FORBIDDEN_PLAINTEXT_ZAP_SCHEMES: &[&str] = &["zap+plain://", "zap+insecure://"];
+
+/// Strips any canonical or cutover Pure-PQ ZAP scheme (`zap://`, `zap+pq://`,
+/// `zap+native+pq://`), returning `(matched_scheme, remainder)` while preserving
+/// original host/path casing.
+pub(crate) fn strip_pq_zap_scheme<'a>(
+    raw: &'a str,
+    lower: &str,
+) -> Option<(&'static str, &'a str)> {
+    for &scheme in PQ_ZAP_SCHEMES {
+        if lower.starts_with(scheme) {
+            return Some((scheme, &raw[scheme.len()..]));
+        }
+    }
+    None
+}
+
+/// Returns `true` when `lower` explicitly requests a forbidden plaintext ZAP scheme.
+pub(crate) fn is_forbidden_plaintext_zap_scheme(lower: &str) -> bool {
+    FORBIDDEN_PLAINTEXT_ZAP_SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+}
+
+/// Normalizes an API base (`zap://...`, `zap+pq://...`, `zap+native+pq://...`,
+/// `https://...`, or `http://...`) into an HTTP(S) base URL.
+///
+/// `zap://` defaults unconditionally to Pure-PQ TLS 1.3 (`ML-KEM-1024 + ML-DSA-65`,
+/// identical to `zap+pq://`, fail-closed — never plaintext).
 pub fn http_base_for(api_base: &str) -> io::Result<String> {
     let raw = api_base.trim();
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("zap://")
-        || lower.starts_with("zap+plain://")
-        || lower.starts_with("zap+insecure://")
-    {
+    if is_forbidden_plaintext_zap_scheme(&lower) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("fail-closed: plain zap:// is forbidden ({raw}); use zap+pq:// or https://"),
+            format!("fail-closed: plaintext ZAP is forbidden ({raw}); use zap:// (Pure-PQ TLS 1.3) or https://"),
         ));
     }
-    let base = raw.trim_end_matches('/');
-    if lower.starts_with("zap+pq://") {
-        let h = raw["zap+pq://".len()..].trim_end_matches('/');
-        if h.is_empty() {
+    if let Some((scheme, rest)) = strip_pq_zap_scheme(raw, &lower) {
+        let h = rest.trim_end_matches('/');
+        if h.is_empty() || h.starts_with('/') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "zap+pq:// endpoint is missing host",
+                format!("{scheme} endpoint is missing host"),
             ));
         }
         return Ok(format!("https://{h}"));
     }
+    let base = raw.trim_end_matches('/');
     if base.starts_with("https://") || base.starts_with("http://") {
         return Ok(base.to_string());
     }
@@ -96,24 +121,28 @@ pub fn http_base_for(api_base: &str) -> io::Result<String> {
     ))
 }
 
-/// Converts an API base (`https://...`, `http://...`, `wss://...`, `ws://...`, or `zap+pq://...`)
-/// into a Binary ZAP WebSocket URL, rejecting plaintext `zap://` fail-closed.
+/// Converts an API base (`zap://...`, `zap+pq://...`, `zap+native+pq://...`,
+/// `https://...`, `http://...`, `wss://...`, or `ws://...`) into a Binary ZAP
+/// WebSocket URL.
+///
+/// `zap://` defaults unconditionally to Pure-PQ TLS 1.3 (`ML-KEM-1024 + ML-DSA-65`,
+/// identical to `zap+pq://`, fail-closed — never plaintext).
 pub fn ws_url_for(api_base: &str, path: &str) -> io::Result<String> {
     let raw = api_base.trim();
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("zap://") {
+    if is_forbidden_plaintext_zap_scheme(&lower) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("fail-closed: plain zap:// is forbidden ({raw}); use zap+pq:// or wss://"),
+            format!("fail-closed: plaintext ZAP is forbidden ({raw}); use zap:// (Pure-PQ TLS 1.3) or wss://"),
         ));
     }
     let base = raw.trim_end_matches('/');
-    let rest = if lower.starts_with("zap+pq://") {
-        let h = raw["zap+pq://".len()..].trim_end_matches('/');
-        if h.is_empty() {
+    let rest = if let Some((scheme, after)) = strip_pq_zap_scheme(raw, &lower) {
+        let h = after.trim_end_matches('/');
+        if h.is_empty() || h.starts_with('/') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "zap+pq:// endpoint is missing host",
+                format!("{scheme} endpoint is missing host"),
             ));
         }
         format!("zap+pq://{h}")
@@ -522,9 +551,9 @@ impl Transport for Zap {
 
 fn split_target_url(url: &str, method: &Method, ws_path: &str) -> Result<(String, String), String> {
     let raw = url.trim();
-    if raw.to_ascii_lowercase().starts_with("zap://") {
+    if is_forbidden_plaintext_zap_scheme(&raw.to_ascii_lowercase()) {
         return Err(format!(
-            "fail-closed: plain zap:// is forbidden ({raw}); use zap+pq:// or wss://"
+            "fail-closed: plaintext ZAP is forbidden ({raw}); use zap:// (Pure-PQ TLS 1.3) or wss://"
         ));
     }
     let scheme_end = raw
@@ -829,18 +858,84 @@ mod tests {
     }
 
     #[test]
-    fn ws_url_for_rejects_plain_zap_fail_closed() {
-        assert!(ws_url_for("zap://api.hanzo.ai", CANONICAL_WS_PATH).is_err());
-        assert!(ws_url_for("ZAP://127.0.0.1:9650", CANONICAL_WS_PATH).is_err());
-        assert!(ws_url_for("zap+pq://", CANONICAL_WS_PATH).is_err());
+    fn zap_scheme_defaults_to_pure_pq_and_fails_closed_on_empty_or_plaintext() {
+        assert_eq!(
+            ws_url_for("zap://api.hanzo.ai", CANONICAL_WS_PATH).unwrap(),
+            "zap+pq://api.hanzo.ai/v1/ws"
+        );
+        assert_eq!(
+            ws_url_for("ZAP://api.hanzo.ai/", CANONICAL_WS_PATH).unwrap(),
+            "zap+pq://api.hanzo.ai/v1/ws"
+        );
         assert_eq!(
             ws_url_for("zap+pq://api.hanzo.ai/", CANONICAL_WS_PATH).unwrap(),
+            "zap+pq://api.hanzo.ai/v1/ws"
+        );
+        assert_eq!(
+            ws_url_for("zap+native+pq://api.hanzo.ai/", CANONICAL_WS_PATH).unwrap(),
             "zap+pq://api.hanzo.ai/v1/ws"
         );
         assert_eq!(
             ws_url_for("https://api.hanzo.ai/", CANONICAL_WS_PATH).unwrap(),
             "wss://api.hanzo.ai/v1/ws"
         );
+        assert!(ws_url_for("zap://", CANONICAL_WS_PATH).is_err());
+        assert!(ws_url_for("zap:///", CANONICAL_WS_PATH).is_err());
+        assert!(ws_url_for("zap+pq://", CANONICAL_WS_PATH).is_err());
+        assert!(ws_url_for("zap+native+pq://", CANONICAL_WS_PATH).is_err());
+        assert!(ws_url_for("zap+plain://api.hanzo.ai", CANONICAL_WS_PATH).is_err());
+        assert!(ws_url_for("zap+insecure://api.hanzo.ai", CANONICAL_WS_PATH).is_err());
+
+        assert_eq!(
+            http_base_for("zap://api.hanzo.ai/").unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert_eq!(
+            http_base_for("zap+pq://api.hanzo.ai/").unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert_eq!(
+            http_base_for("zap+native+pq://api.hanzo.ai/").unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert!(http_base_for("zap://").is_err());
+        assert!(http_base_for("zap:///v1").is_err());
+        assert!(http_base_for("zap+pq://").is_err());
+        assert!(http_base_for("zap+native+pq://").is_err());
+        assert!(http_base_for("zap+plain://api.hanzo.ai").is_err());
+        assert!(http_base_for("zap+insecure://api.hanzo.ai").is_err());
+
+        assert_eq!(
+            split_target_url(
+                "zap://api.hanzo.ai/v1/card",
+                &Method::POST,
+                CANONICAL_ZAPFACE_PATH
+            )
+            .unwrap(),
+            (
+                "zap+pq://api.hanzo.ai/zap".to_string(),
+                "POST card".to_string()
+            )
+        );
+        assert_eq!(
+            split_target_url(
+                "zap+native+pq://api.hanzo.ai/v1/card",
+                &Method::GET,
+                CANONICAL_ZAPFACE_PATH
+            )
+            .unwrap(),
+            (
+                "zap+pq://api.hanzo.ai/zap".to_string(),
+                "GET card".to_string()
+            )
+        );
+        assert!(split_target_url("zap:///v1/card", &Method::GET, CANONICAL_ZAPFACE_PATH).is_err());
+        assert!(split_target_url(
+            "zap+plain://api.hanzo.ai/v1/card",
+            &Method::GET,
+            CANONICAL_ZAPFACE_PATH
+        )
+        .is_err());
     }
 
     #[tokio::test]

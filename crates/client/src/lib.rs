@@ -64,7 +64,7 @@ pub use crate::zoo::ZooClient;
 pub use crate::zoo_sse::ZooSseStream;
 pub use crate::zoo_zap::{ZooZapReplay, ZooZapStream};
 
-/// Where the platform answers over native ZAP (`zap+pq://` -> TLS 1.3 Binary WebSocket).
+/// Where the platform answers over native Pure-PQ ZAP (`zap://` -> TLS 1.3 ML-KEM-1024 + ML-DSA-65 Binary WebSocket).
 pub const API: &str = "https://api.hanzo.ai";
 
 /// Canonical admin Zero-Trust network registry reconcile endpoint.
