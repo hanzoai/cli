@@ -53,6 +53,9 @@ pub(crate) fn sanitize_human_name(raw: &str) -> Option<String> {
     let lower = clean.to_ascii_lowercase();
     if clean.is_empty()
         || lower.starts_with("dev_")
+        || lower.starts_with("src_")
+        || lower.starts_with("gpu:")
+        || lower == "gpu"
         || lower.starts_with("queue:")
         || lower.contains("hanzod.run")
         || lower == "gpu-jobs"
@@ -75,7 +78,7 @@ pub fn parse_exec_target(raw: &str) -> Result<ExecTarget> {
         "cloud" => return Ok(ExecTarget::Cloud),
         _ => {}
     }
-    if lower.starts_with("dev_") {
+    if lower.starts_with("dev_") || lower.starts_with("src_") {
         bail!("use the human machine name (e.g. dgx, evo) instead of an internal device ID");
     }
     if lower.starts_with("queue:") || lower.contains("hanzod.run") || lower == "gpu-jobs" {
@@ -341,6 +344,24 @@ impl ExecFlags {
 
     pub fn effective_on(&self) -> ExecTarget {
         self.on.clone().unwrap_or(ExecTarget::Auto)
+    }
+
+    /// Validate explicit flags before dispatching a single managed worker command.
+    /// Callers with a placement plan must also honor its route and inherited budget.
+    pub(crate) fn validate_managed_worker(&self) -> Result<()> {
+        if matches!(self.on, Some(ExecTarget::Local)) {
+            bail!("a managed worker cannot honor --on local");
+        }
+        if self.project.is_some() {
+            bail!("managed workers use the current IAM scope and cannot override --project");
+        }
+        if self.budget.is_some() {
+            bail!("Science cannot enforce a monetary budget for this workload");
+        }
+        if !matches!(self.gpu, None | Some(1)) {
+            bail!("managed commands support one GPU per worker");
+        }
+        Ok(())
     }
 
     pub fn has_placement_override(&self) -> bool {
@@ -1398,6 +1419,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn managed_worker_rejects_unenforceable_requests() -> Result<()> {
+        ExecFlags::default().validate_managed_worker()?;
+        let mut flags = ExecFlagsWrapper::try_parse_from(["exec", "--on=cloud", "--gpu=1"])?.exec;
+        flags.validate_managed_worker()?;
+        flags.gpu = Some(0);
+        assert!(flags.validate_managed_worker().is_err());
+        for arg in ["--on=local", "--project=other", "--budget=1", "--gpu=2"] {
+            let flags = ExecFlagsWrapper::try_parse_from(["exec", arg])?.exec;
+            assert!(flags.validate_managed_worker().is_err(), "{arg}");
+        }
+        Ok(())
+    }
+
     fn sample_local(gpu_count: u32, vram_gib: u64) -> LocalCapabilities {
         LocalCapabilities {
             available: true,
@@ -1477,6 +1512,7 @@ mod tests {
             "",
             "   ",
             "dev_dgx01",
+            "src_worker01",
             "DEV_123",
             "queue:any.hanzod.run",
             "gpu-jobs",

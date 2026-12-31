@@ -5,8 +5,10 @@
 //! one-shot cursor replay (`--replay-once`), with durable `seq` cursor
 //! persistence in `~/.hanzo/state/zap-cursor` (zero polling, zero sleep).
 
-use anyhow::Result;
+use crate::runtime::flow_stream::ActivityLogs;
+use anyhow::{ensure, Context, Result};
 use clap::Args;
+use hanzo_client::zap_stream;
 use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -14,12 +16,12 @@ use std::time::Duration;
 use crate::commands::product::Seam;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
+#[cfg(test)]
+use crate::runtime::jobs::SseEventParser;
 pub use crate::runtime::jobs::{
     stream_flow_events_resumable, stream_flow_events_zap, FlowEvent, FlowStreamOptions,
     DEFAULT_FLOW_NAMESPACE,
 };
-#[cfg(test)]
-use crate::runtime::jobs::SseEventParser;
 
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -29,8 +31,8 @@ pub struct WatchArgs {
     #[arg(long)]
     pub last: bool,
     /// Flow namespace to watch (defaults to `runs`; maps to `workflow.events`, `workflow.gpu`, or `deploy.events`)
-    #[arg(long, default_value = DEFAULT_FLOW_NAMESPACE)]
-    pub namespace: String,
+    #[arg(long)]
+    pub namespace: Option<String>,
     /// Explicit canonical ZAP v2 topic (e.g. `workflow.events`, `workflow.gpu`, `deploy.events`)
     #[arg(long, value_name = "TOPIC")]
     pub topic: Option<String>,
@@ -61,14 +63,32 @@ pub(crate) async fn stream_flow_events(
 }
 
 pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let mut tracked = HashSet::new();
+    let mut saved = None;
+    let mut topic = args.topic;
     let namespace = if args.last {
-        let (id, ns) = crate::runtime::jobs::resolve_run_target(
+        let (id, ns, run) = crate::runtime::jobs::resolve_run_target(
             args.target.as_deref(),
             true,
-            (args.namespace != DEFAULT_FLOW_NAMESPACE).then_some(args.namespace.as_str()),
+            args.namespace.as_deref(),
+            None,
+            seam.org.as_deref(),
+            crate::runtime::jobs::TargetUse::Read,
         )?;
-        tracked.insert(id);
+        let run = run.context("missing saved execution ID")?;
+        // GPU topics carry worker wake-ups. Only workflow.events identifies executions.
+        let expected =
+            zap_stream::scoped_topic(seam.org.as_deref(), zap_stream::TOPIC_WORKFLOW_EVENTS);
+        ensure!(
+            topic
+                .as_deref()
+                .is_none_or(|t| zap_stream::scoped_topic(seam.org.as_deref(), t) == expected),
+            "--last requires the workflow.events topic for the saved organization"
+        );
+        topic = Some(expected);
+        tracked.insert(run.clone());
+        saved = Some((id, run));
         ns
     } else {
         if let Some(t) = args
@@ -80,18 +100,39 @@ pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
             tracked.insert(t.to_string());
         }
         args.namespace
+            .unwrap_or_else(|| DEFAULT_FLOW_NAMESPACE.to_owned())
     };
 
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let emit_json = args.json;
     let timeout = Duration::from_secs(args.timeout_secs.max(1));
     let opts = FlowStreamOptions {
-        topic: args.topic,
+        topic: topic.clone(),
         cursor: args.cursor,
         replay_once: args.replay_once,
         persist_cursor: true,
     };
+    let exact = saved.as_ref().map(|(workflow, run)| ActivityLogs {
+        namespace: &namespace,
+        workflow,
+        run,
+    });
+    let mut mismatched_terminal = false;
     stream_flow_events_zap(&seam, &namespace, &tracked, timeout, opts, |ev| {
+        let scoped;
+        let ev = if let Some(target) = &exact {
+            let Some(event) = target.scoped(ev.clone()).filter(|event| {
+                event.topic.is_empty() || topic.as_deref() == Some(event.topic.as_str())
+            }) else {
+                // Generic streams stop on a terminal event matching either ID.
+                // A collision must not be reported as the saved execution ending.
+                mismatched_terminal |= ev.is_terminal();
+                return;
+            };
+            scoped = event;
+            &scoped
+        } else {
+            ev
+        };
         if emit_json {
             println!(
                 "{}",
@@ -122,6 +163,10 @@ pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
         }
     })
     .await?;
+    ensure!(
+        args.replay_once || !mismatched_terminal,
+        "watch ended on an unverified execution. Inspect the saved activity"
+    );
     Ok(())
 }
 

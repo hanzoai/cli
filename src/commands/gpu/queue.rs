@@ -23,6 +23,20 @@ pub(super) fn check_queue_scope(
     device: Option<&str>,
     status: Option<GpuQueueStatus>,
 ) -> Result<()> {
+    use crate::runtime::jobs::{activity, workflow_read_namespaces, DEFAULT_FLOW_NAMESPACE};
+    let mut seen = std::collections::HashSet::new();
+    for job in jobs {
+        ensure!(
+            workflow_read_namespaces(DEFAULT_FLOW_NAMESPACE).any(|ns| ns == job.namespace)
+                && activity::segment(&job.id).is_ok()
+                && activity::segment(&job.run_id).is_ok(),
+            "GPU queue returned an incomplete execution identity"
+        );
+        ensure!(
+            seen.insert((&job.namespace, &job.id, &job.run_id)),
+            "GPU queue repeated an execution"
+        );
+    }
     if let Some(id) = super::inventory::device_filter(device) {
         // A queue device can be the target or the worker that claimed the job.
         ensure!(
@@ -43,17 +57,58 @@ pub(super) fn check_queue_scope(
     Ok(())
 }
 
-fn queue_rows(value: &Value) -> Option<&Value> {
-    if value.is_array() {
-        return Some(value);
+// A deferred job may still carry its submitter or a previous claimant. Project
+// the same live evidence for console, --json and Science readers. Cloud owns
+// admission and fencing. A claim may also have expired since the response.
+fn project_claim(row: &mut Value, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let fields = row
+        .as_object_mut()
+        .context("GPU queue entry is not an object")?;
+    let state = if fields.contains_key("status") {
+        "status"
+    } else {
+        "state"
+    };
+    let running = fields
+        .get(state)
+        .and_then(Value::as_str)
+        .is_some_and(|s| classify(&s.trim().to_ascii_lowercase()) == State::Running);
+    let workers = ["worker", "worker_node", "workerNode"];
+    if running {
+        let named = workers.iter().any(|key| {
+            fields
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(nonempty)
+                .is_some()
+        });
+        let live = fields
+            .get("leaseExpiry")
+            .or_else(|| fields.get("lease_expiry"))
+            .and_then(Value::as_str)
+            .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok())
+            .is_some_and(|expiry| expiry > now);
+        if named && live {
+            return Ok(());
+        }
+        fields.insert(state.to_owned(), Value::String("stalled".to_owned()));
     }
-    ["queue", "jobs", "items"]
-        .into_iter()
-        .find_map(|key| value.get(key))
+    for key in workers.into_iter().chain([
+        "progress",
+        "progress_pct",
+        "step",
+        "total_steps",
+        "totalSteps",
+        "stage",
+        "phase",
+    ]) {
+        fields.remove(key);
+    }
+    Ok(())
 }
 
-pub(crate) fn decode_queue(val: &Value) -> Result<Vec<GpuJob>> {
-    for layer in [Some(val), val.get("data")].into_iter().flatten() {
+pub(crate) fn decode_queue(mut val: Value) -> Result<(Value, Vec<GpuJob>)> {
+    for layer in [Some(&val), val.get("data")].into_iter().flatten() {
         ensure!(
             layer.get("ok") != Some(&Value::Bool(false))
                 && layer.get("error").is_none_or(Value::is_null)
@@ -61,15 +116,60 @@ pub(crate) fn decode_queue(val: &Value) -> Result<Vec<GpuJob>> {
             "GPU queue is unavailable"
         );
     }
-    let rows = queue_rows(val)
-        .or_else(|| val.get("data").and_then(queue_rows))
+    let mut lists = [
+        "",
+        "/queue",
+        "/jobs",
+        "/items",
+        "/data",
+        "/data/queue",
+        "/data/jobs",
+        "/data/items",
+    ]
+    .into_iter()
+    .filter(|key| val.pointer(key).is_some_and(Value::is_array));
+    let path = lists
+        .next()
         .context("GPU queue response is missing its list")?;
-    let jobs: Vec<GpuJob> = serde_json::from_value(rows.clone()).context("decoding GPU queue")?;
-    ensure!(
-        jobs.iter().all(|job| nonempty(&job.id).is_some()),
-        "GPU queue contains a job without an ID"
-    );
-    Ok(jobs)
+    ensure!(lists.next().is_none(), "GPU queue contains multiple lists");
+    let rows = val
+        .pointer_mut(path)
+        .and_then(Value::as_array_mut)
+        .context("GPU queue response is missing its list")?;
+    let now = chrono::Utc::now();
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        project_claim(row, now)?;
+        let job: GpuJob = serde_json::from_value(row.clone()).context("decoding GPU queue")?;
+        ensure!(
+            nonempty(&job.id).is_some(),
+            "GPU queue contains a job without an ID"
+        );
+        jobs.push(job);
+    }
+    Ok((val, jobs))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Running,
+    Waiting,
+    Paused,
+    Stalled,
+    Terminal,
+    Unknown,
+}
+
+pub(crate) fn classify(status: &str) -> State {
+    match status {
+        "running" | "started" => State::Running,
+        "queued" | "scheduled" | "pending" => State::Waiting,
+        "paused" => State::Paused,
+        "stalled" => State::Stalled,
+        "completed" | "failed" | "canceled" | "cancelled" | "timed_out" | "terminated"
+        | "expired" | "succeeded" | "done" | "error" | "timedout" | "stopped" => State::Terminal,
+        _ => State::Unknown,
+    }
 }
 
 pub(crate) fn render_queue_table(jobs: &[GpuJob]) -> String {
@@ -122,7 +222,7 @@ pub(crate) fn render_queue_table(jobs: &[GpuJob]) -> String {
         if !j.experiment_id.trim().is_empty() {
             meta.push(format!("exp={}", j.experiment_id.trim()));
         }
-        if !j.worker.trim().is_empty() {
+        if classify(status) == State::Running && !j.worker.trim().is_empty() {
             meta.push(format!("worker={}", j.worker.trim()));
         }
         if let Some(prog) = j.effective_progress() {
@@ -161,7 +261,7 @@ mod tests {
             json!({"data":{"ok":false,"jobs":[]}}),
             json!({"unavailable":true,"jobs":[]}),
         ] {
-            assert!(decode_queue(&invalid).is_err());
+            assert!(decode_queue(invalid).is_err());
         }
         for empty in [
             json!([]),
@@ -169,8 +269,43 @@ mod tests {
             json!({"data":{"queue":[]}}),
             json!({"data":[]}),
         ] {
-            assert!(decode_queue(&empty).unwrap().is_empty());
+            assert!(decode_queue(empty).unwrap().1.is_empty());
         }
+    }
+
+    #[test]
+    fn only_a_current_running_claim_can_attribute_work_in_json_and_text() {
+        let mut rows = Vec::new();
+        for state in [
+            "queued",
+            "scheduled",
+            "paused",
+            "stalled",
+            "completed",
+            "unknown",
+            "running",
+        ] {
+            rows.push(json!({"id":state,"state":state,"workerNode":"old","step":3,
+                "progress":{"pct":45.0},"leaseExpiry":"2001-01-01T00:00:00Z","runId":"run"}));
+        }
+        let (raw, jobs) = decode_queue(json!({"data":{"jobs":rows}})).unwrap();
+        assert_eq!(jobs.last().unwrap().status, "stalled");
+        for (row, job) in raw["data"]["jobs"].as_array().unwrap().iter().zip(jobs) {
+            assert_eq!(row["runId"], "run");
+            assert_eq!(row["state"], job.status);
+            assert!(
+                row.get("workerNode").is_none()
+                    && row.get("progress").is_none()
+                    && row.get("step").is_none()
+            );
+            assert!(job.worker.is_empty() && job.effective_progress().is_none());
+        }
+        let (raw, jobs) = decode_queue(json!([{"id":"a","status":"running","worker":"device",
+            "leaseExpiry":"2999-01-01T00:00:00Z","step":7}]))
+        .unwrap();
+        assert_eq!(jobs[0].worker, "device");
+        assert_eq!(raw[0]["step"], 7);
+        assert!(decode_queue(json!({"queue":[],"data":{"jobs":[]}})).is_err());
     }
 
     #[test]
@@ -182,10 +317,10 @@ mod tests {
         assert!(check_inventory_scope(&devices, Some(" ONE ")).is_ok());
         assert!(check_inventory_scope(&devices, Some("two")).is_err());
         assert!(check_inventory_scope(&[], Some("one")).is_ok());
-        let jobs = decode_queue(&json!({"jobs":[
-            {"id":"a","status":"completed","gpu":"one","gpu_index":0},
-            {"id":"b","status":"completed","worker":"one","gpuIndex":1},
-            {"id":"c","status":"completed","device_id":"one"}
+        let (_, jobs) = decode_queue(json!({"jobs":[
+            {"id":"a","runId":"x","namespace":"gpu","status":"completed","gpu":"one","gpu_index":0},
+            {"id":"b","runId":"y","namespace":"gpu-jobs","status":"completed","device":"one","gpuIndex":1},
+            {"id":"c","runId":"z","namespace":"gpu","status":"completed","device_id":"one"}
         ]}))
         .unwrap();
         assert_eq!(jobs[0].gpu_index, Some(0));
@@ -195,6 +330,27 @@ mod tests {
         assert!(check_queue_scope(&jobs, Some("two"), None).is_err());
         assert!(check_queue_scope(&jobs, None, Some(GpuQueueStatus::Running)).is_err());
         assert!(check_queue_scope(&[GpuJob::default()], Some("one"), None).is_err());
+    }
+
+    #[test]
+    fn snapshots_require_distinct_scoped_executions() {
+        let row = GpuJob {
+            id: "job".into(),
+            namespace: "gpu".into(),
+            run_id: "run".into(),
+            ..GpuJob::default()
+        };
+        for (ns, run) in [("gpu", "run"), ("gpu", ""), ("", "run"), ("other", "run")] {
+            let mut next = row.clone();
+            next.namespace = ns.into();
+            next.run_id = run.into();
+            assert!(check_queue_scope(&[row.clone(), next], None, None).is_err());
+        }
+        let mut previous = row.clone();
+        previous.namespace = "gpu-jobs".into();
+        let mut retry = row.clone();
+        retry.run_id = "another".into();
+        check_queue_scope(&[row, previous, retry], None, None).unwrap();
     }
 
     #[test]

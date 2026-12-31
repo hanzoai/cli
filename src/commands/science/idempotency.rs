@@ -4,14 +4,18 @@ use super::{activity_state, compute_dedup_key, is_terminal_activity};
 use crate::commands::product::http_status_error;
 use crate::runtime::jobs::activity::{checked_status, execution, required, Pages, PAGE_LIMIT};
 use crate::runtime::jobs::{
-    workflow_activities_path, workflow_activity_path, workflow_namespace, DEFAULT_FLOW_NAMESPACE,
-    DEFAULT_WORKFLOW_NAMESPACE,
+    workflow_activities_path, workflow_activity_path, workflow_namespace, workflow_read_namespaces,
+    DEFAULT_FLOW_NAMESPACE, DEFAULT_WORKFLOW_NAMESPACE, LEGACY_GPU_NAMESPACE,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
+use futures_util::{stream, StreamExt};
 use serde_json::{Map, Value};
 
 pub(super) fn key_namespace(ns: &str) -> &str {
-    if workflow_namespace(ns) == DEFAULT_WORKFLOW_NAMESPACE {
+    if matches!(
+        workflow_namespace(ns),
+        DEFAULT_WORKFLOW_NAMESPACE | LEGACY_GPU_NAMESPACE
+    ) {
         DEFAULT_FLOW_NAMESPACE
     } else {
         ns
@@ -34,6 +38,144 @@ pub(super) fn reason(row: &Value) -> &'static str {
     }
 }
 
+pub(crate) fn activity_kind(row: &Value) -> Result<&str> {
+    if row["type"].is_string() {
+        required(row, &["/type", "/activityType/name"])
+    } else {
+        required(row, &["/type/name", "/activityType/name"])
+    }
+}
+
+fn hex_id(raw: &str, length: usize) -> bool {
+    raw.len() == length
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(super) fn science_id(id: &str) -> bool {
+    id.strip_prefix("science-")
+        .is_some_and(|suffix| hex_id(suffix, 64))
+}
+
+fn forced(logical: &str, digest: &str) -> bool {
+    logical
+        .strip_prefix("job-")
+        .and_then(|s| s.split_once('-'))
+        .is_some_and(|(time, suffix)| {
+            !time.is_empty()
+                && time.bytes().all(|b| b.is_ascii_digit())
+                && digest.get(..12) == Some(suffix)
+        })
+}
+
+fn generation(logical: &str, digest: &str, explicit: bool) -> bool {
+    let base = slot(digest, explicit);
+    logical == base
+        || (!explicit
+            && logical
+                .strip_prefix(&base)
+                .and_then(|s| s.strip_prefix("-g"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|n| {
+                    (2..=super::MAX_IDEMPOTENT_SLOTS).contains(&n)
+                        && logical == format!("{base}-g{n}")
+                }))
+}
+
+// The enclosing workflow owns these fields. Compare the complete readback
+// before removing them from the caller's receipt.
+fn strip_dispatch_metadata(input: &mut Map<String, Value>) {
+    for key in ["_submitter", "_stamp", "lease_key", "fencing_token"] {
+        input.remove(key);
+    }
+}
+
+fn receipt_row(mut row: Value) -> Value {
+    if row["input"]["kind"] == "command" && row["id"].as_str().is_some_and(science_id) {
+        // Placement is known, worker acceptance is a separate observation.
+        row["machine"] = row["input"]["target_machine"].clone();
+        row["machine_status"] = Value::from("assigned");
+        row["science_run_id"] = row["input"]["run_id"].clone();
+    }
+    if let Some(input) = row.get_mut("input").and_then(Value::as_object_mut) {
+        strip_dispatch_metadata(input);
+    }
+    row
+}
+
+// An explicit key intentionally does not hash the payload. Independently
+// compare the request after only the documented server transformations.
+fn check_payload(raw: &Value, requested: &Map<String, Value>, science: bool) -> Result<()> {
+    let mut worker = raw.as_object().context("missing worker input")?.clone();
+    let mut expected = requested.clone();
+    strip_dispatch_metadata(&mut worker);
+    worker.remove("_dedup_key");
+    expected.remove("_dedup_key");
+    worker.remove("submitted_at");
+    if science {
+        for k in ["target_machine", "target", "kind", "project", "run_id"] {
+            worker.remove(k);
+        }
+        ensure!(
+            worker
+                .remove("runtime_class")
+                .as_ref()
+                .and_then(Value::as_str)
+                == Some("kvm"),
+            "unconfirmed Science runtime class"
+        );
+        let target = expected.remove("target_machine");
+        ensure!(
+            target.as_ref().and_then(Value::as_str).unwrap_or("")
+                == raw.get("target").and_then(Value::as_str).unwrap_or(""),
+            "Science requested target changed"
+        );
+        expected.remove("by");
+        let command = expected
+            .remove("command")
+            .context("missing requested command")?;
+        let command = command
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("empty command")?;
+        expected.insert("command".into(), Value::from(command));
+        expected
+            .entry("max_compute_seconds")
+            .or_insert_with(|| Value::from(1800));
+        if let Some(index) = expected.get("gpu_index") {
+            ensure!(index.as_u64().is_some_and(|n| n <= 63), "invalid GPU index");
+        }
+        if let Some(floor) = expected.get_mut("min_memory_gb") {
+            let n = floor
+                .as_f64()
+                .filter(|n| *n > 0.0 && *n <= (u64::MAX >> 30) as f64)
+                .context("invalid requested memory floor")?;
+            *floor = Value::from(n.ceil() as u64);
+        }
+        if !expected.contains_key("required_backend") {
+            let assigned = worker.remove("required_backend");
+            ensure!(
+                matches!(
+                    assigned.as_ref().and_then(Value::as_str),
+                    Some("CUDA" | "NVFP4" | "METAL" | "ROCM" | "VULKAN")
+                ),
+                "unconfirmed assigned GPU backend"
+            );
+        }
+    } else {
+        // Earlier Tasks rows could carry the caller's explicit key directly.
+        // It was checked, when present, during the prior identity lookup.
+        worker.remove("idempotency_key");
+    }
+    ensure!(
+        expected == worker,
+        "original command or policy differs. Reconcile the prior execution"
+    );
+    Ok(())
+}
+
 type Execution = (String, String);
 
 struct Lookup<'a> {
@@ -42,14 +184,19 @@ struct Lookup<'a> {
     kind: &'a str,
     key: Option<&'a str>,
     primary: &'a str,
-    alternate: Option<String>,
+    aliases: Vec<String>,
+    prior_names: &'a [String],
+    prior_digests: Vec<String>,
     listed: std::collections::HashMap<Execution, Value>,
     pages: Pages,
 }
 
 fn same_attempt(left: &Value, right: &Value) -> bool {
-    left["id"] == right["id"]
+    left["namespace"] == right["namespace"]
+        && left["id"] == right["id"]
         && left["runId"] == right["runId"]
+        && required(left, &["/taskQueue", "/task_queue"]).ok()
+            == required(right, &["/taskQueue", "/task_queue"]).ok()
         && left["attempt"] == right["attempt"]
         && activity_state(left) == activity_state(right)
         && left["input"] == right["input"]
@@ -84,53 +231,150 @@ impl<'a> Lookup<'a> {
         key: Option<&'a str>,
         primary: &'a str,
     ) -> Self {
-        // Old explicit keys hashed the caller's spelling before the runtime
-        // resolved the namespace. Both slots must agree with the same listing.
-        let alternate = key
-            .filter(|_| workflow_namespace(ns) == DEFAULT_WORKFLOW_NAMESPACE)
-            .map(|key| {
-                compute_dedup_key(
-                    DEFAULT_WORKFLOW_NAMESPACE,
-                    queue,
-                    kind,
-                    &Map::new(),
-                    Some(key),
-                )
-            });
-        Self {
+        let mut lookup = Self {
             ns,
             queue,
             kind,
             key,
             primary,
-            alternate,
+            aliases: Vec::new(),
+            prior_names: &[],
+            prior_digests: Vec::new(),
             listed: Default::default(),
             pages: Pages::default(),
+        };
+        if key.is_some() {
+            lookup.index_aliases(&Map::new());
+        }
+        lookup
+    }
+
+    // The namespace and the task queue used to be hashed independently.
+    // Compare the historic spellings only for shared GPU targets. Never
+    // collapse two devices, priorities, controls or activity types.
+    fn index_aliases(&mut self, input: &Map<String, Value>) {
+        if key_namespace(self.ns) != DEFAULT_FLOW_NAMESPACE {
+            return;
+        }
+        let names = [
+            DEFAULT_FLOW_NAMESPACE,
+            DEFAULT_WORKFLOW_NAMESPACE,
+            LEGACY_GPU_NAMESPACE,
+        ];
+        let targeted = [self.queue];
+        let queues: &[&str] = if names.contains(&self.queue) {
+            &names
+        } else {
+            &targeted
+        };
+        for namespace in names {
+            for queue in queues {
+                let digest = compute_dedup_key(namespace, queue, self.kind, input, self.key);
+                if digest != self.primary && !self.aliases.contains(&digest) {
+                    self.aliases.push(digest);
+                }
+            }
         }
     }
 
-    // Hash the original request. Stored inputs may also carry server stamps.
     fn with_legacy_input(mut self, input: &Map<String, Value>) -> Self {
-        if self.key.is_none() && workflow_namespace(self.ns) == DEFAULT_WORKFLOW_NAMESPACE {
-            self.alternate = Some(compute_dedup_key(
-                DEFAULT_WORKFLOW_NAMESPACE,
-                self.queue,
-                self.kind,
-                input,
-                None,
-            ));
+        if self.key.is_none() {
+            self.index_aliases(input);
         }
         self
+    }
+
+    // A current display name is not proof of historical ownership. Check old
+    // slots through the normal paginated lookup, but never attach by name.
+    fn with_prior_names(mut self, names: &'a [String], input: &Map<String, Value>) -> Self {
+        if names.is_empty() {
+            return self;
+        }
+        self.prior_names = names;
+        let mut old = if self.key.is_some() {
+            Map::new()
+        } else {
+            input.clone()
+        };
+        for name in names {
+            let queue = format!("gpu:{name}");
+            old.insert("target_machine".into(), Value::from(name.as_str()));
+            for ns in [
+                DEFAULT_FLOW_NAMESPACE,
+                DEFAULT_WORKFLOW_NAMESPACE,
+                LEGACY_GPU_NAMESPACE,
+            ] {
+                self.prior_digests
+                    .push(compute_dedup_key(ns, &queue, self.kind, &old, self.key));
+            }
+        }
+        self
+    }
+
+    fn slots(&self) -> impl Iterator<Item = &str> {
+        // plan() allocates only from the last digest, the current primary.
+        self.prior_digests
+            .iter()
+            .map(String::as_str)
+            .chain(self.digests())
+    }
+
+    fn digests(&self) -> impl Iterator<Item = &str> {
+        self.aliases
+            .iter()
+            .map(String::as_str)
+            .chain([self.primary])
+    }
+
+    // Science keeps the original placement request separate from its chosen
+    // device. Its logical slot is in input.run_id, never the Tasks runId.
+    fn science_binding(&self, row: &Value, logical: &str, prior: bool) -> Result<()> {
+        let (id, run) = execution(row)?;
+        let input = &row["input"];
+        let device = required(input, &["/target_machine"])?;
+        let actual_queue = required(row, &["/taskQueue", "/task_queue"])?;
+        let target = input
+            .get("target")
+            .map(|t| t.as_str().context("invalid Science target"))
+            .transpose()?
+            .unwrap_or("");
+        let project = input
+            .get("project")
+            .map(|s| s.as_str().context("invalid Science project"))
+            .transpose()?
+            .unwrap_or("");
+        ensure!(
+            !prior || matches!(project, "" | "default"),
+            "reconcile this Science execution in its original project"
+        );
+        ensure!(
+            workflow_namespace(self.ns) == DEFAULT_WORKFLOW_NAMESPACE
+                && id == run
+                && science_id(id)
+                && input["kind"] == "command"
+                && input["run_id"] == logical
+                && input["_dedup_key"] == self.primary
+                && activity_kind(row)? == self.kind
+                && matches!(self.kind, "hanzod.run" | "research.bench"),
+            "unconfirmed Science command identity"
+        );
+        ensure!(
+            super::selection::device_id(device)
+                && actual_queue.strip_prefix("gpu:") == Some(device)
+                && if self.queue == DEFAULT_WORKFLOW_NAMESPACE {
+                    target.is_empty() && input.get("gpu_index").is_none()
+                } else {
+                    self.queue == actual_queue && target == device
+                },
+            "Science placement differs from the requested target"
+        );
+        Ok(())
     }
 
     fn matching(&self, row: &Value) -> Result<Option<Value>> {
         let (id, run) = execution(row)?;
         let queue = required(row, &["/taskQueue", "/task_queue"])?;
-        let kind = if row["type"].is_string() {
-            required(row, &["/type", "/activityType/name"])?
-        } else {
-            required(row, &["/type/name", "/activityType/name"])?
-        };
+        let kind = activity_kind(row)?;
         let input = &row["input"];
         let digest = input
             .get("_dedup_key")
@@ -138,22 +382,119 @@ impl<'a> Lookup<'a> {
             .transpose()?;
         let explicit = self.key.is_some();
         let suffix = if explicit { "-r" } else { "-g" };
-        for expected in [Some(self.primary), self.alternate.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if retry_of(id, &slot(expected, explicit), suffix) {
+        let logical = input.get("run_id").and_then(Value::as_str);
+        let science = id.starts_with("science-") || input["kind"] == "command";
+        for expected in self.slots() {
+            let base = slot(expected, explicit);
+            if retry_of(id, &base, suffix) {
                 ensure!(
-                    id == run && digest == Some(expected),
+                    id == run && digest == Some(expected) && !science,
                     "activity conflicts with its deterministic slot"
                 );
             }
+            if logical.is_some_and(|s| retry_of(s, &base, suffix)) {
+                ensure!(
+                    science && digest == Some(expected),
+                    "activity conflicts with its Science slot"
+                );
+            }
+        }
+        let keyed = digest.is_some_and(|d| self.digests().any(|known| known == d));
+        if science && keyed {
+            let logical = logical.context("missing Science slot")?;
+            let digest = digest.context("missing Science digest")?;
+            let checked = checked_status(row, self.ns, id, run)?;
+            if forced(logical, digest) {
+                // --force-new is outside the ordinary generation sequence.
+                ensure!(
+                    is_terminal_activity(&checked),
+                    "matching forced job is in flight. Reconcile its original ID"
+                );
+                return Ok(None);
+            }
+            ensure!(
+                digest == self.primary && generation(logical, digest, explicit),
+                "Science command has an unexpected logical slot"
+            );
+            self.science_binding(row, logical, true)?;
+            return Ok(Some(checked));
         }
 
-        let keyed =
-            digest.is_some_and(|d| d == self.primary || Some(d) == self.alternate.as_deref());
-        if queue != self.queue || kind != self.kind {
+        let named = queue != self.queue
+            && queue.strip_prefix("gpu:").is_some_and(|old| {
+                self.prior_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(old))
+                    || queue.eq_ignore_ascii_case(self.queue)
+            });
+        let historic = digest.is_some_and(|d| self.prior_digests.iter().any(|old| old == d));
+        ensure!(
+            !historic || (named && kind == self.kind),
+            "historical GPU activity scope changed"
+        );
+        if named && kind == self.kind && !explicit {
+            // Compare the same implicit request across a spelling change,
+            // including older rows without a stored digest. Terminal implicit
+            // jobs remain history and never become the selected execution.
+            let mut payload = input
+                .as_object()
+                .context("missing historical activity input")?
+                .clone();
+            let id_target = self
+                .queue
+                .strip_prefix("gpu:")
+                .context("missing linked target")?;
+            payload.insert("target_machine".into(), Value::from(id_target));
+            if historic
+                || compute_dedup_key(key_namespace(self.ns), self.queue, kind, &payload, None)
+                    == self.primary
+            {
+                let checked = checked_status(row, self.ns, id, run)?;
+                ensure!(
+                    is_terminal_activity(&checked),
+                    "a matching job used a device name. Reconcile its original ID"
+                );
+                return Ok(Some(checked));
+            }
+        }
+        let shared = |q: &str| {
+            matches!(
+                q,
+                DEFAULT_FLOW_NAMESPACE | DEFAULT_WORKFLOW_NAMESPACE | LEGACY_GPU_NAMESPACE
+            )
+        };
+        let same_destination = queue == self.queue
+            || (key_namespace(self.ns) == DEFAULT_FLOW_NAMESPACE
+                && shared(queue)
+                && shared(self.queue));
+        if !same_destination || kind != self.kind {
             ensure!(!keyed, "prior activity scope disagrees with request");
+            // Older clients chose a device before hashing an unpinned request.
+            // Never turn its retry into a second job on the shared queue.
+            if let Some(key) = self.key.filter(|_| {
+                kind == self.kind
+                    && (shared(self.queue) || named)
+                    && !shared(queue)
+                    && key_namespace(self.ns) == DEFAULT_FLOW_NAMESPACE
+            }) {
+                let prior_target = historic
+                    || input.get("idempotency_key").and_then(Value::as_str) == Some(key)
+                    || digest.is_some_and(|d| {
+                        [
+                            DEFAULT_FLOW_NAMESPACE,
+                            DEFAULT_WORKFLOW_NAMESPACE,
+                            LEGACY_GPU_NAMESPACE,
+                        ]
+                        .iter()
+                        .any(|namespace| {
+                            d == compute_dedup_key(namespace, queue, kind, &Map::new(), Some(key))
+                        })
+                    });
+                ensure!(
+                    !prior_target,
+                    "this key already names a device job. Reconcile the original target"
+                );
+            }
             return Ok(None);
         }
         let payload = input
@@ -172,10 +513,12 @@ impl<'a> Lookup<'a> {
                 "conflicting prior activity key"
             );
         } else if !keyed
-            && compute_dedup_key(key_namespace(self.ns), queue, kind, payload, None) != self.primary
+            && compute_dedup_key(key_namespace(self.ns), self.queue, kind, payload, None)
+                != self.primary
         {
             return Ok(None);
         }
+        ensure!(!science, "Science command lacks a verified slot");
         Ok(Some(checked_status(row, self.ns, id, run)?))
     }
 
@@ -214,10 +557,26 @@ impl<'a> Lookup<'a> {
         );
         let base = slot(self.primary, explicit);
         let mut checks = Vec::new();
+        // A logical slot can have only one occupant, even if one of them
+        // uses the pre-cutover physical ID. Verify every occupied Science
+        // slot by physical ID as well as checking for a direct Tasks job.
+        let mut occupied = std::collections::HashMap::new();
+        for (execution, row) in &self.listed {
+            let logical = if science_id(&execution.0) {
+                checks.push(execution.clone());
+                required(row, &["/input/run_id"])?
+            } else {
+                execution.0.as_str()
+            };
+            ensure!(
+                occupied.insert(logical, row).is_none(),
+                "ambiguous logical slot, reconcile existing jobs"
+            );
+        }
         let mut next = base.clone();
         if explicit {
             checks.push((base.clone(), base));
-            if let Some(digest) = self.alternate.as_deref() {
+            for digest in self.aliases.iter().chain(&self.prior_digests) {
                 let other = slot(digest, true);
                 checks.push((other.clone(), other));
             }
@@ -225,7 +584,7 @@ impl<'a> Lookup<'a> {
             // Implicit keys reuse inflight work but can start a new generation
             // after terminal jobs. Check the occupied prefix and first gap for
             // both spellings. Only the canonical namespace supplies a new ID.
-            for digest in self.alternate.as_deref().into_iter().chain([self.primary]) {
+            for digest in self.slots() {
                 let base = slot(digest, false);
                 for n in 1..=super::MAX_IDEMPOTENT_SLOTS {
                     next = if n == 1 {
@@ -235,7 +594,10 @@ impl<'a> Lookup<'a> {
                     };
                     let identity = (next.clone(), next.clone());
                     checks.push(identity.clone());
-                    if !self.listed.get(&identity).is_some_and(is_terminal_activity) {
+                    if !occupied
+                        .get(next.as_str())
+                        .is_some_and(|row| is_terminal_activity(row))
+                    {
                         break;
                     }
                     ensure!(
@@ -257,9 +619,23 @@ impl<'a> Lookup<'a> {
         })
     }
 
+    fn request_plan(&self, input: &Map<String, Value>) -> Result<Plan> {
+        let plan = self.plan()?;
+        for (execution, row) in &self.listed {
+            let science = science_id(&execution.0);
+            if science || plan.prior.as_ref() == Some(execution) {
+                check_payload(&row["input"], input, science)?;
+            }
+        }
+        Ok(plan)
+    }
+
     fn reconcile(&self, execution: &Execution, response: Result<Value>) -> Result<Option<Value>> {
         let path = workflow_activity_path(self.ns, &execution.0, &execution.1);
-        let listed = self.listed.get(execution);
+        let listed = self
+            .listed
+            .get(execution)
+            .filter(|row| row["namespace"] == workflow_namespace(self.ns));
         match response {
             Err(err) if absent(&err, &path) && listed.is_none() => Ok(None),
             Err(err) => Err(err.context("prior activity unresolved, dispatch stopped")),
@@ -282,7 +658,7 @@ impl<'a> Lookup<'a> {
 // StartActivityWithOptions returns an activity in both the created and
 // request-ID replay cases. The response carries no creation bit. A scheduled
 // attempt 1, an advanced state, or different prior inputs cannot resolve that.
-pub(super) fn acknowledge(
+fn acknowledge(
     raw: &Value,
     ns: &str,
     queue: &str,
@@ -291,13 +667,22 @@ pub(super) fn acknowledge(
     digest: &str,
     requested: (&str, &str),
 ) -> Result<Map<String, Value>> {
-    let lookup = Lookup::new(ns, queue, kind, key, digest);
-    let row = lookup
-        .matching(raw)?
-        .context("unmatched workflow acknowledgement")?;
+    let row = if science_id(requested.0) {
+        ensure!(
+            activity_kind(raw)? == kind,
+            "unexpected Science activity type"
+        );
+        checked_status(raw, ns, requested.0, requested.1)?
+    } else {
+        Lookup::new(ns, queue, kind, key, digest)
+            .matching(raw)?
+            .context("unmatched workflow acknowledgement")?
+    };
+    let row = receipt_row(row);
     ensure!(
         row["id"] == requested.0
             && row["runId"] == requested.1
+            && required(&row, &["/taskQueue", "/task_queue"])? == queue
             && row["input"]["_dedup_key"] == digest,
         "unconfirmed workflow execution or digest"
     );
@@ -325,517 +710,144 @@ pub(super) fn acknowledge(
     Ok(out)
 }
 
+// POST confirms submission only by naming the job. The IAM-scoped Tasks
+// readback must independently carry this exact request and execution.
+fn science_receipt(
+    raw: &Value,
+    (logical, physical): (&str, &str),
+    queue: &str,
+    kind: &str,
+    key: Option<&str>,
+    digest: &str,
+    input: &Map<String, Value>,
+) -> Result<Map<String, Value>> {
+    ensure!(
+        hex_id(digest, 64)
+            && input.get("_dedup_key").and_then(Value::as_str) == Some(digest)
+            && (generation(logical, digest, key.is_some()) || forced(logical, digest)),
+        "invalid Science command slot"
+    );
+    let lookup = Lookup::new(DEFAULT_WORKFLOW_NAMESPACE, queue, kind, key, digest);
+    lookup.science_binding(raw, logical, false)?;
+    check_payload(&raw["input"], input, true)?;
+    let assigned = required(raw, &["/taskQueue", "/task_queue"])?;
+    acknowledge(
+        raw,
+        DEFAULT_WORKFLOW_NAMESPACE,
+        assigned,
+        kind,
+        key,
+        digest,
+        (physical, physical),
+    )
+}
+
 pub(super) async fn prior(
     seam: &super::Seam,
     ns: &str,
-    queue: &str,
+    (queue, prior_names): (&str, &[String]),
     kind: &str,
     key: Option<&str>,
     primary: &str,
     input: &Map<String, Value>,
 ) -> Result<(String, Option<Value>)> {
-    let mut lookup = Lookup::new(ns, queue, kind, key, primary).with_legacy_input(input);
-    let path = workflow_activities_path(ns);
-    let mut query = vec!["pageSize=100".to_string()];
-    for _ in 0..PAGE_LIMIT {
-        let page = seam
-            .send_json(
-                super::Method::GET,
-                &path,
-                &query,
-                None,
-                "check prior gpu queue jobs",
-            )
-            .await?;
-        let cursor = lookup.page(&page)?;
-        if cursor.is_empty() {
-            let plan = lookup.plan()?;
-            let mut existing = None;
-            for execution in &plan.checks {
-                let path = workflow_activity_path(ns, &execution.0, &execution.1);
-                let response = seam
-                    .send_json(
-                        super::Method::GET,
-                        &path,
-                        &[],
-                        None,
-                        "check prior gpu queue activity",
-                    )
-                    .await;
-                let prior = lookup.reconcile(execution, response)?;
-                if plan.prior.as_ref() == Some(execution) {
-                    existing = prior;
+    let mut lookup = Lookup::new(ns, queue, kind, key, primary)
+        .with_legacy_input(input)
+        .with_prior_names(prior_names, input);
+    // A page cursor belongs to exactly one namespace. Only the read side
+    // visits the pre-cutover history, with a fresh cursor for each location.
+    for source in workflow_read_namespaces(key_namespace(ns)) {
+        lookup.ns = source;
+        lookup.pages = Pages::default();
+        let path = workflow_activities_path(source);
+        let mut query = vec!["pageSize=100".to_owned()];
+        for page_no in 1..=PAGE_LIMIT {
+            let page = seam
+                .send_json(
+                    super::Method::GET,
+                    &path,
+                    &query,
+                    None,
+                    "check prior GPU jobs",
+                )
+                .await?;
+            let cursor = lookup.page(&page)?;
+            if cursor.is_empty() {
+                break;
+            }
+            ensure!(
+                page_no < PAGE_LIMIT,
+                "prior activity scan incomplete, dispatch stopped"
+            );
+            query.truncate(1);
+            query.push(format!("cursor={cursor}"));
+        }
+    }
+    let plan = lookup.request_plan(input)?;
+    let mut existing = None;
+    for source in workflow_read_namespaces(key_namespace(ns)) {
+        lookup.ns = source;
+        // Bound concurrent reads. A single ambiguous or unavailable exact
+        // slot aborts the operation before the one permitted POST.
+        let mut reads = stream::iter(plan.checks.iter().cloned().map(|execution| async move {
+            let path = workflow_activity_path(source, &execution.0, &execution.1);
+            let response = seam
+                .send_json(
+                    super::Method::GET,
+                    &path,
+                    &[],
+                    None,
+                    "check prior GPU activity",
+                )
+                .await;
+            (execution, response)
+        }))
+        .buffered(4);
+        while let Some((execution, response)) = reads.next().await {
+            let checked = lookup.reconcile(&execution, response)?;
+            if let Some(row) = checked {
+                if plan.prior.as_ref() == Some(&execution) {
+                    ensure!(
+                        existing.is_none(),
+                        "multiple prior GPU executions, dispatch stopped"
+                    );
+                    existing = Some(row);
                 }
             }
-            return Ok((plan.slot, existing));
         }
-        // IAM filtering may leave an empty page with an opaque continuation.
-        query.truncate(1);
-        query.push(format!("cursor={cursor}"));
     }
-    bail!("prior activity scan incomplete, dispatch stopped")
+    ensure!(
+        plan.prior.is_some() == existing.is_some(),
+        "unconfirmed execution, dispatch stopped"
+    );
+    Ok((plan.slot, existing.map(receipt_row)))
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::commands::product::HttpStatusError;
-    use serde_json::json;
 
-    const QUEUE: &str = "runs";
-    const KIND: &str = "research.bench";
-    const KEY: &str = "eval-gpqa-1";
-
-    fn digest(ns: &str) -> String {
-        compute_dedup_key(ns, QUEUE, KIND, &Map::new(), Some(KEY))
-    }
-
-    // Reduced Tasks StandaloneActivity fields used by a keyed dispatch.
-    fn activity(digest: &str, status: &str) -> Value {
-        let id = format!("idem-{}", &digest[..16]);
-        json!({
-            "execution": {"workflowId": id, "runId": id},
-            "type": {"name": KIND}, "taskQueue": QUEUE, "status": status, "attempt": 1,
-            "input": {"_dedup_key": digest}
-        })
-    }
-
-    #[test]
-    fn only_a_native_missing_activity_at_the_requested_path_is_absent() {
-        let path = workflow_activity_path("runs", "job-1", "run-1");
-        for (status, detail, expected) in [
-            (404, "activity not found", true),
-            (404, "404 page not found", false),
-            (404, "not found", false),
-            (403, "activity not found", false),
-            (405, "activity not found", false),
-            (501, "activity not found", false),
-            (503, "activity not found", false),
-        ] {
-            let err = anyhow::Error::new(HttpStatusError {
-                path: path.clone(),
-                status,
-                detail: detail.into(),
-                hint: None,
-            })
-            .context("read prior activity");
-            assert_eq!(absent(&err, &path), expected);
-            assert!(!absent(
-                &err,
-                &workflow_activity_path("runs", "job-2", "run-2")
-            ));
-        }
-        assert!(!absent(&anyhow::anyhow!("activity not found"), &path));
-    }
-
-    #[test]
-    fn aliases_share_a_new_slot_and_prior_disagreement_stops_dispatch() {
-        let primary = digest("runs");
-        let legacy = digest("gpu-jobs");
-        assert_ne!(primary, legacy);
-        for ns in ["runs", "gpu-jobs"] {
-            assert_eq!(
-                workflow_activities_path(ns),
-                workflow_activities_path("runs")
-            );
-            assert_eq!(digest(key_namespace(ns)), primary);
-            let mut lookup = Lookup::new(ns, QUEUE, KIND, Some(KEY), &primary);
-            assert_eq!(lookup.alternate.as_ref(), Some(&legacy));
-            let slot = format!("idem-{}", &legacy[..16]);
-            let active = activity(&legacy, "ACTIVITY_TASK_STATE_STARTED");
-            lookup
-                .page(&json!({"activities":[active],"nextCursor":"a"}))
-                .unwrap();
-            assert_eq!(lookup.plan().unwrap().prior, Some((slot.clone(), slot)));
-            lookup.page(&json!({"activities":[activity(&primary,"ACTIVITY_TASK_STATE_FAILED")],"nextCursor":""})).unwrap();
-            assert!(lookup.plan().is_err());
-        }
-        assert_eq!(key_namespace("custom"), "custom");
-        assert!(
-            Lookup::new("custom", QUEUE, KIND, Some(KEY), &digest("custom"))
-                .alternate
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn bound_terminal_attempt_is_reused_even_after_failure() {
-        let primary = digest("runs");
-        let slot = format!("idem-{}", &primary[..16]);
-        for status in super::super::TERMINAL_ACTIVITY_STATES {
-            let mut lookup = Lookup::new("runs", QUEUE, KIND, Some(KEY), &primary);
-            let original = activity(&primary, status);
-            lookup
-                .page(&json!({"activities":[original],"nextCursor":""}))
-                .unwrap();
-            let identity = lookup.plan().unwrap().prior.unwrap();
-            let row = lookup.reconcile(&identity, Ok(original)).unwrap().unwrap();
-            assert_eq!(row["id"], slot);
-            assert_eq!(row["runId"], slot);
-            assert_eq!(activity_state(&row), *status);
-            assert_eq!(
-                reason(&row),
-                if *status == "ACTIVITY_TASK_STATE_COMPLETED" {
-                    "reused_completed_idempotent_result"
-                } else {
-                    "reused_terminal_idempotent_activity"
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn duplicate_display_preserves_prior_status_and_only_its_budget() {
-        use super::super::{format_dedup_attachment, DedupAttachmentMeta};
-        let primary = digest("runs");
-        let mut row = activity(&primary, "ACTIVITY_TASK_STATE_FAILED");
-        let meta = DedupAttachmentMeta {
-            queue: QUEUE,
-            machine_name: "any",
-            machine_status: "online",
-            dedup_key: &primary,
-            dedup_reason: reason(&row),
-            client_wait_timeout_seconds: None,
-        };
-        let attachment = format_dedup_attachment(row.clone(), &meta);
-        assert!(attachment["worker_budget_seconds"].is_null());
-        assert!(attachment.get("scheduleToCloseTimeout").is_none());
-        assert_eq!(attachment["id"], row["execution"]["workflowId"]);
-        assert_eq!(attachment["status"], row["status"]);
-        assert!(attachment["next_action"]
-            .as_str()
-            .unwrap()
-            .contains("--force-new"));
-        row["input"]["max_compute_seconds"] = json!(600);
-        row["scheduleToCloseTimeout"] = json!("24h");
-        let with_budget = format_dedup_attachment(row, &meta);
-        assert_eq!(with_budget["worker_budget_seconds"], 600);
-        assert_eq!(with_budget["scheduleToCloseTimeout"], "24h");
-    }
-
-    #[test]
-    fn filtered_pages_and_legacy_job_ids_retain_the_original_execution() {
-        let primary = digest("runs");
-        let mut lookup = Lookup::new("runs", QUEUE, KIND, Some(KEY), &primary);
-        let page = json!({"activities": [], "nextCursor": "job-1|run-1"});
-        assert_eq!(lookup.page(&page).unwrap(), "job-1|run-1");
-        let last = json!({"activities": [{
-            "activity_id":"job-2", "run_id":"run-2", "type":KIND, "attempt":1,
-            "status":"ACTIVITY_TASK_STATE_CANCELED", "taskQueue": QUEUE,
-            "input":{"idempotency_key":KEY}
-        }], "nextCursor":""});
-        assert_eq!(lookup.page(&last).unwrap(), "");
-        let identity = lookup.plan().unwrap().prior.unwrap();
-        let row = lookup
-            .reconcile(&identity, Ok(last["activities"][0].clone()))
-            .unwrap()
-            .unwrap();
-        let row = super::super::format_dedup_attachment(
-            row,
-            &super::super::DedupAttachmentMeta {
-                queue: QUEUE,
-                machine_name: "any",
-                machine_status: "online",
-                dedup_key: &primary,
-                dedup_reason: "reused_terminal_idempotent_activity",
-                client_wait_timeout_seconds: None,
-            },
-        );
-        assert_eq!(row["run_id"], "run-2");
-        assert_eq!(row["activity_id"], "job-2");
-        assert_eq!(row["id"], "job-2");
-        assert_eq!(row["runId"], "run-2");
-        assert_eq!(reason(&row), "reused_terminal_idempotent_activity");
-    }
-
-    #[test]
-    fn truncated_lists_and_conflicting_or_incomplete_attempts_are_not_absence() {
-        let primary = digest("runs");
-        let slot = format!("idem-{}", &primary[..16]);
-        let mut lookup = Lookup::new("runs", QUEUE, KIND, Some(KEY), &primary);
-        for page in [
-            json!({}),
-            json!({"activities":[]}),
-            json!({"activities":[{}],"nextCursor":""}),
-            json!({"activities":null,"nextCursor":""}),
-            json!({"activities":[],"nextCursor":null}),
-        ] {
-            assert!(lookup.page(&page).is_err());
-        }
-        let page = json!({"activities":[], "nextCursor":"job-1|run-1"});
-        lookup.page(&page).unwrap();
-        assert!(lookup.page(&page).is_err());
-        let original = activity(&primary, "ACTIVITY_TASK_STATE_FAILED");
-        lookup
-            .page(&json!({"activities":[original],"nextCursor":""}))
-            .unwrap();
-        for path in [
-            "/execution/runId",
-            "/execution/workflowId",
-            "/type/name",
-            "/taskQueue",
-            "/status",
-            "/input/_dedup_key",
-        ] {
-            let mut row = activity(&primary, "ACTIVITY_TASK_STATE_FAILED");
-            *row.pointer_mut(path).unwrap() = json!("mismatch");
-            assert!(lookup
-                .reconcile(&(slot.clone(), slot.clone()), Ok(row))
-                .is_err());
-        }
-    }
-    fn missing(ns: &str, execution: &Execution) -> anyhow::Error {
-        HttpStatusError {
-            path: workflow_activity_path(ns, &execution.0, &execution.1),
-            status: 404,
-            detail: "activity not found".into(),
-            hint: None,
-        }
-        .into()
-    }
-
-    #[test]
-    fn a_later_retry_blocks_even_with_the_exact_base_record() {
-        let primary = digest("runs");
-        let failed = activity(&primary, "ACTIVITY_TASK_STATE_FAILED");
-        for suffix in ["r2", "r3"] {
-            let mut lookup = Lookup::new("runs", QUEUE, KIND, Some(KEY), &primary);
-            let retry = format!("{}-{suffix}", slot(&primary, true));
-            let mut next = activity(&primary, "ACTIVITY_TASK_STATE_STARTED");
-            next["execution"] = json!({"workflowId":retry,"runId":retry});
-            for page in [
-                json!({"activities":[failed],"nextCursor":"one"}),
-                json!({"activities":[],"nextCursor":"two"}),
-                json!({"activities":[next],"nextCursor":""}),
-            ] {
-                lookup.page(&page).unwrap();
-            }
-            assert!(lookup.plan().is_err());
-        }
-    }
-
-    #[test]
-    fn exact_list_and_get_must_agree_on_identity_attempt_status_and_input() {
-        let primary = digest("runs");
-        let mut lookup = Lookup::new("runs", QUEUE, KIND, Some(KEY), &primary);
-        let row = activity(&primary, "ACTIVITY_TASK_STATE_STARTED");
-        let slot = slot(&primary, true);
-        let identity = (slot.clone(), slot);
-        assert!(lookup.reconcile(&identity, Ok(row.clone())).is_err());
-        assert!(lookup
-            .reconcile(&identity, Err(missing("runs", &identity)))
-            .unwrap()
-            .is_none());
-        lookup
-            .page(&json!({"activities":[row,row],"nextCursor":""}))
-            .unwrap();
-        assert_eq!(lookup.plan().unwrap().prior, Some(identity.clone()));
-        assert!(lookup
-            .reconcile(&identity, Err(missing("runs", &identity)))
-            .is_err());
-        assert!(lookup
-            .reconcile(&identity, Ok(row.clone()))
-            .unwrap()
-            .is_some());
-        for (field, value) in [
-            ("attempt", json!(2)),
-            ("attempt", Value::Null),
-            ("status", json!("ACTIVITY_TASK_STATE_COMPLETED")),
-            ("run_id", json!("another")),
-            (
-                "input",
-                json!({"_dedup_key":primary,"max_compute_seconds":600}),
-            ),
-        ] {
-            let mut other = row.clone();
-            other[field] = value;
-            assert!(lookup.reconcile(&identity, Ok(other.clone())).is_err());
-            assert!(lookup
-                .page(&json!({"activities":[other],"nextCursor":""}))
-                .is_err());
-        }
-    }
-
-    #[test]
-    fn implicit_jobs_reuse_only_active_attempts_and_require_a_real_empty_slot() {
-        let primary = compute_dedup_key("runs", QUEUE, KIND, &Map::new(), None);
-        let mut lookup = Lookup::new("runs", QUEUE, KIND, None, &primary);
-        let base = slot(&primary, false);
-        let mut prior = activity(&primary, "ACTIVITY_TASK_STATE_FAILED");
-        prior["execution"] = json!({"workflowId":base,"runId":base});
-        lookup
-            .page(&json!({"activities":[prior],"nextCursor":"first"}))
-            .unwrap();
-        lookup
-            .page(&json!({"activities":[],"nextCursor":"next"}))
-            .unwrap();
-        let plan = lookup.plan().unwrap();
-        assert!(plan.prior.is_none());
-        assert_eq!(plan.slot, format!("{base}-g2"));
-        assert!(lookup
-            .reconcile(&plan.checks[0], Ok(prior))
-            .unwrap()
-            .is_some());
-        let gap = &plan.checks[1];
-        assert!(lookup
-            .reconcile(gap, Err(missing("runs", gap)))
-            .unwrap()
-            .is_none());
-        assert!(lookup.reconcile(gap, Err(missing("custom", gap))).is_err());
-        let active = json!({"activity_id":"job-2","run_id":"run-2","status":"ACTIVITY_TASK_STATE_STARTED",
-            "task_queue":QUEUE,"type":KIND,"input":{},"attempt":1});
-        lookup
-            .page(&json!({"activities":[active],"nextCursor":""}))
-            .unwrap();
-        let plan = lookup.plan().unwrap();
-        let actual = ("job-2".into(), "run-2".into());
-        assert_eq!(plan.prior.as_ref(), Some(&actual));
-        assert!(plan.checks.contains(&actual));
-        assert!(lookup.reconcile(&actual, Ok(active)).unwrap().is_some());
-    }
-
-    #[test]
-    fn implicit_namespace_aliases_check_both_digests_and_allocate_only_one_slot() {
-        let mut input = Map::new();
-        let primary = compute_dedup_key(DEFAULT_FLOW_NAMESPACE, QUEUE, KIND, &input, None);
-        let old = compute_dedup_key(DEFAULT_WORKFLOW_NAMESPACE, QUEUE, KIND, &input, None);
-        assert_ne!(primary, old);
-        input.insert("_dedup_key".into(), json!(primary));
-        for ns in [DEFAULT_FLOW_NAMESPACE, DEFAULT_WORKFLOW_NAMESPACE] {
-            let canonical = compute_dedup_key(key_namespace(ns), QUEUE, KIND, &input, None);
-            assert_eq!(canonical, primary);
-            let lookup = Lookup::new(ns, QUEUE, KIND, None, &canonical).with_legacy_input(&input);
-            assert_eq!(lookup.alternate.as_ref(), Some(&old));
-            let plan = lookup.plan().unwrap();
-            assert_eq!(plan.slot, slot(&primary, false));
-            assert_eq!(plan.checks.len(), 2);
-            for digest in [&old, &primary] {
-                let id = slot(digest, false);
-                assert!(plan.checks.contains(&(id.clone(), id)));
-            }
-        }
-    }
-
-    #[test]
-    fn implicit_slots_reject_scope_and_digest_conflicts() {
-        let primary = compute_dedup_key("runs", QUEUE, KIND, &Map::new(), None);
-        let base = slot(&primary, false);
-        for path in [
-            "/execution/runId",
-            "/taskQueue",
-            "/type/name",
-            "/input/_dedup_key",
-        ] {
-            let mut lookup = Lookup::new("runs", QUEUE, KIND, None, &primary);
-            let mut row = activity(&primary, "ACTIVITY_TASK_STATE_STARTED");
-            row["execution"] = json!({"workflowId":base,"runId":base});
-            *row.pointer_mut(path).unwrap() = json!("other");
-            assert!(lookup
-                .page(&json!({"activities":[row],"nextCursor":""}))
-                .is_err());
-        }
-    }
-    #[test]
-    fn acknowledgement_preserves_observed_state_without_claiming_creation_or_replay() {
-        let primary = digest("runs");
-        let id = slot(&primary, true);
-        for status in [
-            "ACTIVITY_TASK_STATE_SCHEDULED",
-            "ACTIVITY_TASK_STATE_STARTED",
-            "ACTIVITY_TASK_STATE_FAILED",
-        ] {
-            let mut row = activity(&primary, status);
-            if status != "ACTIVITY_TASK_STATE_SCHEDULED" {
-                row["attempt"] = json!(2);
-                row["input"]["max_compute_seconds"] = json!(600);
-            }
-            let out =
-                acknowledge(&row, "runs", QUEUE, KIND, Some(KEY), &primary, (&id, &id)).unwrap();
-            assert_eq!(out["status"], status);
-            assert_eq!(out["attempt"], row["attempt"]);
-            assert_eq!(out["runId"], row["execution"]["runId"]);
-            assert_eq!(out["activityId"], row["execution"]["workflowId"]);
-            assert_eq!(
-                out["worker_budget_seconds"],
-                row["input"]["max_compute_seconds"]
-            );
-            assert!(out["deduplicated"].is_null());
-            assert!(out["existing"].is_null());
-        }
-    }
-
-    #[test]
-    fn unknown_or_wrong_acknowledgements_never_produce_a_receipt() {
-        let primary = digest("runs");
-        let id = slot(&primary, true);
-        let check =
-            |row: &Value| acknowledge(row, "runs", QUEUE, KIND, Some(KEY), &primary, (&id, &id));
-        for row in [
-            Value::Null,
-            json!({"ok":true}),
-            json!({}),
-            json!({"error":"activity not found"}),
-        ] {
-            assert!(check(&row).is_err());
-        }
-        for path in [
-            "/execution/workflowId",
-            "/execution/runId",
-            "/taskQueue",
-            "/type/name",
-            "/status",
-            "/attempt",
-            "/input/_dedup_key",
-        ] {
-            for value in [Value::Null, json!("other")] {
-                let mut row = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
-                *row.pointer_mut(path).unwrap() = value;
-                assert!(check(&row).is_err());
-            }
-        }
-        let mut row = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
-        row["attempt"] = json!(0);
-        assert!(check(&row).is_err());
-        let mut forced = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
-        forced["execution"] = json!({"workflowId":"job-1","runId":"run-1"});
-        assert!(check(&forced).is_err());
-        assert!(acknowledge(
-            &forced,
-            "runs",
-            QUEUE,
-            KIND,
-            Some(KEY),
-            &primary,
-            ("job-1", "run-1")
+pub(super) async fn confirm_science(
+    seam: &super::Seam,
+    (logical, physical): (&str, &str),
+    queue: &str,
+    kind: &str,
+    key: Option<&str>,
+    digest: &str,
+    input: &Map<String, Value>,
+) -> Result<Map<String, Value>> {
+    ensure!(science_id(physical), "invalid Science activity ID");
+    let path = workflow_activity_path(DEFAULT_WORKFLOW_NAMESPACE, physical, physical);
+    let row = seam
+        .send_json(
+            super::Method::GET,
+            &path,
+            &[],
+            None,
+            "confirm Science command",
         )
-        .is_ok());
-    }
-
-    #[test]
-    fn explicit_status_requires_the_exact_execution() {
-        let primary = digest(DEFAULT_FLOW_NAMESPACE);
-        let mut row = activity(&primary, "ACTIVITY_TASK_STATE_SCHEDULED");
-        let id = row["execution"]["workflowId"].as_str().unwrap().to_owned();
-        row["execution"]["runId"] = json!("second-execution");
-        let check =
-            |r: &Value| checked_status(r, DEFAULT_WORKFLOW_NAMESPACE, &id, "second-execution");
-        let normalized = check(&row).unwrap();
-        assert_eq!(normalized["id"], id);
-        assert_eq!(normalized["runId"], "second-execution");
-        assert_eq!(normalized["state"], row["status"]);
-        for field in ["attempt", "execution", "status"] {
-            let mut incomplete = row.clone();
-            incomplete.as_object_mut().unwrap().remove(field);
-            assert!(check(&incomplete).is_err());
-        }
-        for (field, value) in [
-            ("activity_id", "different-activity"),
-            ("run_id", "different-run"),
-            ("namespace", "different-namespace"),
-        ] {
-            let mut conflict = row.clone();
-            conflict[field] = json!(value);
-            assert!(check(&conflict).is_err());
-        }
-        assert!(checked_status(&row, DEFAULT_FLOW_NAMESPACE, &id, &id).is_err());
-    }
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Science activity readback unavailable. Reconcile before retrying")
+        })?;
+    science_receipt(&row, (logical, physical), queue, kind, key, digest, input)
 }
+
+#[cfg(test)]
+mod tests;

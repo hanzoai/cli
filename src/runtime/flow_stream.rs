@@ -1,7 +1,8 @@
 //! Canonical native binary ZAP v2 flow event streaming (`/v1/ws` + `POST /v1/zap`)
 //! with durable numeric `seq` cursor persistence in `~/.hanzo/state/zap-cursor`.
 //!
-//! Gracefully falls back to legacy `GET /v1/flow/events` SSE ONLY when talking to
+//! Exact activity logs use the guarded Tasks stream. Broad ZAP subscriptions
+//! fall back to legacy GET /v1/flow/events SSE ONLY when talking to
 //! a local loopback dev daemon (`127.0.0.1` / `localhost` / `[::1]`) that does not
 //! expose `/v1/ws`. Never falls back on 401/403 unauthorized responses or remote Cloud.
 
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::commands::product::{enc, Seam};
-use crate::runtime::jobs::{state_dir, workflow_namespace};
+use crate::runtime::jobs::{activity, describe_activity, state_dir, workflow_namespace};
 
 pub const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 
@@ -128,15 +129,40 @@ impl FlowEvent {
     }
 }
 
-/// Legacy SSE frame parser (retained strictly for local loopback dev-daemon fallback).
+/// Shared by the guarded Tasks tail and the loopback Flow fallback.
 #[derive(Default)]
 pub struct SseEventParser {
     event: String,
     id: Option<String>,
     data_lines: Vec<String>,
+    pending: Vec<u8>,
 }
 
 impl SseEventParser {
+    async fn next(
+        &mut self,
+        response: &mut reqwest::Response,
+        flush_on_eof: bool,
+    ) -> Result<Option<FlowEvent>> {
+        loop {
+            while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8(self.pending.drain(..=nl).collect())?;
+                if let Some(ev) = self.feed_line(&line[..line.len() - 1]) {
+                    return Ok(Some(ev));
+                }
+            }
+            let Some(bytes) = response.chunk().await? else {
+                // Only legacy Flow daemons allow an unterminated final frame.
+                if !flush_on_eof {
+                    return Ok(None);
+                }
+                let tail = String::from_utf8(std::mem::take(&mut self.pending))?;
+                return Ok(self.feed_line(&tail).or_else(|| self.flush()));
+            };
+            self.pending.extend_from_slice(&bytes);
+        }
+    }
+
     pub fn feed_line(&mut self, line: &str) -> Option<FlowEvent> {
         let line = line.trim_end_matches('\r');
         if line.starts_with(':') {
@@ -293,6 +319,25 @@ pub fn resolve_flow_topic(
     }
 }
 
+async fn replay(
+    seam: &Seam,
+    topic: &str,
+    cursor: u64,
+    timeout: Duration,
+) -> Result<zap_stream::ZapReplay> {
+    let token = seam.current_token()?;
+    zap_stream::subscribe_replay(
+        &seam.http_base_url(),
+        (!token.trim().is_empty()).then_some(token.as_str()),
+        seam.org.as_deref(),
+        topic,
+        cursor,
+        timeout.min(Duration::from_secs(60)),
+    )
+    .await
+    .map_err(|e| format_zap_error(topic, e))
+}
+
 /// Stream or replay flow events natively over binary ZAP v2 (`/v1/ws` full-duplex
 /// or `POST /v1/zap` one-shot cursor replay). Strictly zero polling and zero sleep.
 pub async fn stream_flow_events_zap(
@@ -303,9 +348,6 @@ pub async fn stream_flow_events_zap(
     opts: FlowStreamOptions,
     mut on_event: impl FnMut(&FlowEvent),
 ) -> Result<Vec<FlowEvent>> {
-    let base = seam.http_base_url();
-    let token_str = seam.current_token()?;
-    let token = (!token_str.trim().is_empty()).then_some(token_str.as_str());
     let org = seam.org.as_deref();
     let topic = resolve_flow_topic(org, namespace, opts.topic.as_deref());
     let cursor = opts
@@ -314,16 +356,7 @@ pub async fn stream_flow_events_zap(
         .unwrap_or(0);
 
     if opts.replay_once {
-        let replay = zap_stream::subscribe_replay(
-            &base,
-            token,
-            org,
-            &topic,
-            cursor,
-            timeout.min(Duration::from_secs(60)),
-        )
-        .await
-        .map_err(|e| format_zap_error(&topic, e))?;
+        let replay = replay(seam, &topic, cursor, timeout).await?;
 
         if opts.persist_cursor && replay.latest_seq > 0 {
             let _ = save_zap_cursor(replay.latest_seq);
@@ -339,6 +372,9 @@ pub async fn stream_flow_events_zap(
         return Ok(seen);
     }
 
+    let base = seam.http_base_url();
+    let token_str = seam.current_token()?;
+    let token = (!token_str.trim().is_empty()).then_some(token_str.as_str());
     let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
     let connect_timeout = timeout.min(Duration::from_secs(30));
 
@@ -427,6 +463,147 @@ pub async fn stream_flow_events_resumable(
     .await
 }
 
+/// The execution already resolved by Tasks, including its physical namespace.
+pub(crate) struct ActivityLogs<'a> {
+    pub namespace: &'a str,
+    pub workflow: &'a str,
+    pub run: &'a str,
+}
+
+impl ActivityLogs<'_> {
+    pub(crate) fn scoped(&self, mut ev: FlowEvent) -> Option<FlowEvent> {
+        // The generic Flow display falls back to workflow_id when run_id is absent.
+        // Never use that fallback or user-controlled nested text to bind a Tasks event.
+        if ev.namespace != self.namespace
+            || ev.workflow_id != self.workflow
+            || ev.run_id != self.run
+            || !ev.kind.starts_with("activity.")
+            || (!ev.event.is_empty() && ev.event != ev.kind)
+        {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&ev.data).ok()?;
+        if v["namespace"].as_str()? != self.namespace
+            || activity::required(&v, &["/workflow_id", "/activityId"]).ok()? != self.workflow
+            || activity::required(&v, &["/run_id", "/runId"]).ok()? != self.run
+            || ["/id", "/flow_id", "/job_id", "/activity_id", "/workflowId"]
+                .iter()
+                .filter_map(|p| v.pointer(p))
+                .any(|id| id != self.workflow)
+        {
+            return None;
+        }
+        if let Some(execution) = v.pointer("/data/execution") {
+            if execution["workflowId"].as_str()? != self.workflow
+                || execution["runId"].as_str()? != self.run
+            {
+                return None;
+            }
+        }
+        // The guarded feed carries a complete task row, including its input and
+        // lease. Expose the log envelope only, never serialize the embedded row.
+        ev.message = (ev.kind == "activity.log")
+            .then(|| jstr_nested(&v, &["line", "message", "log", "text", "output"]))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        ev.data = serde_json::json!({
+            "kind": ev.kind, "namespace": self.namespace, "workflow_id": self.workflow,
+            "run_id": self.run, "at": v["at"].as_str(), "line": ev.message,
+        })
+        .to_string();
+        Some(ev)
+    }
+
+    pub(crate) async fn replay(
+        &self,
+        seam: &Seam,
+        cursor: Option<u64>,
+        timeout: Duration,
+        mut emit: impl FnMut(&FlowEvent),
+    ) -> Result<()> {
+        // workflow.gpu contains binary worker wakes without an execution ID.
+        let topic =
+            zap_stream::scoped_topic(seam.org.as_deref(), zap_stream::TOPIC_WORKFLOW_EVENTS);
+        let cursor = cursor.or_else(load_zap_cursor).unwrap_or(0);
+        let history = replay(seam, &topic, cursor, timeout).await?;
+        let mut matched = false;
+        for raw in &history.events {
+            if raw.topic == topic && raw.sub_id == history.sub_id && raw.seq > cursor {
+                if let Some(ev) = self.scoped(FlowEvent::from_zap(raw)) {
+                    emit(&ev);
+                    matched = true;
+                }
+            }
+        }
+        anyhow::ensure!(
+            matched,
+            "no verified activity logs returned for this execution and cursor; the Tasks stream supports live follow only"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn follow(
+        &self,
+        seam: &Seam,
+        timeout: Duration,
+        mut emit: impl FnMut(&FlowEvent),
+    ) -> Result<Option<Value>> {
+        let live = async {
+            let query = [format!("namespace={}", enc(self.namespace))];
+            let mut resp = seam
+                .open_sse(
+                    "/v1/workflow/events",
+                    &query,
+                    timeout.min(Duration::from_secs(30)),
+                )
+                .await?;
+            anyhow::ensure!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(';').next())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream")),
+                "expected a Tasks event stream"
+            );
+            // Cover completion between the initial snapshot and subscription.
+            // A retry can reuse both IDs, so confirm terminal hints by exact GET.
+            let mut parser = SseEventParser::default();
+            let current = describe_activity(seam, self.namespace, self.workflow, self.run).await?;
+            if activity::is_terminal_activity(&current) {
+                return Ok(Some(current));
+            }
+            loop {
+                let frame = parser
+                    .next(&mut resp, false)
+                    .await?
+                    .context("Tasks stream closed before a confirmed terminal status")?;
+                let Some(ev) = self.scoped(frame) else {
+                    continue;
+                };
+                if !ev.is_terminal() {
+                    emit(&ev);
+                    continue;
+                }
+                let row = describe_activity(seam, self.namespace, self.workflow, self.run).await?;
+                if !activity::is_terminal_activity(&row) {
+                    continue;
+                }
+                let status = activity::activity_state(&row)
+                    .trim_start_matches("ACTIVITY_TASK_STATE_")
+                    .replace('_', "");
+                if !ev.kind["activity.".len()..].eq_ignore_ascii_case(&status) {
+                    return Ok(Some(row));
+                }
+                emit(&ev);
+                return Ok(None);
+            }
+        };
+        tokio::time::timeout(timeout, live)
+            .await
+            .context("Tasks log follow timed out before a confirmed terminal status")?
+    }
+}
+
 /// Graceful legacy SSE fallback ONLY for local loopback dev daemons lacking `/v1/ws`.
 async fn stream_flow_events_sse_fallback(
     seam: &Seam,
@@ -457,12 +634,8 @@ async fn stream_flow_events_sse_fallback(
         )
         .await?;
 
-    let (mut parser, mut buf, mut seen, mut rem_jobs) = (
-        SseEventParser::default(),
-        String::new(),
-        Vec::new(),
-        tracked.clone(),
-    );
+    let (mut parser, mut seen, mut rem_jobs) =
+        (SseEventParser::default(), Vec::new(), tracked.clone());
 
     let mut handle = |ev: FlowEvent| -> bool {
         if persist_cursor {
@@ -482,33 +655,16 @@ async fn stream_flow_events_sse_fallback(
         !tracked.is_empty() && rem_jobs.is_empty()
     };
 
-    'sse: loop {
+    loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break;
         }
-        match tokio::time::timeout(rem, resp.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].to_string();
-                    buf.drain(..=nl);
-                    if parser.feed_line(&line).is_some_and(&mut handle) {
-                        break 'sse;
-                    }
-                }
-            }
-            Ok(Ok(None)) => {
-                if let Some(ev) = (!buf.is_empty()).then(|| parser.feed_line(&buf)).flatten() {
-                    handle(ev);
-                }
-                if let Some(ev) = parser.flush() {
-                    handle(ev);
-                }
-                break;
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => break,
+        let Ok(frame) = tokio::time::timeout(rem, parser.next(&mut resp, true)).await else {
+            break;
+        };
+        if frame?.is_none_or(&mut handle) {
+            break;
         }
     }
     Ok(seen)
@@ -529,6 +685,67 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use crate::runtime::STATE_ENV as ENV_LOCK;
+
+    #[test]
+    fn exact_logs_reject_unbound_or_ambiguous_activity_events() {
+        let logs = ActivityLogs {
+            namespace: "gpu",
+            workflow: "job-1",
+            run: "run-1",
+        };
+        let payload = serde_json::json!({
+            "kind": "activity.completed", "namespace": "gpu",
+            "workflow_id": "job-1", "run_id": "run-1",
+            "data": {"execution": {"workflowId": "job-1", "runId": "run-1"}, "input": {}}
+        });
+        let event = |value: &Value| {
+            let mut parser = SseEventParser::default();
+            parser.feed_line("event: activity.completed");
+            parser.feed_line(&format!("data: {value}"));
+            parser.flush().unwrap()
+        };
+        let matched = logs.scoped(event(&payload)).unwrap();
+        assert!(matched.is_terminal());
+        assert!(!matched.data.contains("input"));
+        for (key, bad) in [
+            ("namespace", "gpu-jobs"),
+            ("workflow_id", "run-1"),
+            ("run_id", "job-1"),
+            ("runId", "other"),
+            ("id", "other"),
+        ] {
+            let mut changed = payload.clone();
+            changed[key] = Value::from(bad);
+            assert!(logs.scoped(event(&changed)).is_none());
+        }
+        let mut conflict = payload;
+        conflict["data"]["execution"]["runId"] = Value::from("other");
+        assert!(logs.scoped(event(&conflict)).is_none());
+    }
+
+    #[test]
+    fn exact_replay_never_infers_the_run_from_a_workflow_or_worker_wake() {
+        let logs = ActivityLogs {
+            namespace: "gpu",
+            workflow: "job-1",
+            run: "job-1",
+        };
+        let raw = ZapEvent {
+            seq: 1,
+            sub_id: 1,
+            topic: zap_stream::TOPIC_WORKFLOW_EVENTS.into(),
+            payload: br#"{"kind":"activity.completed","namespace":"gpu","workflow_id":"job-1"}"#
+                .to_vec(),
+        };
+        let generic = FlowEvent::from_zap(&raw);
+        assert_eq!(generic.run_id, "job-1");
+        assert!(logs.scoped(generic).is_none());
+        let wake = ZapEvent {
+            payload: vec![1, 1, 3, 0, b'g', b'p', b'u', 0, 0, 0, 0],
+            ..raw
+        };
+        assert!(logs.scoped(FlowEvent::from_zap(&wake)).is_none());
+    }
 
     #[tokio::test]
     async fn zap_ws_stream_persists_cursor_and_sends_acks() {

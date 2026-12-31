@@ -223,9 +223,79 @@ fn wilson_ci_and_exact_mcnemar_math() {
     assert_eq!(mcnemar_exact_p(0, 0), 1.0);
 }
 
+#[test]
+fn reconcile_the_original_rung_slots_without_inventing_retries() {
+    let ids = rung_ids("s1").unwrap();
+    assert_eq!(
+        ids,
+        [
+            "s1-rung1-10k-train",
+            "s1-rung1-10k-eval-aime_2025",
+            "s1-rung1-10k-eval-ifbench",
+            "s1-rung1-10k-eval-gpqa_diamond",
+            "s1-rung1-10k-eval-oss_40_replication",
+        ]
+    );
+    assert!(rung_ids("").is_err());
+    assert!(rung_ids("s1/other").is_err());
+    let missing = [ids[0].as_str()];
+    let failed = [ids[1].as_str()];
+    assert_eq!(rung_blockers(&missing, &[]), [MISSING_INPUTS]);
+    assert_eq!(rung_blockers(&[], &failed), [FAILED_RUNG]);
+    assert_eq!(
+        rung_blockers(&missing, &failed),
+        [MISSING_INPUTS, FAILED_RUNG]
+    );
+    assert!(rung_blockers(&[], &[]).is_empty());
+}
+
+#[test]
+fn rung_declarations_must_match_study_role_attempt_exclusions_and_target() {
+    let args = ResumeRung1Args {
+        namespace: DEFAULT_JOBS_NAMESPACE.into(),
+        study: "s1".into(),
+        target: Some("worker".into()),
+        timeout_secs: 5,
+        dry_run: true,
+        no_wait: true,
+        json: true,
+    };
+    // Historical declaration only. It contains neither a result nor any
+    // evidence of admission, execution or completion.
+    let mut declaration = json!({
+        "attempt": 1,
+        "activityType": {"name": "research.bench"},
+        "taskQueue": "gpu:worker",
+        "input": {
+            "study_id": args.study,
+            "checkpoint": "zen7_10k",
+            "trainable": false,
+            "exclusion_manifest": EXCLUSION_MANIFEST,
+            "sealed_benchmarks_excluded": CURVE_SUITES
+        }
+    });
+    validate_rung(&declaration, &args, false, 1).unwrap();
+    assert!(validate_rung(&declaration, &args, true, 1).is_err());
+    assert!(validate_rung(&declaration, &args, false, 2).is_err());
+    for (path, invalid) in [
+        ("/input/study_id", json!("s2")),
+        ("/input/exclusion_manifest", Value::Null),
+        ("/input/sealed_benchmarks_excluded", json!([])),
+        ("/input/checkpoint", json!("zen7_current")),
+        ("/taskQueue", json!("gpu:other")),
+    ] {
+        let original = std::mem::replace(declaration.pointer_mut(path).unwrap(), invalid);
+        assert!(
+            validate_rung(&declaration, &args, false, 1).is_err(),
+            "{path}"
+        );
+        *declaration.pointer_mut(path).unwrap() = original;
+    }
+}
+
 #[tokio::test]
 async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
-    let mut p = SseEventParser::default();
+    let mut p = jobs::SseEventParser::default();
     assert!(p.feed_line(": keepalive").is_none());
     assert!(p.feed_line("event: activity.completed").is_none());
     assert!(p.feed_line("id: 7").is_none());
@@ -254,19 +324,8 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
             json!({"activities": [
                 {"activityId": "s1-rung1-10k-train", "status": "ACTIVITY_TASK_STATE_COMPLETED"},
                 {"activityId": "s1-rung1-10k-eval-aime_2025", "status": "ACTIVITY_TASK_STATE_RUNNING"}
-            ]})
+            ],"nextCursor":""})
             .to_string(),
-        ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            (200, "application/json", json!({"ok": true}).to_string())
-        }
-        ("GET", p) if p.starts_with("/v1/flow/events") => (
-            200,
-            "text/event-stream",
-            CURVE_SUITES
-                .iter()
-                .map(|s| format!("event: activity.completed\ndata: {{\"namespace\":\"runs\",\"workflow_id\":\"s1-rung1-10k-eval-{s}\"}}\n\n"))
-                .collect(),
         ),
         ("POST", "/v1/science/runs") => (503, "application/json", json!({"error": "transient"}).to_string()),
         _ => (404, "application/json", "{}".into()),
@@ -274,10 +333,12 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
     .await;
 
     let seam = Seam::for_http_test(&url, "tok", None);
-    let out = resume_rung1(
+    // The historical test listing has no run ID or attempt. Its apparent
+    // completions cannot authorize a wait, a new launch or a retry.
+    let err = resume_rung1(
         &seam,
         &ResumeRung1Args {
-            namespace: DEFAULT_JOBS_NAMESPACE.into(),
+            namespace: jobs::LEGACY_GPU_NAMESPACE.into(),
             study: "s1".into(),
             target: Some("dgx".into()),
             timeout_secs: 5,
@@ -287,20 +348,16 @@ async fn sse_parser_resume_rung1_streaming_eval_and_wal_spool() {
         },
     )
     .await
-    .unwrap();
-    assert_eq!(out["skipped_completed"], json!(["s1-rung1-10k-train"]));
-    assert_eq!(
-        out["skipped_active"],
-        json!(["s1-rung1-10k-eval-aime_2025"])
-    );
-    assert_eq!(out["dispatched"].as_array().unwrap().len(), 3);
-    assert_eq!(out["terminal_events"].as_array().unwrap().len(), 4);
-    assert!(reqs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(m, p, _)| m == "POST" && p.ends_with("/activities"))
-        .all(|(_, _, b)| b["input"]["exclusion_manifest"] == json!(EXCLUSION_MANIFEST)));
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("missing activity field"));
+    {
+        let read = reqs.lock().unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].0, "GET");
+        assert!(read[0]
+            .1
+            .starts_with("/v1/workflow/namespaces/gpu-jobs/activities?"));
+    }
 
     // Streaming SSE eval + WAL spool fallback (never touches $HOME).
     let tmp = tempfile::tempdir().unwrap();

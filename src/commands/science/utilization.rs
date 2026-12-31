@@ -17,7 +17,7 @@ pub(super) fn parse(raw: &str) -> Result<f64, &'static str> {
 // The worker converts whole GiB to bytes before acquiring the lease.
 const MAX_GIB: u64 = u64::MAX >> 30;
 
-pub(super) fn capacity(gb: f64) -> Result<u64> {
+pub(crate) fn capacity(gb: f64) -> Result<u64> {
     ensure!(
         gb > 0.0 && gb <= MAX_GIB as f64,
         "invalid minimum GPU host capacity"
@@ -149,6 +149,24 @@ pub(super) fn verify(opts: &GpuQueueDispatchOptions, input: Option<&Value>) -> R
         return Ok(());
     };
     let input = input.context("GPU admission policy missing, reconcile the original activity")?;
+    let managed = input["kind"] == "command";
+    let timeout = opts.max_compute_seconds.or(managed.then_some(1800));
+    let actual_backend = input
+        .get("required_backend")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase);
+    let requested_backend = opts
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_ascii_uppercase);
+    let assigned = managed
+        && requested_backend.is_none()
+        && matches!(
+            actual_backend.as_deref(),
+            Some("CUDA" | "NVFP4" | "METAL" | "ROCM" | "VULKAN")
+        );
     ensure!(
         input["memory_gb"].as_u64() == Some(peak)
             && input["min_memory_gb"].as_u64() == min_capacity(opts)?.map(|n| n as u64)
@@ -157,18 +175,8 @@ pub(super) fn verify(opts: &GpuQueueDispatchOptions, input: Option<&Value>) -> R
             && input["allow_when_busy"] == opts.allow_when_busy
             && input.get("cpu_only").is_none_or(|v| v == false)
             && input.get("max_gpu_util_pct").map(Value::as_f64) == opts.max_gpu_util_pct.map(Some)
-            && input.get("max_compute_seconds").map(Value::as_u64)
-                == opts.max_compute_seconds.map(Some)
-            && input
-                .get("required_backend")
-                .and_then(Value::as_str)
-                .map(str::to_ascii_uppercase)
-                == opts
-                    .backend
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|b| !b.is_empty())
-                    .map(str::to_ascii_uppercase),
+            && input.get("max_compute_seconds").map(Value::as_u64) == timeout.map(Some)
+            && (assigned || actual_backend == requested_backend),
         "GPU admission policy differs, reconcile the original activity"
     );
     Ok(())
@@ -192,7 +200,6 @@ mod tests {
             .into_iter()
             .chain(extra.iter().copied());
         let job = Dispatch::try_parse_from(args)?.job;
-        ensure!(job.uses_gpu_queue(), "expected a worker command");
         job.into_gpu_queue_options()
     }
 

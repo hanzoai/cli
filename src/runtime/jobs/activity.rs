@@ -81,7 +81,10 @@ fn validate_state(row: &Value) -> Result<()> {
 }
 
 pub(super) fn is_lease_field(field: &str) -> bool {
-    matches!(field, "leaseToken" | "lease_token")
+    matches!(
+        field,
+        "leaseToken" | "lease_token" | "lease_key" | "leaseKey" | "fencing_token" | "fencingToken"
+    )
 }
 
 fn remove_leases(value: &mut Value) {
@@ -113,6 +116,7 @@ pub(crate) fn checked_status(raw: &Value, ns: &str, activity: &str, run: &str) -
     validate_state(raw)?;
     let mut row = raw.clone();
     remove_leases(&mut row);
+    row["namespace"] = Value::from(workflow_namespace(ns));
     row["id"] = Value::from(activity);
     row["activityId"] = Value::from(activity);
     row["runId"] = Value::from(run);
@@ -196,29 +200,37 @@ impl Scan {
 
 pub(crate) struct Selection<'a> {
     target: &'a str,
-    run: Option<String>,
+    selected: Option<(String, String)>,
+    requested_run: Option<&'a str>,
 }
 
 impl<'a> Selection<'a> {
     pub(crate) fn new(target: &'a str) -> Result<Self> {
         Ok(Self {
             target: segment(target)?,
-            run: None,
+            selected: None,
+            requested_run: None,
         })
     }
+    pub(crate) fn with_run(mut self, requested_run: Option<&'a str>) -> Result<Self> {
+        self.requested_run = requested_run.map(segment).transpose()?;
+        Ok(self)
+    }
+
     pub(crate) fn visit(&mut self, row: Value) -> Result<bool> {
         let (id, run) = execution(&row)?;
-        if id == self.target {
+        if id == self.target && self.requested_run.is_none_or(|s| s == run) {
             ensure!(
-                self.run.is_none(),
-                "multiple executions found, specify --run-id"
+                self.selected.is_none(),
+                "ambiguous workflow execution. Inspect its original namespace and run ID"
             );
-            self.run = Some(run.to_owned());
+            let source = required(&row, &["/namespace"])?;
+            self.selected = Some((source.to_owned(), run.to_owned()));
         }
         Ok(true)
     }
-    pub(crate) fn finish(self) -> Result<String> {
-        self.run
+    pub(crate) fn finish(self) -> Result<(String, String)> {
+        self.selected
             .context("no matching workflow execution was visible")
     }
 }
@@ -431,7 +443,10 @@ mod tests {
                 .unwrap(),
             Step::Complete
         );
-        assert_eq!(selection.finish().unwrap(), "execution");
+        assert_eq!(
+            selection.finish().unwrap(),
+            ("gpu".into(), "execution".into())
+        );
         assert!(Selection::new("other").unwrap().finish().is_err());
         let mut another = src.clone();
         another["execution"]["runId"] = json!("other");

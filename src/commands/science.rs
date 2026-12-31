@@ -30,13 +30,16 @@ use crate::runtime::jobs::{
     describe_activity,
 };
 mod idempotency;
+pub(crate) use idempotency::activity_kind as gpu_activity_kind;
 
 mod listing;
+mod managed;
 mod page;
 pub(crate) mod review;
 mod selection;
 mod utilization;
 pub use review::reconcile_runs_locally;
+pub(crate) use utilization::capacity as gpu_capacity;
 
 pub(crate) async fn read_run_listing(
     seam: &Seam,
@@ -142,7 +145,7 @@ pub struct ScienceArgs {
     pub json: bool,
 }
 
-const DEFAULT_JOBS_NAMESPACE: &str = "runs";
+const DEFAULT_JOBS_NAMESPACE: &str = jobs::DEFAULT_FLOW_NAMESPACE;
 const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
@@ -238,8 +241,8 @@ pub struct RunListArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct JobsListArgs {
-    /// Workflow namespace (defaults to `runs`)
-    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
+    /// Restrict lookup to an exact execution namespace. The default includes retained history.
+    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE, hide_default_value = true)]
     pub namespace: String,
     /// Show only non-terminal (queued/running) jobs
     #[arg(long)]
@@ -293,8 +296,8 @@ pub struct StatusArgs {
     /// Read this exact workflow execution without looking up a research run or study
     #[arg(long = "run-id", requires = "id")]
     pub run_id: Option<String>,
-    /// Workflow namespace when resolving a job (defaults to `runs`)
-    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
+    /// Restrict lookup to an exact execution namespace. The default includes retained history.
+    #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE, hide_default_value = true)]
     pub namespace: String,
     /// Emit raw JSON output
     #[arg(long)]
@@ -341,7 +344,7 @@ pub enum ScienceCommand {
     Runs(RunListArgs),
     /// Discover linked compute machines (`/v1/devices`)
     Machines(MachinesArgs),
-    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
+    /// Inspect the managed GPU queue or cancel an exact job with `jobs cancel ID`
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
@@ -349,9 +352,9 @@ pub enum ScienceCommand {
     Ledger(LedgerArgs),
     /// Start, pre-register, or dispatch a science run (`hanzo science run <target>`)
     Run(Box<RunCreateArgs>),
-    /// Dispatch a managed Science job (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    /// Dispatch a managed Science job. Cloud schedules GPU work on one queue.
     Dispatch(Box<DispatchJobArgs>),
-    /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
+    /// Cancel a specific execution by its Cloud job ID
     Cancel(CancelArgs),
     /// Compare two exact runs or unique model arms within one scoped Science listing
     Compare {
@@ -542,8 +545,8 @@ pub enum JobsAction {
         /// Audit reason recorded on cancellation
         #[arg(long)]
         reason: Option<String>,
-        /// Workflow namespace (defaults to `runs`)
-        #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE)]
+        /// Restrict lookup to an exact execution namespace. The default includes retained history.
+        #[arg(long, default_value = DEFAULT_JOBS_NAMESPACE, hide_default_value = true)]
         namespace: String,
         #[arg(long)]
         json: bool,
@@ -610,10 +613,10 @@ pub struct RunCreateArgs {
     /// Retry a previously dispatched run with a fresh idempotency key
     #[arg(long)]
     pub retry: bool,
-    /// Queue execution on Factory (/v1/task) or confined /v1/research/dispatch
+    /// Submit the run to Science for execution by a linked worker
     #[arg(long)]
     pub dispatch: bool,
-    /// Managed dispatch job kind when dispatching under a confined credential (`build|test|train|bench`)
+    /// Science workload kind (build, test, train or bench)
     #[arg(long, value_parser = ["build", "test", "train", "bench"])]
     pub kind: Option<String>,
     /// Repository for managed Science dispatch
@@ -819,13 +822,13 @@ async fn record_science_operation_best_effort(seam: &Seam, rec: ScienceOperation
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DispatchJobArgs {
-    /// Workload kind (`build`, `test`, `train`, or `bench`) for `/v1/research/dispatch`
+    /// Science workload kind (build, test, train or bench)
     #[arg(long, value_parser = ["build", "test", "train", "bench"])]
     pub kind: Option<String>,
-    /// Target repository (e.g. `hanzoai/cli`) for `/v1/research/dispatch`
+    /// Source repository for a named Science workload
     #[arg(long)]
     pub repo: Option<String>,
-    /// Git ref, branch, or commit SHA for `/v1/research/dispatch`
+    /// Git ref, branch or commit SHA for the source repository
     #[arg(long = "ref")]
     pub git_ref: Option<String>,
     /// Command to execute inside the managed job
@@ -834,6 +837,9 @@ pub struct DispatchJobArgs {
     /// Study ID to associate with this dispatch
     #[arg(long = "study")]
     pub study_id: Option<String>,
+    /// Benchmark ID, required for a measured training or benchmark run
+    #[arg(long)]
+    pub benchmark: Option<String>,
     /// Experiment ID to associate with this dispatch
     #[arg(long = "experiment")]
     pub experiment_id: Option<String>,
@@ -858,7 +864,7 @@ pub struct DispatchJobArgs {
     /// Client-supplied idempotency key to prevent duplicate job launches
     #[arg(long = "idempotency-key", value_parser = parse_non_empty_idempotency_key)]
     pub idempotency_key: Option<String>,
-    /// Target cluster machine (`dgx`, `evo`, `isis`, `ra`, `van`, `any`, or comma-separated list)
+    /// Pin a machine or comma-separated set. By default the next eligible worker claims the job.
     #[arg(long)]
     pub target: Option<String>,
     /// Required execution backend (`CUDA`, `METAL`, `ROCM`, `VULKAN`, `CPU`)
@@ -887,8 +893,8 @@ pub struct DispatchJobArgs {
     /// Workflow activity type for shared GPU queue dispatch (defaults to `research.bench`)
     #[arg(long = "type")]
     pub activity_type: Option<String>,
-    /// Workflow namespace for shared GPU queue dispatch (defaults to `runs`)
-    #[arg(long)]
+    /// Compatibility input for scripts. All GPU submissions use the same queue.
+    #[arg(long, hide = true)]
     pub namespace: Option<String>,
     /// Bypass duplicate detection and launch a fresh job
     #[arg(long = "force-new")]
@@ -916,6 +922,7 @@ pub struct DispatchJobArgs {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuQueueDispatchOptions {
     pub command: String,
+    pub gpu_index: Option<u32>,
     pub target: Option<String>,
     pub backend: Option<String>,
     pub min_memory_gb: Option<f64>,
@@ -944,100 +951,18 @@ pub struct GpuQueueDispatchOptions {
     pub reproducibility: Option<runtime::ReproducibilityPin>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResearchDispatchRequest {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
-    pub git_ref: Option<String>,
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub study_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experiment_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoo_family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub species: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lineage_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hypothesis_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_micro_usd: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_client: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experiment_group: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResearchDispatchReceipt {
-    pub id: String,
-    pub scheduler_id: String,
-    pub ledger_receipt_id: String,
-    #[serde(default)]
-    pub ledger_receipt_sha256: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_micro_usd: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_seconds: Option<u64>,
-    #[serde(default)]
-    pub deduplicated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoo_family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub species: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lineage_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hypothesis_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub progress: Option<Value>,
-}
-
 fn non_empty_opt(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 impl DispatchJobArgs {
-    /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
-    pub fn uses_gpu_queue(&self) -> bool {
-        let has_queue_flags = self.target.is_some()
-            || self.backend.is_some()
-            || self.min_memory_gb.is_some()
-            || self.peak_memory_gb.is_some()
-            || self.fanout
-            || self.allow_when_busy
-            || self.max_gpu_util_pct.is_some()
-            || self.max_compute_seconds.is_some()
-            || self.activity_type.is_some()
-            || self.namespace.is_some()
-            || self.force_new
-            || self.wait
-            || self.exec.has_placement_override();
-        if has_queue_flags {
-            return true;
-        }
-        self.repo.is_none() && self.kind.is_none()
-    }
-
     pub fn into_gpu_queue_options(self) -> Result<GpuQueueDispatchOptions> {
         utilization::check_args(&self)?;
+        anyhow::ensure!(
+            self.budget_micro_usd.is_none() && self.exec.budget.is_none(),
+            "Science cannot enforce a monetary budget for this workload"
+        );
+        self.exec.validate_managed_worker()?;
         let command = self
             .command
             .as_deref()
@@ -1059,7 +984,10 @@ impl DispatchJobArgs {
             }
         }
         let exec_timeout = self.exec.timeout_secs()?;
-        let max_compute_seconds = self.max_compute_seconds.or(exec_timeout);
+        let max_compute_seconds = self
+            .max_compute_seconds
+            .or(self.timeout_seconds)
+            .or(exec_timeout);
         if max_compute_seconds == Some(0) {
             bail!("max_compute_seconds must be > 0");
         }
@@ -1083,6 +1011,7 @@ impl DispatchJobArgs {
         );
         Ok(GpuQueueDispatchOptions {
             command,
+            gpu_index: None,
             target,
             backend,
             min_memory_gb,
@@ -1111,87 +1040,6 @@ impl DispatchJobArgs {
             reproducibility,
         })
     }
-
-    pub fn into_request(self) -> Result<ResearchDispatchRequest> {
-        if self.max_gpu_util_pct.is_some() || self.peak_memory_gb.is_some() {
-            bail!("GPU admission options require GPU queue dispatch");
-        }
-        let kind = self
-            .kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("--kind is required (one of: {})", DISPATCH_KINDS.join(", "))
-            })?
-            .to_string();
-        let command = self
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
-            .to_string();
-        let attr = resolve_agent_attribution(
-            self.agent_model,
-            self.agent_harness,
-            self.mcp_client,
-            self.experiment_group,
-        );
-        let by = build_scientist_v1_by(
-            attr.agent_model.as_deref(),
-            attr.agent_harness.as_deref(),
-            Some(attr.mcp_client.as_str()),
-            attr.experiment_group.as_deref(),
-        );
-        let req = ResearchDispatchRequest {
-            kind,
-            repo: non_empty_opt(self.repo),
-            git_ref: non_empty_opt(self.git_ref),
-            command,
-            study_id: non_empty_opt(self.study_id),
-            experiment_id: non_empty_opt(self.experiment_id),
-            zoo_family: non_empty_opt(self.zoo_family).map(|s| s.to_ascii_lowercase()),
-            species: non_empty_opt(self.species).map(|s| s.to_ascii_lowercase()),
-            lineage_id: non_empty_opt(self.lineage_id),
-            hypothesis_id: non_empty_opt(self.hypothesis_id),
-            budget_micro_usd: self.budget_micro_usd.or(self.exec.budget_micro_usd()?),
-            timeout_seconds: self.timeout_seconds.or(self.exec.timeout_secs()?),
-            idempotency_key: non_empty_opt(self.idempotency_key),
-            agent_model: attr.agent_model,
-            agent_harness: attr.agent_harness,
-            mcp_client: Some(attr.mcp_client),
-            experiment_group: attr.experiment_group,
-            by,
-        };
-        validate_dispatch_request(&req)?;
-        Ok(req)
-    }
-}
-
-pub fn validate_dispatch_request(req: &ResearchDispatchRequest) -> Result<()> {
-    let kind = req.kind.trim();
-    if !DISPATCH_KINDS.contains(&kind) {
-        bail!(
-            "invalid dispatch kind {kind:?}; must be one of: {}",
-            DISPATCH_KINDS.join(", ")
-        );
-    }
-    if req.command.trim().is_empty() {
-        bail!("dispatch command must not be empty");
-    }
-    if req.budget_micro_usd == Some(0) {
-        bail!("budget_micro_usd must be > 0");
-    }
-    if req.timeout_seconds == Some(0) {
-        bail!("timeout_seconds must be > 0");
-    }
-    if let Some(key) = &req.idempotency_key {
-        if key.trim().is_empty() {
-            bail!("idempotency_key must not be empty");
-        }
-    }
-    Ok(())
 }
 
 pub fn validate_dispatch_id(id: &str) -> Result<&str> {
@@ -1206,57 +1054,6 @@ pub fn validate_dispatch_id(id: &str) -> Result<&str> {
         bail!("invalid dispatch id {id:?}");
     }
     Ok(trimmed)
-}
-
-pub fn parse_dispatch_receipt(val: &Value) -> Result<ResearchDispatchReceipt> {
-    let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(val);
-    let receipt: ResearchDispatchReceipt = serde_json::from_value(payload.clone())
-        .context("invalid /v1/research/dispatch response")?;
-    if receipt.id.trim().is_empty() {
-        bail!("research dispatch failed closed: response missing dispatch id");
-    }
-    if receipt.scheduler_id.trim().is_empty() {
-        bail!("research dispatch failed closed: response missing scheduler_id (job was not scheduled)");
-    }
-    if receipt.ledger_receipt_id.trim().is_empty() {
-        bail!("research dispatch failed closed: response missing ledger_receipt_id (no Science Ledger receipt recorded)");
-    }
-    Ok(receipt)
-}
-
-/// Dispatch a narrowly authorized managed Science job through `POST /v1/research/dispatch`.
-/// Always re-reads `HANZO_API_KEY_FILE` via `Seam::current_token()` (failing closed if
-/// missing/empty) and never claims success without both `scheduler_id` and `ledger_receipt_id`.
-pub(crate) async fn dispatch_research_job(
-    seam: &Seam,
-    req: &ResearchDispatchRequest,
-) -> Result<ResearchDispatchReceipt> {
-    validate_dispatch_request(req)?;
-    let body = serde_json::to_value(req).context("serializing research dispatch request")?;
-    let val = seam
-        .send_json(
-            Method::POST,
-            "/v1/research/dispatch",
-            &[],
-            Some(body),
-            "dispatch managed science job",
-        )
-        .await?;
-    parse_dispatch_receipt(&val)
-}
-
-/// Cancel a dispatched Science job via `POST /v1/research/dispatch/{id}/cancel`.
-pub(crate) async fn cancel_research_dispatch(seam: &Seam, id: &str) -> Result<Value> {
-    let id = validate_dispatch_id(id)?;
-    let path = format!("/v1/research/dispatch/{}/cancel", enc(id));
-    seam.send_json(
-        Method::POST,
-        &path,
-        &[],
-        None,
-        "cancel managed science dispatch",
-    )
-    .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2390,6 +2187,12 @@ async fn list_jobs(seam: &Seam, args: &JobsListArgs) -> Result<Value> {
         ns
     };
     let cap = args.limit.unwrap_or(DEFAULT_JOBS_LIMIT).max(1);
+    if matches!(
+        jobs::workflow_namespace(ns),
+        jobs::DEFAULT_WORKFLOW_NAMESPACE | jobs::LEGACY_GPU_NAMESPACE
+    ) {
+        return selection::queue_listing(seam, args, cap).await;
+    }
     let mut results = Vec::new();
     let complete = jobs::scan_activities(seam, ns, |row| {
         let queue = row
@@ -2427,8 +2230,8 @@ async fn get_job(
     } else {
         ns
     };
-    let rid = jobs::resolve_workflow_run_id(seam, ns, job_id, run_id).await?;
-    let mut val = describe_activity(seam, ns, job_id, &rid).await?;
+    let (source, rid) = jobs::resolve_workflow_execution(seam, ns, job_id, run_id).await?;
+    let mut val = describe_activity(seam, &source, job_id, &rid).await?;
     if is_scheduled_job(&val) {
         let mut slice = [val];
         annotate_waiting_jobs(seam, &mut slice).await;
@@ -2437,7 +2240,7 @@ async fn get_job(
     Ok(val)
 }
 
-async fn cancel_job(
+pub(crate) async fn cancel_job(
     seam: &Seam,
     namespace: &str,
     job_id: &str,
@@ -2470,19 +2273,26 @@ pub fn parse_targets(target: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// Map `None`, `"any"`, or `"runs"` to shared `"runs"`, and `<machine>` to `"gpu:<machine>"`.
+/// A shared target and a device target select workers in the same GPU namespace.
 pub fn resolve_task_queue(target: Option<&str>) -> String {
     let cleaned = target.map(str::trim).unwrap_or("");
-    if cleaned.is_empty()
-        || cleaned.eq_ignore_ascii_case("any")
-        || cleaned == DEFAULT_JOBS_NAMESPACE
-    {
-        return DEFAULT_JOBS_NAMESPACE.to_string();
+    if shared_target(cleaned) {
+        return jobs::DEFAULT_WORKFLOW_NAMESPACE.to_owned();
     }
     if cleaned.starts_with("gpu:") {
         return cleaned.to_string();
     }
     format!("gpu:{cleaned}")
+}
+
+fn shared_target(target: &str) -> bool {
+    matches!(
+        target,
+        "" | DEFAULT_JOBS_NAMESPACE
+            | jobs::DEFAULT_WORKFLOW_NAMESPACE
+            | jobs::LEGACY_GPU_NAMESPACE
+            | "shared"
+    ) || target.eq_ignore_ascii_case("any")
 }
 
 fn write_canonical_string(s: &str, out: &mut String) {
@@ -2671,10 +2481,14 @@ fn format_dedup_attachment(existing: Value, meta: &DedupAttachmentMeta<'_>) -> V
     obj.insert("activity_id".into(), json!(resolved_id));
     obj.insert("runId".into(), json!(resolved_run));
     obj.insert("run_id".into(), json!(resolved_run));
-    obj.entry("taskQueue".to_string())
-        .or_insert_with(|| json!(meta.queue));
-    obj.entry("task_queue".to_string())
-        .or_insert_with(|| json!(meta.queue));
+    let original_queue = obj
+        .get("taskQueue")
+        .or_else(|| obj.get("task_queue"))
+        .and_then(Value::as_str)
+        .unwrap_or(meta.queue)
+        .to_owned();
+    obj.insert("taskQueue".into(), json!(original_queue));
+    obj.insert("task_queue".into(), json!(original_queue));
     obj.entry("machine".to_string())
         .or_insert_with(|| json!(meta.machine_name));
     obj.entry("machine_status".to_string())
@@ -2714,22 +2528,27 @@ async fn dispatch_single_gpu_activity(
     act_type: &str,
     target: &str,
     machine_status: &str,
+    prior_names: &[String],
 ) -> Result<Value> {
     let raw_target = target.trim();
-    let is_targeted = !raw_target.is_empty()
-        && !raw_target.eq_ignore_ascii_case("any")
-        && raw_target != DEFAULT_JOBS_NAMESPACE;
+    let is_targeted = !shared_target(raw_target);
     let machine_name = if is_targeted {
         raw_target.strip_prefix("gpu:").unwrap_or(raw_target)
     } else {
         "any"
     };
     let queue = resolve_task_queue(Some(raw_target));
-    let sched_to_close = if is_targeted { "72h" } else { "24h" };
 
     let mut enriched_input = Map::new();
     enriched_input.insert("command".into(), json!(opts.command));
     utilization::declare(opts, &mut enriched_input)?;
+    if let Some(index) = opts.gpu_index {
+        anyhow::ensure!(
+            is_targeted && index <= 63,
+            "GPU index requires a specific device and an index in 0..63"
+        );
+        enriched_input.insert("gpu_index".into(), json!(index));
+    }
     if is_targeted {
         enriched_input.insert("target_machine".into(), json!(machine_name));
     }
@@ -2806,10 +2625,9 @@ async fn dispatch_single_gpu_activity(
         }
         enriched_input.insert("max_compute_seconds".into(), json!(secs));
     }
-    let resolved_start_to_close = match opts.max_compute_seconds {
-        Some(secs) => format!("{}s", secs.max(60)),
-        None => "1800s".to_string(),
-    };
+    if opts.max_compute_seconds.is_some_and(|secs| secs > 14400) {
+        bail!("Science commands have a maximum timeout of 14400 seconds");
+    }
     let client_wait_timeout_seconds = opts.wait.then(|| {
         opts.wait_timeout_seconds
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS) as f64
@@ -2828,33 +2646,13 @@ async fn dispatch_single_gpu_activity(
     let dedup_key = compute_dedup_key(key_ns, &queue, act_type, &enriched_input, explicit_idem);
     enriched_input.insert("_dedup_key".into(), json!(dedup_key));
 
-    let (jid, rid, req_id) = if opts.force_new {
-        let jid = format!("job-{}-{}", Utc::now().timestamp_millis(), &dedup_key[..12]);
-        let rid = jid.clone();
-        let req_id = format!("req-{jid}");
-        if opts.dry_run {
-            return Ok(json!({
-                "dry_run": true,
-                "would_dispatch": true,
-                "deduplicated": false,
-                "existing": false,
-                "id": jid,
-                "activityId": jid,
-                "runId": rid,
-                "taskQueue": queue,
-                "machine": machine_name,
-                "machine_status": machine_status,
-                "dedup_key": dedup_key,
-                "worker_budget_seconds": opts.max_compute_seconds,
-                "input": Value::Object(enriched_input),
-            }));
-        }
-        (jid, rid, req_id)
+    let jid = if opts.force_new {
+        format!("job-{}-{}", Utc::now().timestamp_millis(), &dedup_key[..12])
     } else {
         let (resolved_slot, existing) = idempotency::prior(
             seam,
             ns,
-            &queue,
+            (&queue, prior_names),
             act_type,
             explicit_idem,
             &dedup_key,
@@ -2891,90 +2689,87 @@ async fn dispatch_single_gpu_activity(
                     "id": attached.get("id").cloned().unwrap_or(Value::Null),
                     "runId": attached.get("runId").cloned().unwrap_or(Value::Null),
                     "status": attached.get("status").cloned().unwrap_or(Value::Null),
-                    "taskQueue": queue,
-                    "machine": machine_name,
+                    "taskQueue": attached["taskQueue"],
+                    "namespace": attached["namespace"],
+                    "machine": attached["machine"],
+                    "science_run_id": attached["science_run_id"],
                     "existing_job": attached,
                 }));
             }
+            jobs::record_last_activity(
+                &attached,
+                attached["machine"].as_str(),
+                act_type,
+                seam.org.as_deref(),
+            )
+            .context("existing job confirmed but local history could not be updated")?;
             return Ok(attached);
         }
 
-        let jid = resolved_slot;
-        let rid = jid.clone();
-        let req_id = format!("req-{jid}");
-        if opts.dry_run {
-            return Ok(json!({
-                "dry_run": true,
-                "would_dispatch": true,
-                "deduplicated": false,
-                "existing": false,
-                "id": jid,
-                "activityId": jid,
-                "runId": rid,
-                "taskQueue": queue,
-                "machine": machine_name,
-                "machine_status": machine_status,
-                "dedup_key": dedup_key,
-                "worker_budget_seconds": opts.max_compute_seconds,
-                "input": Value::Object(enriched_input),
-            }));
-        }
-        (jid, rid, req_id)
+        resolved_slot
     };
+    let req_id = format!("req-{jid}");
+    let timeout = opts.max_compute_seconds.unwrap_or(1800);
+    if opts.dry_run {
+        // Science determines the physical execution only after admission.
+        return Ok(json!({
+            "dry_run": true,
+            "would_dispatch": true,
+            "namespace": ns,
+            "deduplicated": false,
+            "existing": false,
+            "science_run_id": jid,
+            "taskQueue": queue,
+            "machine": machine_name,
+            "machine_status": machine_status,
+            "dedup_key": dedup_key,
+            "worker_budget_seconds": timeout,
+            "input": Value::Object(enriched_input),
+        }));
+    }
 
-    let body = json!({
-        "id": jid,
-        "activityId": jid,
-        "runId": rid,
-        "type": act_type,
-        "activityType": { "name": act_type },
-        "taskQueue": queue,
-        "input": Value::Object(enriched_input.clone()),
-        "retryPolicy": {
-            "initialInterval": "5s",
-            "backoffCoefficient": 2.0,
-            "maximumInterval": "60s",
-            "maximumAttempts": 8,
-        },
-        "heartbeatTimeout": "60s",
-        "startToCloseTimeout": resolved_start_to_close,
-        "scheduleToCloseTimeout": sched_to_close,
-        "requestId": req_id,
-    });
+    let mut fields = enriched_input.clone();
+    fields.remove("_dedup_key");
+    fields.remove("target_machine");
+    fields.remove("by");
+    fields.remove("max_compute_seconds");
+    if is_targeted {
+        fields.insert("target".into(), json!(machine_name));
+    }
+    fields.insert("dispatch".into(), json!(true));
+    fields.insert("kind".into(), json!("command"));
+    fields.insert("activity_type".into(), json!(act_type));
+    fields.insert("run_id".into(), json!(jid));
+    fields.insert("idempotency_key".into(), json!(req_id));
+    fields.insert("dedup_key".into(), json!(dedup_key));
+    fields.insert("timeout_seconds".into(), json!(timeout));
 
-    let path = crate::runtime::jobs::workflow_activities_path(ns);
-    let resp = seam
-        .send_json(
-            Method::POST,
-            &path,
-            &[],
-            Some(body),
-            "dispatch shared gpu queue activity",
-        )
-        .await
-        .with_context(|| {
-            format!("dispatch did not confirm activity {jid}. Reconcile its status before retrying")
-        })?;
-
-    let mut out = idempotency::acknowledge(
-        &resp,
-        ns,
+    let accepted = managed::submit(seam, Value::Object(fields)).await?;
+    let mut out = idempotency::confirm_science(
+        seam,
+        (&jid, &accepted.job),
         &queue,
         act_type,
         explicit_idem,
         &dedup_key,
-        (&jid, &rid),
+        &enriched_input,
     )
+    .await
     .with_context(|| {
-        format!("dispatch outcome unknown for activity {jid}. Reconcile its status before retrying")
+        format!(
+            "Science accepted job {}. Reconcile its execution before retrying",
+            accepted.job
+        )
     })?;
     utilization::verify(opts, out.get("input")).with_context(|| {
-        format!("GPU admission policy unconfirmed for activity {jid}. Reconcile before retrying")
+        format!(
+            "GPU admission policy unconfirmed for activity {}. Reconcile before retrying",
+            accepted.job
+        )
     })?;
-    out.entry("machine".to_string())
-        .or_insert_with(|| json!(machine_name));
-    out.entry("machine_status".to_string())
-        .or_insert_with(|| json!(machine_status));
+    out.insert("machine".into(), json!(accepted.machine));
+    out.insert("machine_status".into(), json!("assigned"));
+    out.insert("science_run_id".into(), json!(jid));
     out.entry("requestId".to_string())
         .or_insert_with(|| json!(req_id));
     out.insert(
@@ -2984,10 +2779,19 @@ async fn dispatch_single_gpu_activity(
             None => Value::Null,
         },
     );
-    // This is a confirmed workflow execution, with no Research run binding.
-    // Keep its attribution in the job input and its ID in local workflow history.
-    let _ = runtime::jobs::record_last_run(&jid, ns, Some(machine_name), act_type);
-    Ok(Value::Object(out))
+    // Remember the exact execution. A confirmed submission carries no result yet.
+    let value = Value::Object(out);
+    accepted.check_placement(&value)?;
+    jobs::record_last_activity(
+        &value,
+        Some(&accepted.machine),
+        act_type,
+        seam.org.as_deref(),
+    )
+    .context(
+        "job confirmed but local history could not be updated. Check the queue before retrying",
+    )?;
+    Ok(value)
 }
 
 // Check the absolute deadline even if a continuous stream is always ready.
@@ -3162,7 +2966,7 @@ fn terminal_status(event: &str) -> Option<&'static str> {
 }
 
 /// Follow workflow events with guarded SSE only on unsupported loopback daemons.
-async fn wait_gpu_job(
+pub(crate) async fn wait_gpu_job(
     seam: &Seam,
     ns: &str,
     job_id: &str,
@@ -3353,7 +3157,7 @@ async fn wait_gpu_job(
     }
 }
 
-/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
+/// Reconcile the existing execution before asking Science to place a command.
 pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -3368,6 +3172,10 @@ pub(crate) async fn dispatch_gpu_queue(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_JOBS_NAMESPACE);
+    let ns = jobs::workflow_namespace(ns);
+    if ns != jobs::DEFAULT_WORKFLOW_NAMESPACE {
+        bail!("new GPU work uses the shared gpu namespace. Reconcile any prior execution by its original ID");
+    }
     let act_type = opts
         .activity_type
         .as_deref()
@@ -3375,108 +3183,37 @@ pub(crate) async fn dispatch_gpu_queue(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_ACTIVITY_TYPE);
 
-    let explicit_targets: Vec<String> = parse_targets(opts.target.as_deref())
-        .into_iter()
-        .filter(|t| !t.eq_ignore_ascii_case("any") && t != DEFAULT_JOBS_NAMESPACE)
-        .collect();
-
-    let mut dispatched: Vec<Value> = Vec::new();
-    let multi_mode = opts.fanout || explicit_targets.len() > 1;
-
-    if !explicit_targets.is_empty() {
-        let mut status_map: std::collections::HashMap<String, &'static str> =
-            std::collections::HashMap::new();
-        if let Ok(machines) = fetch_machines(seam, false, true, None, None, None, None).await {
-            for m in machines {
-                let st = m
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let label = if ONLINE_MACHINE_STATES.contains(&st.as_str()) {
-                    "online"
-                } else {
-                    "queued_until_online"
-                };
-                for key in ["id", "hostname"] {
-                    if let Some(v) = m.get(key).and_then(Value::as_str) {
-                        let lower = v.to_ascii_lowercase();
-                        status_map.insert(lower.clone(), label);
-                        if let Some(stripped) = lower.strip_suffix("-hanzod") {
-                            status_map.insert(stripped.to_string(), label);
-                        }
-                    }
-                }
-            }
-        }
-        for raw_t in &explicit_targets {
-            let clean_t = raw_t.strip_prefix("gpu:").unwrap_or(raw_t);
-            let m_status = status_map
-                .get(&clean_t.to_ascii_lowercase())
-                .copied()
-                .unwrap_or("queued_until_online");
-            dispatched.push(
-                dispatch_single_gpu_activity(seam, opts, ns, act_type, clean_t, m_status).await?,
-            );
-        }
+    if !matches!(act_type, "hanzod.run" | "research.bench") {
+        bail!("unsupported Science worker activity {act_type}. Use hanzod.run or research.bench");
+    }
+    let requested = parse_targets(opts.target.as_deref());
+    let shared = requested.is_empty() || (requested.len() == 1 && shared_target(&requested[0]));
+    let mut dispatched = Vec::new();
+    if shared && !opts.fanout {
+        // A retry keeps its logical key across changes to the available fleet.
+        dispatched.push(
+            dispatch_single_gpu_activity(seam, opts, ns, act_type, "any", "unassigned", &[])
+                .await?,
+        );
     } else {
-        let mut machines = match fetch_machines(
-            seam,
-            !opts.allow_when_busy,
-            false,
-            None,
-            opts.backend.as_deref(),
-            None,
-            opts.max_gpu_util_pct,
-        )
-        .await
-        {
-            Ok(list) => list,
-            Err(err) if is_science_unavailable_error(&err) => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        if let Some(min_gb) = utilization::min_capacity(opts)? {
-            machines.retain(|m| {
-                let mem = machine_memory_gb(m);
-                mem <= 0.0 || mem >= min_gb
-            });
-        }
-        selection::rank(&mut machines, opts.max_gpu_util_pct.is_some());
-
-        if opts.fanout {
-            let targets: Vec<String> = if machines.is_empty() {
-                vec!["any".to_string()]
-            } else {
-                machines
-                    .iter()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                    .collect()
-            };
-            for t in &targets {
-                let m_status = if t == "any" {
-                    "queued_until_online"
-                } else {
-                    "online"
-                };
-                dispatched.push(
-                    dispatch_single_gpu_activity(seam, opts, ns, act_type, t, m_status).await?,
-                );
-            }
-        } else {
-            let chosen = machines
-                .first()
-                .and_then(|m| m.get("id").and_then(Value::as_str))
-                .unwrap_or("any");
-            let m_status = if chosen != "any" {
-                "online"
-            } else {
-                "queued_until_online"
-            };
+        let devices = selection::registry(seam).await?;
+        let targets = selection::targets(&devices, &requested, opts)?;
+        for target in targets {
             dispatched.push(
-                dispatch_single_gpu_activity(seam, opts, ns, act_type, chosen, m_status).await?,
+                dispatch_single_gpu_activity(
+                    seam,
+                    opts,
+                    ns,
+                    act_type,
+                    &target.id,
+                    target.status,
+                    &target.prior_names,
+                )
+                .await?,
             );
         }
     }
+    let multi_mode = opts.fanout || dispatched.len() > 1;
 
     if opts.wait && !opts.dry_run {
         let wait_secs = opts
@@ -3489,18 +3226,9 @@ pub(crate) async fn dispatch_gpu_queue(
                 completed.push(d);
                 continue;
             }
-            let job_id = d
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let run_id = d
-                .get("runId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&job_id)
-                .to_string();
-            let mut res = wait_gpu_job(seam, ns, &job_id, &run_id, timeout).await?;
+            let (job_id, run_id) = jobs::activity::execution(&d)?;
+            let source = jobs::activity::required(&d, &["/namespace"])?;
+            let mut res = wait_gpu_job(seam, source, job_id, run_id, timeout).await?;
             if let Some(obj) = res.as_object_mut() {
                 for key in [
                     "taskQueue",
@@ -3508,6 +3236,7 @@ pub(crate) async fn dispatch_gpu_queue(
                     "machine",
                     "machine_status",
                     "worker_budget_seconds",
+                    "science_run_id",
                     "deduplicated",
                     "existing",
                     "dedup_key",
@@ -3563,15 +3292,35 @@ async fn dispatch_science_command(
         let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
         return runtime::emit_plan(&plan, as_json);
     }
-    if args.uses_gpu_queue() {
-        let opts = args.into_gpu_queue_options()?;
-        let val = dispatch_gpu_queue(seam, &opts).await?;
-        emit(&val, as_json)
-    } else {
-        let req = args.into_request()?;
-        let receipt = dispatch_research_job(seam, &req).await?;
-        emit(&serde_json::to_value(receipt)?, as_json)
+    if args.kind.is_some()
+        || args.repo.is_some()
+        || args.git_ref.is_some()
+        || args.benchmark.is_some()
+    {
+        let wait = args.wait;
+        let preview = args.exec.dry_run;
+        let body = managed::named_request(args)?;
+        if preview {
+            return emit(&json!({"dry_run":true, "request":body}), as_json);
+        }
+        let accepted = managed::submit(seam, body).await?;
+        accepted.remember(seam).await?;
+        if wait {
+            let row = wait_gpu_job(
+                seam,
+                jobs::DEFAULT_WORKFLOW_NAMESPACE,
+                &accepted.job,
+                &accepted.job,
+                Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS),
+            )
+            .await?;
+            return emit(&row, as_json);
+        }
+        return emit(&accepted.response, as_json);
     }
+    let opts = args.into_gpu_queue_options()?;
+    let val = dispatch_gpu_queue(seam, &opts).await?;
+    emit(&val, as_json)
 }
 
 // The canonical runs and studies endpoints both narrow by exact ID. More
@@ -3627,7 +3376,7 @@ pub(crate) async fn lookup_status(
     if let Some(run) = run_id {
         let activity = validate_dispatch_id(id)?;
         let run = validate_dispatch_id(run)?;
-        let data = describe_activity(seam, namespace, activity, run).await?;
+        let data = get_job(seam, namespace, activity, Some(run)).await?;
         return Ok(json!({ "kind": "job", "id": activity, "data": data }));
     }
     if let Some(found) = lookup_status_row(
@@ -4095,12 +3844,30 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 if exec.dry_run {
                     return runtime::emit_plan(&plan, as_json || j);
                 }
+                exec.validate_managed_worker()?;
+                anyhow::ensure!(
+                    !matches!(plan.mode, PlacementMode::Local),
+                    "a local plan cannot dispatch to a worker"
+                );
+                anyhow::ensure!(
+                    budget_micro_usd.is_none() && plan.budget_usd.is_none(),
+                    "Science cannot enforce a monetary budget for this workload"
+                );
+                anyhow::ensure!(
+                    id.is_none()
+                        && pool.is_none()
+                        && kind.is_none()
+                        && repo.is_none()
+                        && git_ref.is_none()
+                        && !retry,
+                    "use --study and --benchmark for a registered run"
+                );
                 let run_cmd = command
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("hanzo science run {tgt}"));
+                    .context("provide --command for the worker to execute")?;
                 let out = dispatch_gpu_queue(
                     &seam,
                     &GpuQueueDispatchOptions {
@@ -4123,19 +3890,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 )
                 .await?;
                 let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                let _ = runtime::jobs::record_last_run(
-                    &receipt.run_id,
-                    DEFAULT_JOBS_NAMESPACE,
-                    Some(&plan.display_target),
-                    "science.run",
-                );
                 return runtime::emit_receipt(&receipt, as_json || j);
             }
 
             let study = study_opt.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "pass a target (e.g. `hanzo science run satori`) or `--study <ID> --benchmark <ID>`"
-                )
+                anyhow::anyhow!("pass a target with --command or --study <ID> --benchmark <ID>")
             })?;
             let benchmark = bench_opt.ok_or_else(|| {
                 anyhow::anyhow!(
@@ -4162,44 +3921,35 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             let mcp_client = attr.mcp_client.clone();
             let experiment_group = attr.experiment_group.clone();
 
-            let run_id = id.unwrap_or_else(|| {
-                let ts_ms = chrono::Utc::now().timestamp_millis();
-                let pid = std::process::id();
-                let model_slug = agent_model
-                    .as_deref()
-                    .map(|m| {
-                        m.chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '-'
-                                }
-                            })
-                            .collect::<String>()
-                            .trim_matches('-')
-                            .to_string()
-                    })
-                    .filter(|s| !s.is_empty());
-                match model_slug {
-                    Some(ms) => format!(
-                        "{}-{}-{}-{}-{}",
-                        study,
-                        benchmark.replace('.', "-"),
-                        ms,
-                        ts_ms,
-                        pid
-                    ),
-                    None => format!(
-                        "{}-{}-{}-{}",
-                        study,
-                        benchmark.replace('.', "-"),
-                        ts_ms,
-                        pid
-                    ),
-                }
-            });
+            let run_id = managed::run_id(non_empty_opt(id), idempotency_key.as_deref());
+            if dispatch {
+                exec.validate_managed_worker()?;
+                anyhow::ensure!(
+                    budget_micro_usd.is_none(),
+                    "Science cannot enforce a monetary budget for this workload"
+                );
+                anyhow::ensure!(
+                    pool.is_none(),
+                    "Science chooses placement. Use --on with a linked device"
+                );
+                anyhow::ensure!(
+                    exec.gpu.is_none() && exec.vram.is_none(),
+                    "explicit GPU admission options require science dispatch"
+                );
+            }
+            let requested_device = match exec.effective_on() {
+                ExecTarget::Node(name) => Some(name),
+                ExecTarget::Local if dispatch => bail!("Science cannot schedule a local process"),
+                _ => None,
+            };
             let mut science_body = json!({
+                "kind": kind.as_deref().unwrap_or("eval"),
+                "repo":non_empty_opt(repo),
+                "ref":non_empty_opt(git_ref),
+                "timeout_seconds":timeout_seconds,
+                "idempotency_key":idempotency_key,
+                "target":requested_device,
+                "when_idle_only":dispatch.then(|| managed::idle_policy(kind.as_deref().unwrap_or("eval"), None)).flatten(),
                 "run_id": run_id,
                 "study_id": study,
                 "benchmark_id": benchmark,
@@ -4214,7 +3964,6 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "experiment_group": experiment_group,
                 "retry": retry,
                 "dispatch": dispatch,
-                "execution_pool": pool,
                 "command": command,
                 "notes": notes,
             });
@@ -4228,7 +3977,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             } else {
                 "partial"
             };
-            let op_status = if dispatch { "running" } else { completion };
+            let op_status = completion;
             let mut fb_run = json!({
                 "id": run_id,
                 "study": study,
@@ -4257,77 +4006,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
             let candidate_opt = non_empty_opt(candidate);
             if dispatch {
-                let live_token = seam.current_token()?;
-                if confined_science_route(&live_token, "/v1/research/dispatch") {
-                    let cmd = command
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "--command is required when dispatching a confined science run via /v1/research/dispatch"
-                            )
-                        })?
-                        .to_string();
-                    let req = ResearchDispatchRequest {
-                        kind: kind.unwrap_or_else(|| "bench".to_string()),
-                        repo: non_empty_opt(repo),
-                        git_ref: non_empty_opt(git_ref),
-                        command: cmd,
-                        study_id: Some(study.clone()),
-                        experiment_id: Some(run_id.clone()),
-                        zoo_family: None,
-                        species: None,
-                        lineage_id: None,
-                        hypothesis_id: None,
-                        budget_micro_usd,
-                        timeout_seconds,
-                        idempotency_key: non_empty_opt(idempotency_key),
-                        agent_model: agent_model.clone(),
-                        agent_harness: agent_harness.clone(),
-                        mcp_client: Some(mcp_client.clone()),
-                        experiment_group: experiment_group.clone(),
-                        by: scientist_by.clone(),
-                    };
-                    let receipt = dispatch_research_job(&seam, &req).await?;
-                    let _ = runtime::jobs::record_last_run(
-                        &receipt.id,
-                        DEFAULT_JOBS_NAMESPACE,
-                        None,
-                        "science.run",
-                    );
-                    record_science_operation_best_effort(
-                        &seam,
-                        ScienceOperationRecord {
-                            run_id: &receipt.id,
-                            study_id: Some(&study),
-                            benchmark_id: Some(&benchmark),
-                            candidate_id: candidate_opt.as_deref(),
-                            attr: &attr,
-                            kind: "execute",
-                            surface: "/v1/eval",
-                            status: "running",
-                            summary: Some(format!("dispatched research run {}", receipt.id)),
-                        },
-                    )
-                    .await;
-                    return emit(&serde_json::to_value(receipt)?, as_json || j);
-                }
-                let val = seam
-                    .send_json(
-                        Method::POST,
-                        "/v1/science/runs",
-                        &[],
-                        Some(science_body),
-                        "dispatch science run",
-                    )
-                    .await?;
-                let _ = runtime::jobs::record_last_run(
-                    &run_id,
-                    DEFAULT_JOBS_NAMESPACE,
-                    None,
-                    "science.run",
-                );
+                let accepted = managed::submit(&seam, science_body).await?;
+                accepted.remember(&seam).await?;
+                let status = accepted.response["factory_response"]["status"]
+                    .as_str()
+                    .context("Science worker status missing")?;
                 record_science_operation_best_effort(
                     &seam,
                     ScienceOperationRecord {
@@ -4337,13 +4020,13 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         candidate_id: candidate_opt.as_deref(),
                         attr: &attr,
                         kind: "execute",
-                        surface: "/v1/eval",
-                        status: op_status,
+                        surface: "/v1/science/runs",
+                        status,
                         summary: None,
                     },
                 )
                 .await;
-                return emit(&val, as_json || j);
+                return emit(&accepted.response, as_json || j);
             }
             let fallback_body = json!({ "runs": [fb_run] });
             let val = send_with_fallback(
@@ -4449,7 +4132,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             dispatch_science_command(cfg, &seam, *spec, default_json).await
         }
         Some(ScienceCommand::Cancel(CancelArgs { id, json })) => {
-            let val = cancel_research_dispatch(&seam, &id).await?;
+            let val = cancel_job(&seam, DEFAULT_JOBS_NAMESPACE, &id, None, None).await?;
             emit(&val, json || default_json)
         }
         Some(ScienceCommand::Curve(opts)) => {
@@ -5052,7 +4735,7 @@ mod tests {
         );
         assert!(confined_science_route(&bearer, "/v1/research"));
         assert!(confined_science_route(&bearer, "/v1/research/runs"));
-        assert!(confined_science_route(&bearer, "/v1/research/dispatch"));
+        assert!(!confined_science_route(&bearer, "/v1/science/runs"));
         assert!(!confined_science_route(&bearer, "/v1/benchmark/compare"));
         assert!(!confined_science_route("sk-key", "/v1/research/runs"));
     }
@@ -5171,184 +4854,6 @@ mod tests {
         });
 
         (format!("http://127.0.0.1:{}", addr.port()), recorded)
-    }
-
-    #[tokio::test]
-    async fn research_dispatch_sends_wire_contract_rotates_credential_fails_closed_dedupes_and_cancels(
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let cred_file = dir.path().join("run.cred");
-        let confined_jwt_v1 = format!(
-            "hdr.{}.sig1",
-            URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research","gen":1}"#)
-        );
-        let confined_jwt_v2 = format!(
-            "hdr.{}.sig2",
-            URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research","gen":2}"#)
-        );
-        std::fs::write(&cred_file, &confined_jwt_v1).unwrap();
-
-        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count_bg = std::sync::Arc::clone(&call_count);
-        let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
-            if req.method == "POST" && req.path == "/v1/research/dispatch" {
-                let n = count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if req.body.get("idempotency_key").and_then(Value::as_str)
-                    == Some("idem-missing-sched")
-                {
-                    return (
-                        200,
-                        json!({
-                            "id": "disp-bad",
-                            "scheduler_id": "",
-                            "ledger_receipt_id": "rcpt-1",
-                            "ledger_receipt_sha256": "sha256:abc",
-                            "status": "queued",
-                            "deduplicated": false
-                        }),
-                    );
-                }
-                if req.body.get("idempotency_key").and_then(Value::as_str)
-                    == Some("idem-missing-rcpt")
-                {
-                    return (
-                        200,
-                        json!({
-                            "id": "disp-bad2",
-                            "scheduler_id": "sched-1",
-                            "ledger_receipt_id": "",
-                            "status": "queued",
-                            "deduplicated": false
-                        }),
-                    );
-                }
-                let dedup = n >= 1
-                    && req.body.get("idempotency_key").and_then(Value::as_str)
-                        == Some("idem-bench-1");
-                return (
-                    200,
-                    json!({
-                        "id": "disp-001",
-                        "scheduler_id": "sched-gpu-42",
-                        "ledger_receipt_id": "rcpt-999",
-                        "ledger_receipt_sha256": "sha256:deadbeefcafebabe",
-                        "status": "queued",
-                        "budget_micro_usd": 500000,
-                        "timeout_seconds": 900,
-                        "deduplicated": dedup
-                    }),
-                );
-            }
-            if req.method == "POST" && req.path == "/v1/research/dispatch/disp-001/cancel" {
-                return (
-                    200,
-                    json!({
-                        "id": "disp-001",
-                        "status": "cancelled"
-                    }),
-                );
-            }
-            (404, json!({"error": "unexpected route"}))
-        })
-        .await;
-
-        let seam = Seam::for_http_test(&base_url, "stale-should-never-be-sent", None)
-            .with_credential_file(&cred_file);
-
-        // 1. Dispatch sends exact JSON contract and reads fresh HANZO_API_KEY_FILE
-        let req = ResearchDispatchRequest {
-            kind: "bench".to_string(),
-            repo: Some("hanzoai/cli".to_string()),
-            git_ref: Some("main".to_string()),
-            command: "cargo test -j 4".to_string(),
-            study_id: Some("study-zen7".to_string()),
-            experiment_id: Some("exp-001".to_string()),
-            budget_micro_usd: Some(500_000),
-            timeout_seconds: Some(900),
-            idempotency_key: Some("idem-bench-1".to_string()),
-            ..Default::default()
-        };
-        let receipt = dispatch_research_job(&seam, &req).await.unwrap();
-        assert_eq!(receipt.id, "disp-001");
-        assert_eq!(receipt.scheduler_id, "sched-gpu-42");
-        assert_eq!(receipt.ledger_receipt_id, "rcpt-999");
-        assert_eq!(receipt.ledger_receipt_sha256, "sha256:deadbeefcafebabe");
-        assert_eq!(receipt.budget_micro_usd, Some(500_000));
-        assert_eq!(receipt.timeout_seconds, Some(900));
-        assert!(!receipt.deduplicated);
-
-        {
-            let log = reqs.lock().unwrap();
-            assert_eq!(log.len(), 1);
-            assert_eq!(log[0].method, "POST");
-            assert_eq!(log[0].path, "/v1/research/dispatch");
-            assert_eq!(
-                log[0].authorization.as_deref(),
-                Some(format!("Bearer {confined_jwt_v1}").as_str())
-            );
-            assert_eq!(log[0].body["kind"], json!("bench"));
-            assert_eq!(log[0].body["repo"], json!("hanzoai/cli"));
-            assert_eq!(log[0].body["ref"], json!("main"));
-            assert_eq!(log[0].body["command"], json!("cargo test -j 4"));
-            assert_eq!(log[0].body["study_id"], json!("study-zen7"));
-            assert_eq!(log[0].body["experiment_id"], json!("exp-001"));
-            assert_eq!(log[0].body["budget_micro_usd"], json!(500_000));
-            assert_eq!(log[0].body["timeout_seconds"], json!(900));
-            assert_eq!(log[0].body["idempotency_key"], json!("idem-bench-1"));
-        }
-
-        // 2. Atomic rotation + duplicate idempotency_key returns deduplicated: true in 1 request
-        let tmp_cred = dir.path().join("run.cred.next");
-        std::fs::write(&tmp_cred, format!("{confined_jwt_v2}\n")).unwrap();
-        std::fs::rename(&tmp_cred, &cred_file).unwrap();
-
-        let before_dedup = reqs.lock().unwrap().len();
-        let dedup_receipt = dispatch_research_job(&seam, &req).await.unwrap();
-        assert!(dedup_receipt.deduplicated);
-        assert_eq!(dedup_receipt.id, "disp-001");
-        assert_eq!(dedup_receipt.scheduler_id, "sched-gpu-42");
-        assert_eq!(dedup_receipt.ledger_receipt_id, "rcpt-999");
-        {
-            let log = reqs.lock().unwrap();
-            // Exactly 1 HTTP call for the deduplicated submit (never launches a second job)
-            assert_eq!(log.len(), before_dedup + 1);
-            assert_eq!(
-                log.last().unwrap().authorization.as_deref(),
-                Some(format!("Bearer {confined_jwt_v2}").as_str())
-            );
-        }
-
-        // 3. Fail closed when response omits scheduler_id or ledger_receipt_id
-        let mut bad_sched = req.clone();
-        bad_sched.idempotency_key = Some("idem-missing-sched".to_string());
-        let err = dispatch_research_job(&seam, &bad_sched).await.unwrap_err();
-        assert!(err.to_string().contains("scheduler_id"), "{err}");
-
-        let mut bad_rcpt = req.clone();
-        bad_rcpt.idempotency_key = Some("idem-missing-rcpt".to_string());
-        let err = dispatch_research_job(&seam, &bad_rcpt).await.unwrap_err();
-        assert!(err.to_string().contains("ledger_receipt_id"), "{err}");
-
-        // 4. Cancel command posts to /v1/research/dispatch/{id}/cancel with fresh rotated token
-        let cancelled = cancel_research_dispatch(&seam, "disp-001").await.unwrap();
-        assert_eq!(cancelled["status"], json!("cancelled"));
-        {
-            let log = reqs.lock().unwrap();
-            let last = log.last().unwrap();
-            assert_eq!(last.method, "POST");
-            assert_eq!(last.path, "/v1/research/dispatch/disp-001/cancel");
-            assert_eq!(
-                last.authorization.as_deref(),
-                Some(format!("Bearer {confined_jwt_v2}").as_str())
-            );
-        }
-
-        // 5. Fails closed when HANZO_API_KEY_FILE disappears — zero HTTP requests sent
-        let count_before_remove = reqs.lock().unwrap().len();
-        std::fs::remove_file(&cred_file).unwrap();
-        assert!(dispatch_research_job(&seam, &req).await.is_err());
-        assert!(cancel_research_dispatch(&seam, "disp-001").await.is_err());
-        assert_eq!(reqs.lock().unwrap().len(), count_before_remove);
     }
 
     #[tokio::test]
@@ -5719,13 +5224,16 @@ mod tests {
         );
     }
 
+    const LEGACY_FIRST: &str = "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100";
+    const LEGACY_EXACT: &str = "/v1/workflow/namespaces/gpu-jobs/activities/";
+
     #[tokio::test]
     async fn machines_jobs_and_status_hit_canonical_endpoints_and_order() {
-        const FIRST: &str = "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100";
+        const FIRST: &str = "/v1/workflow/namespaces/gpu/activities?pageSize=100";
         const NEXT: &str =
-            "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100&cursor=job-0%7Crun-0";
-        const JOB: &str = "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1";
-        const CANCEL: &str = "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel";
+            "/v1/workflow/namespaces/gpu/activities?pageSize=100&cursor=job-0%7Crun-0";
+        const JOB: &str = "/v1/workflow/namespaces/gpu/activities/job-1/run-sched-1";
+        const CANCEL: &str = "/v1/workflow/namespaces/gpu/activities/job-1/run-sched-1/cancel";
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
@@ -5740,6 +5248,15 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", "/v1/gpus/queue") => (
+                    200,
+                    json!({"jobs": [
+                        {"namespace":"gpu","id":"job-1","runId":"run-sched-1","attempt":1,"status":"queued","gpu":"evo","type":"research.bench"},
+                        {"namespace":"gpu","id":"job-2","runId":"job-2","attempt":1,"status":"completed","gpu":"dgx","type":"research.bench"},
+                        {"namespace":"gpu","id":"job-3","runId":"job-3","attempt":1,"status":"running","gpu":"dgx","type":"research.bench"}
+                    ]}),
+                ),
+                ("GET", LEGACY_FIRST) => (200, json!({"activities":[],"nextCursor":""})),
                 // A filtered Tasks page can have a continuation and no visible activities.
                 ("GET", FIRST) => (
                     200,
@@ -5794,7 +5311,8 @@ mod tests {
         assert_eq!(idle_only.len(), 1);
         assert_eq!(idle_only[0]["id"], json!("dgx"));
 
-        // 2. jobs list respects --limit and annotates waiting_on for scheduled jobs
+        // 2. Default listing uses the unified GPU queue and respects --limit.
+        reqs.lock().unwrap().clear();
         let jobs = list_jobs(
             &seam,
             &JobsListArgs {
@@ -5807,22 +5325,25 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/gpus/queue");
         let rows = jobs["data"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(jobs["truncated"], true);
         assert_eq!(rows[0]["id"], json!("job-1"));
+        assert_eq!(rows[0]["namespace"], "gpu");
+
+        // 3. Resolve the exact execution through both histories, then explain its wait.
+        let got = get_job(&seam, "runs", "job-1", None).await.unwrap();
+        assert_eq!(got["runId"], json!("run-sched-1"));
+        assert_eq!(got["namespace"], "gpu");
         assert!(
-            rows[0]["waiting_on"]
+            got["waiting_on"]
                 .as_str()
                 .unwrap_or("")
                 .contains("evo is busy"),
             "expected waiting_on annotation: {:?}",
-            rows[0]
+            got
         );
-
-        // 3. jobs get resolves runId from the queue
-        let got = get_job(&seam, "runs", "job-1", None).await.unwrap();
-        assert_eq!(got["runId"], json!("run-sched-1"));
 
         // 4. status resolves run (including upstream-wrapped science envelope) -> study (with research fallback) -> job
         reqs.lock().unwrap().clear();
@@ -5885,6 +5406,7 @@ mod tests {
             [
                 ("GET", FIRST),
                 ("GET", NEXT),
+                ("GET", LEGACY_FIRST),
                 ("GET", JOB),
                 ("POST", CANCEL)
             ]
@@ -5893,7 +5415,7 @@ mod tests {
 
     #[test]
     fn parses_gpu_queue_dispatch_flags_and_routing() {
-        // 1. Existing /v1/research/dispatch path stays selected when --kind/--repo given without queue flags
+        // A named workload keeps its kind and repository.
         let legacy = TestCli::try_parse_from([
             "hanzo",
             "dispatch",
@@ -5907,12 +5429,13 @@ mod tests {
         .unwrap();
         match legacy.science.command {
             Some(ScienceCommand::Dispatch(d)) => {
-                assert!(!d.uses_gpu_queue());
+                assert_eq!(d.kind.as_deref(), Some("bench"));
+                assert_eq!(d.repo.as_deref(), Some("hanzoai/cli"));
             }
             other => panic!("expected Dispatch, got {other:?}"),
         }
 
-        // 2. Full GPU queue flags route to shared GPU queue
+        // The same Science command accepts accelerator policy.
         let queued = TestCli::try_parse_from([
             "hanzo",
             "dispatch",
@@ -5949,7 +5472,6 @@ mod tests {
         .unwrap();
         match queued.science.command {
             Some(ScienceCommand::Dispatch(d)) => {
-                assert!(d.uses_gpu_queue());
                 let opts = d.into_gpu_queue_options().unwrap();
                 assert_eq!(opts.target.as_deref(), Some("any"));
                 assert_eq!(opts.backend.as_deref(), Some("CUDA"));
@@ -6001,9 +5523,9 @@ mod tests {
 
     #[test]
     fn dedup_key_and_queue_mapping_match_hanzo_research_wire_contract() {
-        assert_eq!(resolve_task_queue(None), "runs");
-        assert_eq!(resolve_task_queue(Some("any")), "runs");
-        assert_eq!(resolve_task_queue(Some("runs")), "runs");
+        assert_eq!(resolve_task_queue(None), "gpu");
+        assert_eq!(resolve_task_queue(Some("any")), "gpu");
+        assert_eq!(resolve_task_queue(Some("runs")), "gpu");
         assert_eq!(resolve_task_queue(Some("dgx")), "gpu:dgx");
         assert_eq!(resolve_task_queue(Some("gpu:evo")), "gpu:evo");
 
@@ -6048,12 +5570,93 @@ mod tests {
             compute_dedup_key("runs", "runs", "research.bench", &p2_clean, None)
         );
         assert_ne!(k1, k2);
+        assert_eq!(
+            compute_dedup_key("gpu", "gpu", "research.bench", &p2, None),
+            compute_dedup_key("gpu", "gpu", "research.bench", &p2_clean, None)
+        );
+    }
+
+    const DEVICE_A: &str = "dev_11111111111111111111111111111111";
+    const DEVICE_B: &str = "src_22222222222222222222222222222222";
+    const ACTIVITIES: &str = "/v1/workflow/namespaces/gpu/activities/";
+
+    // A dispatch acknowledgement and an independent readback have different shapes.
+    fn command_responses(body: &Value) -> (Value, Value) {
+        assert_eq!(body["kind"], "command");
+        assert_eq!(body["dispatch"], true);
+        let logical = body["run_id"].as_str().unwrap();
+        assert_eq!(body["idempotency_key"], format!("req-{logical}"));
+        let id = format!("science-{:x}", Sha256::digest(logical.as_bytes()));
+        let machine = body["target"].as_str().unwrap_or(DEVICE_A);
+        let activity_type = body["activity_type"].as_str().unwrap();
+        let mut input = body.as_object().unwrap().clone();
+        for key in ["activity_type", "dispatch", "idempotency_key"] {
+            input.remove(key);
+        }
+        let digest = input.remove("dedup_key").unwrap();
+        input.insert("_dedup_key".into(), digest);
+        let timeout = input.remove("timeout_seconds").unwrap();
+        input.insert("max_compute_seconds".into(), timeout);
+        input.insert("runtime_class".into(), json!("kvm"));
+        input.insert("target_machine".into(), json!(machine));
+        input.entry("required_backend").or_insert(json!("CUDA"));
+        if let Some(gb) = input.get_mut("min_memory_gb") {
+            *gb = json!(gb.as_f64().unwrap().ceil() as u64);
+        }
+        let receipt = json!({
+            "run_id":logical, "kind":"command", "dispatched":true,
+            "machine":machine, "factory_task_id":id,
+            "factory_response":{
+                "gpu":machine, "id":id, "runId":id, "namespace":"gpu",
+                "type":activity_type, "status":"queued"
+            }
+        });
+        let activity = json!({
+            "execution":{"workflowId":id,"runId":id},
+            "taskQueue":format!("gpu:{machine}"),
+            "type":{"name":activity_type},
+            "status":"ACTIVITY_TASK_STATE_SCHEDULED", "attempt":1, "input":input
+        });
+        (receipt, activity)
+    }
+
+    #[derive(Default)]
+    struct CommandHistory(std::sync::Mutex<std::collections::BTreeMap<String, Value>>);
+
+    impl CommandHistory {
+        fn respond(&self, req: &RecordedRequest) -> (u16, Value) {
+            let mut rows = self.0.lock().unwrap();
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/v1/science/runs") => {
+                    let (receipt, row) = command_responses(&req.body);
+                    rows.insert(receipt["factory_task_id"].as_str().unwrap().to_owned(), row);
+                    (200, receipt)
+                }
+                ("GET", LEGACY_FIRST) => (200, json!({"activities":[],"nextCursor":""})),
+                ("GET", "/v1/workflow/namespaces/gpu/activities?pageSize=100") => (
+                    200,
+                    json!({"activities":rows.values().collect::<Vec<_>>(),"nextCursor":""}),
+                ),
+                ("GET", p) if p.starts_with(ACTIVITIES) || p.starts_with(LEGACY_EXACT) => {
+                    if let Some(row) = p
+                        .strip_prefix(ACTIVITIES)
+                        .and_then(|q| q.split('/').next())
+                        .and_then(|id| rows.get(id))
+                    {
+                        return (200, row.clone());
+                    }
+                    (404, json!({"error":"activity not found","code":404}))
+                }
+                _ => (404, json!({"error":"unknown operation"})),
+            }
+        }
     }
 
     #[tokio::test]
-    async fn gpu_queue_selects_best_idle_cuda_machine_and_supports_fanout_and_shared_fallback() {
+    async fn science_assigns_single_jobs_and_fanout_requires_eligible_devices() {
         let all_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let all_busy_bg = std::sync::Arc::clone(&all_busy);
+        let history = CommandHistory::default();
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let busy_now = all_busy_bg.load(std::sync::atomic::Ordering::SeqCst);
             match (req.method.as_str(), req.path.as_str()) {
@@ -6062,7 +5665,7 @@ mod tests {
                     json!({
                         "devices": [
                             {
-                                "id": "van",
+                                "id": "dev_33333333333333333333333333333333",
                                 "hostname": "van",
                                 "status": "busy",
                                 "busy": true,
@@ -6072,7 +5675,7 @@ mod tests {
                                 "gpus": [{"name": "NVIDIA GB10", "memoryTotal": "128 GiB"}]
                             },
                             {
-                                "id": "mini-cuda",
+                                "id": "dev_44444444444444444444444444444444",
                                 "hostname": "mini-cuda",
                                 "status": "online",
                                 "busy": busy_now,
@@ -6081,7 +5684,7 @@ mod tests {
                                 "gpus": [{"name": "NVIDIA RTX 4090", "memoryTotal": "24 GiB"}]
                             },
                             {
-                                "id": "evo",
+                                "id": "dev_55555555555555555555555555555555",
                                 "hostname": "evo",
                                 "status": "online",
                                 "busy": busy_now,
@@ -6090,7 +5693,7 @@ mod tests {
                                 "gpus": [{"name": "AMD Strix Halo", "memoryTotal": "128 GiB"}]
                             },
                             {
-                                "id": "ra",
+                                "id": DEVICE_B,
                                 "hostname": "ra",
                                 "status": "online",
                                 "busy": busy_now,
@@ -6099,7 +5702,7 @@ mod tests {
                                 "gpus": [{"name": "NVIDIA H100", "memoryTotal": "80 GiB"}]
                             },
                             {
-                                "id": "dgx",
+                                "id": DEVICE_A,
                                 "hostname": "dgx",
                                 "status": "online",
                                 "busy": busy_now,
@@ -6110,32 +5713,14 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
-                    (200, json!({"activities": [], "nextCursor": ""}))
-                }
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-                    (404, json!({"error":"activity not found","code":404}))
-                }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
-                    200,
-                    json!({
-                        "execution": {"workflowId": req.body["activityId"], "runId": req.body["runId"]},
-                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                        "taskQueue": req.body["taskQueue"],
-                        "type": req.body["activityType"],
-                        "attempt": 1,
-                        "input": req.body["input"]
-                    }),
-                ),
-                _ => (404, json!({"error": "not found"})),
+                _ => history.respond(req),
             }
         })
         .await;
 
         let seam = Seam::for_http_test(&base_url, "test-token", None);
 
-        // 1. Best-idle selection: --target any --backend CUDA --min-memory-gb 60 -> picks `dgx`
+        // Science chooses the device for an unpinned job.
         let opts = GpuQueueDispatchOptions {
             command: "hanzo eval run --suite core".to_string(),
             target: Some("any".to_string()),
@@ -6145,8 +5730,9 @@ mod tests {
             ..Default::default()
         };
         let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
-        assert_eq!(dispatched["machine"], json!("dgx"));
-        assert_eq!(dispatched["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dispatched["machine"], DEVICE_A);
+        assert_eq!(dispatched["namespace"], "gpu");
+        assert_eq!(dispatched["taskQueue"], format!("gpu:{DEVICE_A}"));
         assert_eq!(dispatched["deduplicated"], Value::Null);
         assert_eq!(dispatched["existing"], Value::Null);
         assert_eq!(dispatched["worker_budget_seconds"], json!(900));
@@ -6159,19 +5745,15 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
-        assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
-        assert_eq!(posts[0].body["type"], json!("research.bench"));
-        assert_eq!(
-            posts[0].body["activityType"]["name"],
-            json!("research.bench")
-        );
-        assert_eq!(posts[0].body["startToCloseTimeout"], json!("900s"));
-        assert_eq!(posts[0].body["input"]["required_backend"], json!("CUDA"));
-        assert_eq!(posts[0].body["input"]["min_memory_gb"], json!(60.0));
-        assert_eq!(posts[0].body["input"]["target_machine"], json!("dgx"));
-        assert_eq!(posts[0].body["input"]["when_idle_only"], json!(true));
-        assert_eq!(posts[0].body["input"]["allow_when_busy"], json!(false));
+        assert_eq!(posts[0].path, "/v1/science/runs");
+        let body = &posts[0].body;
+        assert_eq!(body["activity_type"], "research.bench");
+        assert_eq!(body["timeout_seconds"], 900);
+        assert_eq!(body["required_backend"], "CUDA");
+        assert_eq!(body["min_memory_gb"], json!(60.0));
+        assert!(body.get("target").is_none());
+        assert_eq!(body["when_idle_only"], true);
+        assert_eq!(body["allow_when_busy"], false);
 
         // 2. --fanout dispatches to both matching idle CUDA >= 60 GiB machines (`dgx`, `ra`)
         reqs.lock().unwrap().clear();
@@ -6185,23 +5767,27 @@ mod tests {
             .iter()
             .filter_map(|r| r["taskQueue"].as_str())
             .collect();
-        assert_eq!(queues, vec!["gpu:dgx", "gpu:ra"]);
+        assert_eq!(
+            queues,
+            [format!("gpu:{DEVICE_A}"), format!("gpu:{DEVICE_B}")]
+        );
 
-        // 3. When all matching machines are busy, falls back to shared `"runs"` queue
+        // Load changes do not retarget a retry. Empty fanout must never create an unpinned job.
         reqs.lock().unwrap().clear();
         all_busy.store(true, std::sync::atomic::Ordering::SeqCst);
         let fallback = dispatch_gpu_queue(&seam, &opts).await.unwrap();
-        assert_eq!(fallback["machine"], json!("any"));
-        assert_eq!(fallback["taskQueue"], json!("runs"));
+        assert_eq!(fallback["machine"], DEVICE_A);
+        assert_eq!(fallback["id"], dispatched["id"]);
+        assert!(!reqs.lock().unwrap().iter().any(|r| r.method == "POST"));
+        assert_eq!(fallback["taskQueue"], format!("gpu:{DEVICE_A}"));
+        reqs.lock().unwrap().clear();
+        assert!(dispatch_gpu_queue(&seam, &fanout_opts).await.is_err());
+        assert!(!reqs.lock().unwrap().iter().any(|r| r.method == "POST"));
     }
 
     #[tokio::test]
     async fn gpu_queue_deduplicates_by_idempotency_key_and_supports_dry_run_and_force_new() {
-        use std::sync::{Arc, Mutex};
-        let store: Arc<Mutex<std::collections::HashMap<String, Value>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let store_bg = Arc::clone(&store);
-
+        let history = CommandHistory::default();
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
@@ -6209,7 +5795,7 @@ mod tests {
                     200,
                     json!({
                         "devices": [{
-                            "id": "dgx",
+                            "id": DEVICE_A,
                             "hostname": "dgx",
                             "status": "online",
                             "busy": false,
@@ -6218,37 +5804,7 @@ mod tests {
                         }]
                     }),
                 ),
-                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
-                    let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
-                    (200, json!({"activities": vals, "nextCursor": ""}))
-                }
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-                    let tail = p
-                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
-                        .unwrap_or("");
-                    let aid = tail.split('/').next().unwrap_or("");
-                    if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
-                        (200, existing)
-                    } else {
-                        (404, json!({"error": "activity not found", "code": 404}))
-                    }
-                }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-                    let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
-                    let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
-                    let saved = json!({
-                        "execution": {"workflowId": aid, "runId": rid},
-                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                        "taskQueue": req.body["taskQueue"],
-                        "type": req.body["activityType"],
-                        "attempt": 1,
-                        "input": req.body["input"]
-                    });
-                    store_bg.lock().unwrap().insert(aid, saved.clone());
-                    (200, saved)
-                }
-                _ => (404, json!({"error": "not found"})),
+                _ => history.respond(req),
             }
         })
         .await;
@@ -6267,7 +5823,9 @@ mod tests {
         assert_eq!(dry["dry_run"], json!(true));
         assert_eq!(dry["would_dispatch"], json!(true));
         assert_eq!(dry["deduplicated"], json!(false));
-        assert_eq!(dry["taskQueue"], json!("gpu:dgx"));
+        assert_eq!(dry["taskQueue"], format!("gpu:{DEVICE_A}"));
+        assert!(dry.get("id").is_none());
+        assert_eq!(dry["worker_budget_seconds"], 1800);
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -6286,10 +5844,12 @@ mod tests {
         assert_eq!(first["deduplicated"], Value::Null);
         assert_eq!(first["existing"], Value::Null);
         let first_id = first["id"].as_str().unwrap().to_string();
-        assert!(
-            first_id.starts_with("idem-"),
-            "expected idem- prefix: {first_id}"
-        );
+        assert!(idempotency::science_id(&first_id));
+        assert_eq!(first["science_run_id"], dry["science_run_id"]);
+        assert!(first["science_run_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("idem-"));
         assert_eq!(
             reqs.lock()
                 .unwrap()
@@ -6305,6 +5865,7 @@ mod tests {
         assert_eq!(dup["deduplicated"], json!(true));
         assert_eq!(dup["existing"], json!(true));
         assert_eq!(dup["id"], json!(first_id));
+        assert_eq!(dup["namespace"], "gpu");
         assert_eq!(dup["runId"], first["runId"]);
         assert_eq!(
             reqs.lock()
@@ -6365,7 +5926,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let completed = Arc::new(AtomicBool::new(false));
         let sse_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let saved_id: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let saved_id = Arc::new(Mutex::new(Value::Null));
 
         let completed_bg = Arc::clone(&completed);
         let sse_paths_bg = Arc::clone(&sse_paths);
@@ -6423,11 +5984,11 @@ mod tests {
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(head.as_bytes()).await;
                         tokio::time::sleep(Duration::from_millis(15)).await;
-                        let jid = saved_id.lock().unwrap().clone();
+                        let jid = saved_id.lock().unwrap()["execution"]["workflowId"].clone();
                         completed.store(true, Ordering::SeqCst);
                         let ev = json!({
                             "kind": "activity.completed",
-                            "namespace": "gpu-jobs",
+                            "namespace": "gpu",
                             "workflow_id": jid,
                             "run_id": jid,
                         });
@@ -6439,58 +6000,31 @@ mod tests {
                     let (status, resp_body) = match (method, path) {
                         ("GET", "/v1/devices") => (
                             200,
-                            json!({"devices": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
+                            json!({"devices": [{"id": DEVICE_A, "hostname":"dgx", "status":"online", "busy":false, "memory":"128 GiB"}]}),
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                        ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
-                        {
-                            (200, json!({"activities": [], "nextCursor": ""}))
+                        (
+                            "GET",
+                            "/v1/workflow/namespaces/gpu/activities?pageSize=100" | LEGACY_FIRST,
+                        ) => (200, json!({"activities": [], "nextCursor": ""})),
+                        ("GET", p) if p.starts_with(LEGACY_EXACT) => {
+                            (404, json!({"error": "activity not found", "code": 404}))
                         }
-                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-                            let jid = body["activityId"].as_str().unwrap_or("").to_string();
-                            *saved_id.lock().unwrap() = jid.clone();
-                            (
-                                200,
-                                json!({
-                                    "execution": {"workflowId": jid, "runId": jid},
-                                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                                    "taskQueue": body["taskQueue"],
-                                    "type": body["activityType"],
-                                    "attempt": 1,
-                                    "input": body["input"]
-                                }),
-                            )
+                        ("POST", "/v1/science/runs") => {
+                            let (ack, row) = command_responses(&body);
+                            *saved_id.lock().unwrap() = row;
+                            (200, ack)
                         }
-                        ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") =>
-                        {
-                            let jid = saved_id.lock().unwrap().clone();
-                            if jid.is_empty() {
-                                (404, json!({"error": "activity not found", "code": 404}))
-                            } else if completed.load(Ordering::SeqCst) {
-                                (
-                                    200,
-                                    json!({
-                                        "id": jid,
-                                        "activityId": jid,
-                                        "runId": jid,
-                                        "attempt": 1,
-                                        "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                                        "result": {"pass_rate": 0.94}
-                                    }),
-                                )
+                        ("GET", p) if p.starts_with(ACTIVITIES) => {
+                            let mut row = saved_id.lock().unwrap().clone();
+                            if row.is_null() {
+                                (404, json!({"error":"activity not found","code":404}))
                             } else {
-                                (
-                                    200,
-                                    json!({
-                                        "id": jid,
-                                        "activityId": jid,
-                                        "runId": jid,
-                                        "attempt": 1,
-                                        "status": "ACTIVITY_TASK_STATE_RUNNING"
-                                    }),
-                                )
+                                if completed.load(Ordering::SeqCst) {
+                                    row["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
+                                    row["result"] = json!({"pass_rate":0.94});
+                                }
+                                (200, row)
                             }
                         }
                         _ => (404, json!({"error": "not found"})),
@@ -6521,7 +6055,7 @@ mod tests {
         assert_eq!(done["result"]["pass_rate"], json!(0.94));
         assert_eq!(
             sse_paths.lock().unwrap().as_slice(),
-            &["/v1/workflow/events?namespace=gpu-jobs".to_string()]
+            &["/v1/workflow/events?namespace=gpu".to_string()]
         );
     }
 
@@ -6570,14 +6104,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_keeps_attribution_without_claiming_a_research_execution() {
-        let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
-            match (req.method.as_str(), req.path.as_str()) {
+    async fn dispatch_keeps_attribution_without_asserting_an_experimental_result() {
+        let history = CommandHistory::default();
+        let (base_url, reqs) =
+            spawn_mock_dispatch_server(move |req| match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/v1/devices") => (
                     200,
                     json!({
                         "devices": [{
-                            "id": "dgx",
+                            "id": DEVICE_A,
                             "hostname": "dgx",
                             "status": "online",
                             "busy": false,
@@ -6586,28 +6121,9 @@ mod tests {
                         }]
                     }),
                 ),
-                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
-                    (200, json!({"activities": [], "nextCursor": ""}))
-                }
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-                    (404, json!({"error":"activity not found","code":404}))
-                }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
-                    200,
-                    json!({
-                        "execution": {"workflowId": req.body["activityId"], "runId": req.body["runId"]},
-                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                        "taskQueue": req.body["taskQueue"],
-                        "type": req.body["activityType"],
-                        "attempt": 1,
-                        "input": req.body["input"]
-                    }),
-                ),
-                _ => (404, json!({"error": "not found"})),
-            }
-        })
-        .await;
+                _ => history.respond(req),
+            })
+            .await;
 
         let seam = Seam::for_http_test(&base_url, "test-token", None);
         let opts = GpuQueueDispatchOptions {
@@ -6622,29 +6138,31 @@ mod tests {
             ..Default::default()
         };
         let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
-        assert_eq!(dispatched["machine"], json!("dgx"));
+        assert_eq!(dispatched["machine"], DEVICE_A);
 
         let log = reqs.lock().unwrap();
-        let wf_post = log
-            .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
-            .expect("workflow post");
-        assert_eq!(
-            wf_post.body["input"]["agent_model"],
-            json!("claude-opus-4-6")
-        );
-        assert_eq!(wf_post.body["input"]["agent_harness"], json!("antigravity"));
-        assert_eq!(
-            wf_post.body["input"]["experiment_group"],
-            json!("zen7-release")
-        );
-        let by_val: Value =
-            serde_json::from_str(wf_post.body["input"]["by"].as_str().unwrap()).unwrap();
-        assert_eq!(by_val["schema"], json!("scientist/v1"));
-
+        let posts: Vec<_> = log.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].path, "/v1/science/runs");
+        let request = &posts[0].body;
+        assert_eq!(request["agent_model"], "claude-opus-4-6");
+        assert_eq!(request["agent_harness"], "antigravity");
+        assert_eq!(request["experiment_group"], "zen7-release");
+        assert_eq!(request["mcp_client"], "hanzo-mcp@test");
+        assert!(request.get("by").is_none());
+        assert_eq!(request["target"], DEVICE_A);
+        assert_eq!(request["run_id"], dispatched["science_run_id"]);
         assert_eq!(dispatched["status"], "ACTIVITY_TASK_STATE_SCHEDULED");
         assert_eq!(dispatched["attempt"], 1);
-        assert_eq!(dispatched["input"], wf_post.body["input"]);
+        assert_eq!(dispatched["input"]["agent_model"], request["agent_model"]);
+        assert_eq!(
+            dispatched["input"]["agent_harness"],
+            request["agent_harness"]
+        );
+        assert_eq!(
+            dispatched["input"]["experiment_group"],
+            request["experiment_group"]
+        );
         assert_eq!(dispatched["input"]["study_id"], "zen7-final-v1");
         assert_eq!(dispatched["input"]["experiment_id"], "exp-nvfp4-1");
         assert!(!log.iter().any(|r| r.path == "/v1/science/operations"));

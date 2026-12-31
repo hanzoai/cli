@@ -14,12 +14,11 @@ use crate::commands::product::Seam;
 use crate::commands::science;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
-use crate::runtime::jobs::{self, DEFAULT_FLOW_NAMESPACE};
+use crate::runtime::jobs;
 
 /// `hanzo ps [--all] [--json]`
 ///
-/// Lists active local runtime/platform/app rows AND active (or `--all`) `/v1/flow`
-/// runs cleanly without leaking internal device IDs or queue names.
+/// Local processes and the same authenticated Cloud snapshot used by GPU and Science.
 pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
     let mut rows = lifecycle::status::build_local_ps_rows()
         .await
@@ -28,8 +27,12 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
     let mut flow_runs = Vec::new();
     let mut remote = "unavailable";
     if let Ok(seam) = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await {
-        if seam.current_token().ok().is_some_and(|t| !t.trim().is_empty()) {
-            if let Ok(runs) = jobs::list_flow_runs(&seam, DEFAULT_FLOW_NAMESPACE, all).await {
+        if seam
+            .current_token()
+            .ok()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            if let Ok(runs) = jobs::list_flow_runs(&seam, all).await {
                 flow_runs = runs;
                 remote = "complete";
             }
@@ -65,7 +68,7 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
     }
 
     if remote != "complete" {
-        eprintln!("Workflow listing unavailable. Showing local rows only.");
+        eprintln!("GPU queue unavailable. Showing local rows only.");
     }
     println!(
         "{:<24} {:<16} {:<12} DETAIL",
@@ -86,9 +89,8 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
 
 /// `hanzo logs [ID] [--last] [-f|--follow] [--cursor SEQ] [--replay-once] [--namespace NS] [--json]`
 ///
-/// Streams live native binary ZAP v2 workflow events over `/v1/ws` (or one-shot
-/// cursor replay over `POST /v1/zap`) when `--follow` or `--replay-once` is used
-/// on a remote run (zero polling!).
+/// Follow the selected execution on the workflow event stream or request
+/// a single history replay through ZAP. A replay never starts a new live tail.
 #[allow(clippy::too_many_arguments)]
 pub async fn logs(
     cfg: &mut Config,
@@ -110,12 +112,20 @@ pub async fn logs(
             .is_some_and(|t| is_likely_run_id(t) && !is_registered_local_app(t));
 
     if wants_flow {
-        let (id, ns) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
         let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+        let (id, ns, run_id) = jobs::resolve_run_target(
+            target.as_deref(),
+            last,
+            namespace.as_deref(),
+            None,
+            seam.org.as_deref(),
+            jobs::TargetUse::Read,
+        )?;
         return jobs::stream_run_logs(
             &seam,
             &ns,
             &id,
+            run_id.as_deref(),
             follow,
             cursor,
             replay_once,
@@ -159,8 +169,15 @@ pub async fn stop(
     if !last && target.is_none() && run_id.is_none() && namespace.is_none() {
         return lifecycle::runtime_stop(cfg).await;
     }
-    let (id, ns) = jobs::resolve_run_target(target.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let (id, ns, run_id) = jobs::resolve_run_target(
+        target.as_deref(),
+        last,
+        namespace.as_deref(),
+        run_id.as_deref(),
+        seam.org.as_deref(),
+        jobs::TargetUse::Control,
+    )?;
     let val = jobs::control_activity(
         &seam,
         &ns,
@@ -192,8 +209,15 @@ pub async fn resume(
     run_id: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let (resolved_id, ns, run_id) = jobs::resolve_run_target(
+        id.as_deref(),
+        last,
+        namespace.as_deref(),
+        run_id.as_deref(),
+        seam.org.as_deref(),
+        jobs::TargetUse::Control,
+    )?;
     let val = jobs::control_activity(
         &seam,
         &ns,
@@ -225,8 +249,15 @@ pub async fn retry(
     run_id: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let (resolved_id, ns, run_id) = jobs::resolve_run_target(
+        id.as_deref(),
+        last,
+        namespace.as_deref(),
+        run_id.as_deref(),
+        seam.org.as_deref(),
+        jobs::TargetUse::Control,
+    )?;
     let val = jobs::control_activity(
         &seam,
         &ns,
@@ -290,14 +321,20 @@ pub async fn inspect(
         }
     }
 
-    let (resolved_id, ns) = jobs::resolve_run_target(id.as_deref(), last, namespace.as_deref())?;
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
+    let (resolved_id, ns, run_id) = jobs::resolve_run_target(
+        id.as_deref(),
+        last,
+        namespace.as_deref(),
+        None,
+        seam.org.as_deref(),
+        jobs::TargetUse::Read,
+    )?;
     if resolved_id.is_empty() {
         bail!("target ID or path is required for `hanzo inspect`");
     }
-
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     // lookup_status already checks Tasks. A second lookup can hide a scope failure.
-    let state = science::lookup_status(&seam, &resolved_id, None, &ns).await?;
+    let state = science::lookup_status(&seam, &resolved_id, run_id.as_deref(), &ns).await?;
     let val = jobs::sanitize_flow_value(&state);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&val)?);

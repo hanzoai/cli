@@ -1,5 +1,6 @@
 use super::*;
 use clap::{CommandFactory, Parser};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -179,7 +180,7 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
         "48",
         "--when-idle",
         "--type",
-        "bench",
+        "research.bench",
         "--json",
         "--",
         "python3",
@@ -216,7 +217,7 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert_eq!(backend, Some(GpuBackend::Metal));
     assert_eq!(memory_gb, Some(48.0));
     assert!(when_idle);
-    assert_eq!(act_type.as_deref(), Some("bench"));
+    assert_eq!(act_type.as_deref(), Some("research.bench"));
     assert!(zoo_family.is_none());
     assert!(species.is_none());
     assert!(study_id.is_none());
@@ -250,7 +251,15 @@ fn rejects_invalid_gpu_arguments() {
         &["hanzo", "gpu", "list", "--min-memory-gb", "0"][..],
         &["hanzo", "gpu", "list", "--min-memory-gb", "-16"][..],
         &["hanzo", "gpu", "queue", "--status", "deleted"][..],
-        &["hanzo", "gpu", "run", "--memory-gb", "0", "--", "nvidia-smi"][..],
+        &[
+            "hanzo",
+            "gpu",
+            "run",
+            "--memory-gb",
+            "0",
+            "--",
+            "nvidia-smi",
+        ][..],
         &["hanzo", "gpu", "run", "--gpu", "dgx:0"][..],
         &["hanzo", "gpu", "run", "--unknown-flag", "--", "nvidia-smi"][..],
     ] {
@@ -266,7 +275,12 @@ fn list_and_queue_queries_and_paths_build_cleanly() {
     assert!(list_query(None, None, false, None).is_empty());
     assert!(list_query(Some("   "), None, false, None).is_empty());
     assert_eq!(
-        list_query(Some(" dev_dgx01 "), Some(GpuBackend::Cuda), true, Some(80.0)),
+        list_query(
+            Some(" dev_dgx01 "),
+            Some(GpuBackend::Cuda),
+            true,
+            Some(80.0)
+        ),
         vec![
             "device_id=dev_dgx01",
             "backend=cuda",
@@ -288,7 +302,11 @@ fn list_and_queue_queries_and_paths_build_cleanly() {
     }
     assert!(queue_query(None, None, None).is_empty());
     assert_eq!(
-        queue_query(Some(" dgx:0 "), Some("dev_dgx01"), Some(GpuQueueStatus::Queued)),
+        queue_query(
+            Some(" dgx:0 "),
+            Some("dev_dgx01"),
+            Some(GpuQueueStatus::Queued)
+        ),
         vec!["gpu=dgx:0", "device_id=dev_dgx01", "status=queued"]
     );
     assert_eq!(
@@ -300,171 +318,169 @@ fn list_and_queue_queries_and_paths_build_cleanly() {
     assert_eq!(gpu_path(" gpu_1 ").unwrap(), "/v1/gpus/gpu_1");
     assert!(gpu_path("   ").is_err());
 
-    assert_eq!(run_path(None), "/v1/gpus/run");
-    assert_eq!(run_path(Some("   ")), "/v1/gpus/run");
-    assert_eq!(run_path(Some("dgx:0")), "/v1/gpus/dgx%3A0/run");
-
-    assert_eq!(cancel_path("job_42").unwrap(), "/v1/gpus/queue/job_42");
-    assert_eq!(cancel_path("a/b").unwrap(), "/v1/gpus/queue/a%2Fb");
-    assert!(cancel_path("").is_err());
+    use crate::commands::science::validate_dispatch_id;
+    assert_eq!(validate_dispatch_id("job_42").unwrap(), "job_42");
+    assert!(validate_dispatch_id("a/b").is_err());
+    assert!(validate_dispatch_id("").is_err());
 }
 
 #[test]
-fn build_run_body_serializes_canonical_cloud_and_hanzod_envelope() {
-    let minimal = build_run_body(None, None, None, false, None, &["nvidia-smi".into()])
-        .expect("minimal run body");
-    assert_eq!(
-        minimal,
-        json!({
-            "type": "hanzod.run",
-            "input": {
-                "command": "nvidia-smi"
-            }
-        })
-    );
+fn gpu_run_projects_one_science_command() {
+    use crate::commands::science::GpuQueueDispatchOptions;
 
-    let full = build_run_body(
-        Some(" dgx:0 "),
+    let shared = dispatch::options(
+        None,
+        None,
+        None,
+        None,
+        GpuLineage::default(),
+        &["nvidia-smi".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        shared,
+        GpuQueueDispatchOptions {
+            command: "nvidia-smi".into(),
+            activity_type: Some("hanzod.run".into()),
+            ..Default::default()
+        }
+    );
+    let pinned = dispatch::options(
+        Some(" GPU:DEV_11111111111111111111111111111111:0 "),
         Some(GpuBackend::Cuda),
-        Some(80.0),
-        true,
-        Some(" research.bench "),
+        Some(24.5),
+        Some("research.bench"),
+        GpuLineage::default(),
         &[
             "python3".into(),
-            "train.py".into(),
-            "--fp16".into(),
+            "bench.py".into(),
             "--note".into(),
             "hello world".into(),
         ],
     )
-    .expect("full run body");
+    .unwrap();
     assert_eq!(
-        full,
-        json!({
-            "type": "research.bench",
-            "gpu": "dgx:0",
-            "when_idle_only": true,
-            "input": {
-                "command": "python3 train.py --fp16 --note 'hello world'",
-                "required_backend": "CUDA",
-                "memory_gb": 80,
-                "when_idle_only": true
-            }
-        })
+        pinned,
+        GpuQueueDispatchOptions {
+            command: "python3 bench.py --note 'hello world'".into(),
+            target: Some("dev_11111111111111111111111111111111".into()),
+            gpu_index: Some(0),
+            backend: Some("CUDA".into()),
+            peak_memory_gb: Some(25),
+            activity_type: Some("research.bench".into()),
+            ..Default::default()
+        }
     );
-
-    // Fractional memory rounds UP to whole GiB u64 (required by hanzod's Value::as_u64).
-    let fractional = build_run_body(
-        None,
+    let bare = dispatch::options(
+        Some("linked"),
         Some(GpuBackend::Rocm),
-        Some(24.5),
-        false,
-        Some("   "),
+        None,
+        None,
+        GpuLineage::default(),
         &["rocminfo".into()],
     )
-    .expect("fractional memory run body");
-    assert_eq!(
-        fractional,
-        json!({
-            "type": "hanzod.run",
-            "input": {
-                "command": "rocminfo",
-                "required_backend": "ROCM",
-                "memory_gb": 25
-            }
-        })
-    );
+    .unwrap();
+    assert_eq!(bare.target.as_deref(), Some("linked"));
+    assert_eq!(bare.gpu_index, None);
+    assert_eq!(bare.backend.as_deref(), Some("ROCM"));
+    assert!(!bare.allow_when_busy && !bare.fanout && !bare.force_new);
+}
 
-    // Single pre-composed shell command stays verbatim; single quotes in multi-arg commands are escaped.
-    let pipeline = build_run_body(
+#[test]
+fn gpu_run_rejects_an_ambiguous_pin_or_invalid_reservation() {
+    let convert =
+        |pin, gb| dispatch::options(pin, None, gb, None, GpuLineage::default(), &["echo".into()]);
+    for pin in [
+        "",
+        "  ",
+        ".",
+        "..",
+        "gpu:",
+        "any",
+        "shared:0",
+        "runs",
+        "gpu-jobs:1",
+        ":1",
+        "a:",
+        "a:64",
+        "a:-1",
+        "a:0:1",
+        "a,b",
+        "a b",
+        "a,b:0",
+        "gpu:any:0",
+        "a/other",
+    ] {
+        assert!(convert(Some(pin), None).is_err(), "invalid pin {pin}");
+    }
+    assert_eq!(convert(Some("a:63"), None).unwrap().gpu_index, Some(63));
+    for gb in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(convert(None, Some(gb)).is_err(), "invalid reservation {gb}");
+    }
+    assert!(dispatch::options(
         None,
-        Some(GpuBackend::Metal),
-        Some(16.0),
-        false,
         None,
-        &["python3 eval.py && echo done".into()],
+        None,
+        Some(" "),
+        GpuLineage::default(),
+        &["echo".into()],
     )
-    .expect("pipeline command");
-    assert_eq!(pipeline["input"]["command"], "python3 eval.py && echo done");
-    assert_eq!(pipeline["input"]["required_backend"], "METAL");
-    assert_eq!(pipeline["input"]["memory_gb"], 16);
+    .is_err());
+}
 
+#[test]
+fn gpu_run_preserves_shell_strings_and_posix_argument_boundaries() {
+    let single = "python3 eval.py && echo done";
+    assert_eq!(format_shell_command(&[single.into()]).unwrap(), single);
     let quoted = format_shell_command(&[
         "python3".into(),
         "-c".into(),
         "print('ok')".into(),
         "".into(),
+        "$HOME; echo".into(),
     ])
-    .expect("quoted command");
-    assert_eq!(quoted, r#"python3 -c 'print('\''ok'\'')' ''"#);
-
-    assert!(build_run_body(None, None, None, false, None, &[]).is_err());
-    assert!(build_run_body(None, None, None, false, None, &["   ".into()]).is_err());
-    assert!(build_run_body(None, None, Some(0.0), false, None, &["echo".into()]).is_err());
-    assert!(build_run_body(None, None, Some(-4.0), false, None, &["echo".into()]).is_err());
+    .unwrap();
+    assert_eq!(quoted, r#"python3 -c 'print('\''ok'\'')' '' '$HOME; echo'"#);
+    assert!(format_shell_command(&[]).is_err());
+    assert!(format_shell_command(&["  ".into()]).is_err());
+    assert!(format_shell_command(&["".into(), "arg".into()]).is_err());
+    assert!(format_shell_command(&["echo".into(), "a\0b".into()]).is_err());
 }
 
 #[test]
-fn build_run_body_matches_cloud_gpu_run_req_and_hanzod_tasks_worker_contract() {
-    // Mirror of hanzoai/cloud apps/compute/gpu_queue.go:gpuRunReq (deny_unknown_fields proves
-    // ZERO fields emitted by `build_run_body` are silently dropped by Go's JSON decoder).
-    #[derive(Debug, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct CloudGpuRunReq {
-        #[serde(rename = "type")]
-        act_type: String,
-        #[serde(default)]
-        gpu: Option<String>,
-        #[serde(default)]
-        when_idle_only: bool,
-        input: Value,
-    }
-
-    let body = build_run_body(
-        Some("dev_11111111111111111111111111111111:0"),
-        Some(GpuBackend::Cuda),
-        Some(48.0),
-        true,
-        None,
-        &["python3".into(), "bench.py".into(), "--batch-size".into(), "32".into()],
-    )
-    .expect("canonical gpu run body");
-
-    let wire = serde_json::to_string(&body).expect("serialize wire JSON");
-    let decoded: CloudGpuRunReq =
-        serde_json::from_str(&wire).expect("every top-level field must match cloud gpuRunReq");
-
-    assert_eq!(decoded.act_type, "hanzod.run");
+fn gpu_run_receipt_exposes_only_confirmed_fields() {
+    let mut row = json!({
+        "namespace":"gpu", "id":"job", "runId":"execution",
+        "taskQueue":"gpu:dev_11111111111111111111111111111111",
+        "type":{"name":"hanzod.run"}, "machine":"any",
+        "status":"ACTIVITY_TASK_STATE_SCHEDULED", "input":{"command":"echo","gpu_index":0},
+        "identity":"submitter", "attempt":1
+    });
+    let projected = dispatch::receipt(&row).unwrap();
     assert_eq!(
-        decoded.gpu.as_deref(),
-        Some("dev_11111111111111111111111111111111:0")
+        projected,
+        json!({
+            "namespace":"gpu", "id":"job", "runId":"execution", "type":"hanzod.run",
+            "gpu":"dev_11111111111111111111111111111111", "gpu_index":0, "status":"queued",
+            "taskQueue":"gpu:dev_11111111111111111111111111111111", "deduplicated":null
+        })
     );
-    assert!(decoded.when_idle_only);
-
-    // Exact assertions matching hanzoai/node daemon/src/tasks_worker/claim.rs:
-    // - command: input.get("command").and_then(Value::as_str)
-    // - required_backend: input.get("required_backend").and_then(Value::as_str) (CUDA/METAL/ROCM)
-    // - memory_gb: input.get("memory_gb").and_then(Value::as_u64) (whole GiB)
-    // - when_idle_only: input.get("when_idle_only").and_then(Value::as_bool)
-    assert_eq!(
-        decoded.input.get("command").and_then(Value::as_str),
-        Some("python3 bench.py --batch-size 32")
-    );
-    assert_eq!(
-        decoded
-            .input
-            .get("required_backend")
-            .and_then(Value::as_str),
-        Some("CUDA")
-    );
-    assert_eq!(
-        decoded.input.get("memory_gb").and_then(Value::as_u64),
-        Some(48)
-    );
-    assert_eq!(
-        decoded.input.get("when_idle_only").and_then(Value::as_bool),
-        Some(true)
-    );
+    row["namespace"] = "gpu-jobs".into();
+    row["taskQueue"] = "gpu-jobs".into();
+    row["deduplicated"] = true.into();
+    row["status"] = "ACTIVITY_TASK_STATE_STARTED".into();
+    let prior = dispatch::receipt(&row).unwrap();
+    assert_eq!(prior["status"], "stalled");
+    assert_eq!(prior["namespace"], "gpu-jobs");
+    assert_eq!(prior["deduplicated"], true);
+    assert!(prior.get("gpu").is_none());
+    assert!(prior.get("gpu_index").is_none());
+    row["status"] = "ACTIVITY_TASK_STATE_FAILED".into();
+    assert_eq!(dispatch::receipt(&row).unwrap()["status"], "failed");
+    row["status"] = Value::Null;
+    assert_eq!(dispatch::receipt(&row).unwrap()["status"], "unknown");
+    row["runId"] = Value::Null;
+    assert!(dispatch::receipt(&row).is_err());
 }
 
 #[test]
@@ -514,6 +530,8 @@ fn json_formatting_and_decoding_preserve_contract() {
                 {
                     "id": "job_99",
                     "status": "running",
+                    "worker": "device",
+                    "leaseExpiry": "2999-01-01T00:00:00Z",
                     "gpu": "dgx:0",
                     "type": "bench",
                     "command": ["python3", "eval.py"]
@@ -521,7 +539,7 @@ fn json_formatting_and_decoding_preserve_contract() {
             ]
         }
     });
-    let jobs = decode_queue(&q_payload).unwrap();
+    let (_, jobs) = decode_queue(q_payload).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].id, "job_99");
     let q_table = render_queue_table(&jobs);
@@ -564,9 +582,15 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     )
     .await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let (_, gpus) = fetch_gpus(&seam, Some("dev_dgx01"), Some(GpuBackend::Cuda), true, Some(80.0))
-        .await
-        .unwrap();
+    let (_, gpus) = fetch_gpus(
+        &seam,
+        Some("dev_dgx01"),
+        Some(GpuBackend::Cuda),
+        true,
+        Some(80.0),
+    )
+    .await
+    .unwrap();
     assert_eq!(gpus.len(), 1);
     assert_eq!(gpus[0].id, "dgx:0");
     srv.await.unwrap();
@@ -581,13 +605,8 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
 
     // 2b. GET /v1/gpus/<id> with nested `device` summary object beside `device_id` (live API shape)
     let nested_gpu_body = r#"{"id":"dev_1d46:0","device_id":"dev_1d46","index":0,"name":"Radeon 8060S Graphics","backend":"rocm","memory_gb":122,"status":"idle","queued":0,"source":"device","hostname":"evo","device":{"id":"dev_1d46","name":"evo","state":"offline","fleet":true},"queue_depth":0}"#;
-    let (base, srv) = spawn_mock_server(
-        "GET",
-        "/v1/gpus/dev_1d46%3A0",
-        "200 OK",
-        nested_gpu_body,
-    )
-    .await;
+    let (base, srv) =
+        spawn_mock_server("GET", "/v1/gpus/dev_1d46%3A0", "200 OK", nested_gpu_body).await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
     let (_, gpu) = fetch_gpu(&seam, "dev_1d46:0").await.unwrap();
     assert_eq!(gpu.device_id, "dev_1d46");
@@ -595,7 +614,7 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     srv.await.unwrap();
 
     // 3. GET /v1/gpus/queue
-    let queue_body = r#"{"queue":[{"id":"job_1","status":"queued","gpu":"dgx:0","device":"dev_dgx01","type":"bench","command":["nvidia-smi"]}]}"#;
+    let queue_body = r#"{"queue":[{"id":"job_1","namespace":"gpu","runId":"job_1","attempt":1,"status":"queued","gpu":"dgx:0","device":"dev_dgx01","type":"bench","command":["nvidia-smi"]}]}"#;
     let (base, srv) = spawn_mock_server(
         "GET",
         "/v1/gpus/queue?gpu=dgx%3A0&device_id=dev_dgx01&status=queued",
@@ -616,68 +635,27 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     assert_eq!(jobs[0].id, "job_1");
     srv.await.unwrap();
 
-    // 4a. POST /v1/gpus/run (pool)
-    let run_resp = r#"{"id":"job_pool_1","status":"queued"}"#;
-    let (base, srv) = spawn_mock_server("POST", "/v1/gpus/run", "200 OK", run_resp).await;
+    // A control must resolve exactly one execution before requesting a cancel.
+    let (base, srv) = spawn_mock_server(
+        "GET",
+        "/v1/workflow/namespaces/gpu/activities?pageSize=100",
+        "503 Service Unavailable",
+        r#"{"error":"unavailable"}"#,
+    )
+    .await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let res = submit_run(
+    assert!(crate::commands::science::cancel_job(
         &seam,
+        crate::runtime::jobs::DEFAULT_FLOW_NAMESPACE,
+        "job_1",
         None,
-        Some(GpuBackend::Cuda),
-        Some(64.0),
-        true,
-        Some("eval"),
-        &["python3".into(), "eval.py".into()],
+        None
     )
     .await
-    .unwrap();
-    assert_eq!(res["id"], "job_pool_1");
-    let raw_req = srv.await.unwrap();
-    let req_body: Value =
-        serde_json::from_str(raw_req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
-    assert_eq!(
-        req_body,
-        json!({
-            "type": "eval",
-            "when_idle_only": true,
-            "input": {
-                "command": "python3 eval.py",
-                "required_backend": "CUDA",
-                "memory_gb": 64,
-                "when_idle_only": true
-            }
-        })
-    );
-
-    // 4b. POST /v1/gpus/<id>/run (targeted GPU)
-    let targeted_resp = r#"{"id":"job_dgx_1","status":"queued","gpu":"dgx:0"}"#;
-    let (base, srv) =
-        spawn_mock_server("POST", "/v1/gpus/dgx%3A0/run", "200 OK", targeted_resp).await;
-    let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let res = submit_run(
-        &seam,
-        Some("dgx:0"),
-        None,
-        None,
-        false,
-        None,
-        &["nvidia-smi".into()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(res["id"], "job_dgx_1");
-    assert!(render_run_result(&res).contains("job_dgx_1"));
+    .is_err());
     srv.await.unwrap();
-
-    // 5. DELETE /v1/gpus/queue/<id>
-    let cancel_resp = r#"{"id":"job_dgx_1","status":"cancelled"}"#;
-    let (base, srv) =
-        spawn_mock_server("DELETE", "/v1/gpus/queue/job_dgx_1", "200 OK", cancel_resp).await;
-    let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let res = cancel_job(&seam, "job_dgx_1").await.unwrap();
-    assert_eq!(res["status"], "cancelled");
-    assert!(render_cancel_result("job_dgx_1", &res).contains("cancelled GPU job"));
-    srv.await.unwrap();
+    let result = serde_json::json!({"id":"job_1","status":"canceled"});
+    assert!(render_cancel_result("job_1", &result).contains("cancelled GPU job"));
 }
 
 #[test]
@@ -708,6 +686,9 @@ fn gpu_help_has_zero_legacy_queue_strings_and_owns_top_level_name() {
             .unwrap_or_else(|| panic!("`hanzo gpu {sub_name}` must exist"))
             .clone();
         let sub_help = sub.render_long_help().to_string();
+        if sub_name == "run" {
+            assert!(sub_help.contains("hanzo science dispatch"));
+        }
         assert!(
             !sub_help.contains("-jobs"),
             "`hanzo gpu {sub_name}` help must not mention legacy `-jobs` names:\n{sub_help}"
@@ -725,16 +706,26 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     let gpus_body = r#"{"gpus":[{"id":"dgx:0","name":"NVIDIA GB10","device_id":"dev_dgx01","backend":"cuda","status":"idle","memory_gb":128}]}"#;
     let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let live = fetch_gpus_cached(&seam, &cache, Some(&cache_key), None, None, false, None, false)
-        .await
-        .unwrap();
+    let live = fetch_gpus_cached(
+        &seam,
+        &cache,
+        Some(&cache_key),
+        None,
+        None,
+        false,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(live.gpus.len(), 1);
     assert!(live.cached_age_secs.is_none());
     assert!(live.fallback_reason.is_none());
     srv.await.unwrap();
 
     // 2. `--cached` returns immediately without touching any network socket.
-    let closed_seam = Seam::for_http_test("http://127.0.0.1:9", "test-gpu-jwt", Some("hanzo".into()));
+    let closed_seam =
+        Seam::for_http_test("http://127.0.0.1:9", "test-gpu-jwt", Some("hanzo".into()));
     let t0 = std::time::Instant::now();
     let hit = fetch_gpus_cached(
         &closed_seam,
@@ -837,24 +828,23 @@ fn gpu_lineage_and_progress_fields_decode_filter_and_render() {
         ]
     );
 
-    let run_body = build_run_body_with_lineage(
+    let opts = dispatch::options(
         Some("dgx:0"),
-        Some(GpuBackend::Cuda),
+        Some(GpuBackend::Metal),
         Some(80.0),
-        false,
         Some("research.bench"),
-        &lineage,
+        lineage.clone(),
         &["hanzo-engine".into(), "distill".into()],
     )
-    .expect("lineage run body");
-    assert_eq!(run_body["zoo_family"], "zen7");
-    assert_eq!(run_body["species"], "zen");
-    assert_eq!(run_body["lineage_id"], "lin-zen7-35b-v2g");
-    assert_eq!(run_body["experiment_id"], "exp-ptq1-01");
-    assert_eq!(run_body["input"]["zoo_family"], "zen7");
-    assert_eq!(run_body["input"]["lineage_id"], "lin-zen7-35b-v2g");
+    .unwrap();
+    assert_eq!(opts.backend.as_deref(), Some("METAL"));
+    assert_eq!(opts.zoo_family, lineage.zoo_family);
+    assert_eq!(opts.species, lineage.species);
+    assert_eq!(opts.lineage_id, lineage.lineage_id);
+    assert_eq!(opts.experiment_id, lineage.experiment_id);
+    assert_eq!(opts.study_id, lineage.study_id);
+    assert_eq!(opts.hypothesis_id, lineage.hypothesis_id);
 
-    // Nested progress + snake_case fields
     let queue_val = json!({
         "queue": [
             {
@@ -862,6 +852,7 @@ fn gpu_lineage_and_progress_fields_decode_filter_and_render() {
                 "status": "running",
                 "gpu": "dgx:0",
                 "worker": "dgx-spark",
+                "leaseExpiry": "2999-01-01T00:00:00Z",
                 "type": "research.bench",
                 "label": "zen7-qat",
                 "zoo_family": "zen7",
@@ -880,6 +871,7 @@ fn gpu_lineage_and_progress_fields_decode_filter_and_render() {
                 "status": "running",
                 "gpu": "evo:0",
                 "worker_node": "evo-x2",
+                "lease_expiry": "2999-01-01T00:00:00Z",
                 "zooFamily": "zen6",
                 "lineageId": "lin-zen6-nano",
                 "progress_pct": 50.0,
@@ -889,7 +881,7 @@ fn gpu_lineage_and_progress_fields_decode_filter_and_render() {
             }
         ]
     });
-    let jobs = decode_queue(&queue_val).expect("decode lineage queue");
+    let (_, jobs) = decode_queue(queue_val).expect("decode lineage queue");
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].zoo_family, "zen7");
     assert_eq!(jobs[0].lineage_id, "lin-zen7-35b-v2g");

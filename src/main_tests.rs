@@ -338,7 +338,12 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(Cli::try_parse_from(["hanzo", "ci", "build", "-t", "ghcr.io/hanzoai/app:1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());
+    for namespace in ["runs", "gpu", "gpu-jobs"] {
+        assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", namespace]).is_ok());
+        assert!(
+            Cli::try_parse_from(["hanzo", "science", "jobs", "--namespace", namespace]).is_ok()
+        );
+    }
     assert!(
         Cli::try_parse_from(["hanzo", "watch", "run-1", "--namespace", "runs", "--json"]).is_ok()
     );

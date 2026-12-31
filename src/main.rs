@@ -210,7 +210,7 @@ enum Commands {
         /// Follow live log output over binary ZAP v2 (`/v1/ws`, zero polling)
         #[arg(short = 'f', long = "follow")]
         follow: bool,
-        /// Durable ZAP v2 bus sequence cursor to resume/replay from (`0` = live tail)
+        /// Start one-shot history replay at this sequence. Live follow cannot resume a cursor.
         #[arg(long, value_name = "SEQ")]
         cursor: Option<u64>,
         /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit

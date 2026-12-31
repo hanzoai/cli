@@ -1,9 +1,231 @@
-//! A machine snapshot is a hint for automatic placement. Only a worker can
-//! admit the lease after checking current load and acquiring the reservation.
+//! Cloud owns placement. Resolve pins against the linked device registry and
+//! keep each job on one queue. Only a worker can accept a lease.
 
-use super::{extract_rows, machine_memory_gb};
+use super::{extract_rows, machine_memory_gb, shared_target, GpuQueueDispatchOptions, Seam};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
+
+pub(super) async fn registry(seam: &Seam) -> Result<Value> {
+    seam.send_json(
+        super::Method::GET,
+        super::MACHINES_PATH,
+        &[],
+        None,
+        "resolve linked GPU targets",
+    )
+    .await
+}
+
+pub(super) fn device_id(id: &str) -> bool {
+    id.strip_prefix("dev_")
+        .or_else(|| id.strip_prefix("src_"))
+        .is_some_and(|s| {
+            s.len() == 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn linked_id(row: &Value) -> Option<&str> {
+    row["id"].as_str().filter(|id| device_id(id))
+}
+
+fn resolve<'a>(rows: &[&'a Value], name: &str) -> Result<&'a Value> {
+    let name = name.strip_prefix("gpu:").unwrap_or(name);
+    ensure!(
+        !shared_target(name),
+        "a shared target cannot be combined with device pins"
+    );
+    let literal = device_id(&name.to_ascii_lowercase());
+    let mut matches = rows.iter().copied().filter(|row| {
+        if literal {
+            return linked_id(row) == Some(name);
+        }
+        ["id", "hostname", "name"].iter().any(|key| {
+            row[*key].as_str().is_some_and(|value| {
+                value.eq_ignore_ascii_case(name)
+                    || value
+                        .strip_suffix("-hanzod")
+                        .is_some_and(|v| v.eq_ignore_ascii_case(name))
+            })
+        })
+    });
+    let row = matches
+        .next()
+        .context("GPU target is not a visible linked device")?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous GPU target. Use its linked device ID"
+    );
+    linked_id(row).context("GPU target lacks a registered device ID")?;
+    Ok(row)
+}
+
+pub(super) struct Target {
+    pub(super) id: String,
+    pub(super) status: &'static str,
+    pub(super) prior_names: Vec<String>,
+}
+
+// Old clients used the operator's spelling in both gpu:<name> and
+// input.target_machine. These names can block a duplicate, never select work.
+fn target(row: &Value, requested: Option<&str>, status: &'static str) -> Result<Target> {
+    let id = linked_id(row).context("missing linked device ID")?;
+    let mut prior_names = Vec::<String>::new();
+    let supplied = requested.map(|s| s.strip_prefix("gpu:").unwrap_or(s));
+    for name in [
+        supplied,
+        row["hostname"].as_str(),
+        row["name"].as_str(),
+        Some(id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for prior in [Some(name), name.strip_suffix("-hanzod")]
+            .into_iter()
+            .flatten()
+        {
+            if prior != id && !shared_target(prior) && !prior_names.iter().any(|v| v == prior) {
+                prior_names.push(prior.to_owned());
+            }
+        }
+    }
+    Ok(Target {
+        id: id.to_owned(),
+        status,
+        prior_names,
+    })
+}
+
+// Resolve the entire selection before sending any work. Agent display names
+// cannot turn an unknown device into a new queue or an unpinned job.
+pub(super) fn targets(
+    devices: &Value,
+    requested: &[String],
+    opts: &GpuQueueDispatchOptions,
+) -> Result<Vec<Target>> {
+    let rows = extract_rows(devices, &["devices", "machines", "workers", "data"]);
+    let expand = requested.is_empty() || (requested.len() == 1 && shared_target(&requested[0]));
+    let mut targets = Vec::new();
+    if expand {
+        ensure!(
+            opts.fanout && opts.idempotency_key.is_none(),
+            "keyed fanout requires a fixed --target list so retries select the same jobs"
+        );
+        let mut machines = super::normalize_machines(
+            Some(devices),
+            None,
+            !opts.allow_when_busy,
+            false,
+            None,
+            opts.backend.as_deref(),
+            None,
+        );
+        retain_reported(&mut machines, Some(devices), opts.max_gpu_util_pct);
+        if let Some(min_gb) = super::utilization::min_capacity(opts)? {
+            machines.retain(|m| machine_memory_gb(m) >= min_gb);
+        }
+        rank(&mut machines, opts.max_gpu_util_pct.is_some());
+        for machine in &machines {
+            let id = linked_id(machine).context("eligible worker has no device ID")?;
+            let mut matches = rows
+                .iter()
+                .copied()
+                .filter(|row| linked_id(row) == Some(id));
+            let row = matches
+                .next()
+                .context("missing registry entry for eligible worker")?;
+            ensure!(
+                matches.next().is_none(),
+                "ambiguous registry entry for eligible worker"
+            );
+            targets.push(target(row, None, "online")?);
+        }
+        ensure!(!targets.is_empty(), "no eligible workers for fanout");
+    } else {
+        for name in requested {
+            let row = resolve(&rows, name)?;
+            let state = row["status"]
+                .as_str()
+                .or_else(|| row["state"].as_str())
+                .unwrap_or("");
+            let label =
+                if super::ONLINE_MACHINE_STATES.contains(&state.to_ascii_lowercase().as_str()) {
+                    "online"
+                } else {
+                    "queued_until_online"
+                };
+            let selected = target(row, Some(name), label)?;
+            ensure!(
+                !targets.iter().any(|known| known.id == selected.id),
+                "duplicate GPU target"
+            );
+            targets.push(selected);
+        }
+    }
+    Ok(targets)
+}
+
+/// The GPU command and Science use the same IAM-filtered queue snapshot.
+/// Match the target device separately from the last reported worker.
+pub(super) async fn queue_listing(
+    seam: &super::Seam,
+    args: &super::JobsListArgs,
+    cap: usize,
+) -> anyhow::Result<Value> {
+    use crate::commands::gpu::{classify, fetch_queue, State};
+    let (_, jobs) = fetch_queue(seam, None, None, None).await?;
+    let target = args.target.as_deref().map(str::trim).unwrap_or("");
+    let filter = if shared_target(target) {
+        None
+    } else {
+        let devices = registry(seam).await?;
+        let rows = extract_rows(&devices, &["devices", "machines", "workers", "data"]);
+        Some(
+            linked_id(resolve(&rows, target)?)
+                .context("missing linked device ID")?
+                .to_owned(),
+        )
+    };
+    let mut results = Vec::new();
+    let mut truncated = false;
+    use crate::runtime::jobs::workflow_read_namespaces;
+    for job in jobs {
+        if !workflow_read_namespaces(&args.namespace).any(|source| job.namespace == source) {
+            continue;
+        }
+        if let Some(id) = &filter {
+            if job.gpu != *id && job.device != *id {
+                continue;
+            }
+        } else if !target.is_empty()
+            && !target.eq_ignore_ascii_case("any")
+            && (!job.gpu.is_empty() || !job.device.is_empty())
+        {
+            continue;
+        }
+        let state = classify(&job.status.trim().to_ascii_lowercase());
+        if args.active {
+            match state {
+                State::Terminal => continue,
+                State::Unknown => anyhow::bail!("cannot determine whether a GPU job is active"),
+                _ => {}
+            }
+        }
+        if results.len() == cap {
+            truncated = true;
+            break;
+        }
+        results.push(job);
+    }
+    Ok(serde_json::json!({
+        "namespace": crate::runtime::jobs::DEFAULT_WORKFLOW_NAMESPACE,
+        "scope": if args.active { "active" } else { "active_and_recent" },
+        "count": results.len(), "data": results, "truncated": truncated
+    }))
+}
 
 fn within_limit(gpus: Option<&Value>, limit: f64) -> bool {
     // The queue selects a host, not a GPU ordinal. A single missing or
@@ -77,6 +299,69 @@ mod tests {
     use super::*;
     use crate::commands::science::{extract_busy, normalize_machines};
     use serde_json::json;
+
+    #[test]
+    fn pins_require_a_unique_registered_identity_before_dispatch() {
+        let first = json!({"id":"dev_11111111111111111111111111111111","hostname":"worker-hanzod","status":"online"});
+        let second = json!({"id":"dev_22222222222222222222222222222222","hostname":"worker"});
+        let devices = json!({"devices":[first]});
+        let opts = GpuQueueDispatchOptions::default();
+        let names = ["worker".into()];
+        let resolved = targets(&devices, &names, &opts).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, first["id"].as_str().unwrap());
+        assert_eq!(resolved[0].status, "online");
+        assert_eq!(resolved[0].prior_names, ["worker", "worker-hanzod"]);
+        assert!(targets(&devices, &["worker".into(), resolved[0].id.clone()], &opts).is_err());
+        assert!(targets(&devices, &["worker".into(), "any".into()], &opts).is_err());
+        assert!(targets(&json!({"devices":[first, second]}), &names, &opts).is_err());
+        assert!(targets(&json!({"devices":[{"hostname":"worker"}]}), &names, &opts).is_err());
+        assert!(targets(&json!({"devices":[]}), &names, &opts).is_err());
+    }
+
+    #[test]
+    fn a_display_name_cannot_impersonate_a_linked_device() {
+        let opts = GpuQueueDispatchOptions::default();
+        let name = "dev_1234567890abcdef1234567890abcdef";
+        for id in ["worker", "dev_one", "DEV_1234567890abcdef1234567890abcdef"] {
+            let devices = json!({"devices":[{"id":id, "hostname":"worker"}]});
+            assert!(targets(&devices, &["worker".into()], &opts).is_err());
+        }
+        let devices = json!({"devices":[{
+            "id":"src_33333333333333333333333333333333", "hostname":name
+        }]});
+        assert!(targets(&devices, &[name.into()], &opts).is_err());
+        assert!(targets(&devices, &[name.to_uppercase()], &opts).is_err());
+        assert!(targets(
+            &devices,
+            &["src_33333333333333333333333333333333".into()],
+            &opts
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn legacy_spellings_never_become_dispatch_targets() {
+        let devices = json!({"devices":[
+            {"id":"dev_11111111111111111111111111111111", "name":"station", "hostname":"worker-hanzod"},
+            {"id":"src_22222222222222222222222222222222", "name":"other", "hostname":"station"}
+        ]});
+        let opts = GpuQueueDispatchOptions::default();
+        let selected = targets(&devices, &["gpu:WoRkEr".into()], &opts).unwrap();
+        assert_eq!(selected[0].id, "dev_11111111111111111111111111111111");
+        assert_eq!(
+            selected[0].prior_names,
+            ["WoRkEr", "worker-hanzod", "worker", "station"]
+        );
+        assert!(targets(&devices, &["station".into()], &opts).is_err());
+        let exact = targets(
+            &devices,
+            &["dev_11111111111111111111111111111111".into()],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(exact[0].prior_names, ["worker-hanzod", "worker", "station"]);
+    }
 
     #[test]
     fn online_and_zero_sessions_are_not_idle_observations() {

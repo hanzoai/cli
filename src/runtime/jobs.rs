@@ -10,6 +10,7 @@ use chrono::Utc;
 use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,10 +26,11 @@ use crate::runtime::target::sanitize_human_name;
 pub(crate) use activity::Control;
 
 pub const DEFAULT_FLOW_NAMESPACE: &str = "runs";
-pub const DEFAULT_WORKFLOW_NAMESPACE: &str = "gpu-jobs";
+pub const DEFAULT_WORKFLOW_NAMESPACE: &str = "gpu";
+pub const LEGACY_GPU_NAMESPACE: &str = "gpu-jobs";
 
 /// Map the user-facing/default namespace (`""` or `"runs"`) to the live
-/// `hanzod` / cloud workflow namespace (`"gpu-jobs"`), preserving explicit
+/// `hanzod` / cloud workflow namespace (`"gpu"`), preserving explicit
 /// custom namespaces verbatim.
 pub fn workflow_namespace(namespace: &str) -> &str {
     let trimmed = namespace.trim();
@@ -39,7 +41,14 @@ pub fn workflow_namespace(namespace: &str) -> &str {
     }
 }
 
-/// Build `/v1/workflow/namespaces/{ns}/activities` (defaulting to `gpu-jobs`).
+/// Old executions are read in their original namespace, never resubmitted.
+pub(crate) fn workflow_read_namespaces(namespace: &str) -> impl Iterator<Item = &str> {
+    let ns = workflow_namespace(namespace);
+    let shared = matches!(namespace.trim(), "" | DEFAULT_FLOW_NAMESPACE);
+    std::iter::once(ns).chain(shared.then_some(LEGACY_GPU_NAMESPACE))
+}
+
+/// Build the exact namespace path. Only the canonical namespace accepts new GPU work.
 pub fn workflow_activities_path(namespace: &str) -> String {
     format!(
         "/v1/workflow/namespaces/{}/activities",
@@ -67,24 +76,29 @@ pub fn workflow_activity_cancel_path(namespace: &str, id: &str, run_id: &str) ->
     )
 }
 
-const TERMINAL_STATUS_TOKENS: &[&str] = &[
-    "completed",
-    "failed",
-    "canceled",
-    "cancelled",
-    "timed_out",
-    "timedout",
-    "stopped",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastRunRecord {
+    /// The historical lookup field holds the activity ID for a Tasks record.
     pub run_id: String,
+    #[serde(default)]
+    origin: LastOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org: Option<String>,
     pub namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub kind: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum LastOrigin {
+    #[default]
+    Unbound,
+    Workflow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,63 +145,65 @@ fn write_atomic_text(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Record the most recent run ID cleanly in `~/.hanzo/state/last-run.json`.
+/// Local and Research IDs remain available for diagnostics only.
 pub fn record_last_run(
     run_id: &str,
     namespace: &str,
     target: Option<&str>,
     kind: &str,
 ) -> Result<LastRunRecord> {
+    save_last_run(run_id, namespace, target, kind, None)
+}
+
+/// Only called with a validated Tasks dispatch, attachment, or control reply.
+pub(crate) fn record_last_activity(
+    row: &Value,
+    target: Option<&str>,
+    kind: &str,
+    org: Option<&str>,
+) -> Result<LastRunRecord> {
+    let (id, run) = activity::execution(row)?;
+    let ns = activity::segment(activity::required(row, &["/namespace"])?)?;
+    anyhow::ensure!(
+        ns == workflow_namespace(ns),
+        "missing concrete workflow namespace"
+    );
+    activity::checked_status(row, ns, id, run)?;
+    save_last_run(id, ns, target, kind, Some((run, org)))
+}
+
+fn save_last_run(
+    run_id: &str,
+    namespace: &str,
+    target: Option<&str>,
+    kind: &str,
+    workflow: Option<(&str, Option<&str>)>,
+) -> Result<LastRunRecord> {
     let run_id = run_id.trim();
     if run_id.is_empty() {
         bail!("cannot record empty run_id");
     }
-    let ns = namespace.trim();
-    let ns = if ns.is_empty() || ns == "gpu-jobs" {
-        DEFAULT_FLOW_NAMESPACE
-    } else {
-        ns
+    let (origin, execution_run_id, org) = match workflow {
+        Some((run, org)) => (
+            LastOrigin::Workflow,
+            Some(run.to_owned()),
+            org.map(str::to_owned),
+        ),
+        None => (LastOrigin::Unbound, None, None),
     };
-    let clean_target = target.and_then(sanitize_human_name);
     let rec = LastRunRecord {
-        run_id: run_id.to_string(),
-        namespace: ns.to_string(),
-        target: clean_target,
-        kind: kind.trim().to_string(),
+        run_id: run_id.to_owned(),
+        origin,
+        execution_run_id,
+        org,
+        namespace: namespace.trim().to_owned(),
+        target: target.and_then(sanitize_human_name),
+        kind: kind.trim().to_owned(),
         updated_at: Utc::now().to_rfc3339(),
     };
     let body = serde_json::to_string_pretty(&rec)?;
     write_atomic_text(&last_run_path(), &body)?;
     Ok(rec)
-}
-
-/// Extract a run ID from a dispatch/flow JSON response and persist it.
-pub fn record_last_run_from_value(
-    val: &Value,
-    namespace: &str,
-    target: Option<&str>,
-    kind: &str,
-) -> Option<LastRunRecord> {
-    let id = val
-        .get("run_id")
-        .or_else(|| val.get("activityId"))
-        .or_else(|| val.get("runId"))
-        .or_else(|| val.get("id"))
-        .or_else(|| val.get("job_id"))
-        .or_else(|| {
-            val.get("jobs")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|j| {
-                    j.get("activityId")
-                        .or_else(|| j.get("runId"))
-                        .or_else(|| j.get("id"))
-                })
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    record_last_run(id, namespace, target, kind).ok()
 }
 
 pub fn load_last_run() -> Result<Option<LastRunRecord>> {
@@ -205,87 +221,72 @@ pub fn load_last_run() -> Result<Option<LastRunRecord>> {
     Ok(Some(rec))
 }
 
-/// Resolve an explicit ID or `--last` from `~/.hanzo/state/last-run.json`.
-pub fn resolve_run_target(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetUse {
+    Read,
+    Control,
+}
+
+/// A saved Tasks target always identifies one execution. Never reinterpret
+/// a local ID, guess its namespace, or resolve a different run under that ID.
+pub(crate) fn resolve_run_target(
     explicit_id: Option<&str>,
     use_last: bool,
     namespace_override: Option<&str>,
-) -> Result<(String, String)> {
-    let explicit = explicit_id.map(str::trim).filter(|s| !s.is_empty());
-    if use_last && explicit.is_some() {
-        bail!("cannot pass both an explicit ID and `--last`");
-    }
+    run_override: Option<&str>,
+    org: Option<&str>,
+    usage: TargetUse,
+) -> Result<(String, String, Option<String>)> {
     if use_last {
-        let Some(rec) = load_last_run()? else {
-            bail!(
-                "no previous run recorded in {} — run a workload first or pass an explicit ID",
-                last_run_path().display()
-            );
-        };
-        let ns = namespace_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&rec.namespace)
-            .to_string();
-        return Ok((rec.run_id, ns));
+        anyhow::ensure!(
+            explicit_id.is_none(),
+            "cannot pass both an explicit ID and --last"
+        );
+        let rec = load_last_run()?.context("no previous run recorded. Pass an explicit ID")?;
+        anyhow::ensure!(
+            rec.origin == LastOrigin::Workflow,
+            "--last requires a confirmed Tasks execution. Pass an explicit ID"
+        );
+        let run = rec
+            .execution_run_id
+            .context("missing saved execution ID. Pass an explicit ID")?;
+        activity::segment(&rec.run_id)?;
+        activity::segment(&run)?;
+        activity::segment(&rec.namespace)?;
+        anyhow::ensure!(
+            rec.namespace == workflow_namespace(&rec.namespace)
+                && namespace_override.is_none_or(|ns| ns == rec.namespace)
+                && run_override.is_none_or(|rid| rid == run),
+            "--last conflicts with the requested namespace or execution"
+        );
+        match (rec.org.as_deref(), org) {
+            (Some(saved), Some(current)) if !saved.trim().is_empty() && saved == current => (),
+            (None, None) if usage == TargetUse::Read => {
+                eprintln!("No organization was saved. Reading this exact execution in the current IAM scope.");
+            }
+            _ => bail!("--last requires the same explicit organization (--as). Otherwise specify the exact execution"),
+        }
+        return Ok((rec.run_id, rec.namespace, Some(run)));
     }
-    let Some(id) = explicit else {
-        bail!("run ID is required (or pass `--last` to target the most recent run)");
-    };
+    let id = explicit_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("run ID is required (or pass --last to target the most recent run)")?;
     let ns = namespace_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_FLOW_NAMESPACE)
-        .to_string();
-    Ok((id.to_string(), ns))
+        .unwrap_or(DEFAULT_FLOW_NAMESPACE);
+    Ok((
+        id.to_owned(),
+        ns.to_owned(),
+        run_override.map(str::to_owned),
+    ))
 }
 
 // ── `/v1/flow` Run Operations (Zero Internal Queue / Device Leaks) ───────────
 
-fn normalize_run_status(raw: &str) -> (String, bool) {
-    let lower = raw
-        .trim()
-        .strip_prefix("ACTIVITY_TASK_STATE_")
-        .unwrap_or(raw.trim())
-        .to_ascii_lowercase();
-    let is_terminal = TERMINAL_STATUS_TOKENS.iter().any(|t| lower == *t);
-    let label = match lower.as_str() {
-        "" | "scheduled" | "queued" | "pending" => "Queued",
-        "running" | "started" | "active" => "Running",
-        "completed" | "succeeded" | "done" => "Completed",
-        "failed" | "error" => "Failed",
-        "canceled" | "cancelled" => "Canceled",
-        "timed_out" | "timedout" => "TimedOut",
-        "paused" => "Paused",
-        _ => "Running",
-    };
-    (label.to_string(), !is_terminal)
-}
-
-fn clean_target_from_activity(item: &Value) -> Option<String> {
-    for key in ["target", "machine", "node", "hostname"] {
-        if let Some(s) = item.get(key).and_then(Value::as_str) {
-            if let Some(clean) = sanitize_human_name(s) {
-                return Some(clean);
-            }
-        }
-    }
-    if let Some(tq) = item.get("taskQueue").and_then(Value::as_str) {
-        let stripped = tq
-            .trim()
-            .strip_prefix("gpu:")
-            .or_else(|| tq.trim().strip_prefix("queue:"))
-            .unwrap_or(tq.trim());
-        let host = stripped.split('.').next().unwrap_or(stripped);
-        if let Some(clean) = sanitize_human_name(host) {
-            return Some(clean);
-        }
-    }
-    None
-}
-
-/// Sanitize arbitrary `/v1/flow` JSON so no raw `dev_*`, `queue:*`, `gpu-jobs`,
-/// or `hanzod.run` strings ever leak into user output.
+/// Strip lease and internal routing fields while preserving the original
+/// namespace and opaque execution IDs, including pre-cutover history.
 pub fn sanitize_flow_value(val: &Value) -> Value {
     match val {
         Value::Object(map) => {
@@ -294,7 +295,33 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
                 if activity::is_lease_field(k) {
                     continue;
                 }
-                if k == "taskQueue" || k == "device_id" || k == "deviceId" {
+                if matches!(
+                    k.as_str(),
+                    "machine"
+                        | "target"
+                        | "target_machine"
+                        | "targetMachine"
+                        | "device"
+                        | "gpu"
+                        | "worker"
+                        | "workerNode"
+                        | "worker_node"
+                        | "node"
+                        | "hostname"
+                ) && v.as_str().is_some_and(|s| sanitize_human_name(s).is_none())
+                {
+                    continue;
+                }
+                if matches!(k.as_str(), "type" | "activityType" | "activity_type")
+                    && v.as_str().or_else(|| v["name"].as_str()) == Some("hanzod.run")
+                {
+                    out.insert(k.clone(), json!("run"));
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "taskQueue" | "task_queue" | "device_id" | "deviceId"
+                ) {
                     if let Some(s) = v.as_str() {
                         let stripped = s
                             .trim()
@@ -313,13 +340,6 @@ pub fn sanitize_flow_value(val: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(sanitize_flow_value).collect()),
-        Value::String(s) => {
-            if s.eq_ignore_ascii_case("gpu-jobs") {
-                json!(DEFAULT_FLOW_NAMESPACE)
-            } else {
-                json!(s)
-            }
-        }
         other => other.clone(),
     }
 }
@@ -350,53 +370,75 @@ pub(crate) async fn scan_activities(
     }
 }
 
-pub(crate) async fn resolve_workflow_run_id(
+/// One logical history. Include legacy executions only on the read side.
+pub(crate) async fn scan_workflow_history(
+    seam: &Seam,
+    namespace: &str,
+    mut visit: impl FnMut(Value) -> Result<bool>,
+) -> Result<bool> {
+    for original in workflow_read_namespaces(namespace) {
+        if !scan_activities(seam, original, &mut visit).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) async fn resolve_workflow_execution(
     seam: &Seam,
     namespace: &str,
     id: &str,
     explicit: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     activity::segment(workflow_namespace(namespace))?;
-    let mut selection = activity::Selection::new(id)?;
-    if let Some(rid) = explicit {
-        return Ok(activity::segment(rid)?.to_owned());
-    }
+    let mut selection = activity::Selection::new(id)?.with_run(explicit)?;
     anyhow::ensure!(
-        scan_activities(seam, namespace, |item| selection.visit(item)).await?,
+        scan_workflow_history(seam, namespace, |item| selection.visit(item)).await?,
         "workflow execution scan incomplete"
     );
     selection.finish()
 }
 
-pub async fn list_flow_runs(
-    seam: &Seam,
-    namespace: &str,
-    include_all: bool,
-) -> Result<Vec<FlowRunSummary>> {
+pub async fn list_flow_runs(seam: &Seam, include_all: bool) -> Result<Vec<FlowRunSummary>> {
+    use crate::commands::gpu::{classify, fetch_queue, State};
+    let (_, jobs) = fetch_queue(seam, None, None, None).await?;
     let mut runs = Vec::new();
-    scan_activities(seam, namespace, |item| {
-        let (id, run_id) = activity::execution(&item)?;
-        let (status, active) = normalize_run_status(activity::activity_state(&item));
-        if include_all || active {
-            let kind = item
-                .pointer("/type/name")
-                .and_then(Value::as_str)
-                .or_else(|| item.pointer("/activityType/name").and_then(Value::as_str))
-                .or_else(|| item.get("type").and_then(Value::as_str))
-                .unwrap_or("run");
-            runs.push(FlowRunSummary {
-                id: id.to_owned(),
-                run_id: run_id.to_owned(),
-                namespace: namespace.to_string(),
-                status,
-                kind: kind.to_owned(),
-                target: clean_target_from_activity(&item),
-                active,
-            });
+    for job in jobs {
+        let raw = job.status.trim().to_ascii_lowercase();
+        let state = classify(&raw);
+        let active = !matches!(state, State::Terminal | State::Unknown);
+        if !include_all && !active {
+            anyhow::ensure!(state != State::Unknown, "unrecognized GPU job state");
+            continue;
         }
-        Ok(true)
-    })
-    .await?;
+        let status = match state {
+            State::Waiting => "Queued",
+            State::Running => "Running",
+            State::Paused => "Paused",
+            State::Stalled => "Stalled",
+            State::Unknown => "Unknown",
+            State::Terminal => match raw.as_str() {
+                "completed" | "succeeded" | "done" => "Completed",
+                "failed" | "error" => "Failed",
+                "canceled" | "cancelled" => "Canceled",
+                "timed_out" | "timedout" => "TimedOut",
+                "expired" => "Expired",
+                _ => "Stopped",
+            },
+        };
+        runs.push(FlowRunSummary {
+            id: job.id,
+            run_id: job.run_id,
+            namespace: job.namespace,
+            status: status.into(),
+            kind: match job.job_type.as_str() {
+                "" | "hanzod.run" => "run".to_owned(),
+                _ => job.job_type,
+            },
+            target: sanitize_human_name(&job.device).or_else(|| sanitize_human_name(&job.gpu)),
+            active,
+        });
+    }
     Ok(runs)
 }
 
@@ -414,12 +456,6 @@ pub(crate) async fn describe_activity(
     activity::checked_status(&raw, ns, id, run_id)
 }
 
-pub async fn fetch_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Value> {
-    let rid = resolve_workflow_run_id(seam, namespace, id, None).await?;
-    let value = describe_activity(seam, namespace, id, &rid).await?;
-    Ok(sanitize_flow_value(&value))
-}
-
 /// Send one Tasks operation. Treat a lost acknowledgement as unknown and leave
 /// reconciliation to an exact read, never to a new dispatch or another API.
 pub(crate) async fn control_activity(
@@ -430,7 +466,12 @@ pub(crate) async fn control_activity(
     control: Control,
     reason: &str,
 ) -> Result<Value> {
-    let rid = resolve_workflow_run_id(seam, ns, id, explicit).await?;
+    let (source, rid) = resolve_workflow_execution(seam, ns, id, explicit).await?;
+    let ns = source.as_str();
+    anyhow::ensure!(
+        ns != LEGACY_GPU_NAMESPACE || control == Control::Cancel,
+        "this pre-migration execution cannot be restarted on the retired GPU queue"
+    );
     let before = describe_activity(seam, ns, id, &rid).await?;
     control.expected_attempt(&before)?;
     let action = control.action();
@@ -457,27 +498,36 @@ pub(crate) async fn control_activity(
             .or_else(|| after.get("type"))
             .and_then(Value::as_str)
             .unwrap_or("run");
-        let _ = record_last_run(id, ns, None, kind);
+        record_last_activity(&after, None, kind, seam.org.as_deref()).context(
+            "operation confirmed but local history was not updated. Check status before retrying",
+        )?;
     }
     Ok(after)
 }
 
-/// Stream logs for a `/v1/workflow` run: fetches initial snapshot/logs, then if
-/// `follow` or `replay_once` is set subscribes/replays over native binary ZAP v2
-/// (`/v1/ws` + `POST /v1/zap`, zero polling!).
+/// Read one exact Tasks activity. Follow its guarded live tail or request
+/// a one-shot ZAP replay, never interpreting a worker wake as a log.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_run_logs(
     seam: &Seam,
     namespace: &str,
     id: &str,
+    run: Option<&str>,
     follow: bool,
     cursor: Option<u64>,
     replay_once: bool,
     timeout: Duration,
     as_json: bool,
 ) -> Result<()> {
-    let initial = fetch_flow_run(seam, namespace, id).await.ok();
-    if let Some(ref snap) = initial {
+    anyhow::ensure!(
+        replay_once || cursor.unwrap_or(0) == 0,
+        "Tasks log follow is live only. Use --replay-once with --cursor for history"
+    );
+    let (source, rid) = resolve_workflow_execution(seam, namespace, id, run).await?;
+    let namespace = source.as_str();
+    let row = describe_activity(seam, namespace, id, &rid).await?;
+    let snapshot = |row: &Value| -> Result<()> {
+        let snap = &sanitize_flow_value(row);
         if as_json {
             println!("{}", serde_json::to_string_pretty(snap)?);
         } else if let Some(logs) = snap.get("logs").and_then(Value::as_str) {
@@ -495,52 +545,49 @@ pub async fn stream_run_logs(
             }
         } else if !follow && !replay_once {
             println!("{}", serde_json::to_string_pretty(snap)?);
+        } else if activity::is_terminal_activity(row) {
+            println!("[{}] {}", activity::activity_state(row), rid);
         }
-    } else if !follow && !replay_once {
-        bail!("run {id:?} not found in namespace {namespace:?}");
-    }
+        Ok(())
+    };
+    snapshot(&row)?;
 
-    if !follow && !replay_once {
-        return Ok(());
-    }
-
-    let mut tracked = HashSet::new();
-    tracked.insert(id.to_string());
-    stream_flow_events_zap(
-        seam,
+    let logs = crate::runtime::flow_stream::ActivityLogs {
         namespace,
-        &tracked,
-        timeout,
-        FlowStreamOptions {
-            topic: None,
-            cursor,
-            replay_once,
-            persist_cursor: true,
-        },
-        |ev| {
-            if as_json {
-                println!(
-                    "{}",
-                    json!({
-                        "seq": ev.seq,
-                        "topic": ev.topic,
-                        "event": ev.event,
-                        "id": ev.id,
-                        "kind": ev.kind,
-                        "run_id": ev.run_id,
-                        "namespace": ev.namespace,
-                        "message": ev.message,
-                        "data": ev.data,
-                    })
-                );
-            } else if let Some(ref msg) = ev.message {
-                println!("{msg}");
-            } else {
-                println!("[{}] {}", ev.kind, ev.run_id);
-            }
-        },
-    )
-    .await?;
+        workflow: id,
+        run: &rid,
+    };
+    let emit = |ev: &FlowEvent| {
+        if as_json {
+            println!(
+                "{}",
+                json!({
+                    "seq": ev.seq,
+                    "topic": ev.topic,
+                    "event": ev.event,
+                    "id": ev.id,
+                    "kind": ev.kind,
+                    "workflow_id": ev.workflow_id,
+                    "run_id": ev.run_id,
+                    "namespace": ev.namespace,
+                    "message": ev.message,
+                    "data": ev.data,
+                })
+            );
+        } else if let Some(ref msg) = ev.message {
+            println!("{msg}");
+        } else {
+            println!("[{}] {}", ev.kind, ev.run_id);
+        }
+    };
+    if replay_once {
+        return logs.replay(seam, cursor, timeout, emit).await;
+    }
+    if follow && !activity::is_terminal_activity(&row) {
+        if let Some(done) = logs.follow(seam, timeout, emit).await? {
+            snapshot(&done)?;
+        }
+    }
     Ok(())
 }
 
@@ -560,16 +607,54 @@ mod tests {
         std::env::set_var("HANZO_STATE_DIR", dir.path());
 
         assert!(load_last_run().unwrap().is_none());
-        assert!(resolve_run_target(None, true, None).is_err());
-
-        let rec = record_last_run("run-42", "runs", Some("dgx"), "science.eval").unwrap();
-        assert_eq!(rec.run_id, "run-42");
-        assert_eq!(rec.namespace, "runs");
+        let last = |ns, run, org, usage| resolve_run_target(None, true, ns, run, org, usage);
+        let org = Some("hanzo");
+        assert!(last(None, None, org, TargetUse::Read).is_err());
+        record_last_run("run-42", "gpu", Some("local"), "run").unwrap();
+        assert!(last(None, None, org, TargetUse::Control).is_err());
+        let row = json!({
+            "namespace":"gpu",
+            "execution":{"workflowId":"run-42","runId":"execution-7"},
+            "status":"ACTIVITY_TASK_STATE_SCHEDULED", "attempt":1
+        });
+        let rec = record_last_activity(&row, Some("dgx"), "science.eval", org).unwrap();
         assert_eq!(rec.target.as_deref(), Some("dgx"));
+        assert_eq!(load_last_run().unwrap(), Some(rec));
+        let exact = (
+            "run-42".to_owned(),
+            "gpu".to_owned(),
+            Some("execution-7".to_owned()),
+        );
+        assert_eq!(last(None, None, org, TargetUse::Read).unwrap(), exact);
+        assert_eq!(
+            last(Some("gpu"), Some("execution-7"), org, TargetUse::Control).unwrap(),
+            exact
+        );
+        assert!(last(Some("gpu-jobs"), None, org, TargetUse::Control).is_err());
+        assert!(last(None, Some("other"), org, TargetUse::Control).is_err());
+        assert!(last(None, None, None, TargetUse::Read).is_err());
+        assert!(last(None, None, Some("other"), TargetUse::Control).is_err());
+        assert!(
+            resolve_run_target(Some("run-99"), true, None, None, org, TargetUse::Control).is_err()
+        );
 
-        let (id, ns) = resolve_run_target(None, true, None).unwrap();
-        assert_eq!((id.as_str(), ns.as_str()), ("run-42", "runs"));
-        assert!(resolve_run_target(Some("run-99"), true, None).is_err());
+        record_last_activity(&row, None, "run", None).unwrap();
+        assert_eq!(last(None, None, None, TargetUse::Read).unwrap(), exact);
+        assert!(last(None, None, None, TargetUse::Control).is_err());
+        assert!(last(None, None, org, TargetUse::Read).is_err());
+        let mut invalid = row;
+        invalid["runId"] = json!("other");
+        assert!(record_last_activity(&invalid, None, "run", org).is_err());
+        assert_eq!(last(None, None, None, TargetUse::Read).unwrap(), exact);
+
+        // Pre-upgrade history remains legible but cannot authorize a guessed target.
+        let old = json!({"run_id":"run-42","kind":"run","namespace":"gpu","updated_at":""});
+        write_atomic_text(&last_run_path(), &old.to_string()).unwrap();
+        assert_eq!(
+            load_last_run().unwrap().unwrap().origin,
+            LastOrigin::Unbound
+        );
+        assert!(last(None, None, org, TargetUse::Control).is_err());
 
         save_sse_cursor("evt-100").unwrap();
         assert_eq!(load_sse_cursor().as_deref(), Some("evt-100"));
@@ -578,19 +663,28 @@ mod tests {
     }
 
     #[test]
-    fn workflow_activity_url_builder_targets_gpu_jobs_by_default() {
-        assert_eq!(workflow_namespace(""), "gpu-jobs");
-        assert_eq!(workflow_namespace("runs"), "gpu-jobs");
+    fn workflow_activity_url_builder_uses_one_live_queue_and_preserves_history() {
+        assert_eq!(workflow_namespace(""), "gpu");
+        assert_eq!(workflow_namespace("runs"), "gpu");
+        assert_eq!(
+            workflow_read_namespaces("runs").collect::<Vec<_>>(),
+            ["gpu", "gpu-jobs"]
+        );
+        assert_eq!(workflow_read_namespaces("gpu").collect::<Vec<_>>(), ["gpu"]);
+        assert_eq!(
+            workflow_read_namespaces("gpu-jobs").collect::<Vec<_>>(),
+            ["gpu-jobs"]
+        );
         assert_eq!(workflow_namespace("gpu-jobs"), "gpu-jobs");
         assert_eq!(workflow_namespace("fleet"), "fleet");
 
         assert_eq!(
             workflow_activities_path(""),
-            "/v1/workflow/namespaces/gpu-jobs/activities"
+            "/v1/workflow/namespaces/gpu/activities"
         );
         assert_eq!(
             workflow_activities_path("runs"),
-            "/v1/workflow/namespaces/gpu-jobs/activities"
+            "/v1/workflow/namespaces/gpu/activities"
         );
         assert_eq!(
             workflow_activities_path("gpu-jobs"),
@@ -602,7 +696,7 @@ mod tests {
         );
         assert_eq!(
             workflow_activity_path("runs", "aa-wedges-35b-ckpt2-zen7-dgx-v3", "a166d93e"),
-            "/v1/workflow/namespaces/gpu-jobs/activities/aa-wedges-35b-ckpt2-zen7-dgx-v3/a166d93e"
+            "/v1/workflow/namespaces/gpu/activities/aa-wedges-35b-ckpt2-zen7-dgx-v3/a166d93e"
         );
         assert_eq!(
             workflow_activity_cancel_path("gpu-jobs", "job-1", "run-1"),
@@ -615,17 +709,32 @@ mod tests {
         let raw = json!({
             "activityId": "run-7",
             "device_id": "dev_dgx_999",
+            "machine": "src_11111111111111111111111111111111",
+            "input":{"target":"dev_11111111111111111111111111111111",
+                "target_machine":"src_22222222222222222222222222222222"},
+            "type":{"name":"hanzod.run"},
             "taskQueue": "queue:dgx.hanzod.run",
             "namespace": "gpu-jobs",
+            "execution": {"workflowId":"GPU-JOBS","runId":"gpu-jobs"},
+            "data": [{"task_queue":"queue:dgx.hanzod.run","leaseToken":"private"}],
             "status": "ACTIVITY_TASK_STATE_RUNNING"
         });
         let clean = sanitize_flow_value(&raw);
         let text = clean.to_string();
-        for forbidden in ["dev_", "queue:", "hanzod.run", "gpu-jobs"] {
+        for forbidden in [
+            "dev_",
+            "src_",
+            "queue:",
+            "hanzod.run",
+            "task_queue",
+            "leaseToken",
+            "private",
+        ] {
             assert!(!text.contains(forbidden), "leaked {forbidden} in {text}");
         }
         assert_eq!(clean["target"], json!("dgx"));
-        assert_eq!(clean["namespace"], json!("runs"));
+        assert_eq!(clean["namespace"], raw["namespace"]);
+        assert_eq!(clean["execution"], raw["execution"]);
     }
 
     #[tokio::test]
@@ -650,7 +759,8 @@ mod tests {
                 let head = String::from_utf8_lossy(&buf[..n]);
                 let first = head.lines().next().unwrap_or("");
                 if first.starts_with("GET /v1/ws ") {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes()).await;
                     continue;
                 }

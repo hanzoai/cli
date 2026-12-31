@@ -95,7 +95,7 @@ mod tests {
         let (lookup, status, details) = fields(&json!({
             "execution":{"workflowId":"job-1","runId":"run-1"},
             "status":"ACTIVITY_TASK_STATE_SCHEDULED","attempt":1,"worker_budget_seconds":600,
-            "deduplicated":null,"existing":null, "taskQueue":"runs","input":{}
+            "namespace":"gpu","deduplicated":null,"existing":null,"taskQueue":"gpu","input":{}
         }));
         assert_eq!(lookup, "job-1");
         assert_eq!(status, "ACTIVITY_TASK_STATE_SCHEDULED");
