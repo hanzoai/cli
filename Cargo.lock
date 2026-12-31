@@ -1754,7 +1754,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.3.2"
-source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=490d8bde588ea8809e5beb9852fd471c8e523c7d#490d8bde588ea8809e5beb9852fd471c8e523c7d"
+source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=ddd3ea369f82134d775ec1609e62994375e1ec23#ddd3ea369f82134d775ec1609e62994375e1ec23"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1767,7 +1767,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "hanzo-client",
- "hanzo-rsi",
  "libc",
  "parquet",
  "rand 0.8.6",
@@ -1824,19 +1823,6 @@ dependencies = [
  "thiserror 2.0.18",
  "unicode-width 0.2.0",
  "zip",
-]
-
-[[package]]
-name = "hanzo-rsi"
-version = "0.1.0"
-source = "git+https://git.hanzo.ai/hanzoai/rsi.git?rev=408d17892e32125dd3b9bbe55ab6bc8215e606d0#408d17892e32125dd3b9bbe55ab6bc8215e606d0"
-dependencies = [
- "anyhow",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

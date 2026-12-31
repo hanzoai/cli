@@ -5,7 +5,7 @@
 # bin/rust-toolchain, whose compiler lives in a temporary directory only as long
 # as this command does, so everything that needs rustc happens here:
 #
-#   1. fetch the locked dependencies, the one time the job's token is used;
+#   1. fetch the locked dependencies;
 #   2. add the target's standard library (the shared tool carries only the
 #      runner's own);
 #   3. run the gate (`test`, the linux-amd64 leg), then cross-build `hanzo`.
@@ -15,49 +15,14 @@ die() { echo "::error::release-build: $*" >&2; exit 1; }
 target=$1 mode=$2
 eval "${RETRY:?the workflow defines RETRY}"
 case "$mode" in test|build) ;; *) die "unknown mode: $mode" ;; esac
-token_file=${JOB_TOKEN_FILE:-}
-grep -q . "${token_file:-/dev/null}" || die 'JOB_TOKEN_FILE must name a file holding github.token'
-trap 'rm -f -- "$token_file"' EXIT
-
-# Evidence for the log, not a boundary (the runner shares this user): say so if
-# a process above this one was started with the token in its environment.
-p=$$
-while [ "$p" -gt 1 ] && [ -r "/proc/$p/status" ]; do
-  # Not a pipe: under pipefail, grep leaving early would read as "not found".
-  if [ -r "/proc/$p/environ" ] && grep -qFf "$token_file" <(tr '\0' '\n' <"/proc/$p/environ"); then
-    echo "::warning::release-build: process $p above the build carries the job token in its environment"
-  fi
-  p=$(awk '/^PPid:/ {print $2}' "/proc/$p/status")
-done
 
 # Named now, so a test that moves HOME still finds what was fetched here.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-# The credential lives in this subshell's environment only, and `cargo fetch`
-# runs no dependency code: never in a URL or $GITHUB_ENV, and the file is gone
-# before any build script or test starts.
-(
-  header="Authorization: Basic $({ printf 'x-access-token:'; tr -d '\n' <"$token_file"; } | base64 -w0)"
-  echo "::add-mask::${header#Authorization: Basic }"
-  # Cargo's own retries cover crate downloads over a slow Factory; its git fetches
-  # go through the git CLI, which only `retry` repeats.
-  export CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120
-  export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2
-  export GIT_CONFIG_KEY_0=http.https://git.hanzo.ai/hanzoai/.extraheader GIT_CONFIG_VALUE_0="$header"
-  export GIT_CONFIG_KEY_1=http.https://factory.hanzo.ai/hanzoai/.extraheader GIT_CONFIG_VALUE_1="$header"
-
-  # Ask for each locked git dependency by name first: cargo's own failure is a
-  # page of nested causes that never says what to grant.
-  urls=$(sed -n 's/^source = "git+\([^?#"]*\).*/\1/p' Cargo.lock | sort -u)
-  for url in $urls; do
-    retry "$url" git ls-remote "$url" HEAD >/dev/null ||
-      die "this job's token cannot read $url (a locked dependency). Let hanzoai/cli's Actions token read it: org hanzoai, Settings, Actions, General"
-  done
-  retry "cargo fetch" cargo fetch --locked
-)
-rm -f -- "$token_file"
-unset JOB_TOKEN_FILE
+# Cargo's own retries cover crate downloads over a slow Factory; its git fetches
+# go through the git CLI, which only `retry` repeats.
+CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120 GIT_TERMINAL_PROMPT=0 retry "cargo fetch" cargo fetch --locked
 
 host=$(rustc -vV | awk '$1=="host:" {print $2}')
 if [ "$target" != "$host" ]; then

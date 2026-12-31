@@ -241,29 +241,14 @@ jobs:
           tar -xf macsdk.tar.xz -C "$HOME"
           echo "SDKROOT=$HOME/MacOSX11.3.sdk" >> "$GITHUB_ENV"
 
-      - name: The job token, for the dependency fetch
-        env:
-          JOB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          umask 077
-          printf '%s\n' "$JOB_TOKEN" > "$RUNNER_TEMP/job-token"
-
       # THE COMPILER is hanzoai/ci's bin/rust-toolchain: a pinned Rust release,
       # verified by checksum and run through the image's own loader. rustup's
       # binaries do not start here (`libz.so.1`). It is read by commit from the
       # Factory and checked by content. It exists only while its command runs, so
       # scripts/release-build.sh is that command: fetch, test, build.
       #
-      # THE DEPENDENCIES: Cargo.lock names git repositories on the Factory and
-      # one of them, hanzoai/rsi, is private. The script reads them with this
-      # job's own token, sent as a header, for the fetch and nothing else.
-      #
-      # The token arrives in a 0600 file written by a step of its own, so no
-      # shell above cargo ever had it in its environment (`unset` does not clear
-      # /proc/<pid>/environ). The script deletes the file before anything
-      # compiles. This prevents accidents and casual reads, NOT a determined
-      # dependency: steps share a user with the runner, which holds the token.
+      # THE DEPENDENCIES: every git repository Cargo.lock names is public on the
+      # Factory, so the build is given no token.
       #
       # Tests GATE the artifact, and THE DRIFT GATE IS ONE OF THEM. The command
       # tree is a CLAIM about what the server serves, and a release is the moment
@@ -310,14 +295,9 @@ jobs:
           git -C "$factory" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
           echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
           # exec and -u: whatever the runner exports by itself stops here too.
-          exec env -u JOB_TOKEN -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN JOB_TOKEN_FILE="$RUNNER_TEMP/job-token" \
+          exec env -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN \
             bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- \
             bash scripts/release-build.sh "${{ matrix.target.rust }}" "${{ matrix.target.host && 'test' || 'build' }}"
-
-      # The script removes it; this covers a failure before the script started.
-      - name: Remove the job token file
-        if: always()
-        run: rm -f "$RUNNER_TEMP/job-token"
 
       - name: Package
         run: |
