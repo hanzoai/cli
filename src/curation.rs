@@ -56,6 +56,9 @@ pub enum Instead {
     /// It does NOT claim the two serve the same routes — where a shadow leaves
     /// operations unreached, `why` says which and how many.
     Claimed(&'static str),
+    /// Its operations mount in this command with their own nodes:
+    /// `/v1/ci/releases` is `hanzo factory releases`.
+    Moved(&'static str),
     /// Nothing reaches this surface. `why` says so plainly, in one sentence a
     /// person can act on.
     Nothing,
@@ -73,6 +76,12 @@ pub struct Curated {
 
 pub const CURATED: &[Curated] = &[
     Curated {
+        product: "ci",
+        instead: Instead::Moved("factory"),
+        why: "CI has one home, `hanzo factory`, so the /v1/ci operations sit there beside \
+              the runs, runners, pools and workflows that /v1/git serves.",
+    },
+    Curated {
         product: "link",
         instead: Instead::Under("auth"),
         why: "/v1/link is the AI login manager's registry of the provider accounts signed in on each machine, \
@@ -82,8 +91,38 @@ pub const CURATED: &[Curated] = &[
 ];
 
 /// Served operations that get no command, because another command is their one
-/// spelling: `hanzo zoo releases` is the release matrix.
-pub const OMITTED: &[(&str, &str)] = &[("GET", "/v1/zoo/release-index")];
+/// spelling.
+pub const OMITTED: &[(&str, &str)] = &[
+    ("GET", "/v1/zoo/release-index"),
+    // `hanzo factory runs list` is the one list of runs, and `hanzo build --cloud`
+    // and `hanzo test --cloud` are how one starts.
+    ("GET", "/v1/ci/runs"),
+    ("GET", "/v1/git/runs"),
+    ("POST", "/v1/git/runs"),
+    // Runners and one run's record and log are read from /v1/git.
+    ("GET", "/v1/ci/runners"),
+    ("GET", "/v1/ci/runs/{id}"),
+    ("GET", "/v1/ci/runs/{id}/logs"),
+    // `hanzo dev sessions` creates, resumes and removes /v1/dev sessions.
+    ("POST", "/v1/agent/sessions"),
+    ("POST", "/v1/agent/sessions/{id}/resume"),
+    ("DELETE", "/v1/agent/sessions/{id}"),
+];
+
+/// Operations whose command is not under their own product: CI reads from
+/// /v1/git join `factory`, and agent coding, runs, sessions and turns join `dev`.
+pub fn place(product: &mut String, nodes: &mut Vec<String>, verb: &str) {
+    let head = nodes.first().map_or(verb, String::as_str);
+    let home = match (product.as_str(), head) {
+        ("ci", _) | ("git", "runs" | "pools" | "runners" | "workflows") => "factory",
+        ("agent", "coding" | "runs" | "sessions" | "turns") => "dev",
+        _ => return,
+    };
+    if product == "agent" && nodes.first().is_some_and(|n| n == "coding") {
+        nodes.remove(0);
+    }
+    *product = home.to_string();
+}
 
 /// The entry deciding this product, if it is curated at all.
 pub fn curated(product: &str) -> Option<&'static Curated> {
@@ -118,7 +157,7 @@ pub fn under(product: &str) -> Option<&'static str> {
 /// Curated OUT of the tree entirely: no command is generated for it, anywhere.
 /// A product absorbed by [`Instead::Under`] is NOT dropped — it moves.
 pub fn dropped(product: &str) -> bool {
-    matches!(curated(product), Some(c) if !matches!(c.instead, Instead::Under(_)))
+    matches!(curated(product), Some(c) if !matches!(c.instead, Instead::Under(_) | Instead::Moved(_)))
 }
 
 #[cfg(test)]

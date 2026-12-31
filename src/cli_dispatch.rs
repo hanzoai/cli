@@ -4,7 +4,7 @@ use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, runtime};
 use crate::{
-    AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
+    AppCommands, BotCommands, CdCommands, ChainCommands, Cli,
     CloudCommands, Commands, ConfigCommands, GitCommands, HostCommands,
     LinkCommands,
     MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
@@ -43,7 +43,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             }
             None => print_subcommand_help("git")?,
         },
-        Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
         Commands::Zoo(args) => commands::zoo::run(&mut config, *args).await?,
@@ -356,39 +355,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         } => commands::doctor::run(&mut config, verify, offline, share, fix, json).await?,
     }
     Ok(())
-}
-
-async fn dispatch_ci(command: Option<CiCommands>, config: &mut config::Config) -> Result<()> {
-    let Some(command) = command else {
-        return print_subcommand_help("ci");
-    };
-    match command {
-        CiCommands::Status { json } => commands::factory::status(config, json).await,
-        CiCommands::Build {
-            context,
-            file,
-            tag,
-            platform,
-            json,
-        } => {
-            commands::factory::build(config, &context, file.as_deref(), &tag, &platform, json).await
-        }
-        CiCommands::Cancel { repo, run, json } => {
-            commands::factory::act(config, "cancel", &repo, run, json).await
-        }
-        CiCommands::Rerun { repo, run, json } => {
-            commands::factory::act(config, "rerun", &repo, run, json).await
-        }
-        CiCommands::Runners { json } => {
-            commands::factory::fetch_surface(config, "/v1/git/runners", json).await
-        }
-        CiCommands::Pools { json } => {
-            commands::factory::fetch_surface(config, "/v1/git/pools", json).await
-        }
-        CiCommands::Workflows { json } => {
-            commands::factory::fetch_surface(config, "/v1/git/workflows", json).await
-        }
-    }
 }
 
 async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -> Result<()> {

@@ -400,7 +400,7 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "ci" | "cd" | "autopilot" | "auth" | "cloud" | "build"
+        "dev" | "git" | "factory" | "cd" | "autopilot" | "auth" | "cloud" | "build"
     )
 }
 
@@ -921,7 +921,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["factory", "runs"],
+            &["factory", "runs", "list"],
             "List recent Hanzo Factory pipeline runs",
             obj_schema(
                 json!({
@@ -934,38 +934,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
             true,
         ),
-        builtin(
-            &["factory", "cancel"],
-            "Cancel an active Hanzo Factory pipeline run",
-            obj_schema(json!({ "id": { "type": "string" } }), &["id"]),
-            &["factory:write"],
-            false,
-            true,
-        ),
-        builtin(
-            &["factory", "rerun"],
-            "Re-run a previous Hanzo Factory pipeline run",
-            obj_schema(json!({ "id": { "type": "string" } }), &["id"]),
-            &["factory:write"],
-            false,
-            true,
-        ),
-        builtin(
-            &["factory", "build"],
-            "Submit an OCI image build to Hanzo Factory BuildKit runners",
-            obj_schema(
-                json!({
-                    "repo": { "type": "string" },
-                    "ref": { "type": "string" },
-                    "tag": { "type": "string" }
-                }),
-                &[],
-            ),
-            &["factory:write"],
-            false,
-            true,
-        ),
-        // ── `hanzo git pulls` & `hanzo git issues` (`/v1/git`) ──────────────────────
         builtin(
             &["git", "pulls", "list"],
             "List pull requests for a repository",
@@ -1296,44 +1264,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
                 &["number"],
             ),
             &["git:read"],
-            false,
-            true,
-        ),
-        builtin(
-            &["ci", "status"],
-            "Show CI pipeline and runner pool status",
-            obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
-            &["ci:read"],
-            false,
-            true,
-        ),
-        builtin(
-            &["ci", "build"],
-            "Trigger a CI build on Hanzo Factory runners",
-            obj_schema(
-                json!({
-                    "repo": { "type": "string" },
-                    "ref": { "type": "string" }
-                }),
-                &[],
-            ),
-            &["ci:write"],
-            false,
-            true,
-        ),
-        builtin(
-            &["ci", "cancel"],
-            "Cancel an active CI run",
-            obj_schema(json!({ "id": { "type": "string" } }), &["id"]),
-            &["ci:write"],
-            false,
-            true,
-        ),
-        builtin(
-            &["ci", "rerun"],
-            "Rerun a previous CI run",
-            obj_schema(json!({ "id": { "type": "string" } }), &["id"]),
-            &["ci:write"],
             false,
             true,
         ),

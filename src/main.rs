@@ -62,18 +62,18 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 28 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (48 total).
+/// 27 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (47 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 29 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 27 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
     /// Unified infrastructure operations CLI and 9-view TUI (`pods`, `nodes`, `models`, `workloads`)
     Console(commands::console::ConsoleArgs),
 
-    /// Hanzo Factory runner status, recent runs, cancel, rerun, and image builds
+    /// CI on Hanzo Factory: status, runs, runners, pools, workflows and releases
     Factory {
         #[command(subcommand)]
         command: commands::factory::FactoryCommands,
@@ -83,12 +83,6 @@ enum Commands {
     Git {
         #[command(subcommand)]
         command: Option<GitCommands>,
-    },
-
-    /// Pipelines, builds, runners, pools, workflows, and CI test gates
-    Ci {
-        #[command(subcommand)]
-        command: Option<CiCommands>,
     },
 
     /// Deployments, releases, rollouts, immutable pins, and delivery environments
