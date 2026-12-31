@@ -7,24 +7,27 @@
 //! `gpqa-exclusion-manifest-v1` decontamination with zero Python/shell bridges.
 
 use anyhow::{bail, Context, Result};
+use audit::compared::Comparison;
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
 use hanzo_gen::learning::corpus::{self, CorpusSubcommand};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use crate::commands::decontam::{
-    run_decontam, unmeasured, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE, NOT_MEASURED,
+    run_decontam, unmeasured, words, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE,
 };
 use crate::commands::exit::audited;
 use crate::commands::product::{enc, Seam};
 use crate::commands::provenance::{
     detect_spdx_license, hash_dataset_path, validate_license, FileHashEntry, UNKNOWN_LICENSE,
+    UNVERIFIED_LICENSE,
 };
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
@@ -214,6 +217,45 @@ pub struct DatasetRecord {
     pub decontam_passed: bool,
     pub decontam_proof_sha256: Option<String>,
     pub registered_at: String,
+    /// What the decontamination check had to compare; absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Comparison>,
+    /// `detected`, `declared` or `unknown`; absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_source: Option<String>,
+    /// `PASS` or `NOT_MEASURED`, settled on every read.
+    #[serde(default)]
+    pub decontam_status: String,
+}
+
+impl DatasetRecord {
+    /// What an older record claims is shown only as far as it can show it: a
+    /// pass without counts was not measured, and an apache-2.0 nobody detected
+    /// or recorded as declared may have been assumed.
+    fn settle(&mut self) {
+        let measured = self.decontam_passed && self.comparison.is_some_and(|c| c.measured());
+        if !measured {
+            self.decontam_passed = false;
+            self.decontam_proof_sha256 = None;
+            if !self.decontam_policy.starts_with("not measured") {
+                self.decontam_policy = "not measured: no comparison on record".to_string();
+            }
+        }
+        self.decontam_status = status(measured, true).to_string();
+        if self.license_source.is_none() {
+            let assumed = |license: &str| license == "apache-2.0";
+            if !self.license_detected && assumed(&self.license) {
+                self.license = UNVERIFIED_LICENSE.to_string();
+            }
+            if !(self.license_detected && assumed(&self.license)) {
+                for file in &mut self.files {
+                    if assumed(&file.license) {
+                        file.license = UNVERIFIED_LICENSE.to_string();
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -246,6 +288,15 @@ pub fn workspace_manifest_path() -> PathBuf {
 }
 
 pub fn load_workspace_manifest(path: &Path) -> Result<DataManifest> {
+    let mut manifest = read_workspace_manifest(path)?;
+    manifest
+        .entries
+        .values_mut()
+        .for_each(DatasetRecord::settle);
+    Ok(manifest)
+}
+
+fn read_workspace_manifest(path: &Path) -> Result<DataManifest> {
     if !path.is_file() {
         return Ok(DataManifest {
             version: 1,
@@ -286,13 +337,6 @@ fn save_workspace_manifest(path: &Path, manifest: &mut DataManifest) -> Result<(
         .with_context(|| format!("writing dataset manifest {}", path.display()))
 }
 
-/// Whether a record's decontamination was a comparison with something. Records
-/// made against the built-in sentences alone were not.
-fn was_measured(rec: &DatasetRecord) -> bool {
-    rec.decontam_proof_sha256.is_some()
-        && !rec.decontam_policy.ends_with(DEFAULT_EXCLUSION_MANIFEST)
-}
-
 fn status(measured: bool, passed: bool) -> &'static str {
     match (measured, passed) {
         (false, _) => "NOT_MEASURED",
@@ -302,18 +346,50 @@ fn status(measured: bool, passed: bool) -> &'static str {
 }
 
 /// The harness certifies what it filters as free of contamination, even against
-/// no document at all: refuse to start it without one.
-fn certifiable(what: &str, dir: Option<&Path>, manifest: Option<&Path>) -> Result<()> {
-    if corpus::load_decontam_references(dir, manifest)?
-        .docs
-        .is_empty()
-    {
-        return Err(unmeasured(
-            what,
-            "--decontam-dir <DIR> with reference items",
-        ));
+/// nothing: it is started only for a comparison that can show something.
+async fn certifiable(
+    what: &str,
+    input: &str,
+    partition: &str,
+    limit: Option<usize>,
+    dir: Option<&Path>,
+    manifest: Option<&Path>,
+) -> Result<Comparison> {
+    const GIVE: &str = "--decontam-dir <DIR> with reference items";
+    let mut comparison = Comparison::new(DEFAULT_NGRAM_SIZE);
+    for doc in &corpus::load_decontam_references(dir, manifest)?.docs {
+        comparison.reference(words(&doc.text));
     }
-    Ok(())
+    if comparison.reference_ngrams == 0 {
+        return Err(unmeasured(what, "no reference set", GIVE));
+    }
+    let partition = corpus::LicensePartition::from_str(partition)?;
+    for row in corpus::read_corpus_rows(input, partition, limit).await? {
+        comparison.row(words(&row.decontam_text()));
+    }
+    match comparison.unmeasured() {
+        Some(why) => Err(unmeasured(what, &why, GIVE)),
+        None => Ok(comparison),
+    }
+}
+
+/// Put the counts that justify it into the certificate and the JSON output.
+fn counted(rendered: String, cert: Option<&Path>, comparison: Comparison) -> Result<String> {
+    let add = |mut value: Value| -> Result<String> {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("comparison".into(), serde_json::to_value(comparison)?);
+        }
+        Ok(serde_json::to_string_pretty(&value)?)
+    };
+    if let Some(path) = cert {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading certificate {}", path.display()))?;
+        std::fs::write(path, add(serde_json::from_str(&text)?)?)?;
+    }
+    match serde_json::from_str::<Value>(&rendered) {
+        Ok(value) => add(value),
+        Err(_) => Ok(rendered),
+    }
 }
 
 fn find_manifest_entry<'a>(manifest: &'a DataManifest, target: &str) -> Option<&'a DatasetRecord> {
@@ -343,6 +419,13 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     Some(found) => (found, true),
                     None => (UNKNOWN_LICENSE.to_string(), false),
                 },
+            };
+            let source = if detected {
+                "detected"
+            } else if raw_license.eq_ignore_ascii_case(UNKNOWN_LICENSE) {
+                "unknown"
+            } else {
+                "declared"
             };
             // Unknown is recorded as such; `verify` refuses it.
             let license = if raw_license.eq_ignore_ascii_case(UNKNOWN_LICENSE) {
@@ -392,13 +475,16 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 license_detected: detected,
                 files: stats.files,
                 decontam_policy: if report.measured {
-                    report.policy
+                    report.policy.clone()
                 } else {
-                    NOT_MEASURED.to_string()
+                    format!("not measured: {}", report.why())
                 },
                 decontam_passed: report.passed,
-                decontam_proof_sha256: report.proof_sha256,
+                decontam_proof_sha256: report.proof_sha256.clone(),
                 registered_at: Utc::now().to_rfc3339(),
+                comparison: Some(report.comparison()),
+                license_source: Some(source.to_string()),
+                decontam_status: status(report.passed, true).to_string(),
             };
             let mpath = workspace_manifest_path();
             let mut manifest = load_workspace_manifest(&mpath)?;
@@ -433,7 +519,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             if !report.measured {
-                return Err(unmeasured("added", "--manifest <FILE>"));
+                return Err(unmeasured("added", report.why(), "--manifest <FILE>"));
             }
             Ok(())
         }
@@ -486,7 +572,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     hasher.update(b":");
                     hasher.update(rec.sha256.as_bytes());
                     hasher.update(b"\n");
-                    all_measured &= was_measured(rec);
+                    all_measured &= rec.decontam_status == "PASS";
                 }
                 let mut combined_sha = String::with_capacity(64);
                 for b in hasher.finalize() {
@@ -567,7 +653,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 "record_count": rec.record_count,
                 "license": rec.license,
                 "license_buckets": license_buckets,
-                "decontam_status": status(was_measured(rec), rec.decontam_passed),
+                "decontam_status": rec.decontam_status,
                 "decontam_proof_sha256": rec.decontam_proof_sha256,
             });
             if args.json {
@@ -610,6 +696,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 }
                 let mut results = Vec::new();
                 let mut measured = true;
+                let mut why = String::new();
                 for rec in manifest.entries.values() {
                     validate_license(&rec.license)?;
                     let p = Path::new(&rec.path);
@@ -632,6 +719,9 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                         );
                     }
                     measured &= decontam.measured;
+                    if !decontam.measured {
+                        why = decontam.why().to_string();
+                    }
                     results.push(json!({
                         "name": rec.name,
                         "path": rec.path,
@@ -639,6 +729,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                         "records": stats.record_count,
                         "license": rec.license,
                         "decontam_passed": decontam.passed,
+                        "comparison": decontam.comparison(),
                         "decontam_proof_sha256": decontam.proof_sha256,
                     }));
                 }
@@ -658,7 +749,11 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     );
                 }
                 if !measured {
-                    return Err(unmeasured("SHA-256 and licence hold", "--manifest <FILE>"));
+                    return Err(unmeasured(
+                        "SHA-256 and licence hold",
+                        &why,
+                        "--manifest <FILE>",
+                    ));
                 }
                 return Ok(());
             };
@@ -729,7 +824,11 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             if !decontam.measured {
-                return Err(unmeasured("SHA-256 and licence hold", "--manifest <FILE>"));
+                return Err(unmeasured(
+                    "SHA-256 and licence hold",
+                    decontam.why(),
+                    "--manifest <FILE>",
+                ));
             }
             Ok(())
         }
@@ -756,16 +855,17 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 println!("No local datasets registered. Use `hanzo dataset add <PATH>`.");
             } else {
                 println!(
-                    "{:<24} {:<16} {:<10} {:<14} PATH",
-                    "NAME", "LICENSE", "RECORDS", "SHA256"
+                    "{:<24} {:<16} {:<10} {:<14} {:<13} PATH",
+                    "NAME", "LICENSE", "RECORDS", "SHA256", "DECONTAM"
                 );
                 for r in items {
                     println!(
-                        "{:<24} {:<16} {:<10} {:<14} {}",
+                        "{:<24} {:<16} {:<10} {:<14} {:<13} {}",
                         r.name,
                         r.license,
                         r.record_count,
                         &r.sha256[..12],
+                        r.decontam_status,
                         r.path
                     );
                 }
@@ -791,11 +891,16 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 || input_str.starts_with("http://")
                 || input_str.starts_with("https://");
             if corpus_firewall_mode {
-                certifiable(
+                let comparison = certifiable(
                     "filter",
+                    &input_str,
+                    args.partition.as_deref().unwrap_or("permissive"),
+                    args.limit,
                     args.decontam_dir.as_deref(),
                     args.exclusion_manifest.as_deref(),
-                )?;
+                )
+                .await?;
+                let cert = args.cert_out.clone();
                 let out = args.out.ok_or_else(|| {
                     anyhow::anyhow!("`--out <FILE>` is required when filtering a corpus")
                 })?;
@@ -815,7 +920,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     },
                 )
                 .await?;
-                println!("{rendered}");
+                println!("{}", counted(rendered, cert.as_deref(), comparison)?);
                 return Ok(());
             }
 
@@ -840,11 +945,14 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     &proof[..16]
                 );
             } else {
+                let verdict = if dirty {
+                    "FAIL".to_string()
+                } else {
+                    format!("not measured: {}", report.why())
+                };
                 println!(
-                    "Filter {} — scanned={}, contaminated={}",
-                    if dirty { "FAIL" } else { NOT_MEASURED },
-                    report.records_scanned,
-                    report.contaminated_records
+                    "Filter {verdict} — scanned={}, contaminated={}",
+                    report.records_scanned, report.contaminated_records
                 );
             }
             if dirty {
@@ -854,17 +962,22 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             if !report.measured {
-                return Err(unmeasured("filter", "--manifest <FILE>"));
+                return Err(unmeasured("filter", report.why(), "--manifest <FILE>"));
             }
             Ok(())
         }
         DataCommands::Audit(args) => audited(audit::command::run(args)),
         DataCommands::Compile(args) => {
-            certifiable(
+            let comparison = certifiable(
                 "compile",
+                &args.input,
+                &args.partition,
+                args.limit,
                 args.decontam_dir.as_deref(),
                 args.exclusion_manifest.as_deref(),
-            )?;
+            )
+            .await?;
+            let cert = args.cert_out.clone();
             let cwd = std::env::current_dir()?;
             let rendered = corpus::execute(
                 &cwd,
@@ -885,7 +998,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 },
             )
             .await?;
-            println!("{rendered}");
+            println!("{}", counted(rendered, cert.as_deref(), comparison)?);
             Ok(())
         }
     }

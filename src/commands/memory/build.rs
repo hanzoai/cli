@@ -112,6 +112,7 @@ pub(crate) fn compile_hmem_v1_sources(
     domain: &str,
     base_model_sha256: Option<&str>,
     license: &str,
+    license_source: &str,
     out_path: &Path,
     quant: MemoryQuant,
     manifest: &str,
@@ -133,6 +134,8 @@ pub(crate) fn compile_hmem_v1_sources(
     let mut from_list = Vec::with_capacity(inputs.len());
     let mut first_report = None;
     let mut measured = true;
+    let mut compared: Option<Comparison> = None;
+    let mut why = None;
     let mut facts = Vec::new();
 
     for input in inputs {
@@ -153,6 +156,13 @@ pub(crate) fn compile_hmem_v1_sources(
         ds_hasher.update(report.dataset_sha256.as_bytes());
         ds_hasher.update(b"\n");
         measured &= report.measured;
+        why = why.or_else(|| report.reason.clone());
+        let own = report.comparison();
+        compared = Some(compared.map_or(own, |mut all| {
+            all.rows_scanned += own.rows_scanned;
+            all.rows_comparable += own.rows_comparable;
+            all
+        }));
         proof_hasher.update(
             report
                 .proof_sha256
@@ -170,10 +180,9 @@ pub(crate) fn compile_hmem_v1_sources(
 
     let single = inputs.len() == 1;
     let rep = first_report.expect("non-empty inputs");
-    let decontam_policy = if measured {
-        rep.policy
-    } else {
-        NOT_MEASURED.to_string()
+    let decontam_policy = match &why {
+        None => rep.policy,
+        Some(why) => format!("not measured: {why}"),
     };
     let (dataset_sha256, proof) = if single {
         (rep.dataset_sha256, rep.proof_sha256)
@@ -234,6 +243,8 @@ pub(crate) fn compile_hmem_v1_sources(
     meta.insert("decontam_policy".into(), json!(decontam_policy));
     meta.insert("decontam_manifest".into(), json!(manifest));
     meta.insert("decontam_passed".into(), json!(measured));
+    meta.insert("decontam_comparison".into(), json!(compared));
+    meta.insert("license_source".into(), json!(license_source));
     meta.insert("decontam_proof_sha256".into(), json!(decontam_proof_sha256));
     meta.insert("records_indexed".into(), json!(total_records));
     meta.insert("hmem_unique_rows".into(), json!(compile_report.unique_rows));
@@ -291,6 +302,7 @@ pub(crate) fn compile_hmem_v1_sources(
         "decontam_policy": decontam_policy,
         "decontam_passed": measured,
         "decontam_proof_sha256": decontam_proof_sha256,
+        "comparison": compared,
         "records_indexed": total_records,
         "sources": from_list,
         "built_at": Utc::now().to_rfc3339(),
@@ -320,7 +332,10 @@ pub(crate) fn compile_hmem_v1_sources(
                     license: clean_license.clone(),
                     decontam_policy: decontam_policy.clone(),
                     decontam_passed: measured,
-                    decontam_proof_sha256: decontam_proof_sha256.clone(),
+                    decontam_proof_sha256: decontam_proof_sha256.clone().unwrap_or_default(),
+                    comparison: compared,
+                    license_source: Some(license_source.to_string()),
+                    decontam_status: status(measured).to_string(),
                     mounted_models: prev_mounts,
                     mount_engine_url: None,
                     built_at: Utc::now().to_rfc3339(),
@@ -347,6 +362,7 @@ pub(crate) fn compile_hmem_v1_sources(
             "decontam_passed": measured,
             "decontam_proof_sha256": decontam_proof_sha256,
             "decontam_policy": decontam_policy,
+            "comparison": compared,
             "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
             "out": out_path.display().to_string(),
             "quant": quant.as_str(),
@@ -363,6 +379,10 @@ pub(super) struct ResolvedBuildInputs {
     pub(super) license: String,
     pub(super) out_path: PathBuf,
     pub(super) register_pkg: bool,
+    /// Where the licence came from.
+    license_source: String,
+    /// Why the build would be refused, which a dry run only reports.
+    pub(super) refusal: Option<String>,
 }
 
 pub(super) fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
@@ -396,6 +416,8 @@ pub(super) fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuil
         }
     };
 
+    let mut refusal = None;
+    let mut recorded_source = None;
     let from_raw = non_empty_opt(args.from.as_deref());
     let (local_inputs, remote_from, detected_license) = match from_raw {
         Some(src) if src.starts_with("s3://") => (Vec::new(), Some(src), None),
@@ -421,7 +443,17 @@ pub(super) fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuil
             let mut paths = Vec::new();
             let mut first_lic = None;
             for rec in data_manifest.entries.values() {
-                validate_license(&rec.license)?;
+                if [UNKNOWN_LICENSE, UNVERIFIED_LICENSE].contains(&rec.license.as_str()) {
+                    refusal.get_or_insert(format!(
+                        "licence {} for dataset {:?}",
+                        rec.license, rec.name
+                    ));
+                } else {
+                    validate_license(&rec.license)?;
+                }
+                if recorded_source.is_none() {
+                    recorded_source = rec.license_source.clone();
+                }
                 if first_lic.is_none() {
                     first_lic = Some(rec.license.clone());
                 }
@@ -431,15 +463,22 @@ pub(super) fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuil
         }
     };
 
-    let license = match non_empty_opt(args.license.as_deref()) {
-        Some(l) => validate_license(&l)?,
-        None => match detected_license {
-            Some(l) => validate_license(&l)?,
-            // Nothing declared and nothing named: never assumed, and refused
-            // by `build_bank` before anything is made.
-            None => UNKNOWN_LICENSE.to_string(),
-        },
+    let named = non_empty_opt(args.license.as_deref());
+    let license_source = match (&named, &detected_license) {
+        (Some(_), _) => "declared".to_string(),
+        (None, Some(_)) => recorded_source.unwrap_or_else(|| "detected".to_string()),
+        (None, None) => UNKNOWN_LICENSE.to_string(),
     };
+    let license = match (named, detected_license) {
+        (Some(l), _) => validate_license(&l)?,
+        (None, Some(l)) if refusal.is_none() => validate_license(&l)?,
+        (None, Some(l)) => l,
+        // Nothing declared and nothing named: never assumed.
+        (None, None) => UNKNOWN_LICENSE.to_string(),
+    };
+    if license == UNKNOWN_LICENSE {
+        refusal.get_or_insert("licence unknown".to_string());
+    }
     let register_pkg = pkg_name.is_some();
     Ok(ResolvedBuildInputs {
         pkg_name,
@@ -450,6 +489,8 @@ pub(super) fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuil
         license,
         out_path,
         register_pkg,
+        license_source,
+        refusal,
     })
 }
 
@@ -465,6 +506,8 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
         license,
         out_path,
         register_pkg,
+        license_source,
+        refusal,
     } = resolve_build_plan_inputs(args)?;
 
     let manifest = args
@@ -503,7 +546,14 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
             _ => (Vec::new(), false),
         };
         let plan = runtime::resolve_placement(&req, &workers, &local, authorized)?;
-        return Ok(serde_json::to_value(&plan)?);
+        let mut plan = serde_json::to_value(&plan)?;
+        if let (Some(why), Some(object)) = (&refusal, plan.as_object_mut()) {
+            object.insert("would_refuse".into(), json!(why));
+        }
+        return Ok(plan);
+    }
+    if let Some(why) = &refusal {
+        bail!("{why}: unsupported or non-permissive; register it with a licence");
     }
     validate_license(&license)?;
 
@@ -521,6 +571,7 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
             &domain,
             base_model_sha256.as_deref(),
             &license,
+            &license_source,
             &out_path,
             args.quant,
             manifest,
@@ -583,6 +634,15 @@ pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<
     }
 }
 
+/// What a bank's own certificate can show.
+fn certificate(metadata: &Value) -> &'static str {
+    let compared = metadata
+        .get("decontam_comparison")
+        .and_then(|v| serde_json::from_value::<Comparison>(v.clone()).ok())
+        .is_some_and(|c| c.measured());
+    status(compared && metadata.get("decontam_passed") == Some(&json!(true)))
+}
+
 pub(crate) fn inspect_bank(args: &InspectArgs) -> Result<Value> {
     let valid = validate_hmem_file(&args.file)?;
     Ok(json!({
@@ -591,6 +651,7 @@ pub(crate) fn inspect_bank(args: &InspectArgs) -> Result<Value> {
         "sha256": valid.sha256,
         "size_bytes": valid.bytes.len(),
         "payload_len": valid.payload_len,
+        "decontam_status": certificate(&valid.metadata),
         "metadata": valid.metadata,
     }))
 }
@@ -627,6 +688,7 @@ pub(crate) fn verify_bank(args: &VerifyArgs) -> Result<Value> {
         "version": valid.version,
         "sha256": valid.sha256,
         "size_bytes": valid.bytes.len(),
+        "decontam_status": certificate(&valid.metadata),
         "metadata": valid.metadata,
     }))
 }

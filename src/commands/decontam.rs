@@ -2,6 +2,7 @@
 //! corpus compared with nothing is not measured, and passes nowhere.
 
 use anyhow::{bail, Context, Result};
+use audit::compared::Comparison;
 use chrono::Utc;
 use hanzo_gen::autopilot::decontam::{verify_decontamination, DecontamDocument};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,10 @@ pub struct DecontamReport {
     /// False when no reference set was given: only the built-in canary
     /// sentences were looked for, which can fail a corpus and never pass one.
     pub measured: bool,
+    /// Why it was not measured.
+    pub reason: Option<String>,
+    /// Rows of at least `ngram` words, of `records_scanned`.
+    pub rows_comparable: usize,
     /// Present only for a measured report.
     pub proof_sha256: Option<String>,
     pub created_at: String,
@@ -45,10 +50,7 @@ fn load_exclusion_documents(manifest: &str, n: usize) -> Result<(Vec<DecontamDoc
         let raw = std::fs::read_to_string(p)
             .with_context(|| format!("reading exclusion manifest {}", p.display()))?;
         for (i, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-            let tok_count = line
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .count();
+            let tok_count = words(line);
             total_ngrams += tok_count.saturating_sub(n.saturating_sub(1));
             docs.push(DecontamDocument {
                 id: format!("res:{i}"),
@@ -90,7 +92,14 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
     }
     let stats = hash_dataset_path(input)?;
     let (reserved_docs, exclusion_ngrams) = load_exclusion_documents(manifest, ngram)?;
-    let measured = Path::new(manifest).is_file() && !reserved_docs.is_empty();
+    // The built-in canary sentences are no reference set.
+    let real = Path::new(manifest).is_file();
+    let mut comparison = Comparison::new(ngram);
+    if real {
+        for doc in &reserved_docs {
+            comparison.reference(words(&doc.text));
+        }
+    }
     let mut files = Vec::new();
     collect_files(input, &mut files)?;
     let mut dev_docs = Vec::new();
@@ -116,6 +125,15 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
         .map(|h| h.dev_id.as_str())
         .collect();
     let contaminated_records = contaminated_ids.len();
+    for doc in &dev_docs {
+        comparison.row(words(&doc.text));
+    }
+    let reason = if real {
+        comparison.unmeasured()
+    } else {
+        Some("no reference set".to_string())
+    };
+    let measured = reason.is_none();
     let passed = measured && contaminated_records == 0;
     let policy = format!("pure-rust-{ngram}gram:{manifest}");
     let proof_material = json!({
@@ -126,6 +144,7 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
         "records_scanned": records_scanned,
         "exclusion_ngrams": exclusion_ngrams,
         "contaminated_records": contaminated_records,
+        "rows_comparable": comparison.rows_comparable,
         "passed": passed,
     });
     let proof_sha256 = sha256_hex(serde_json::to_string(&proof_material)?.as_bytes());
@@ -140,16 +159,41 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
         contaminated_records,
         passed,
         measured,
+        reason,
+        rows_comparable: comparison.rows_comparable as usize,
         proof_sha256: measured.then_some(proof_sha256),
         created_at: Utc::now().to_rfc3339(),
     })
 }
 
+impl DecontamReport {
+    /// The counts that justify the verdict, to be kept beside it.
+    pub fn comparison(&self) -> Comparison {
+        Comparison {
+            ngram: self.ngram as u64,
+            rows_scanned: self.records_scanned as u64,
+            rows_comparable: self.rows_comparable as u64,
+            reference_ngrams: self.exclusion_ngrams as u64,
+        }
+    }
+
+    pub fn why(&self) -> &str {
+        self.reason.as_deref().unwrap_or("no reference set")
+    }
+}
+
+/// The words of a text as the matcher splits them.
+pub fn words(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
 /// The refusal of anything that would claim a comparison that did not happen.
-pub fn unmeasured(what: &str, give: &str) -> anyhow::Error {
+pub fn unmeasured(what: &str, why: &str, give: &str) -> anyhow::Error {
     Exit {
         code: 2,
-        message: format!("{what}: decontamination {NOT_MEASURED} (give {give})"),
+        message: format!("{what}: decontamination not measured: {why} (give {give})"),
     }
     .into()
 }
@@ -171,7 +215,7 @@ mod tests {
         let clean = dir.path().join("clean.jsonl");
         std::fs::write(
             &clean,
-            "{\"text\":\"Rust compiles safe native binaries without Python bridges\"}\n",
+            "{\"text\":\"Rust compiles safe native binaries without Python bridges and ships them to every supported machine\"}\n",
         )
         .unwrap();
         let ok = run_decontam(&clean, manifest.to_str().unwrap(), 13).unwrap();

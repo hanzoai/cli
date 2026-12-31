@@ -1977,3 +1977,9 @@ gives an unlicensed row apache-2.0.
 (its README is the contract: the `hanzo.audit/1` report, matching, limits, exit
 codes 0 clean, 1 finding, 2 not measured). It calls nothing remote. `cargo clippy`
 at the root does not lint member crates: `cargo clippy -p hanzo-audit --all-targets`.
+A pass needs something compared: `audit::compared::Comparison` (rows scanned,
+rows of at least n words, reference n-grams) is the one rule, and its counts are
+stored with every record, bank and certificate. A record without counts reads as
+`NOT_MEASURED`; an older apache-2.0 nobody detected or recorded as declared reads
+as `unverified`. The registry's proof stays text (empty when there is none):
+released builds fail on anything else.

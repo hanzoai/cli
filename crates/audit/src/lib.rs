@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod command;
+pub mod compared;
 pub mod corpus;
 pub mod grading;
 pub mod items;

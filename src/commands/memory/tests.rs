@@ -398,13 +398,21 @@ async fn publish_validates_hmem_magic_decontam_cert_and_fails_closed() {
         "dataset_sha256": MODEL_SHA,
         "decontam_proof_sha256": MODEL_SHA,
         "decontam_passed": true,
+        "decontam_comparison": {
+            "ngram": 13, "rows_scanned": 1, "rows_comparable": 1, "reference_ngrams": 1
+        },
         "license": "apache-2.0"
     }));
     let expected_sha = sha256_hex(&hmem_bytes);
     std::fs::write(&valid_path, &hmem_bytes).unwrap();
 
     let no_cert_path = dir.path().join("nocert.hmem");
-    let no_cert_bytes = make_valid_hmem(&json!({"bank_id": "chem-v1", "license": "apache-2.0"}));
+    let no_cert_bytes = make_valid_hmem(&json!({
+        "bank_id": "chem-v1", "license": "apache-2.0",
+        "decontam_comparison": {
+            "ngram": 13, "rows_scanned": 1, "rows_comparable": 1, "reference_ngrams": 1
+        }
+    }));
     std::fs::write(&no_cert_path, &no_cert_bytes).unwrap();
 
     let bad_path = dir.path().join("bad.hmem");

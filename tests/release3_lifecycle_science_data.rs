@@ -817,7 +817,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let shard = corpus_dir.join("notes.jsonl");
     std::fs::write(
         &shard,
-        "{\"text\":\"Catalytic hydrogenation of alkenes proceeds smoothly over palladium on carbon\"}\n\
+        "{\"text\":\"Catalytic hydrogenation of alkenes proceeds smoothly over palladium on carbon at room temperature and pressure\"}\n\
          {\"text\":\"Zero-polling SSE streams use Last-Event-ID cursors for lossless replay\"}\n",
     )
     .unwrap();

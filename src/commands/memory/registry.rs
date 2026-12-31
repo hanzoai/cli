@@ -19,13 +19,45 @@ pub struct LocalMemoryPackage {
     pub license: String,
     pub decontam_policy: String,
     pub decontam_passed: bool,
-    /// Absent when the bank was built without a reference set.
-    pub decontam_proof_sha256: Option<String>,
+    /// Empty when nothing was compared: earlier versions of this program read
+    /// the field as text and fail on anything else.
+    pub decontam_proof_sha256: String,
     #[serde(default)]
     pub mounted_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_engine_url: Option<String>,
     pub built_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Comparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_source: Option<String>,
+    /// `PASS` or `NOT_MEASURED`, settled on every read.
+    #[serde(default)]
+    pub decontam_status: String,
+}
+
+impl LocalMemoryPackage {
+    /// As for a dataset record: no pass without counts, and an older apache-2.0
+    /// may have been assumed.
+    fn settle(&mut self) {
+        let measured = self.decontam_passed && self.comparison.is_some_and(|c| c.measured());
+        if !measured {
+            self.decontam_passed = false;
+            self.decontam_proof_sha256.clear();
+        }
+        self.decontam_status = status(measured).to_string();
+        if self.license_source.is_none() && self.license == "apache-2.0" {
+            self.license = UNVERIFIED_LICENSE.to_string();
+        }
+    }
+}
+
+pub(super) fn status(measured: bool) -> &'static str {
+    if measured {
+        "PASS"
+    } else {
+        "NOT_MEASURED"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -74,8 +106,13 @@ pub fn load_local_registry() -> Result<LocalMemoryRegistry> {
             packages: BTreeMap::new(),
         });
     }
-    serde_json::from_str(&raw)
-        .with_context(|| format!("parsing local memory registry {}", path.display()))
+    let mut registry: LocalMemoryRegistry = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing local memory registry {}", path.display()))?;
+    registry
+        .packages
+        .values_mut()
+        .for_each(LocalMemoryPackage::settle);
+    Ok(registry)
 }
 
 pub(super) fn save_local_registry(reg: &mut LocalMemoryRegistry) -> Result<()> {

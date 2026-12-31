@@ -5,6 +5,7 @@
 //! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`, `ple`.
 
 use anyhow::{bail, Context, Result};
+use audit::compared::Comparison;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use clap::{Args, ValueEnum};
@@ -23,7 +24,9 @@ use crate::commands::decontam::{
     run_decontam, unmeasured, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE, NOT_MEASURED,
 };
 use crate::commands::product::{enc, HttpStatusError, Seam};
-use crate::commands::provenance::{detect_spdx_license, validate_license, UNKNOWN_LICENSE};
+use crate::commands::provenance::{
+    detect_spdx_license, validate_license, UNKNOWN_LICENSE, UNVERIFIED_LICENSE,
+};
 use crate::commands::science::{
     dispatch_gpu_queue, is_science_unavailable_error, GpuQueueDispatchOptions,
 };
@@ -337,7 +340,7 @@ fn format_list(val: &Value) -> String {
         if pkgs.is_empty() {
             return "No local .hmem packages found. Use `hanzo memory build <NAME>`.".to_string();
         }
-        let mut out = String::from("NAME\tQUANT\tSIZE\tSHA256\tMOUNTED\n");
+        let mut out = String::from("NAME\tQUANT\tSIZE\tSHA256\tLICENSE\tDECONTAM\tMOUNTED\n");
         for p in pkgs {
             let name = p.get("name").and_then(Value::as_str).unwrap_or("-");
             let quant = p.get("quant").and_then(Value::as_str).unwrap_or("-");
@@ -356,7 +359,12 @@ fn format_list(val: &Value) -> String {
             } else {
                 mounted.join(",")
             };
-            let _ = writeln!(out, "{name}\t{quant}\t{size}B\t{sha}\t{mt}");
+            let license = str_field(p, &["license"]).unwrap_or("-");
+            let status = str_field(p, &["decontam_status"]).unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "{name}\t{quant}\t{size}B\t{sha}\t{license}\t{status}\t{mt}"
+            );
         }
         return out.trim_end().to_string();
     }
@@ -390,7 +398,11 @@ fn format_list(val: &Value) -> String {
 /// A bank compiled here without a reference was written, and is not certified.
 fn certified(out: &Value) -> Result<()> {
     if out["compilation"]["decontam_passed"] == json!(false) {
-        return Err(unmeasured("built", "--manifest <FILE>"));
+        let why = out["compilation"]["decontam_policy"]
+            .as_str()
+            .and_then(|p| p.strip_prefix("not measured: "))
+            .unwrap_or("no reference set");
+        return Err(unmeasured("built", why, "--manifest <FILE>"));
     }
     Ok(())
 }
@@ -480,6 +492,9 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
         }
         MemoryCommands::Build(a) if a.exec.dry_run => {
             let resolved = resolve_build_plan_inputs(&a)?;
+            if let Some(why) = &resolved.refusal {
+                eprintln!("would refuse: {why}");
+            }
             let local_source = !resolved.local_inputs.is_empty() && resolved.remote_from.is_none();
             let req = a.exec.to_request(
                 "memory.build",

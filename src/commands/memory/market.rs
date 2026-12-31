@@ -67,16 +67,18 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
         }
     }
 
-    // A bank certified against nothing is refused as not measured, whether it
-    // says so or was made when the built-in sentences counted as a pass.
+    // A bank whose certificate shows no comparison is refused as not measured,
+    // whether it says so or was made before the counts were kept.
     let stamp = |key: &str| validated.metadata.get(key);
     let passed = stamp("decontam_passed").and_then(Value::as_bool);
-    if stamp("decontam_manifest").and_then(Value::as_str) == Some(DEFAULT_EXCLUSION_MANIFEST)
-        || (passed == Some(false) && stamp("decontam_proof_sha256").is_none_or(Value::is_null))
-        || pkg_entry.as_ref().is_some_and(|p| !p.decontam_passed)
+    let compared = stamp("decontam_comparison")
+        .and_then(|v| serde_json::from_value::<Comparison>(v.clone()).ok())
+        .is_some_and(|c| c.measured());
+    if !compared || passed == Some(false) || pkg_entry.as_ref().is_some_and(|p| !p.decontam_passed)
     {
         return Err(unmeasured(
             "publish refused",
+            "no comparison on record",
             "memory build a --manifest <FILE>",
         ));
     }
@@ -88,7 +90,9 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
             .get("decontam_proof_sha256")
             .and_then(Value::as_str),
     )
-    .or_else(|| pkg_entry.as_ref().and_then(|p| p.decontam_proof_sha256.clone()))
+    .or_else(|| {
+        non_empty_opt(pkg_entry.as_ref().map(|p| p.decontam_proof_sha256.as_str()))
+    })
     .ok_or_else(|| {
         anyhow::anyhow!(
             "publish refused (fail-closed): {} is missing a verified `decontam_proof_sha256` decontamination certificate",
