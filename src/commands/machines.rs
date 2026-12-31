@@ -46,6 +46,20 @@ pub struct GpusArgs {
     pub json: bool,
 }
 
+impl From<GpusArgs> for crate::commands::gpu::GpuArgs {
+    fn from(args: GpusArgs) -> Self {
+        Self {
+            command: None,
+            device: None,
+            backend: None,
+            idle: false,
+            min_memory_gb: None,
+            cached: false,
+            json: args.json,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum MachinesCommand {
     /// List linked and cloud machines (`GET /v1/devices`)
@@ -205,17 +219,6 @@ pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
     }
 }
 
-pub async fn run_gpus(cfg: &mut Config, args: GpusArgs) -> Result<()> {
-    let seam = open(cfg).await?;
-    let val = fetch_gpus(&seam).await?;
-    if args.json {
-        println!("{}", format_json(&val)?);
-        return Ok(());
-    }
-    print!("{}", render_gpus_table(&val));
-    Ok(())
-}
-
 pub(crate) fn machines_query(class: Option<&str>, state: Option<&str>) -> Vec<String> {
     let mut query = Vec::new();
     if let Some(c) = class.map(str::trim).filter(|s| !s.is_empty()) {
@@ -241,7 +244,7 @@ pub(crate) fn usage_query(by: Option<&str>, from: Option<&str>, to: Option<&str>
     query
 }
 
-/// The seam every `/v1/devices` and `/v1/gpus` read opens.
+/// The seam for `/v1/devices` reads.
 pub(crate) async fn open(cfg: &mut Config) -> Result<Seam> {
     Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await
 }
@@ -257,11 +260,6 @@ pub(crate) async fn fetch_machines(
         .await?;
     let machines = decode_machines(&val)?;
     Ok((val, machines))
-}
-
-pub(crate) async fn fetch_gpus(seam: &Seam) -> Result<Value> {
-    seam.send_json(Method::GET, "/v1/gpus", &[], None, "list gpus")
-        .await
 }
 
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
@@ -384,51 +382,6 @@ pub(crate) fn render_machines_table(machines: &[Machine], active_id: Option<&str
         out.push_str(&format!(
             "{active_marker} {dot} {}  {:<18}  {:<7}  {:<7}  {}/{:<6}  {:<8}  [{}]  {}  {}{}\n",
             m.id, m.name, m.kind, state, m.os, m.arch, route_label, classes, accel, mem, owner
-        ));
-    }
-    out
-}
-
-pub(crate) fn render_gpus_table(val: &Value) -> String {
-    let rows = val
-        .get("gpus")
-        .or_else(|| val.get("data").and_then(|d| d.get("gpus")))
-        .or_else(|| val.get("data"))
-        .and_then(Value::as_array)
-        .or_else(|| val.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if rows.is_empty() {
-        return "no GPUs found — run `hanzo link` on a GPU host\n".to_string();
-    }
-    let mut out = String::new();
-    for g in rows {
-        let machine = g
-            .get("machine")
-            .or_else(|| g.get("machine_name"))
-            .or_else(|| g.get("host"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let model = g
-            .get("model")
-            .or_else(|| g.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let backend = g
-            .get("backend")
-            .or_else(|| g.get("vendor"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let vram = g
-            .get("vram_mb")
-            .or_else(|| g.get("memory_mb"))
-            .and_then(Value::as_u64)
-            .map(|mb| format!("{}GB", mb / 1024))
-            .or_else(|| g.get("vram_gb").and_then(Value::as_f64).map(memory))
-            .unwrap_or_else(|| "-".to_string());
-        let state = g.get("state").and_then(Value::as_str).unwrap_or("online");
-        out.push_str(&format!(
-            "{machine:<18}  {state:<8}  {backend:<8}  {vram:<8}  {model}\n"
         ));
     }
     out
@@ -695,6 +648,18 @@ mod tests {
         assert_eq!(reloaded.default_org.as_deref(), Some("hanzo"));
     }
 
+    #[test]
+    fn compute_gpus_uses_unfiltered_live_inventory_and_preserves_json() {
+        for json in [false, true] {
+            let args: crate::commands::gpu::GpuArgs = GpusArgs { json }.into();
+            assert!(args.command.is_none() && !args.cached && !args.idle);
+            assert!(
+                args.device.is_none() && args.backend.is_none() && args.min_memory_gb.is_none()
+            );
+            assert_eq!(args.json, json);
+        }
+    }
+
     #[tokio::test]
     async fn fetch_machines_gpus_accounts_and_usage_hit_canonical_endpoints() {
         let machines_body = r#"{"devices":[{"id":"mch_dgx01","kind":"desktop","name":"dgx","os":"linux","arch":"arm64","version":"8.5.1518","state":"online","routable":true,"last_seen":"2026-12-16T08:00:00Z","linked_at":"2026-12-01T00:00:00Z","zap":"https://zap.hanzo.ai/v1/dev/zap/mch_dgx01","share_scope":"org","owned":true,"owner_label":"z@hanzo.ai","execution_classes":["cuda"],"accelerator":"GB10","memory_gb":128}]}"#;
@@ -713,11 +678,14 @@ mod tests {
         assert_eq!(machines[0].id, "mch_dgx01");
         srv.await.unwrap();
 
-        let gpus_body = r#"{"gpus":[{"machine":"dgx","model":"NVIDIA GB10","backend":"cuda","vram_mb":131072,"state":"online"}]}"#;
+        let gpus_body = r#"{"gpus":[{"id":"dgx:0","machine":"dgx","model":"NVIDIA GB10","backend":"cuda","vram_mb":131072,"state":"online"}]}"#;
         let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
-        let gpus_val = fetch_gpus(&seam).await.unwrap();
-        assert!(render_gpus_table(&gpus_val).contains("NVIDIA GB10"));
+        let (raw, gpus) = crate::commands::gpu::fetch_gpus(&seam, None, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(raw, serde_json::from_str::<Value>(gpus_body).unwrap());
+        assert!(crate::commands::gpu::render_gpus_table(&gpus).contains("NVIDIA GB10"));
         srv.await.unwrap();
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;

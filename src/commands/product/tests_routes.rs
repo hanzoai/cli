@@ -15,7 +15,7 @@ use clap::Command;
 #[test]
 fn every_coordinate_parses_and_dispatches_to_its_own_route() {
     let merged = augment(hand());
-    for op in OPS {
+    for op in cli_ops() {
         let argv = argv_for(op);
         let line = argv.join(" ");
         let m = merged
@@ -37,6 +37,64 @@ fn every_coordinate_parses_and_dispatches_to_its_own_route() {
         !include_str!("mod.rs").contains("ALIASES"),
         "no second source of top-level names may come back"
     );
+}
+
+#[tokio::test]
+async fn generated_gpu_submissions_are_absent_and_rejected_before_iam() {
+    let merged = augment(hand());
+    let blocked: Vec<_> = OPS
+        .iter()
+        .filter(|op| duplicate_gpu_submission(op))
+        .collect();
+    assert_eq!(blocked.len(), 3);
+    for op in blocked {
+        let argv = argv_for(op);
+        assert!(merged.clone().try_get_matches_from(&argv).is_err());
+        let lazy = augment_for_product(hand(), op.product);
+        assert!(lazy.find_subcommand(op.product).is_some());
+        assert!(lazy.try_get_matches_from(&argv).is_err());
+        let chain: Vec<_> = argv[1..op.nodes.len() + 3]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert!(find_op(&chain).is_none());
+
+        // A previously resolved operation must not reach IAM or read a body.
+        let stale = Resolved::Leaf {
+            op,
+            values: Vec::new(),
+            body: LeafBody::None,
+            query: Vec::new(),
+            output: None,
+            submit: Submit::Sync,
+        };
+        let error = dispatch(&mut crate::config::Config::default(), stale)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("hanzo science dispatch"));
+    }
+}
+
+#[test]
+fn managed_gpu_aliases_preserve_science_reads_and_worker_controls() {
+    use clap::CommandFactory;
+    for alias in ["gpu", "gpus"] {
+        let argv = ["hanzo", alias, "run", "--", "example"].map(String::from);
+        let parser = augment_for_argv(crate::Cli::command(), &argv, 1);
+        let gpu = parser.find_subcommand("gpu").unwrap();
+        assert!(gpu.find_subcommand("run-all").is_none());
+        let matches = parser.try_get_matches_from(&argv).unwrap();
+        assert!(resolve(&crate::Cli::command(), &matches).is_none());
+    }
+    for chain in [
+        &["compute", "fleet", "jobs", "list"][..],
+        &["compute", "fleet", "jobs", "get"],
+        &["compute", "fleet", "jobs", "cancel"],
+        &["gpus", "queue", "claim"],
+        &["science", "runs", "create"],
+    ] {
+        assert!(find_op(chain).is_some(), "{chain:?}");
+    }
 }
 
 /// The deep-nested case the naive case-tables broke on: arbitrary depth resolves
@@ -145,8 +203,8 @@ fn every_operation_of_an_absorbed_product_resolves_to_its_own_route() {
         let here = merged
             .find_subcommand(p)
             .expect("a product mounts under some name");
-        // Every operation of the product is reachable AS ITSELF…
-        for op in OPS.iter().filter(|o| o.product == p) {
+        // Every CLI operation of the product is reachable AS ITSELF…
+        for &op in ops_for_product(p) {
             let argv = argv_for(op);
             let line = argv.join(" ");
             // A SHADOW is a name that means two acts. `hanzo wallet list` reads

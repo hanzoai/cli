@@ -456,7 +456,7 @@ async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> 
 async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config) -> Result<()> {
     match command {
         ComputeCommands::Machines(args) => commands::machines::run(config, args).await,
-        ComputeCommands::Gpus(args) => commands::machines::run_gpus(config, args).await,
+        ComputeCommands::Gpus(args) => commands::gpu::run(config, args.into()).await,
         ComputeCommands::Fleet(args) => {
             commands::science::run(
                 config,

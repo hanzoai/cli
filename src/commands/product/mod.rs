@@ -127,23 +127,9 @@ pub fn augment(mut cmd: Command) -> Command {
         cmd = cmd.disable_help_subcommand(true);
     }
     let has_cloud = cmd.find_subcommand("cloud").is_some();
-    let mut order: Vec<&'static str> = Vec::with_capacity(PRODUCTS.len());
-    let mut tries: HashMap<&'static str, Node> = HashMap::with_capacity(PRODUCTS.len());
-    for op in OPS {
-        let root = tries.entry(op.product).or_insert_with(|| {
-            order.push(op.product);
-            Node::default()
-        });
-        let mut n = root;
-        for &g in op.nodes {
-            n = n.children.entry(g).or_default();
-        }
-        n.children.entry(op.verb).or_default().leaf = Some(op);
-    }
-
     let mut cloud_products: Vec<(&'static str, Node)> = Vec::new();
-    for product in order {
-        let node = tries.remove(product).unwrap_or_default();
+    for product in product_names() {
+        let node = trie(product);
         if let Some(target) = cmd
             .find_subcommand(product)
             .map(|c| c.get_name().to_string())
@@ -295,11 +281,10 @@ fn absorb_node_with_globals(
     }
 }
 
-/// Distinct product names in `OPS`, stable order.
-#[cfg(test)]
+/// Distinct CLI product names in contract order.
 fn product_names() -> Vec<&'static str> {
     let mut seen = HashSet::new();
-    OPS.iter()
+    cli_ops()
         .map(|o| o.product)
         .filter(|p| seen.insert(*p))
         .collect()
@@ -1038,11 +1023,25 @@ fn scalar(v: &Value) -> String {
     }
 }
 
+// Keep these compatibility endpoints in the Cloud contract. Interactive GPU
+// submissions must use Science admission, including the hand-written `gpu run`.
+fn duplicate_gpu_submission(op: &Op) -> bool {
+    op.method == "POST"
+        && matches!(
+            op.path,
+            "/v1/compute/fleet/jobs" | "/v1/gpus/run" | "/v1/gpus/{id}/run"
+        )
+}
+
+fn cli_ops() -> impl Iterator<Item = &'static Op> {
+    OPS.iter().filter(|op| !duplicate_gpu_submission(op))
+}
+
 fn ops_by_product() -> &'static HashMap<&'static str, Vec<&'static Op>> {
     static BY_PRODUCT: OnceLock<HashMap<&'static str, Vec<&'static Op>>> = OnceLock::new();
     BY_PRODUCT.get_or_init(|| {
         let mut map: HashMap<&'static str, Vec<&'static Op>> = HashMap::with_capacity(PRODUCTS.len());
-        for op in OPS {
+        for op in cli_ops() {
             map.entry(op.product).or_default().push(op);
         }
         map
@@ -1077,20 +1076,22 @@ fn find_op(chain: &[&str]) -> Option<&'static Op> {
         .find(|o| o.verb == verb && o.nodes == nodes)
 }
 
-/// Bind the resolved call to a concrete request and send it through the one seam.
-/// The org scope is filled from the active identity's `owner` (via the seam),
-/// never asked; all other params are the user's positionals. The bearer + origin
-/// are `call`'s to resolve.
-/// The membership read answers ONE question: which orgs a user is in, or who is
-/// in an org. The authored spec leaves both query fields optional, so a bare call
-/// reached the server and got a 400. Refuse it here with the one actionable fix.
+/// Membership reads require one scope even though both query fields are optional.
 pub(super) fn memberships_query_ok(query: &[String]) -> bool {
     let has = |key: &str| query.iter().any(|q| q.starts_with(&format!("{key}=")));
     has("user") != has("org")
 }
 
 mod dispatch;
-pub use dispatch::dispatch;
+/// Check the generated CLI operation before resolving authentication or reading stdin.
+pub async fn dispatch(cfg: &mut crate::config::Config, resolved: Resolved) -> anyhow::Result<()> {
+    let Resolved::Leaf { op, .. } = &resolved;
+    anyhow::ensure!(
+        !duplicate_gpu_submission(op),
+        "Submit managed GPU work with `hanzo science dispatch` or `hanzo gpu run`"
+    );
+    dispatch::dispatch(cfg, resolved).await
+}
 #[cfg(test)]
 use dispatch::*;
 pub(crate) use dispatch::{
