@@ -1,7 +1,7 @@
 //! The root man page — what `hanzo --help` prints.
 //!
 //! Renders strictly the 48 canonical top-level commands read directly off the
-//! Clap parser: 29 canonical nouns, 13 universal lifecycle verbs, and 5 onboarding
+//! Clap parser: 28 canonical nouns, 13 universal lifecycle verbs, and 7 onboarding
 //! & connection verbs (`login`, `init`, `link`, `contribute`, `doctor`) plus `upgrade`. Generated
 //! cloud products live cleanly beneath `hanzo cloud <product>`.
 
@@ -18,7 +18,7 @@ pub const LIFECYCLE_VERBS: &[&str] = &[
     "retry", "inspect",
 ];
 
-pub const ONBOARDING_VERBS: &[&str] = &["login", "init", "link", "contribute", "upgrade", "doctor"];
+pub const ONBOARDING_VERBS: &[&str] = &["login", "logout", "init", "link", "contribute", "upgrade", "doctor"];
 
 fn b(s: &str) -> String {
     s.bold().to_string()
@@ -85,10 +85,10 @@ pub fn page(cmd: &clap::Command) -> String {
     o.push_str(
         "    The hanzo CLI consolidates development, research, model weights, datasets,\n\
          \x20   HMEM memory banks, agents, compute fleets, and cloud products into one\n\
-         \x20   orthogonal pure-Rust grammar: 29 canonical nouns, 13 lifecycle verbs, and\n\
-         \x20   6 onboarding/connection/upgrade verbs.\n\n\
+         \x20   orthogonal pure-Rust grammar: 28 canonical nouns, 13 lifecycle verbs, and\n\
+         \x20   7 onboarding/connection/upgrade verbs.\n\n\
          \x20   `hanzo` on its own starts an AI coding session (`hanzo dev` is the same).\n\
-         \x20   Sign in with `hanzo login` (or `hanzo auth login`); stream live events with\n\
+         \x20   Sign in with `hanzo login`; stream live events with\n\
          \x20   `hanzo watch`; inspect cloud products under `hanzo cloud`.\n\n",
     );
 
@@ -115,7 +115,7 @@ pub fn page(cmd: &clap::Command) -> String {
         o.push_str(&format!("     {}\n        {}\n\n", b(f), d));
     }
 
-    o.push_str(&format!("{}\n", b("NOUNS (29)")));
+    o.push_str(&format!("{}\n", b("NOUNS (28)")));
     for &name in CANONICAL_NOUNS {
         entry(&mut o, name, &about_of(cmd, name));
     }
@@ -125,7 +125,7 @@ pub fn page(cmd: &clap::Command) -> String {
         entry(&mut o, name, &about_of(cmd, name));
     }
 
-    o.push_str(&format!("{}\n", b("ONBOARDING VERBS (6)")));
+    o.push_str(&format!("{}\n", b("ONBOARDING VERBS (7)")));
     for &name in ONBOARDING_VERBS {
         entry(&mut o, name, &about_of(cmd, name));
     }

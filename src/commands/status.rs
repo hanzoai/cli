@@ -89,7 +89,7 @@ pub async fn run(cfg: &mut Config, infer_only: bool, local_only: bool) -> Result
     };
     if seam.token.is_empty() {
         println!(
-            "{}: {} (run `hanzo auth login` to include remote clusters, applications & nodes)",
+            "{}: {} (run `hanzo login` to include remote clusters, applications & nodes)",
             "cloud fleet".bold(),
             "not signed in".yellow()
         );

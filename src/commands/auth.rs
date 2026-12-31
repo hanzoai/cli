@@ -37,7 +37,7 @@ use crate::config::Config;
 use crate::iam::{context_switch, login as iam, onboarding, paths, store, ttl::Ttl};
 use crate::zap::{self, pq_tls};
 
-/// `hanzo auth login` — sign in through Hanzo IAM (OIDC) by default, or pass
+/// `hanzo login` — sign in through Hanzo IAM (OIDC) by default, or pass
 /// `--provider <name>` to sign in with another provider (`claude`, `chatgpt`,
 /// `agy`, `cursor`, `openai`, `anthropic`, or `pick` for the interactive menu).
 /// `--token -` reads a token/key from stdin, and `--account` signs in to Hanzo
@@ -54,7 +54,7 @@ pub async fn login(
     onboarding::run_login(cfg, brand, provider, token, account, ttl).await
 }
 
-/// `hanzo auth logout [IDENTITY] [--all]` — sign out one identity (default: the
+/// `hanzo logout [IDENTITY] [--all]` — sign out one identity (default: the
 /// active one) or all of them, removing the credential.
 pub async fn logout(
     cfg: &mut Config,
@@ -112,7 +112,7 @@ pub async fn token(cfg: &mut Config, brand: &str, ttl: Option<Ttl>) -> Result<()
         Some(ttl) => store::brief_token(cfg, brand, ttl).await?,
         None => store::active_token(cfg, brand).await?,
     };
-    let (id, tok) = held.ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
+    let (id, tok) = held.ok_or_else(|| anyhow!("not signed in — run `hanzo login`"))?;
     // What prints here is forwarded by another program (Codex's `auth.command`,
     // Claude Code's `apiKeyHelper`, hanzo-mcp) to a server that refuses a spent
     // token with a 401 that program cannot explain. A session that could not be
@@ -133,7 +133,7 @@ pub enum GitCredentialOp {
     Get,
     /// No-op (the token is never written to disk)
     Store,
-    /// No-op (use `hanzo auth logout` to sign out)
+    /// No-op (use `hanzo logout` to sign out)
     Erase,
 }
 
@@ -169,7 +169,7 @@ pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) 
     }
     let (id, tok) = store::active_token(cfg, brand)
         .await?
-        .ok_or_else(|| anyhow!("not signed in: run \"hanzo auth login\""))?;
+        .ok_or_else(|| anyhow!("not signed in: run \"hanzo login\""))?;
     if store::spent(&tok.access_token) {
         bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
@@ -271,7 +271,7 @@ pub(crate) async fn mint_ssh_cert(
     }
     let (id, tok) = store::active_token(cfg, brand)
         .await?
-        .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
+        .ok_or_else(|| anyhow!("not signed in — run `hanzo login`"))?;
     if store::spent(&tok.access_token) {
         bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }

@@ -84,7 +84,7 @@ fn a_failed_resource_is_rendered_not_refused() {
 
 /// The vendors this CLI's OWN help text may not name.
 ///
-/// Not a blanket ban on the word: `hanzo auth login --provider openai` has to say
+/// Not a blanket ban on the word: `hanzo login --provider openai` has to say
 /// whose key the customer is pasting, and the module that drives a third-party
 /// binary has to name the binary. What is banned is naming somebody else's product
 /// in the copy a customer reads — as the STANDARD ("an OpenAI-compatible

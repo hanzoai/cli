@@ -50,7 +50,7 @@ impl recover::Run for GitRun<'_> {
             .await
             .map_err(|err| {
                 Failed::plain(format!(
-                    "no IAM SSH certificate: {err:#} (sign in with `hanzo auth login`)"
+                    "no IAM SSH certificate: {err:#} (sign in with `hanzo login`)"
                 ))
             })?;
 

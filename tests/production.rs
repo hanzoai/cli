@@ -19,7 +19,7 @@ impl Session {
                 .unwrap_or_else(|| assert_cmd::cargo::cargo_bin("hanzo")),
         };
         s.cmd()
-            .args(["auth", "login", "--token", "-"])
+            .args(["login", "--token", "-"])
             .write_stdin(format!("{}\n", token.trim()))
             .assert()
             .success();

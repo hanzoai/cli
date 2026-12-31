@@ -1387,7 +1387,7 @@ pub async fn validate_stake(
     let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
         .await?
         .ok_or_else(|| {
-            anyhow!("not signed in and local hanzod is unavailable — run `hanzo auth login` or pass `--dry-run`")
+            anyhow!("not signed in and local hanzod is unavailable — run `hanzo login` or pass `--dry-run`")
         })?;
     let route = format!("/v1/network/validators/{}/stake", envelope.node_id);
     let out: Value = if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {

@@ -2000,7 +2000,7 @@ pub(super) async fn flip_gpu(
     let status = resp.status();
     let doc: serde_json::Value = resp.json().await.unwrap_or_default();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("not signed in for it — `hanzo auth login`".into());
+        return Err("not signed in for it — `hanzo login`".into());
     }
     if !status.is_success() {
         let why = doc.get("error").and_then(|v| v.as_str()).unwrap_or("");

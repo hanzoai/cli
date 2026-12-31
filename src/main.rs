@@ -62,7 +62,7 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 29 canonical nouns + 13 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (48 total).
+/// 28 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (48 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
@@ -348,6 +348,16 @@ enum Commands {
         /// End this sign-in after `15m`, `8h`, `7d` (default: as long as Hanzo IAM allows)
         #[arg(long, value_name = "TIME", conflicts_with = "token")]
         ttl: Option<iam::ttl::Ttl>,
+    },
+
+    /// Sign out one identity (the active one by default), or every identity with `--all`
+    Logout {
+        #[arg(value_name = "IDENTITY")]
+        identity: Option<String>,
+        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
+        brand: String,
+        #[arg(long)]
+        all: bool,
     },
 
     /// Scaffold `hanzo.toml` (or a new project), or index an existing folder with `--learn`

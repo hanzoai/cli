@@ -463,7 +463,7 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
         drop(ttyd);
         crate::warn(
             "this identity carries no email address, so the browser terminal cannot be published; \
-             continuing with live runner only (add an email to your Hanzo identity and run `hanzo auth login` to publish a shell)",
+             continuing with live runner only (add an email to your Hanzo identity and run `hanzo login` to publish a shell)",
         );
         return hold_runner(&host).await;
     };

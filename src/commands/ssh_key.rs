@@ -258,7 +258,7 @@ async fn resolve_api_auth(cfg: &mut Config, brand: &str) -> Result<(String, Opti
     }
     let (id, tok) = store::active_token(cfg, brand)
         .await?
-        .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
+        .ok_or_else(|| anyhow!("not signed in — run `hanzo login`"))?;
     if store::spent(&tok.access_token) {
         bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
@@ -425,7 +425,7 @@ fn format_api_error(method: &str, url: &str, status: u16, body: &str) -> anyhow:
         .unwrap_or_else(|| body.trim().to_string());
     if status == 401 || status == 403 {
         anyhow!(
-            "Hanzo API {method} {url} failed (HTTP {status}: {detail}); try `hanzo auth login` or set HANZO_API_TOKEN"
+            "Hanzo API {method} {url} failed (HTTP {status}: {detail}); try `hanzo login` or set HANZO_API_TOKEN"
         )
     } else {
         anyhow!("Hanzo API {method} {url} failed (HTTP {status}: {detail})")

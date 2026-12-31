@@ -601,7 +601,7 @@ async fn fail_closed_auth_blocks_writes_fleet_and_private_reads_without_network_
             .expect_err(&format!("expected fail-closed auth error for {argv:?}"));
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("authentication required") && msg.contains("hanzo auth login"),
+            msg.contains("authentication required") && msg.contains("hanzo login"),
             "unexpected auth error for {argv:?}: {msg}"
         );
     }
@@ -718,7 +718,7 @@ async fn clean_error_handling_for_401_404_and_5xx_and_live_fallbacks() {
         .await
         .unwrap_err();
     let s401 = format!("{err401:#}");
-    assert!(s401.contains("401") && s401.contains("expired session token") && s401.contains("hanzo auth login"), "{s401}");
+    assert!(s401.contains("401") && s401.contains("expired session token") && s401.contains("hanzo login"), "{s401}");
 
     // 2. 404 Not Found -> clean status + detail.
     let err404 = execute(&client, parse_zoo(&["hanzo", "zoo", "show", "does-not-exist"]), &mut Vec::new())

@@ -26,7 +26,7 @@ pub async fn resolve_submit_token(cfg: &mut Config, env_api_key: Option<&str>) -
         }
     }
     bail!(
-        "`--submit` requires authentication: set `HANZO_API_KEY` or run `hanzo auth login`.\n\
+        "`--submit` requires authentication: set `HANZO_API_KEY` or run `hanzo login`.\n\
          Tip: omit `--submit` to run verification completely offline with zero account or API key."
     )
 }

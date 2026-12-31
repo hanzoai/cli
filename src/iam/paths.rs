@@ -365,7 +365,7 @@ mod tests {
 
     /// No brand may point IAM at an `api.` host.
     ///
-    /// This is the shape of the bug that broke `hanzo auth login`: the origin
+    /// This is the shape of the bug that broke `hanzo login`: the origin
     /// named api.hanzo.ai, IAM's authorize endpoint answered there and 302'd to
     /// /login/oauth/authorize on that same origin, and the Cloud Console owns
     /// that path — so the browser landed on "No such page" and the sign-in

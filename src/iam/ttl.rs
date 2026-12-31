@@ -1,7 +1,7 @@
 //! How long a sign-in or a token is asked to last: `--ttl 8h`.
 //!
 //! IAM's own lifetimes for the client are the ceiling, so asking only shortens.
-//! On `hanzo auth login` it is the whole sign-in, renewals included; on
+//! On `hanzo login` it is the whole sign-in, renewals included; on
 //! `hanzo auth token` it is the one token printed.
 
 use std::str::FromStr;
