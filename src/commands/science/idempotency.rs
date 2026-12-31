@@ -53,7 +53,7 @@ fn hex_id(raw: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn science_id(id: &str) -> bool {
+pub(crate) fn science_id(id: &str) -> bool {
     id.strip_prefix("science-")
         .is_some_and(|suffix| hex_id(suffix, 64))
 }

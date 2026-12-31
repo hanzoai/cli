@@ -140,12 +140,21 @@ pub async fn logs(
 
 fn is_likely_run_id(s: &str) -> bool {
     let t = s.trim();
-    t.starts_with("run-")
+    science::science_id(t)
+        || t.starts_with("run-")
         || t.starts_with("job-")
         || t.starts_with("idem-")
         || t.starts_with("disp-")
         || t.contains("-retry-")
         || t.contains("-resume-")
+}
+
+#[test]
+fn science_execution_logs_accept_only_physical_ids() {
+    let digest = "0".repeat(64);
+    assert!(is_likely_run_id(&format!("science-{digest}")));
+    assert!(!is_likely_run_id("science-api"));
+    assert!(!is_likely_run_id(&format!("science-{digest}0")));
 }
 
 fn is_registered_local_app(name: &str) -> bool {

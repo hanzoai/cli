@@ -30,7 +30,7 @@ use crate::runtime::jobs::{
     describe_activity,
 };
 mod idempotency;
-pub(crate) use idempotency::activity_kind as gpu_activity_kind;
+pub(crate) use idempotency::{activity_kind as gpu_activity_kind, science_id};
 
 mod listing;
 mod managed;

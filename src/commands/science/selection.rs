@@ -168,6 +168,10 @@ pub(super) fn targets(
     Ok(targets)
 }
 
+fn shared_filter(target: &str) -> bool {
+    !target.is_empty() && !target.eq_ignore_ascii_case("any") && shared_target(target)
+}
+
 /// The GPU command and Science use the same IAM-filtered queue snapshot.
 /// Match the target device separately from the last reported worker.
 pub(super) async fn queue_listing(
@@ -175,7 +179,6 @@ pub(super) async fn queue_listing(
     args: &super::JobsListArgs,
     cap: usize,
 ) -> anyhow::Result<Value> {
-    let (_, jobs) = crate::commands::gpu::fetch_queue(seam, None, None, None).await?;
     let target = args.target.as_deref().map(str::trim).unwrap_or("");
     let filter = if shared_target(target) {
         None
@@ -188,6 +191,10 @@ pub(super) async fn queue_listing(
                 .to_owned(),
         )
     };
+    // Only Cloud can distinguish a shared queue from an unknown historical
+    // target. Both have empty device fields in a listing without a filter.
+    let lane = shared_filter(target).then_some("shared");
+    let (_, jobs) = crate::commands::gpu::fetch_queue(seam, lane, None, None).await?;
     queue_rows(jobs, args, cap, filter.as_deref())
 }
 
@@ -210,9 +217,8 @@ fn queue_rows(
             if job.gpu != id && job.device != id {
                 continue;
             }
-        } else if !target.is_empty()
-            && !target.eq_ignore_ascii_case("any")
-            && (!job.gpu.is_empty() || !job.device.is_empty())
+        } else if shared_filter(target)
+            && (!job.gpu.is_empty() || !job.device.is_empty() || !job.worker.is_empty())
         {
             continue;
         }
@@ -309,6 +315,31 @@ mod tests {
     use super::*;
     use crate::commands::science::{extract_busy, normalize_machines};
     use serde_json::json;
+
+    #[test]
+    fn only_explicit_shared_targets_request_unclaimed_work() {
+        use crate::commands::gpu::GpuJob;
+        use crate::commands::science::JobsListArgs;
+        for target in ["shared", "gpu", "gpu-jobs", "", "any", "ANY"] {
+            let shared = matches!(target, "shared" | "gpu" | "gpu-jobs");
+            assert_eq!(shared_filter(target), shared);
+            let args = JobsListArgs {
+                namespace: "gpu".into(),
+                target: Some(target.into()),
+                ..Default::default()
+            };
+            let jobs = ["", "assigned"]
+                .into_iter()
+                .map(|worker| GpuJob {
+                    namespace: "gpu".into(),
+                    worker: worker.into(),
+                    ..Default::default()
+                })
+                .collect();
+            let value = queue_rows(jobs, &args, 10, None).unwrap();
+            assert_eq!(value["count"], if shared { 1 } else { 2 });
+        }
+    }
 
     #[test]
     fn queue_listing_preserves_explicit_history_and_read_scope() {
