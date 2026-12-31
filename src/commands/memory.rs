@@ -2238,7 +2238,7 @@ mod tests {
         let MemoryCommands::Build(args) = TestCli::try_parse_from(argv).unwrap().memory else {
             panic!("expected memory build")
         };
-        args
+        *args
     }
 
     #[test]

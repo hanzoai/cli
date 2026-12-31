@@ -14,8 +14,10 @@ pub mod target;
 pub(crate) static STATE_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub use project::{discover_cwd_project, scaffold_hanzo_toml, ReproducibilityPin};
+#[cfg(test)]
+pub use target::resolve_placement;
 pub use target::{
     emit_plan, emit_receipt, extract_exec_flags, fetch_fleet_workers, has_exec_flags,
-    probe_local_capabilities, receipt_from_dispatch, resolve_placement, resolve_placement_live,
-    ExecFlags, ExecTarget, PlacementMode,
+    probe_local_capabilities, receipt_from_dispatch, resolve_placement_live, ExecFlags, ExecTarget,
+    PlacementMode,
 };
