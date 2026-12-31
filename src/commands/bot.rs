@@ -787,7 +787,7 @@ mod tests {
 
         let parse = |args: &[&str]| {
             crate::Cli::try_parse_from(
-                ["hanzo", "compute", "sandbox", "exec"]
+                ["hanzo", "sandbox", "exec"]
                     .into_iter()
                     .chain(args.iter().copied()),
             )

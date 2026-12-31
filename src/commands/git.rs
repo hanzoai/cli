@@ -1,9 +1,9 @@
-//! `hanzo pr` and `hanzo issue` — ergonomic first-class `/v1/git` pull request,
+//! `hanzo git pulls` and `hanzo git issues` — ergonomic first-class `/v1/git` pull request,
 //! issue, and remote ref control-plane commands backed by Hanzo Factory.
 //!
 //! Every subcommand authenticates through the active IAM session (`product::Seam`)
 //! and auto-detects the target repository from local git remotes (and the head
-//! branch for `hanzo pr open`) when `--repo` / `--head` are omitted.
+//! branch for `hanzo git pulls open`) when `--repo` / `--head` are omitted.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -18,21 +18,21 @@ use crate::commands::status::{opened, SIGNED_OUT};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
-/// Top-level `hanzo pr` wrapper (boxed in `Commands` to keep stack frames compact).
+/// Top-level `hanzo git pulls` wrapper (boxed in `Commands` to keep stack frames compact).
 #[derive(Args, Debug, Clone)]
 pub struct PrArgs {
     #[command(subcommand)]
     pub command: PrCommands,
 }
 
-/// Top-level `hanzo issue` wrapper (boxed in `Commands` to keep stack frames compact).
+/// Top-level `hanzo git issues` wrapper (boxed in `Commands` to keep stack frames compact).
 #[derive(Args, Debug, Clone)]
 pub struct IssueArgs {
     #[command(subcommand)]
     pub command: IssueCommands,
 }
 
-/// `hanzo pr <action>` — pull requests, reviews, comments, diffs, and remote ref deletion.
+/// `hanzo git pulls <action>` — pull requests, reviews, comments, diffs, and remote ref deletion.
 #[derive(Subcommand, Debug, Clone)]
 pub enum PrCommands {
     /// List pull requests (`GET /v1/git/repos/{repo}/pulls`)
@@ -199,14 +199,14 @@ pub enum PrCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Manage remote branch and tag refs (`hanzo pr ref delete <ref>`)
+    /// Manage remote branch and tag refs (`hanzo git pulls ref delete <ref>`)
     Ref {
         #[command(subcommand)]
         command: RefCommands,
     },
 }
 
-/// `hanzo pr ref <action>` — remote ref management.
+/// `hanzo git pulls ref <action>` — remote ref management.
 #[derive(Subcommand, Debug, Clone)]
 pub enum RefCommands {
     /// Delete a remote branch or tag ref (`DELETE /v1/git/repos/{repo}/refs?ref={ref}`)
@@ -223,7 +223,7 @@ pub enum RefCommands {
     },
 }
 
-/// `hanzo issue <action>` — repository issue tracking and discussion comments.
+/// `hanzo git issues <action>` — repository issue tracking and discussion comments.
 #[derive(Subcommand, Debug, Clone)]
 pub enum IssueCommands {
     /// List repository issues (`GET /v1/git/repos/{repo}/issues`)

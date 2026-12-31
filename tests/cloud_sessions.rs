@@ -77,7 +77,7 @@ fn help_advertises_expanded_reasoning_effort_ladder() {
     Command::cargo_bin("hanzo")
         .unwrap()
         .env("HOME", home.path())
-        .args(["compute", "sandbox", "explore"])
+        .args(["sandbox", "explore"])
         .assert()
         .success()
         .stdout(

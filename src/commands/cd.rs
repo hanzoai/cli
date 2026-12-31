@@ -1,4 +1,4 @@
-//! `hanzo cd` (alias `hanzo deploy`) — production Hanzo CD operations over `/v1/cd/*`.
+//! `hanzo cd` — production Hanzo CD operations over `/v1/cd/*`.
 //!
 //! Covers the SQL-backed `/v1/cd` release engine (`status`, `gitops`, `deploy`, `releases`,
 //! `adopt`, `sync`, `upgrade`, `rollback`, `canary`, `gate`, `reconcile`, `diff`) shared cleanly

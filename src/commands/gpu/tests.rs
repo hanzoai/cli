@@ -63,10 +63,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
         .map(String::from)
         .collect(),
     );
-    let cli = crate::Cli::try_parse_from(hoisted).expect("bare hanzo gpu parses");
+    let cli = crate::Cli::try_parse_from(hoisted).expect("bare hanzo gpus parses");
     assert_eq!(cli.org.as_deref(), Some("acme"));
-    let Some(crate::Commands::Gpu(args)) = cli.command else {
-        panic!("expected Commands::Gpu");
+    let Some(crate::Commands::Gpus(args)) = cli.command else {
+        panic!("expected Commands::Gpus");
     };
     assert!(args.command.is_none());
     assert_eq!(args.device.as_deref(), Some("dev_dgx01"));
@@ -91,7 +91,7 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     ])
     .expect("hanzo gpus list parses");
     assert_eq!(cli.org.as_deref(), Some("hanzo"));
-    let Some(crate::Commands::Gpu(GpuArgs {
+    let Some(crate::Commands::Gpus(GpuArgs {
         command:
             Some(GpuCommand::List {
                 device,
@@ -113,10 +113,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert!(!cached);
     assert!(!json);
 
-    // `hanzo gpu show`
-    let cli = crate::Cli::try_parse_from(["hanzo", "gpu", "show", "dgx:0", "--json"])
-        .expect("hanzo gpu show parses");
-    let Some(crate::Commands::Gpu(GpuArgs {
+    // `hanzo gpus show`
+    let cli = crate::Cli::try_parse_from(["hanzo", "gpus", "show", "dgx:0", "--json"])
+        .expect("hanzo gpus show parses");
+    let Some(crate::Commands::Gpus(GpuArgs {
         command: Some(GpuCommand::Show { gpu_id, json }),
         ..
     })) = cli.command
@@ -126,10 +126,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert_eq!(gpu_id, "dgx:0");
     assert!(json);
 
-    // `hanzo gpu queue`
+    // `hanzo gpus queue`
     let cli = crate::Cli::try_parse_from([
         "hanzo",
-        "gpu",
+        "gpus",
         "queue",
         "--gpu",
         "dgx:0",
@@ -139,8 +139,8 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
         "running",
         "--json",
     ])
-    .expect("hanzo gpu queue parses");
-    let Some(crate::Commands::Gpu(GpuArgs {
+    .expect("hanzo gpus queue parses");
+    let Some(crate::Commands::Gpus(GpuArgs {
         command:
             Some(GpuCommand::Queue {
                 gpu,
@@ -166,10 +166,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert!(lineage_id.is_none());
     assert!(json);
 
-    // `hanzo gpu run` with flags before `--` and hyphenated args after `--`
+    // `hanzo gpus run` with flags before `--` and hyphenated args after `--`
     let cli = crate::Cli::try_parse_from([
         "hanzo",
-        "gpu",
+        "gpus",
         "run",
         "--gpu",
         "dgx:0",
@@ -189,8 +189,8 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
         "--gpu",
         "0",
     ])
-    .expect("hanzo gpu run parses");
-    let Some(crate::Commands::Gpu(GpuArgs {
+    .expect("hanzo gpus run parses");
+    let Some(crate::Commands::Gpus(GpuArgs {
         command:
             Some(GpuCommand::Run {
                 gpu,
@@ -229,10 +229,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
         vec!["python3", "train.py", "--epochs", "10", "--gpu", "0"]
     );
 
-    // `hanzo gpu cancel`
-    let cli = crate::Cli::try_parse_from(["hanzo", "gpu", "cancel", "job_123", "--json"])
-        .expect("hanzo gpu cancel parses");
-    let Some(crate::Commands::Gpu(GpuArgs {
+    // `hanzo gpus cancel`
+    let cli = crate::Cli::try_parse_from(["hanzo", "gpus", "cancel", "job_123", "--json"])
+        .expect("hanzo gpus cancel parses");
+    let Some(crate::Commands::Gpus(GpuArgs {
         command: Some(GpuCommand::Cancel { job_id, json }),
         ..
     })) = cli.command
@@ -246,13 +246,13 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
 #[test]
 fn rejects_invalid_gpu_arguments() {
     for bad in [
-        &["hanzo", "gpu", "list", "--backend", "vulkan"][..],
-        &["hanzo", "gpu", "list", "--min-memory-gb", "0"][..],
-        &["hanzo", "gpu", "list", "--min-memory-gb", "-16"][..],
-        &["hanzo", "gpu", "queue", "--status", "completed"][..],
-        &["hanzo", "gpu", "run", "--memory-gb", "0", "--", "nvidia-smi"][..],
-        &["hanzo", "gpu", "run", "--gpu", "dgx:0"][..],
-        &["hanzo", "gpu", "run", "--unknown-flag", "--", "nvidia-smi"][..],
+        &["hanzo", "gpus", "list", "--backend", "vulkan"][..],
+        &["hanzo", "gpus", "list", "--min-memory-gb", "0"][..],
+        &["hanzo", "gpus", "list", "--min-memory-gb", "-16"][..],
+        &["hanzo", "gpus", "queue", "--status", "completed"][..],
+        &["hanzo", "gpus", "run", "--memory-gb", "0", "--", "nvidia-smi"][..],
+        &["hanzo", "gpus", "run", "--gpu", "dgx:0"][..],
+        &["hanzo", "gpus", "run", "--unknown-flag", "--", "nvidia-smi"][..],
     ] {
         assert!(
             crate::Cli::try_parse_from(bad).is_err(),
@@ -687,8 +687,8 @@ fn gpu_help_has_zero_legacy_queue_strings_and_owns_top_level_name() {
     }
 
     let mut gpu_cmd = root
-        .find_subcommand("gpu")
-        .expect("`hanzo gpu` top-level command exists")
+        .find_subcommand("gpus")
+        .expect("`hanzo gpus` top-level command exists")
         .clone();
     let top_help = gpu_cmd.render_long_help().to_string();
     assert!(
@@ -698,12 +698,12 @@ fn gpu_help_has_zero_legacy_queue_strings_and_owns_top_level_name() {
     for sub_name in ["list", "show", "queue", "run", "cancel"] {
         let mut sub = gpu_cmd
             .find_subcommand(sub_name)
-            .unwrap_or_else(|| panic!("`hanzo gpu {sub_name}` must exist"))
+            .unwrap_or_else(|| panic!("`hanzo gpus {sub_name}` must exist"))
             .clone();
         let sub_help = sub.render_long_help().to_string();
         assert!(
             !sub_help.contains("-jobs"),
-            "`hanzo gpu {sub_name}` help must not mention legacy `-jobs` names:\n{sub_help}"
+            "`hanzo gpus {sub_name}` help must not mention legacy `-jobs` names:\n{sub_help}"
         );
     }
 }

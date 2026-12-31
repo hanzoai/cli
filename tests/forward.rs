@@ -37,23 +37,23 @@ fn refused(o: &Output) -> String {
 
 #[test]
 fn rsi_prints_gens_help_and_matrix() {
-    let help = out(&hanzo(&["agent", "rsi", "--help"]));
+    let help = out(&hanzo(&["rsi", "--help"]));
     assert!(help.contains("Usage: hanzo rsi") || help.contains("rsi"), "{help}");
-    let run = out(&hanzo(&["agent", "rsi", "run", "--help"]));
+    let run = out(&hanzo(&["rsi", "run", "--help"]));
     assert!(
         run.contains("--engine-url")
             && run.contains("--checkpoint-sha256")
             && run.contains("--run-max-cost-usd"),
         "{run}"
     );
-    let matrix: Value = serde_json::from_str(&out(&hanzo(&["agent", "rsi", "matrix", "--json"]))).unwrap();
+    let matrix: Value = serde_json::from_str(&out(&hanzo(&["rsi", "matrix", "--json"]))).unwrap();
     assert_eq!(matrix["tracks"].as_array().unwrap().len(), 6);
     assert_eq!(matrix["arms"].as_array().unwrap().len(), 6);
 }
 
 #[test]
 fn rsi_run_without_an_engine_and_its_checkpoint_is_refused() {
-    let err = refused(&hanzo(&["agent", "rsi", "run", "--tasks", "none.json"]));
+    let err = refused(&hanzo(&["rsi", "run", "--tasks", "none.json"]));
     assert!(
         err.contains("--engine-url") && err.contains("--checkpoint-sha256"),
         "{err}"

@@ -199,28 +199,6 @@ pub struct JobsListArgs {
 }
 
 #[derive(Args, Debug, Clone, Default)]
-pub struct MachinesArgs {
-    /// Exclude machines currently reporting busy
-    #[arg(long = "exclude-busy")]
-    pub exclude_busy: bool,
-    /// Include offline machines
-    #[arg(long = "include-offline")]
-    pub include_offline: bool,
-    /// Filter by worker capability (e.g. `research.bench`, `research.train`)
-    #[arg(long)]
-    pub capability: Option<String>,
-    /// Filter by execution backend (`CUDA`, `ROCM`, `METAL`, `VULKAN`, `CPU`)
-    #[arg(long)]
-    pub backend: Option<String>,
-    /// Maximum number of machines to return (must be > 0)
-    #[arg(long, value_parser = parse_positive_usize)]
-    pub limit: Option<usize>,
-    /// Emit raw JSON output
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone, Default)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct JobsArgs {
     #[command(subcommand)]
@@ -282,8 +260,6 @@ pub enum ScienceCommand {
     },
     /// List recorded benchmark runs (`GET /v1/science/runs`)
     Runs(RunListArgs),
-    /// Discover linked compute machines (`/v1/devices`)
-    Machines(MachinesArgs),
     /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
@@ -4173,7 +4149,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
             if matches!(plan.mode, PlacementMode::Local) {
                 bail!(
-                    "local evolutionary runner requires a task suite; use `hanzo agent rsi run` or specify `--on <machine>` / `--on cloud`"
+                    "local evolutionary runner requires a task suite; use `hanzo rsi run` or specify `--on <machine>` / `--on cloud`"
                 );
             }
             let seam = match seam {
@@ -4734,29 +4710,6 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             )
             .await;
             emit(&val, as_json || j)
-        }
-        Some(ScienceCommand::Machines(MachinesArgs {
-            exclude_busy,
-            include_offline,
-            capability,
-            backend,
-            limit,
-            json,
-        })) => {
-            let machines = fetch_machines(
-                &seam,
-                exclude_busy,
-                include_offline,
-                capability.as_deref(),
-                backend.as_deref(),
-                limit,
-            )
-            .await?;
-            let out = json!({
-                "count": machines.len(),
-                "data": machines,
-            });
-            emit(&out, json || default_json)
         }
         Some(ScienceCommand::Jobs(JobsArgs { action, list })) => match action {
             None => {
@@ -5823,18 +5776,6 @@ mod tests {
             &["hanzo", "runs", "--study", "s1", "--limit", "2", "--json"],
             &["hanzo", "programs", "--limit", "4", "--json"],
             &["hanzo", "hypotheses", "--limit", "2", "--json"],
-            &["hanzo", "machines", "--json"],
-            &["hanzo", "machines", "--exclude-busy", "--json"],
-            &[
-                "hanzo",
-                "machines",
-                "--include-offline",
-                "--backend",
-                "CUDA",
-                "--limit",
-                "2",
-                "--json",
-            ],
             &["hanzo", "jobs"],
             &["hanzo", "jobs", "--limit", "3", "--json"],
             &[
@@ -5877,7 +5818,6 @@ mod tests {
             &["hanzo", "programs", "--limit", "0"][..],
             &["hanzo", "hypotheses", "--limit", "0"][..],
             &["hanzo", "jobs", "--limit", "0"][..],
-            &["hanzo", "machines", "--limit", "0"][..],
         ] {
             assert!(
                 TestCli::try_parse_from(bad).is_err(),
@@ -5899,6 +5839,7 @@ mod tests {
             "start",
             "watch",
             "machine",
+            "machines",
             "job",
             "queue",
             "get",

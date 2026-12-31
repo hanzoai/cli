@@ -1476,12 +1476,12 @@ pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
             .collect();
         if !missing_computer.is_empty() {
             lines.push(format!(
-                "WARN MCP Clients: {registered}/{total} registered, but {} lack native computer control — run `hanzo agent mcp install all`",
+                "WARN MCP Clients: {registered}/{total} registered, but {} lack native computer control — run `hanzo mcp install all`",
                 missing_computer.join(", ")
             ));
         } else if registered == 0 {
             lines.push(
-                "WARN MCP Clients: none registered — run `hanzo agent mcp install all`".into(),
+                "WARN MCP Clients: none registered — run `hanzo mcp install all`".into(),
             );
         } else {
             lines.push(format!(
@@ -1506,7 +1506,7 @@ pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
                 .pointer("/diagnostic/hint")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(
-                    "open Chrome with the Hanzo Browser Extension or run `hanzo agent mcp doctor --fix`",
+                    "open Chrome with the Hanzo Browser Extension or run `hanzo mcp doctor --fix`",
                 );
             lines.push(format!(
                 "INFO Browser Extension (ZAP): not connected — {hint}"

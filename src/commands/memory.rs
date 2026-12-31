@@ -1001,7 +1001,7 @@ fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
             let data_manifest = load_workspace_manifest(&mpath)?;
             if data_manifest.entries.is_empty() {
                 bail!(
-                    "no `--from <path>` provided and workspace manifest {} is empty — run `hanzo data add <path>` first",
+                    "no `--from <path>` provided and workspace manifest {} is empty — run `hanzo dataset add <path>` first",
                     mpath.display()
                 );
             }

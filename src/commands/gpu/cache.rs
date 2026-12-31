@@ -1,4 +1,4 @@
-//! Read-through & transient-5xx fallback disk caching for `hanzo gpu list`.
+//! Read-through & transient-5xx fallback disk caching for `hanzo gpus list`.
 
 use anyhow::Result;
 use serde_json::Value;

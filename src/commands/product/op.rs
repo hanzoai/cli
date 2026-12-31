@@ -965,9 +965,9 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
             true,
         ),
-        // ── `hanzo pr` & `hanzo issue` (`/v1/git` control plane) ─────────────
+        // ── `hanzo git pulls` & `hanzo git issues` (`/v1/git`) ──────────────────────
         builtin(
-            &["pr", "list"],
+            &["git", "pulls", "list"],
             "List pull requests for a repository",
             obj_schema(
                 json!({
@@ -982,7 +982,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "get"],
+            &["git", "pulls", "get"],
             "Show one pull request by number",
             obj_schema(
                 json!({
@@ -997,7 +997,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "open"],
+            &["git", "pulls", "open"],
             "Open a pull request from a head branch into a base branch",
             obj_schema(
                 json!({
@@ -1015,7 +1015,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "update"],
+            &["git", "pulls", "update"],
             "Update a pull request's title, body, base branch, or state",
             obj_schema(
                 json!({
@@ -1034,7 +1034,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "close"],
+            &["git", "pulls", "close"],
             "Close an open pull request",
             obj_schema(
                 json!({
@@ -1049,7 +1049,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "reopen"],
+            &["git", "pulls", "reopen"],
             "Reopen a closed pull request",
             obj_schema(
                 json!({
@@ -1064,7 +1064,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "merge"],
+            &["git", "pulls", "merge"],
             "Merge an open pull request",
             obj_schema(
                 json!({
@@ -1079,7 +1079,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "diff"],
+            &["git", "pulls", "diff"],
             "Show the unified diff of a pull request",
             obj_schema(
                 json!({
@@ -1094,7 +1094,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "comment"],
+            &["git", "pulls", "comment"],
             "Post a comment on a pull request",
             obj_schema(
                 json!({
@@ -1110,7 +1110,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "comments"],
+            &["git", "pulls", "comments"],
             "List comments on a pull request",
             obj_schema(
                 json!({
@@ -1125,7 +1125,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "review"],
+            &["git", "pulls", "review"],
             "Submit a review decision on a pull request",
             obj_schema(
                 json!({
@@ -1142,7 +1142,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "reviews"],
+            &["git", "pulls", "reviews"],
             "List reviews submitted on a pull request",
             obj_schema(
                 json!({
@@ -1157,7 +1157,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["pr", "ref", "delete"],
+            &["git", "pulls", "ref", "delete"],
             "Delete a remote branch or tag ref from a repository",
             obj_schema(
                 json!({
@@ -1172,7 +1172,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "list"],
+            &["git", "issues", "list"],
             "List issues for a repository",
             obj_schema(
                 json!({
@@ -1188,7 +1188,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "get"],
+            &["git", "issues", "get"],
             "Show one issue by number",
             obj_schema(
                 json!({
@@ -1203,7 +1203,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "open"],
+            &["git", "issues", "open"],
             "Open a new repository issue",
             obj_schema(
                 json!({
@@ -1220,7 +1220,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "update"],
+            &["git", "issues", "update"],
             "Update an issue's title, body, state, or labels",
             obj_schema(
                 json!({
@@ -1239,7 +1239,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "close"],
+            &["git", "issues", "close"],
             "Close an open issue",
             obj_schema(
                 json!({
@@ -1254,7 +1254,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "reopen"],
+            &["git", "issues", "reopen"],
             "Reopen a closed issue",
             obj_schema(
                 json!({
@@ -1269,7 +1269,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "comment"],
+            &["git", "issues", "comment"],
             "Post a comment on an issue",
             obj_schema(
                 json!({
@@ -1285,7 +1285,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["issue", "comments"],
+            &["git", "issues", "comments"],
             "List comments on an issue",
             obj_schema(
                 json!({
@@ -1745,7 +1745,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["data", "list"],
+            &["dataset", "list"],
             "List registered datasets and provenance manifests",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["data:read"],
@@ -1753,7 +1753,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["data", "add"],
+            &["dataset", "add"],
             "Register a dataset shard with license and SHA-256 provenance",
             obj_schema(
                 json!({
@@ -1767,7 +1767,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["data", "inspect"],
+            &["dataset", "inspect"],
             "Inspect dataset schema, row count, and provenance digest",
             obj_schema(
                 json!({
@@ -1781,7 +1781,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["data", "verify"],
+            &["dataset", "verify"],
             "Verify dataset integrity and exclusion manifest compliance",
             obj_schema(
                 json!({
@@ -1795,7 +1795,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["data", "filter"],
+            &["dataset", "filter"],
             "Filter a corpus against sealed benchmark splits (inverted-index 13-gram + TF-IDF gate) and emit clean JSONL or proof report",
             obj_schema(
                 json!({
@@ -1811,7 +1811,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["data", "compile"],
+            &["dataset", "compile"],
             "Unpack, filter, and compile a corpus directly into a pure-Rust .hmem v1 memory bank",
             obj_schema(
                 json!({
@@ -1879,7 +1879,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["agent", "mcp"],
+            &["mcp"],
             "Run or configure the local Hanzo MCP server",
             obj_schema(
                 json!({
@@ -1900,7 +1900,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["agent", "rsi"],
+            &["rsi"],
             "Run or inspect recursive self-improvement evaluation matrices",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["agent:read"],
@@ -1908,7 +1908,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["agent", "bot"],
+            &["bot"],
             "Drive browser and desktop automation bots",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["agent:write"],
@@ -1916,7 +1916,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["agent", "inbox"],
+            &["inbox"],
             "Inspect and respond to agent inbox items",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["agent:read"],
@@ -1938,8 +1938,8 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["compute", "devices"],
-            "List and select linked compute fleet devices and GPUs",
+            &["devices"],
+            "List and select linked devices",
             obj_schema(
                 json!({
                     "class": { "type": "string" },
@@ -1953,15 +1953,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["compute", "fleet"],
-            "Inspect live fleet workers, GPU memory, and queue readiness",
-            obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
-            &["compute:read"],
-            false,
-            true,
-        ),
-        builtin(
-            &["compute", "vm"],
+            &["vm"],
             "Manage local Hanzo microVM lifecycle (start, stop, resize, status)",
             obj_schema(
                 json!({
@@ -1974,24 +1966,10 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["compute", "runner"],
+            &["runner"],
             "Start this machine as a managed Hanzo compute runner",
             obj_schema(json!({}), &[]),
             &["compute:write"],
-            true,
-            true,
-        ),
-        builtin(
-            &["compute", "status"],
-            "Show local and fleet compute status",
-            obj_schema(
-                json!({
-                    "infer": { "type": "boolean" },
-                    "local": { "type": "boolean" }
-                }),
-                &[],
-            ),
-            &["compute:read"],
             true,
             true,
         ),
