@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "release3_lifecycle_science_data/watch.rs"]
+mod watch;
+
 const MODEL_SHA: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const DATA_SHA: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
@@ -260,15 +263,19 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             row["attempt"] = json!(attempt);
             Resp::Json(200, row.clone())
         }
-        ("GET", p) if p.starts_with("/v1/flow/events") => {
-            let run_id = p
-                .split("run_id=")
-                .nth(1)
-                .map(|s| s.split('&').next().unwrap())
-                .unwrap();
-            if let Some(row) = submitted.lock().unwrap().get_mut(&format!("{run_id}/{run_id}")) {
+        ("GET", p) if p.starts_with("/v1/flow/events") || p == "/v1/workflow/events?namespace=gpu" => {
+            let mut rows = submitted.lock().unwrap();
+            let run_id = if let Some((_, id)) = p.split_once("run_id=") {
+                id.split('&').next().unwrap().to_owned()
+            } else {
+                // The live Tasks stream selects a namespace. The only active
+                // execution finishes before the client's post-subscribe read.
+                let mut active = rows.values_mut().filter(|row| row["status"] == "ACTIVITY_TASK_STATE_SCHEDULED");
+                let row = active.next().unwrap();
+                assert!(active.next().is_none());
                 row["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
-            }
+                row["execution"]["runId"].as_str().unwrap().to_owned()
+            };
             let next_id = if req.last_event_id.as_deref() == Some("evt-100") {
                 "evt-101"
             } else {
@@ -410,60 +417,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         );
     }
 
-    // 4. A watch follows the exact execution and retains its SSE cursor.
-    let watch_out = cli(&["watch", "--last", "--json"]);
-    let watch_stdout = String::from_utf8_lossy(&watch_out.stdout);
-    assert!(
-        watch_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&watch_out.stderr)
-    );
-    assert!(
-        watch_stdout.contains("activity.completed"),
-        "{watch_stdout}"
-    );
-    let cursor = || std::fs::read_to_string(home.join(".hanzo/state/sse-cursor")).unwrap();
-    assert_eq!(cursor().trim(), "evt-100");
-
-    // 5. The execution is already terminal. Exact logs use the Tasks snapshot
-    // and must not consume the generic watch cursor or open a second stream.
-    let before_logs = reqs.lock().unwrap().len();
-    let logs_out = cli(&["logs", "--last", "--follow", "--json"]);
-    let logs_stdout = String::from_utf8_lossy(&logs_out.stdout);
-    assert!(
-        logs_out.status.success(),
-        "logs --follow failed: stdout={logs_stdout}\nstderr={}",
-        String::from_utf8_lossy(&logs_out.stderr)
-    );
-    let snapshot: Value = serde_json::from_str(&logs_stdout).unwrap();
-    assert_eq!(snapshot["namespace"], "gpu");
-    assert_eq!(snapshot["execution"]["workflowId"], recorded_id);
-    assert_eq!(snapshot["execution"]["runId"], recorded_id);
-    assert_eq!(snapshot["status"], "ACTIVITY_TASK_STATE_COMPLETED");
-    assert_no_internal_leaks(&logs_stdout);
-    {
-        let requests = reqs.lock().unwrap();
-        let reads = &requests[before_logs..];
-        assert!(reads.iter().any(|r| r.method == "GET" && r.path == path));
-        assert!(!reads.iter().any(|r| r.path.contains("/events")));
-    }
-    assert_eq!(cursor().trim(), "evt-100");
-
-    // Only a subsequent generic watch resumes from its own Last-Event-ID.
-    let resumed = cli(&["watch", "--last", "--json"]);
-    assert!(resumed.status.success());
-    assert!(String::from_utf8_lossy(&resumed.stdout).contains("epoch 1 loss=0.42"));
-    assert_eq!(cursor().trim(), "evt-101");
-    {
-        let log = reqs.lock().unwrap();
-        let sse_reqs: Vec<&ReqLog> = log
-            .iter()
-            .filter(|r| r.method == "GET" && r.path.starts_with("/v1/flow/events"))
-            .collect();
-        assert_eq!(sse_reqs.len(), 2, "only generic watches use the Flow SSE");
-        assert_eq!(sse_reqs[1].last_event_id.as_deref(), Some("evt-100"));
-        assert!(sse_reqs.iter().all(|r| r.path.ends_with(&recorded_id)));
-    }
+    watch::check(cli, home, &reqs, &path, &recorded_id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

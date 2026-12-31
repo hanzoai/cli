@@ -1,12 +1,11 @@
 //! `hanzo watch` — the SOLE watch command across the Hanzo CLI.
 //!
-//! Pure event-driven native binary ZAP v2 stream over `/v1/ws` (full-duplex
-//! `0x0010` Subscribe + `0x0013` EventPush + `0x0012` Ack) and `POST /v1/zap`
-//! one-shot cursor replay (`--replay-once`), with durable `seq` cursor
-//! persistence in `~/.hanzo/state/zap-cursor` (zero polling, zero sleep).
+//! Exact Tasks executions use the authorized live activity stream. Generic
+//! topic subscriptions and one-shot cursor replays use native ZAP v2.
 
 use crate::runtime::flow_stream::ActivityLogs;
-use anyhow::{ensure, Context, Result};
+use crate::runtime::jobs::{self, activity};
+use anyhow::{ensure, Result};
 use clap::Args;
 use hanzo_client::zap_stream;
 use serde_json::json;
@@ -25,18 +24,18 @@ pub use crate::runtime::jobs::{
 
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
-    /// Optional run / activity ID to filter events
+    /// Optional run ID for a topic, or the activity ID in a GPU namespace
     pub target: Option<String>,
     /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
     #[arg(long)]
     pub last: bool,
-    /// Flow namespace to watch (defaults to `runs`; maps to `workflow.events`, `workflow.gpu`, or `deploy.events`)
+    /// Flow namespace (defaults to `runs`). With a GPU namespace and an activity ID, follow that execution.
     #[arg(long)]
     pub namespace: Option<String>,
     /// Explicit canonical ZAP v2 topic (e.g. `workflow.events`, `workflow.gpu`, `deploy.events`)
     #[arg(long, value_name = "TOPIC")]
     pub topic: Option<String>,
-    /// Durable ZAP v2 bus sequence cursor to resume/replay from (`0` = live tail)
+    /// ZAP sequence cursor (0 = live tail). Exact Tasks history requires --replay-once.
     #[arg(long, value_name = "SEQ")]
     pub cursor: Option<u64>,
     /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
@@ -62,111 +61,134 @@ pub(crate) async fn stream_flow_events(
     stream_flow_events_resumable(seam, namespace, tracked, timeout, true, on_event).await
 }
 
-pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let mut tracked = HashSet::new();
-    let mut saved = None;
-    let mut topic = args.topic;
-    let namespace = if args.last {
-        let (id, ns, run) = crate::runtime::jobs::resolve_run_target(
-            args.target.as_deref(),
-            true,
-            args.namespace.as_deref(),
-            None,
-            seam.org.as_deref(),
-            crate::runtime::jobs::TargetUse::Read,
-        )?;
-        let run = run.context("missing saved execution ID")?;
-        // GPU topics carry worker wake-ups. Only workflow.events identifies executions.
-        let expected =
-            zap_stream::scoped_topic(seam.org.as_deref(), zap_stream::TOPIC_WORKFLOW_EVENTS);
+fn emit_event(ev: &FlowEvent, namespace: &str, emit_json: bool) {
+    if emit_json {
+        println!(
+            "{}",
+            json!({
+                "seq": ev.seq,
+                "topic": ev.topic,
+                "event": ev.event,
+                "id": ev.id,
+                "kind": ev.kind,
+                "workflow_id": ev.workflow_id,
+                "run_id": ev.run_id,
+                "namespace": ev.namespace,
+                "message": ev.message,
+                "data": ev.data,
+            })
+        );
+    } else {
+        let ns = if ev.namespace.is_empty() {
+            namespace
+        } else {
+            ev.namespace.as_str()
+        };
+        if let Some(ref msg) = ev.message {
+            println!("[{}] {} ({}) — {}", ev.kind, ev.run_id, ns, msg);
+        } else {
+            println!("[{}] {} ({})", ev.kind, ev.run_id, ns);
+        }
+    }
+}
+
+fn exact_activity(args: &WatchArgs) -> bool {
+    args.last
+        || (args.target.is_some()
+            && args.topic.is_none()
+            && matches!(
+                args.namespace.as_deref().map(str::trim),
+                Some(jobs::DEFAULT_WORKFLOW_NAMESPACE | jobs::LEGACY_GPU_NAMESPACE)
+            ))
+}
+
+async fn watch_activity(seam: &Seam, args: &WatchArgs, timeout: Duration) -> Result<()> {
+    let (id, ns, saved) = jobs::resolve_run_target(
+        args.target.as_deref(),
+        args.last,
+        args.namespace.as_deref(),
+        None,
+        seam.org.as_deref(),
+        jobs::TargetUse::Read,
+    )?;
+    if let Some(topic) = args.topic.as_deref() {
+        let org = seam.org.as_deref();
         ensure!(
-            topic
-                .as_deref()
-                .is_none_or(|t| zap_stream::scoped_topic(seam.org.as_deref(), t) == expected),
+            zap_stream::scoped_topic(org, topic)
+                == zap_stream::scoped_topic(org, zap_stream::TOPIC_WORKFLOW_EVENTS),
             "--last requires the workflow.events topic for the saved organization"
         );
-        topic = Some(expected);
-        tracked.insert(run.clone());
-        saved = Some((id, run));
-        ns
-    } else {
-        if let Some(t) = args
-            .target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tracked.insert(t.to_string());
-        }
-        args.namespace
-            .unwrap_or_else(|| DEFAULT_FLOW_NAMESPACE.to_owned())
+    }
+    ensure!(
+        args.replay_once || args.cursor.unwrap_or(0) == 0,
+        "Tasks watch is live only. Use --replay-once with --cursor for history"
+    );
+    // A saved receipt carries both IDs. Resolve an explicit activity ID only
+    // when it selects a unique visible execution in the requested namespace.
+    let (namespace, run) = match saved {
+        Some(run) => (ns, run),
+        None => jobs::resolve_workflow_execution(seam, &ns, &id, None).await?,
     };
+    let target = ActivityLogs {
+        namespace: &namespace,
+        workflow: &id,
+        run: &run,
+    };
+    let emit = |ev: &FlowEvent| emit_event(ev, &namespace, args.json);
+    let row = jobs::describe_activity(seam, &namespace, &id, &run).await?;
+    if args.replay_once {
+        return target.replay(seam, args.cursor, timeout, emit).await;
+    }
 
-    let emit_json = args.json;
+    // A terminal read before subscription or during its handshake is a
+    // snapshot, not a bus event. Never print the worker input or lease.
+    let done = if activity::is_terminal_activity(&row) {
+        row
+    } else if let Some(done) = target.follow(seam, timeout, emit).await? {
+        done
+    } else {
+        return Ok(()); // follow already emitted the confirmed terminal event.
+    };
+    let status = activity::activity_state(&done);
+    if args.json {
+        println!(
+            "{}",
+            json!({
+                "kind": "activity.snapshot", "namespace": namespace,
+                "workflow_id": id, "run_id": run, "attempt": done["attempt"], "status": status
+            })
+        );
+    } else {
+        println!("[{status}] {run} ({namespace})");
+    }
+    Ok(())
+}
+
+pub async fn run(cfg: &mut Config, args: WatchArgs) -> Result<()> {
+    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
     let timeout = Duration::from_secs(args.timeout_secs.max(1));
+    if exact_activity(&args) {
+        return watch_activity(&seam, &args, timeout).await;
+    }
+    let tracked = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let namespace = args.namespace.as_deref().unwrap_or(DEFAULT_FLOW_NAMESPACE);
     let opts = FlowStreamOptions {
-        topic: topic.clone(),
+        topic: args.topic,
         cursor: args.cursor,
         replay_once: args.replay_once,
         persist_cursor: true,
     };
-    let exact = saved.as_ref().map(|(workflow, run)| ActivityLogs {
-        namespace: &namespace,
-        workflow,
-        run,
-    });
-    let mut mismatched_terminal = false;
-    stream_flow_events_zap(&seam, &namespace, &tracked, timeout, opts, |ev| {
-        let scoped;
-        let ev = if let Some(target) = &exact {
-            let Some(event) = target.scoped(ev.clone()).filter(|event| {
-                event.topic.is_empty() || topic.as_deref() == Some(event.topic.as_str())
-            }) else {
-                // Generic streams stop on a terminal event matching either ID.
-                // A collision must not be reported as the saved execution ending.
-                mismatched_terminal |= ev.is_terminal();
-                return;
-            };
-            scoped = event;
-            &scoped
-        } else {
-            ev
-        };
-        if emit_json {
-            println!(
-                "{}",
-                json!({
-                    "seq": ev.seq,
-                    "topic": ev.topic,
-                    "event": ev.event,
-                    "id": ev.id,
-                    "kind": ev.kind,
-                    "workflow_id": ev.workflow_id,
-                    "run_id": ev.run_id,
-                    "namespace": ev.namespace,
-                    "message": ev.message,
-                    "data": ev.data,
-                })
-            );
-        } else {
-            let ns = if ev.namespace.is_empty() {
-                namespace.as_str()
-            } else {
-                ev.namespace.as_str()
-            };
-            if let Some(ref msg) = ev.message {
-                println!("[{}] {} ({}) — {}", ev.kind, ev.run_id, ns, msg);
-            } else {
-                println!("[{}] {} ({})", ev.kind, ev.run_id, ns);
-            }
-        }
+    stream_flow_events_zap(&seam, namespace, &tracked, timeout, opts, |ev| {
+        emit_event(ev, namespace, args.json)
     })
     .await?;
-    ensure!(
-        args.replay_once || !mismatched_terminal,
-        "watch ended on an unverified execution. Inspect the saved activity"
-    );
     Ok(())
 }
 
@@ -204,6 +226,30 @@ mod tests {
         assert_eq!(ev.workflow_id, "run-7");
         assert_eq!(ev.run_id, "run-7");
         assert!(ev.is_terminal());
+    }
+
+    #[test]
+    fn watch_routes_only_bound_tasks_to_the_activity_stream() {
+        for (args, exact) in [
+            (&["--last"][..], true),
+            (&["job", "--namespace", "gpu"], true),
+            (&["job", "--namespace", "gpu-jobs"], true),
+            (&["--namespace", "gpu"], false),
+            (
+                &["job", "--namespace", "gpu", "--topic", "workflow.gpu"],
+                false,
+            ),
+            (&["flow"], false),
+        ] {
+            let cli = crate::Cli::try_parse_from(
+                ["hanzo", "watch"].into_iter().chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(crate::Commands::Watch(w)) = cli.command else {
+                panic!("expected Watch")
+            };
+            assert_eq!(exact_activity(&w), exact);
+        }
     }
 
     #[test]
