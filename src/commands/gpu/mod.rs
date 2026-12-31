@@ -1,10 +1,10 @@
-//! `hanzo gpu` — org GPU inventory, availability, queue inspection, and workload execution.
+//! `hanzo gpus` — org GPU inventory, availability, queue inspection, and workload execution.
 //!
 //! Targets the canonical `/v1/gpus` API (`GET /v1/gpus`, `GET /v1/gpus/:id`,
 //! `GET /v1/gpus/queue`, `POST /v1/gpus/run`, `POST /v1/gpus/:id/run`,
 //! `DELETE /v1/gpus/queue/:id`) through [`Seam`] using the active Hanzo IAM
 //! session (`store::active_token`, `HANZO_API_KEY`, or `HANZO_API_TOKEN`) and
-//! `--as <ORG>` org context. Composes cleanly with `hanzo machines` (`/v1/devices`).
+//! `--as <ORG>` org context. Composes cleanly with `hanzo devices` (`/v1/devices`).
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -83,7 +83,7 @@ pub struct GpuArgs {
     #[command(subcommand)]
     pub command: Option<GpuCommand>,
 
-    /// Filter GPUs by linked device ID (from `hanzo machines`)
+    /// Filter GPUs by linked device ID (from `hanzo devices`)
     #[arg(long, value_name = "ID")]
     pub device: Option<String>,
 
@@ -113,7 +113,7 @@ pub enum GpuCommand {
     /// List available org GPUs (`GET /v1/gpus`)
     #[command(visible_alias = "ls")]
     List {
-        /// Filter GPUs by linked device ID (from `hanzo machines`)
+        /// Filter GPUs by linked device ID (from `hanzo devices`)
         #[arg(long, value_name = "ID")]
         device: Option<String>,
         /// Filter GPUs by compute backend (`cuda`, `metal`, `rocm`)
@@ -594,13 +594,13 @@ pub(crate) const DEFAULT_RUN_TYPE: &str = "hanzod.run";
 /// `tasks_worker` (`claim.rs`: `input.get("command").and_then(Value::as_str)`), which
 /// executes via `/bin/sh -lc`.
 ///
-/// - A single argument (`hanzo gpu run -- nvidia-smi` or
-///   `hanzo gpu run -- "python3 eval.py && echo done"`) is preserved verbatim after trimming.
-/// - Multiple arguments (`hanzo gpu run -- python3 train.py --msg "hello world"`) are
+/// - A single argument (`hanzo gpus run -- nvidia-smi` or
+///   `hanzo gpus run -- "python3 eval.py && echo done"`) is preserved verbatim after trimming.
+/// - Multiple arguments (`hanzo gpus run -- python3 train.py --msg "hello world"`) are
 ///   POSIX single-quoted as needed and space-joined so argv boundaries survive `/bin/sh -lc`.
 pub(crate) fn format_shell_command(command: &[String]) -> Result<String> {
     if command.is_empty() {
-        bail!("a command is required after `--` (e.g. `hanzo gpu run -- nvidia-smi`)");
+        bail!("a command is required after `--` (e.g. `hanzo gpus run -- nvidia-smi`)");
     }
     if command.len() == 1 {
         let trimmed = command[0].trim();
@@ -1138,7 +1138,7 @@ async fn cancel(cfg: &mut Config, job_id: &str, as_json: bool) -> Result<()> {
 
 pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
     if gpus.is_empty() {
-        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo machines`\n"
+        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo devices`\n"
             .to_string();
     }
     let mut out = String::new();

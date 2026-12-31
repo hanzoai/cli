@@ -911,12 +911,12 @@ fn revoke_not_found_gives_actionable_hint() {
     let by_name = format_revoke_not_found("my-laptop", "machine not found").to_string();
     assert!(by_name.contains("revoke machine failed (404): machine not found"));
     assert!(by_name.contains("mch_"), "{by_name}");
-    assert!(by_name.contains("`hanzo compute machines`"), "{by_name}");
+    assert!(by_name.contains("`hanzo devices`"), "{by_name}");
 
     let by_id = format_revoke_not_found("mch_0123456789abcdef", "machine not found").to_string();
     assert!(by_id.contains("revoke machine failed (404): machine not found"));
     assert!(by_id.contains("already be revoked"), "{by_id}");
-    assert!(by_id.contains("`hanzo compute machines`"), "{by_id}");
+    assert!(by_id.contains("`hanzo devices`"), "{by_id}");
 }
 
 #[tokio::test]

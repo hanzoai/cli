@@ -293,7 +293,7 @@ fn one_command_ships_under_one_name() {
 fn no_screen_names_a_second_product() {
     let screens: [&[&str]; 3] = [
         &["--help"],
-        &["compute", "sandbox", "explore"],
+        &["sandbox", "explore"],
         &["dev", "--help"],
     ];
     for args in screens {
@@ -332,10 +332,10 @@ fn upgrade_is_top_level_and_no_longer_under_cloud() {
 #[test]
 fn status_is_a_command_not_a_coding_session() {
     hanzo()
-        .args(["compute", "status", "--help"])
+        .args(["cloud", "status", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Usage: hanzo compute status"));
+        .stdout(predicate::str::contains("Usage: hanzo cloud status"));
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn pull_is_a_command_and_model_lists_cached_models() {
 fn status_signed_out_shows_local_layers_and_never_shows_an_empty_fleet() {
     let cfg = tmp();
     hanzo()
-        .args(["compute", "status"])
+        .args(["cloud", "status"])
         .args(cfg_args(&cfg))
         .assert()
         .success()
@@ -431,8 +431,8 @@ fn help_lists_the_resource_nouns() {
     let out = hanzo().arg("--help").assert().success();
     let help = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     for surface in [
-        "dev", "factory", "git", "ci", "cd", "science", "model", "data", "memory", "agent",
-        "compute", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
+        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "agent",
+        "mcp", "devices", "gpus", "compute", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
         "watch", "stop", "resume", "retry", "inspect", "login", "init", "link", "doctor",
     ] {
         assert!(
@@ -440,7 +440,7 @@ fn help_lists_the_resource_nouns() {
             "`hanzo --help` must list `{surface}`"
         );
     }
-    for gone in ["daemon", "research", "devices", "eval", "learn", "weights"] {
+    for gone in ["daemon", "research", "eval", "learn", "weights"] {
         assert!(
             !help.contains(&format!("     {gone}\n")),
             "`hanzo --help` must not list legacy `{gone}` at top level"
@@ -528,7 +528,7 @@ fn vm_passes_through_to_a_resolved_binary() {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     hanzo()
-        .args(["compute", "vm", "--version"])
+        .args(["vm", "--version"])
         .env("PATH", "/nonexistent")
         .env("HOME", home.path())
         .assert()

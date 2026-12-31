@@ -118,7 +118,7 @@ pub fn node_stats(d: &Machine) -> NodeStats {
     }
 }
 
-/// The fleet off `GET /v1/devices`, read through the seam `hanzo compute machines`
+/// The fleet off `GET /v1/devices`, read through the seam `hanzo devices`
 /// reads through: a refusal is that command's error, word for word.
 pub async fn fleet(seam: &Seam) -> Result<ClusterTelemetry> {
     let (_, records) = machines::fetch_machines(seam, None, None).await?;
@@ -128,7 +128,7 @@ pub async fn fleet(seam: &Seam) -> Result<ClusterTelemetry> {
 }
 
 /// The signed-in caller's fleet. Signed out, it fails with the sentence
-/// `hanzo compute machines` prints, and the command exits non-zero.
+/// `hanzo devices` prints, and the command exits non-zero.
 pub async fn collect_telemetry(cfg: &mut Config) -> Result<ClusterTelemetry> {
     fleet(&machines::open(cfg).await?).await
 }

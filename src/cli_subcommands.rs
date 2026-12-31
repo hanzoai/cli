@@ -3,6 +3,16 @@ use std::path::PathBuf;
 
 use crate::{commands, iam};
 
+// ── `hanzo git` ──────────────────────────────────────────────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum GitCommands {
+    /// Pull requests, diffs, comments, reviews, and remote ref deletion (`/v1/git`)
+    Pulls(Box<commands::git::PrArgs>),
+    /// Repository issues, labels, state transitions, and comments (`/v1/git`)
+    Issues(Box<commands::git::IssueArgs>),
+}
+
 // ── `hanzo ci` ───────────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
@@ -187,29 +197,9 @@ pub(crate) enum MemoryCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum AgentCommands {
-    /// Run or configure the local Hanzo MCP server (`doctor`, `install`, `pair`, `connect`)
-    #[command(args_conflicts_with_subcommands = true)]
-    Mcp {
-        #[command(subcommand)]
-        command: Option<McpCommands>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// Surgical autopilot (`decontam`, `cache-key`, `verify-budget`, `schema`)
     #[command(disable_help_flag = true)]
     Autopilot(commands::forward::Forward),
-    /// RecursiveSI v1 runner (`matrix`, `run`, `verify-seal`)
-    #[command(disable_help_flag = true)]
-    Rsi(commands::forward::Forward),
-    /// Run a local Hanzo Bot gateway or embedded agent wired to local LLMs
-    Bot {
-        #[command(subcommand)]
-        command: BotCommands,
-    },
-    /// Hanzo inbox, execution requests, and approval workflows
-    Inbox(commands::inbox::InboxArgs),
-    /// Canonical unified Hanzo system prompt and progressive `hanzoskills.com` discovery
-    Prompt(commands::prompt::PromptArgs),
     /// Point an agent at the desktop and browser instead of the repo
     Desktop(Box<commands::cloud_sessions::SessionArgs>),
 }
@@ -308,63 +298,14 @@ pub(crate) enum BotCommands {
     },
 }
 
-// ── `hanzo compute` ──────────────────────────────────────────────────────────
+// ── `hanzo compute`, `runner` ──────────────────────────────────────────────────────────
 
 #[derive(Subcommand)]
 pub(crate) enum ComputeCommands {
-    /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/devices`)
-    Machines(commands::machines::MachinesArgs),
-    /// Available GPUs across linked and cloud machines (`/v1/gpus`)
-    Gpus(commands::machines::GpusArgs),
-    /// Discover linked compute fleet machines (`/v1/devices`)
-    Fleet(commands::science::MachinesArgs),
-    /// Manage the local microVM (`start|stop|resize|status`) or pass args through to `hanzo-vm`
-    #[command(disable_help_flag = true)]
-    Vm {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Provide this machine as a CI runner
-    Runner {
-        #[command(subcommand)]
-        command: RunnerCommands,
-    },
-    /// Show local 3-layer system status and cloud fleet health
-    Status {
-        /// Show the fleet as the device registry states it
-        #[arg(long)]
-        infer: bool,
-        /// Show only the local 3-layer system status (skip remote cloud fleet query)
-        #[arg(long)]
-        local: bool,
-    },
-    /// Manage the local or Zero-Trust Hanzo Kubernetes cluster (`kubectl` passthrough)
-    #[command(disable_help_flag = true)]
-    K8s {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Agent sandboxes and isolated execution environments
-    Sandbox {
-        #[command(subcommand)]
-        command: Option<SandboxCommands>,
-    },
     /// Live telemetry inspector and cluster dashboard for GPU inference cluster & models
     Monitor(commands::monitor::Args),
     /// Keep this machine present in the fleet: one beat every 30s, no shell, no session
     Beat,
-    /// Opt-in shell startup hook and quiet background fleet presence + runner
-    Shell {
-        #[command(subcommand)]
-        command: commands::shell::Action,
-    },
-    /// Pull and load models across the distributed cluster fleet
-    Load {
-        #[arg(long, default_value = "all")]
-        node: String,
-        #[arg(long)]
-        model: Option<String>,
-    },
 }
 
 #[derive(Subcommand)]

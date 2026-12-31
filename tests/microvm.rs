@@ -35,7 +35,7 @@ fn host_k3s_is_refused_before_any_desired_state_write() {
         &["cloud", "up"][..],
         &["cloud", "start"],
         &["cloud", "restart"],
-        &["compute", "vm", "start"],
+        &["vm", "start"],
     ] {
         for env in [false, true] {
             let mut command = cli(home);
@@ -90,14 +90,14 @@ fn plan_and_apply_share_the_native_request_without_persisting_consent() {
 fn vm_help_needs_no_companion_and_lists_both_command_families() {
     let dir = tempfile::tempdir().unwrap();
     cli(dir.path())
-        .args(["compute", "vm", "--help"])
+        .args(["vm", "--help"])
         .assert()
         .success()
         .stdout(contains("resize"))
         .stdout(contains("checkpoint"))
         .stdout(contains("vm run"));
     cli(dir.path())
-        .args(["compute", "vm", "start", "--help"])
+        .args(["vm", "start", "--help"])
         .assert()
         .success()
         .stdout(contains("--allow-runc"))
@@ -123,8 +123,8 @@ esac
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     for argv in [
-        &["compute", "vm", "run", "--", "true"][..],
-        &["compute", "sandbox", "exec", "--vm", "--", "true"],
+        &["vm", "run", "--", "true"][..],
+        &["sandbox", "exec", "--vm", "--", "true"],
         &["cloud", "start"],
         &["cloud", "restart"],
         &["cloud", "service", "restart", "cloud"],
@@ -143,9 +143,9 @@ esac
 fn sandbox_never_records_a_start_or_stop_without_a_runtime() {
     let dir = tempfile::tempdir().unwrap();
     for args in [
-        &["compute", "sandbox", "start", "dev"][..],
-        &["compute", "sandbox", "start", "dev", "--node", "elsewhere"],
-        &["compute", "sandbox", "stop", "dev"],
+        &["sandbox", "start", "dev"][..],
+        &["sandbox", "start", "dev", "--node", "elsewhere"],
+        &["sandbox", "stop", "dev"],
     ] {
         cli(dir.path()).args(args).assert().failure();
         assert!(!dir.path().join("lifecycle/state.json").exists());

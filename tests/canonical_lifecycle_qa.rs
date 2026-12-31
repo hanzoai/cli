@@ -231,7 +231,7 @@ fn canonical_lifecycle_commands_and_state_transitions_qa() {
     // `hanzo status --local` and `hanzo doctor --offline` (empty PATH, no host binary lookup)
     let t_status = Instant::now();
     isolated_hanzo(root.path(), &home, &lc, &cfg, &empty_bin)
-        .args(["compute", "status", "--local"])
+        .args(["cloud", "status", "--local"])
         .assert()
         .success();
     eprintln!(
