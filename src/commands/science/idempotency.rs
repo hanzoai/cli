@@ -91,7 +91,23 @@ fn strip_dispatch_metadata(input: &mut Map<String, Value>) {
     }
 }
 
+pub(super) fn clear_waiting(row: &mut Value) {
+    // Tasks may retain a previous worker's diagnostics after release. Only
+    // the scoped Science GET may supply a current dispatch wait reason.
+    if let Some(fields) = row.as_object_mut() {
+        for k in [
+            "waiting",
+            "waiting_on",
+            "lastBusyReason",
+            "last_busy_reason",
+        ] {
+            fields.remove(k);
+        }
+    }
+}
+
 fn receipt_row(mut row: Value) -> Value {
+    clear_waiting(&mut row);
     if row["input"]["kind"] == "command" && row["id"].as_str().is_some_and(science_id) {
         // Placement is known, worker acceptance is a separate observation.
         row["machine"] = row["input"]["target_machine"].clone();
@@ -875,15 +891,21 @@ pub(super) async fn prior(
         while let Some((execution, response)) = reads.next().await {
             let checked = lookup.reconcile(&execution, response)?;
             if let Some(row) = checked {
-                if science_id(&execution.0) {
-                    super::managed::confirm_scope(seam, &row).await?;
-                }
+                let waiting = if science_id(&execution.0) {
+                    super::managed::confirm_scope(seam, source, &row).await?
+                } else {
+                    None
+                };
                 if plan.prior.as_ref() == Some(&execution) {
                     ensure!(
                         existing.is_none(),
                         "multiple prior GPU executions, dispatch stopped"
                     );
-                    existing = Some(row);
+                    let mut receipt = receipt_row(row);
+                    if let Some(reason) = waiting {
+                        receipt["waiting"] = Value::from(reason);
+                    }
+                    existing = Some(receipt);
                 }
             }
         }
@@ -892,7 +914,7 @@ pub(super) async fn prior(
         plan.prior.is_some() == existing.is_some(),
         "unconfirmed execution, dispatch stopped"
     );
-    Ok((plan.slot, existing.map(receipt_row)))
+    Ok((plan.slot, existing))
 }
 
 pub(super) async fn confirm_science(
@@ -918,8 +940,12 @@ pub(super) async fn confirm_science(
         .map_err(|_| {
             anyhow::anyhow!("Science activity readback unavailable. Reconcile before retrying")
         })?;
-    let receipt = science_receipt(&row, (logical, physical), queue, kind, key, digest, input)?;
-    super::managed::confirm_scope(seam, &row).await?;
+    let mut receipt = science_receipt(&row, (logical, physical), queue, kind, key, digest, input)?;
+    if let Some(reason) =
+        super::managed::confirm_scope(seam, DEFAULT_WORKFLOW_NAMESPACE, &row).await?
+    {
+        receipt.insert("waiting".into(), Value::from(reason));
+    }
     Ok(receipt)
 }
 

@@ -448,6 +448,32 @@ fn gpu_run_preserves_shell_strings_and_posix_argument_boundaries() {
 }
 
 #[test]
+fn gpu_run_only_displays_confirmed_queued_reasons_on_submit_and_replay() {
+    let id = format!("science-{}", "a".repeat(64));
+    let mut row = json!({
+        "id":id, "runId":id, "type":"hanzod.run", "namespace":"gpu",
+        "taskQueue":"gpu:dev_11111111111111111111111111111111",
+        "attempt":1, "status":"ACTIVITY_TASK_STATE_SCHEDULED",
+        "waiting":"GPU utilization unavailable"
+    });
+    assert!(dispatch::receipt(&row).unwrap().get("waiting").is_none());
+    row["science_run_id"] = json!("logical");
+    for flag in [Value::Null, json!(true)] {
+        row["deduplicated"] = flag;
+        let out = dispatch::receipt(&row).unwrap();
+        assert_eq!(out["waiting"], "GPU utilization unavailable");
+        assert_eq!(out["status"], "queued");
+        assert_eq!(out["deduplicated"], row["deduplicated"]);
+        assert!(out.get("success").is_none());
+    }
+    row["waiting"] = json!("worker diagnostic");
+    assert!(dispatch::receipt(&row).unwrap().get("waiting").is_none());
+    row["waiting"] = json!("reserved");
+    row["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
+    assert!(dispatch::receipt(&row).unwrap().get("waiting").is_none());
+}
+
+#[test]
 fn gpu_run_receipt_exposes_only_confirmed_fields() {
     let mut row = json!({
         "namespace":"gpu", "id":"job", "runId":"execution",
@@ -706,17 +732,13 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     let gpus_body = r#"{"gpus":[{"id":"dgx:0","name":"NVIDIA GB10","device_id":"dev_dgx01","backend":"cuda","status":"idle","memory_gb":128}]}"#;
     let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
-    let live = fetch_gpus_cached(
-        &seam,
+    let live = cache::resolve_live(
         &cache,
         Some(&cache_key),
         None,
-        None,
         false,
-        None,
-        false,
+        fetch_gpus(&seam, None, None, false, None).await,
     )
-    .await
     .unwrap();
     assert_eq!(live.gpus.len(), 1);
     assert!(live.cached_age_secs.is_none());
@@ -724,21 +746,8 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     srv.await.unwrap();
 
     // 2. `--cached` returns immediately without touching any network socket.
-    let closed_seam =
-        Seam::for_http_test("http://127.0.0.1:9", "test-gpu-jwt", Some("hanzo".into()));
     let t0 = std::time::Instant::now();
-    let hit = fetch_gpus_cached(
-        &closed_seam,
-        &cache,
-        Some(&cache_key),
-        None,
-        None,
-        false,
-        None,
-        true,
-    )
-    .await
-    .unwrap();
+    let hit = cache::read_cached_gpus(&cache, Some(&cache_key), None).unwrap();
     assert!(t0.elapsed() < std::time::Duration::from_millis(200));
     assert_eq!(hit.gpus.len(), 1);
     assert_eq!(hit.gpus[0].id, "dgx:0");
@@ -765,17 +774,13 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
         }
     });
     let bad_seam = Seam::for_http_test(&bad_base, "test-gpu-jwt", Some("hanzo".into()));
-    let fallback = fetch_gpus_cached(
-        &bad_seam,
+    let fallback = cache::resolve_live(
         &cache,
         Some(&cache_key),
         None,
-        None,
         false,
-        None,
-        false,
+        fetch_gpus(&bad_seam, None, None, false, None).await,
     )
-    .await
     .unwrap();
     assert_eq!(fallback.gpus.len(), 1);
     assert_eq!(fallback.fallback_reason.as_deref(), Some("502"));
@@ -791,17 +796,13 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     )
     .await;
     let auth_seam = Seam::for_http_test(&auth_base, "test-gpu-jwt", Some("hanzo".into()));
-    assert!(fetch_gpus_cached(
-        &auth_seam,
+    assert!(cache::resolve_live(
         &cache,
         Some(&cache_key),
         None,
-        None,
         false,
-        None,
-        false,
+        fetch_gpus(&auth_seam, None, None, false, None).await,
     )
-    .await
     .is_err());
     auth_srv.await.unwrap();
 }

@@ -1,14 +1,13 @@
-//! Read-through & transient-5xx fallback disk caching for `hanzo gpu list`.
+//! GPU inventory cache. Only the human table falls back after a transient failure.
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use serde_json::Value;
 
-use crate::commands::product::Seam;
 use crate::config::Config;
 use crate::dx_cache::{self, DxCache, DEFAULT_FRESH_TTL, DEFAULT_STALE_TTL};
 use crate::iam::paths::DEFAULT_BRAND;
 
-use super::{decode_gpus, fetch_gpus, inventory, queue, Gpu, GpuBackend};
+use super::{decode_gpus, inventory, queue, Gpu};
 
 pub(crate) struct GpuListResult {
     pub raw: Value,
@@ -57,25 +56,21 @@ pub(crate) fn read_cached_gpus(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn fetch_gpus_cached(
-    seam: &Seam,
+pub(super) fn resolve_live(
     cache: &DxCache,
     cache_key: Option<&str>,
     device: Option<&str>,
-    backend: Option<GpuBackend>,
-    idle: bool,
-    min_memory_gb: Option<f64>,
-    prefer_cached: bool,
+    as_json: bool,
+    live: Result<(Value, Vec<Gpu>)>,
 ) -> Result<GpuListResult> {
-    if prefer_cached {
-        if let Some(hit) = read_cached_gpus(cache, cache_key, device) {
-            return Ok(hit);
-        }
-    }
-    match fetch_gpus(seam, device, backend, idle, min_memory_gb).await {
+    match live {
         Ok((raw, gpus)) => {
-            if let Some(key) = cache_key.filter(|_| !inventory::incomplete(&raw)) {
+            let partial = inventory::incomplete(&raw);
+            ensure!(
+                !partial || !gpus.is_empty(),
+                "Cannot determine GPU availability from a partial inventory"
+            );
+            if let Some(key) = cache_key.filter(|_| !partial) {
                 let _ = cache.put(key, &raw, DEFAULT_FRESH_TTL, DEFAULT_STALE_TTL);
             }
             Ok(GpuListResult {
@@ -85,7 +80,7 @@ pub(crate) async fn fetch_gpus_cached(
                 fallback_reason: None,
             })
         }
-        Err(err) if dx_cache::is_transient_error(&err) => {
+        Err(err) if !as_json && dx_cache::is_transient_error(&err) => {
             if let Some(mut hit) = read_cached_gpus(cache, cache_key, device) {
                 hit.fallback_reason = Some(dx_cache::transient_status_label(&err));
                 return Ok(hit);
@@ -99,7 +94,69 @@ pub(crate) async fn fetch_gpus_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::product::{http_status_error, HttpStatusError};
     use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn outage_requires_explicit_cache_for_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = DxCache::at(dir.path().to_path_buf());
+        let key = DxCache::scope_key("gpu_list", "test", "outage");
+        let raw = json!({"data":{"gpus":[]}});
+        let age = DEFAULT_FRESH_TTL.as_secs() + 1;
+        let fetched = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - age;
+        cache.put_at(&key, &raw, DEFAULT_FRESH_TTL, DEFAULT_STALE_TTL, fetched)?;
+        let failed = || {
+            Err(HttpStatusError {
+                path: "/v1/gpus".into(),
+                status: 500,
+                detail: String::new(),
+                hint: None,
+            }
+            .into())
+        };
+
+        let Err(err) = resolve_live(&cache, Some(&key), None, true, failed()) else {
+            panic!("JSON needs a live inventory by default");
+        };
+        assert_eq!(http_status_error(&err).unwrap().status, 500);
+        let explicit = read_cached_gpus(&cache, Some(&key), None).unwrap();
+        let table = resolve_live(&cache, Some(&key), None, false, failed())?;
+        for (hit, reason) in [(explicit, None), (table, Some("500"))] {
+            assert_eq!(hit.raw, raw);
+            assert_eq!(hit.fallback_reason.as_deref(), reason);
+            assert!(hit.cached_age_secs.is_some_and(|secs| secs >= age));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_empty_is_unknown_in_both_formats_and_never_replaces_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = DxCache::at(dir.path().to_path_buf());
+        let key = DxCache::scope_key("gpu_list", "test", "partial");
+        let complete = json!({"gpus":[]});
+        let partial = json!({"data":{"gpus":[],"degraded":["devices"]}});
+        for as_json in [true, false] {
+            for raw in [&complete, &partial] {
+                let live = Ok((raw.clone(), decode_gpus(raw)?));
+                let result = resolve_live(&cache, Some(&key), None, as_json, live);
+                if raw == &complete {
+                    let list = result?;
+                    assert!(list.gpus.is_empty());
+                    assert!(list.cached_age_secs.is_none());
+                } else {
+                    assert!(result.is_err());
+                }
+                assert_eq!(
+                    read_cached_gpus(&cache, Some(&key), None).unwrap().raw,
+                    complete
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn cached_inventory_must_be_scoped_and_complete() -> Result<()> {

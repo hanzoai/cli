@@ -34,6 +34,7 @@ pub(crate) use idempotency::activity_kind as gpu_activity_kind;
 
 mod listing;
 mod managed;
+pub(crate) use managed::safe_waiting;
 mod page;
 pub(crate) mod review;
 mod selection;
@@ -2232,11 +2233,7 @@ async fn get_job(
     };
     let (source, rid) = jobs::resolve_workflow_execution(seam, ns, job_id, run_id).await?;
     let mut val = describe_activity(seam, &source, job_id, &rid).await?;
-    if is_scheduled_job(&val) {
-        let mut slice = [val];
-        annotate_waiting_jobs(seam, &mut slice).await;
-        val = slice.into_iter().next().unwrap();
-    }
+    managed::annotate_status(seam, &source, job_id, &mut val).await;
     Ok(val)
 }
 
@@ -2894,6 +2891,9 @@ impl<'a> SseWaitState<'a> {
         .await
         .context("workflow status request timed out, reconcile this execution before retrying")??;
         if is_terminal_activity(&snap) {
+            if idempotency::science_id(self.job_id) {
+                idempotency::clear_waiting(&mut snap);
+            }
             if let Some(kind) =
                 hint.filter(|kind| terminal_status(kind) == Some(activity_state(&snap)))
             {
@@ -2907,9 +2907,12 @@ impl<'a> SseWaitState<'a> {
 
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let mut slice = [snap];
-            let _ = tokio::time::timeout(bound, annotate_waiting_jobs(seam, &mut slice)).await;
-            let last = &slice[0];
+            let _ = tokio::time::timeout(
+                bound,
+                managed::annotate_status(seam, self.ns, self.job_id, &mut snap),
+            )
+            .await;
+            let last = &snap;
             let st = activity_state(last);
             let dc = last
                 .get("deferCount")
@@ -3304,7 +3307,7 @@ async fn dispatch_science_command(
         if preview {
             return emit(&json!({"dry_run":true, "request":body}), as_json);
         }
-        let accepted = managed::submit(seam, body).await?;
+        let mut accepted = managed::submit(seam, body).await?;
         accepted.remember(seam).await?;
         if wait {
             let row = wait_gpu_job(
@@ -4007,7 +4010,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
             let candidate_opt = non_empty_opt(candidate);
             if dispatch {
-                let accepted = managed::submit(&seam, science_body).await?;
+                let mut accepted = managed::submit(&seam, science_body).await?;
                 accepted.remember(&seam).await?;
                 let status = accepted.response["factory_response"]["status"]
                     .as_str()
@@ -6071,6 +6074,8 @@ mod tests {
                                 if completed.load(Ordering::SeqCst) {
                                     row["status"] = json!("ACTIVITY_TASK_STATE_COMPLETED");
                                     row["result"] = json!({"pass_rate":0.94});
+                                    row["lastBusyReason"] = json!("stale deferral");
+                                    row["waiting_on"] = json!("reserved");
                                 }
                                 (200, row)
                             }
@@ -6101,6 +6106,8 @@ mod tests {
         assert_eq!(done["status"], json!("ACTIVITY_TASK_STATE_COMPLETED"));
         assert_eq!(done["terminal_event"], json!("activity.completed"));
         assert_eq!(done["result"]["pass_rate"], json!(0.94));
+        assert!(done.get("lastBusyReason").is_none());
+        assert!(done.get("waiting_on").is_none());
         assert_eq!(
             sse_paths.lock().unwrap().as_slice(),
             &["/v1/workflow/events?namespace=gpu".to_string()]

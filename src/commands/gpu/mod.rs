@@ -17,8 +17,6 @@ mod cache;
 mod dispatch;
 mod inventory;
 mod queue;
-#[cfg(test)]
-pub(crate) use cache::fetch_gpus_cached;
 pub(crate) use dispatch::format_shell_command;
 pub(crate) use inventory::{decode_gpu, decode_gpus};
 pub(crate) use queue::{classify, decode_queue, render_queue_table, State};
@@ -753,17 +751,8 @@ async fn list(
         Some(hit) => hit,
         None => {
             let seam = open(cfg).await?;
-            cache::fetch_gpus_cached(
-                &seam,
-                &dx,
-                key.as_deref(),
-                device,
-                backend,
-                idle,
-                min_memory_gb,
-                false,
-            )
-            .await?
+            let live = fetch_gpus(&seam, device, backend, idle, min_memory_gb).await;
+            cache::resolve_live(&dx, key.as_deref(), device, as_json, live)?
         }
     };
     if let (Some(reason), Some(age)) = (&res.fallback_reason, res.cached_age_secs) {
@@ -787,9 +776,6 @@ async fn list(
         }
         println!("{}", format_json(&res.raw)?);
         return Ok(());
-    }
-    if inventory::incomplete(&res.raw) && res.gpus.is_empty() {
-        bail!("Cannot determine GPU availability from a partial inventory");
     }
     print!("{}", render_gpus_table(&res.gpus));
     if res.fallback_reason.is_none() {

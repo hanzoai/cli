@@ -1,6 +1,7 @@
 //! The Science run is the experiment. Its Fleet receipt names the physical
 //! execution. Never infer either ID, or retry an unacknowledged write.
 use super::{describe_activity, jobs, Seam};
+use crate::commands::gpu::GpuQueueStatus;
 use anyhow::{ensure, Context, Result};
 use hanzo_client::Method;
 use serde::Deserialize;
@@ -195,7 +196,7 @@ fn check_registration(request: &Value, response: &Value, run: &Run) -> Result<()
     Ok(())
 }
 
-fn validate(response: Value, request: &Value) -> Result<Submitted> {
+fn validate(mut response: Value, request: &Value) -> Result<Submitted> {
     let run: Run = serde_json::from_value(response.clone())
         .context("Science dispatch did not return an execution receipt")?;
     ensure!(
@@ -241,6 +242,12 @@ fn validate(response: Value, request: &Value) -> Result<Submitted> {
             "Science changed the requested device"
         );
     }
+    // POST describes admission, not the latest state. Its wait reason may
+    // include a private worker diagnostic and can be stale on a retry.
+    response
+        .as_object_mut()
+        .context("invalid Science dispatch receipt")?
+        .remove("waiting");
     Ok(Submitted {
         response,
         run_id: run.run_id,
@@ -285,10 +292,29 @@ pub(super) fn worker_project(worker: &Value) -> Result<&str> {
     Ok(if name.is_empty() { "default" } else { name })
 }
 
+// Science may append the worker's own explanation after the no-worker label.
+// Expose only fixed categories produced by run.go and run_history.go.
+pub(crate) fn safe_waiting(namespace: &str, raw: &Value) -> Option<&'static str> {
+    use crate::runtime::jobs::{DEFAULT_WORKFLOW_NAMESPACE as GPU, LEGACY_GPU_NAMESPACE as LEGACY};
+    match (namespace, raw.as_str()?) {
+        (GPU | LEGACY, "busy") => Some("busy"),
+        (GPU, "reserved") => Some("reserved"),
+        (GPU, "machine offline") => Some("machine offline"),
+        (GPU, "GPU utilization unavailable") => Some("GPU utilization unavailable"),
+        (GPU, s)
+            if s == "no worker claims this id" || s.starts_with("no worker claims this id: ") =>
+        {
+            Some("no worker claims this id")
+        }
+        (LEGACY, "awaiting claim on legacy queue") => Some("awaiting claim on legacy queue"),
+        _ => None,
+    }
+}
+
 // The Tasks listing is authorized by org and device. For executions without
 // a Research receipt, Science resolves the physical ID in the caller's project.
 // A lineage-only response contains no job and cannot confirm an execution.
-fn check_scope(row: &Value, run: &Value) -> Result<()> {
+fn check_scope(namespace: &str, row: &Value, run: &Value) -> Result<Option<&'static str>> {
     let (job, execution) = jobs::activity::execution(row)?;
     let input = &row["input"];
     let logical = jobs::activity::required(input, &["/run_id"])?;
@@ -301,8 +327,16 @@ fn check_scope(row: &Value, run: &Value) -> Result<()> {
             "Science submission time changed"
         );
     }
+    // The scoped Tasks URL owns the namespace. The current Science GET
+    // resolves the job uniquely across both queues but omits this field.
     ensure!(
-        job == execution
+        matches!(
+            namespace,
+            jobs::DEFAULT_WORKFLOW_NAMESPACE | jobs::LEGACY_GPU_NAMESPACE
+        ) && [row, run].iter().all(|v| v
+            .get("namespace")
+            .is_none_or(|ns| ns.as_str() == Some(namespace)))
+            && job == execution
             && run["job_id"] == job
             && run["run_id"] == logical
             && run["kind"] == kind
@@ -310,10 +344,19 @@ fn check_scope(row: &Value, run: &Value) -> Result<()> {
             && run["attempt"] == row["attempt"],
         "Science did not confirm this execution in the active project"
     );
-    Ok(())
+    if jobs::activity::activity_state(row) != "ACTIVITY_TASK_STATE_SCHEDULED"
+        || run["state"] != GpuQueueStatus::Queued.as_str()
+    {
+        return Ok(None);
+    }
+    Ok(safe_waiting(namespace, &run["waiting"]))
 }
 
-pub(super) async fn confirm_scope(seam: &Seam, row: &Value) -> Result<()> {
+pub(super) async fn confirm_scope(
+    seam: &Seam,
+    namespace: &str,
+    row: &Value,
+) -> Result<Option<&'static str>> {
     let (job, _) = jobs::activity::execution(row)?;
     ensure!(super::idempotency::science_id(job), "invalid Science job");
     let run = seam
@@ -326,7 +369,24 @@ pub(super) async fn confirm_scope(seam: &Seam, row: &Value) -> Result<()> {
         )
         .await
         .map_err(|_| anyhow::anyhow!("Science project read unavailable for job {job}"))?;
-    check_scope(row, &run).with_context(|| format!("Science job {job} unconfirmed"))
+    check_scope(namespace, row, &run).with_context(|| format!("Science job {job} unconfirmed"))
+}
+
+/// A status query and a timed-out watch must explain the same execution as
+/// dispatch. An unconfirmed run never inherits another worker's diagnostics.
+pub(super) async fn annotate_status(seam: &Seam, ns: &str, id: &str, row: &mut Value) {
+    if !super::idempotency::science_id(id) {
+        if super::is_scheduled_job(row) {
+            super::annotate_waiting_jobs(seam, std::slice::from_mut(row)).await;
+        }
+        return;
+    }
+    super::idempotency::clear_waiting(row);
+    if super::is_scheduled_job(row) {
+        if let Ok(Some(reason)) = confirm_scope(seam, ns, row).await {
+            row["waiting_on"] = Value::from(reason);
+        }
+    }
 }
 
 // Science derives the job ID from org, run ID and key, not the command.
@@ -441,7 +501,7 @@ impl Submitted {
         Ok(())
     }
 
-    pub(super) async fn remember(&self, seam: &Seam) -> Result<()> {
+    pub(super) async fn remember(&mut self, seam: &Seam) -> Result<()> {
         let row = describe_activity(seam, jobs::DEFAULT_WORKFLOW_NAMESPACE, &self.job, &self.job)
             .await
             .with_context(|| {
@@ -474,7 +534,12 @@ impl Submitted {
                 .as_str()
                 .context("missing Science kind")?,
         ) {
-            confirm_scope(seam, &row).await?;
+            let waiting = confirm_scope(seam, jobs::DEFAULT_WORKFLOW_NAMESPACE, &row).await?;
+            if let Some(reason) = waiting {
+                if self.response["factory_response"]["status"] == GpuQueueStatus::Queued.as_str() {
+                    self.response["waiting"] = Value::from(reason);
+                }
+            }
         }
         jobs::record_last_activity(
             &row,
@@ -569,10 +634,12 @@ mod tests {
             "job_id":job,"kind":"command","run_id":"logical","attempt":2,
             "state":"queued","submitted_at":"2026-12-30T00:00:00Z"
         });
-        check_scope(&row, &run).unwrap();
+        assert_eq!(check_scope("gpu", &row, &run).unwrap(), None);
         let lineage = json!({"run_id":"logical","lineage":{"run_id":"logical"}});
-        assert!(check_scope(&row, &lineage).is_err());
+        assert!(check_scope("gpu", &row, &lineage).is_err());
         for (key, value) in [
+            ("namespace", json!("gpu-jobs")),
+            ("namespace", Value::Null),
             ("run_id", json!("other")),
             ("job_id", json!("other")),
             ("kind", json!("test")),
@@ -581,8 +648,69 @@ mod tests {
         ] {
             let mut changed = run.clone();
             changed[key] = value;
-            assert!(check_scope(&row, &changed).is_err(), "accepted {key}");
+            assert!(
+                check_scope("gpu", &row, &changed).is_err(),
+                "accepted {key}"
+            );
         }
+    }
+
+    #[test]
+    fn only_current_queued_science_reasons_are_disclosed() {
+        let job = format!("science-{}", "a".repeat(64));
+        let mut row = json!({
+            "execution":{"workflowId":job,"runId":job},"attempt":1,
+            "status":"ACTIVITY_TASK_STATE_SCHEDULED",
+            "input":{"kind":"command","run_id":"logical"}
+        });
+        let mut run = json!({
+            "job_id":job,"kind":"command","run_id":"logical","attempt":1,"state":"queued"
+        });
+        for reason in [
+            "busy",
+            "reserved",
+            "machine offline",
+            "GPU utilization unavailable",
+            "no worker claims this id",
+        ] {
+            run["waiting"] = json!(reason);
+            assert_eq!(check_scope("gpu", &row, &run).unwrap(), Some(reason));
+        }
+        run["waiting"] = json!("no worker claims this id: worker diagnostic");
+        assert_eq!(
+            check_scope("gpu", &row, &run).unwrap(),
+            Some("no worker claims this id")
+        );
+        for raw in [
+            json!("worker diagnostic"),
+            json!("busy: details"),
+            Value::Null,
+            json!({"busy":true}),
+        ] {
+            run["waiting"] = raw;
+            assert_eq!(check_scope("gpu", &row, &run).unwrap(), None);
+        }
+        run["waiting"] = json!("awaiting claim on legacy queue");
+        assert_eq!(check_scope("gpu", &row, &run).unwrap(), None);
+        assert_eq!(
+            check_scope("gpu-jobs", &row, &run).unwrap(),
+            Some("awaiting claim on legacy queue")
+        );
+        run["waiting"] = json!("reserved");
+        row["namespace"] = json!("gpu");
+        run["namespace"] = json!("gpu");
+        assert_eq!(check_scope("gpu", &row, &run).unwrap(), Some("reserved"));
+        assert!(check_scope("gpu-jobs", &row, &run).is_err());
+        run["attempt"] = json!(2);
+        assert!(check_scope("gpu", &row, &run).is_err());
+        run["attempt"] = json!(1);
+        for state in ["running", "stalled", "completed", "failed", "unknown"] {
+            run["state"] = json!(state);
+            assert_eq!(check_scope("gpu", &row, &run).unwrap(), None);
+        }
+        run["state"] = json!("queued");
+        row["status"] = json!("ACTIVITY_TASK_STATE_STARTED");
+        assert_eq!(check_scope("gpu", &row, &run).unwrap(), None);
     }
 
     #[test]
@@ -723,6 +851,7 @@ mod tests {
         });
         let response = json!({
             "kind":"command", "run_id":"run-1", "dispatched":true, "machine":device,
+            "waiting":"no worker claims this id: stale diagnostic",
             "factory_task_id":id,
             "factory_response":{
                 "id":id, "runId":id, "namespace":"gpu", "type":"hanzod.run",
@@ -731,6 +860,7 @@ mod tests {
         });
         let submission = validate(response.clone(), &request).unwrap();
         assert_eq!(submission.job, id);
+        assert!(submission.response.get("waiting").is_none());
         let mut row =
             json!({"taskQueue":format!("gpu:{device}"),"input":{"target_machine":device}});
         submission.check_placement(&row).unwrap();

@@ -1,7 +1,7 @@
 //! `gpu run` translates its older arguments and receipt only. Science owns
 //! placement, idempotency, admission declarations and the single submission.
 
-use super::{format_json, inventory, open, Config, GpuBackend, GpuLineage};
+use super::{format_json, inventory, open, Config, GpuBackend, GpuLineage, GpuQueueStatus};
 use crate::commands::science::{self, GpuQueueDispatchOptions};
 use crate::runtime::jobs::{self, activity};
 use anyhow::{bail, ensure, Context, Result};
@@ -116,7 +116,7 @@ pub(super) fn options(
 // be an IAM principal, so it never supplies the target or proves a machine.
 fn status(row: &Value) -> &'static str {
     match activity::activity_state(row) {
-        "ACTIVITY_TASK_STATE_SCHEDULED" => "queued",
+        "ACTIVITY_TASK_STATE_SCHEDULED" => GpuQueueStatus::Queued.as_str(),
         "ACTIVITY_TASK_STATE_STARTED"
             if row["identity"]
                 .as_str()
@@ -159,6 +159,11 @@ pub(super) fn receipt(row: &Value) -> Result<Value> {
     }
     if let Some(run) = row["science_run_id"].as_str().filter(|s| !s.is_empty()) {
         out["science_run_id"] = Value::from(run);
+        if out["status"] == GpuQueueStatus::Queued.as_str() {
+            if let Some(reason) = science::safe_waiting(ns, &row["waiting"]) {
+                out["waiting"] = Value::from(reason);
+            }
+        }
     }
     Ok(out)
 }
@@ -186,6 +191,9 @@ pub(super) async fn run(
         }
         if out["deduplicated"] == true {
             print!("  existing job");
+        }
+        if let Some(reason) = out["waiting"].as_str() {
+            print!("  waiting ({reason})");
         }
         println!();
     }
