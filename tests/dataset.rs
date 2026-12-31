@@ -240,3 +240,33 @@ fn a_remote_record_claims_nothing_that_was_not_measured() {
     assert!(help.contains("/v1/train/datasets"), "{help}");
     assert!(!help.contains("train/artifacts"), "{help}");
 }
+
+#[test]
+fn audit_is_mounted_with_its_exit_codes() {
+    let dir = workspace(true);
+    let path = dir.path();
+    std::fs::write(path.join("leak.jsonl"), ROW).unwrap();
+    let help = text(&run(path, &["dataset", "audit", "--help"]));
+    for verb in ["corpus", "contamination", "probes", "thresholds"] {
+        assert!(help.contains(verb), "{help}");
+    }
+    let items = "corpus/rows.jsonl";
+    let code = |args: &[&str]| run(path, args).status.code();
+    let against = |reference: &str| {
+        code(&[
+            "dataset",
+            "audit",
+            "contamination",
+            items,
+            "--against",
+            reference,
+        ])
+    };
+    assert_eq!(code(&["dataset", "audit", "corpus", items]), Some(0));
+    assert_eq!(against("leak.jsonl"), Some(1));
+    assert_eq!(code(&["dataset", "audit", "contamination", items]), Some(2));
+    assert_eq!(
+        code(&["dataset", "audit", "corpus", "absent.jsonl"]),
+        Some(2)
+    );
+}

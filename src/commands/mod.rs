@@ -21,6 +21,7 @@ pub mod data;
 pub mod doctor;
 pub mod engine;
 pub mod eval;
+pub mod exit;
 pub mod factory;
 pub mod forward;
 pub mod git;

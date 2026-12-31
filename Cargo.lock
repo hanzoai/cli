@@ -1658,6 +1658,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-audit"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "hanzo-cli"
 version = "8.6.11"
 dependencies = [
@@ -1677,6 +1688,7 @@ dependencies = [
  "fips204",
  "flate2",
  "futures-util",
+ "hanzo-audit",
  "hanzo-client",
  "hanzo-event",
  "hanzo-gen",

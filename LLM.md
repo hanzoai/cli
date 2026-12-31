@@ -1969,3 +1969,8 @@ corpus but never pass one. An undetected licence is recorded `unknown`, which
 `/v1/train/datasets`, and never sends a pass that was not measured.
 Still claiming a pass on the built-in sentences: `dataset filter`, `memory build`
 and `memory publish`; `memory build --from` still defaults a licence to apache-2.0.
+
+`hanzo dataset audit corpus|contamination|probes|thresholds` is `crates/audit`
+(its README is the contract: the `hanzo.audit/1` report, matching, limits, exit
+codes 0 clean, 1 finding, 2 not measured). It calls nothing remote. `cargo clippy`
+at the root does not lint member crates: `cargo clippy -p hanzo-audit --all-targets`.

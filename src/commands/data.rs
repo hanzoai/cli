@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::commands::exit::{audited, Exit};
 use crate::commands::product::{enc, Seam};
 use crate::commands::provenance::{
     collect_files, detect_spdx_license, hash_dataset_path, sha256_hex, validate_license,
@@ -31,22 +32,6 @@ pub const DEFAULT_EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
 pub const DEFAULT_NGRAM_SIZE: usize = 13;
 /// What a check says when it was given nothing to compare against.
 pub const NOT_MEASURED: &str = "not measured: no reference set";
-
-/// An outcome that ends the process with its own code: 1 for a finding, 2 for
-/// something that could not be measured.
-#[derive(Debug)]
-pub struct Exit {
-    pub code: u8,
-    pub message: String,
-}
-
-impl std::fmt::Display for Exit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Exit {}
 
 fn unmeasured(what: &str) -> anyhow::Error {
     Exit {
@@ -67,13 +52,19 @@ pub enum DataCommands {
     /// Inspect local workspace manifest, path, or remote `/v1/train/datasets/{name}` (counts, size, SHA-256, licenses, decontam)
     Inspect(DataInspectArgs),
     /// Verify SHA-256 integrity, SPDX license compliance, and 13-gram decontamination (fails closed on tamper or leak)
+    ///
+    /// `dataset audit contamination` is the measured form of the leak check.
     Verify(DataVerifyArgs),
     /// List locally registered datasets (or remote `/v1/train/datasets` with `--remote`)
     List(DataListArgs),
     /// Filter a corpus against sealed benchmarks (inverted-index 13-gram + TF-IDF gate) and emit clean JSONL or proof report
+    ///
+    /// `dataset audit contamination` is the measured form of the leak check.
     Filter(DataFilterArgs),
     /// Unpack, filter, and compile a corpus directly into a pure-Rust Hierarchical Memory (`.hmem` v1) bank
     Compile(DataCompileArgs),
+    /// Audit a corpus, its contamination, graders and pass thresholds by measurement
+    Audit(audit::command::Audit),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -975,6 +966,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             }
             Ok(())
         }
+        DataCommands::Audit(args) => audited(audit::command::run(args)),
         DataCommands::Compile(args) => {
             let cwd = std::env::current_dir()?;
             let rendered = corpus::execute(
