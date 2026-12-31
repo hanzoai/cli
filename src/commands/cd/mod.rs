@@ -2,11 +2,20 @@
 //!
 //! Covers the SQL-backed `/v1/cd` release engine (`status`, `gitops`, `deploy`, `releases`,
 //! `adopt`, `sync`, `upgrade`, `rollback`, `canary`, `gate`, `reconcile`, `diff`) shared cleanly
-//! with `hanzo universe` alongside the generated `/v1/cd/*` read commands absorbed onto `hanzo cd`
+//! with `guard`, `health`, `publish`, `pin`, `hooks`, `review`, `up` and `down`, alongside the generated `/v1/cd/*` read commands absorbed onto `hanzo cd`
 //! (`applications`, `clusters`, `health`, `live`, `projects`, `release`).
 //!
 //! Every control-plane request goes through `product::Seam` against `api.hanzo.ai`
 //! using the caller's IAM identity — zero direct kubeconfig or `:6443` access.
+
+pub mod ctl;
+pub mod guard;
+pub mod health;
+pub mod hooks;
+pub mod models;
+pub mod pin;
+pub mod publish;
+pub mod review;
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -21,7 +30,6 @@ use std::time::{Duration, Instant};
 
 use crate::commands::product::{envelope_error, Seam};
 use crate::commands::status::{opened, reason};
-use crate::commands::universe::{cd_publish, guard, health, pin};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
@@ -29,7 +37,7 @@ const HEALTH_ROUTE: &str = "/v1/cd/health";
 const PLANE_ROUTE: &str = "/v1/cd";
 const DEPLOY_ROUTE: &str = "/v1/cd/deploy";
 
-/// Arguments for `hanzo cd deploy` (and `hanzo universe deploy`).
+/// Arguments for `hanzo cd deploy`.
 ///
 /// Supports both front-door workload releases (`--kind image|fn|compose|chart|k8s` -> `POST /v1/cd/deploy`)
 /// and rapid GitOps publish/sync with health wait and optional `--auto-rollback`.
@@ -748,7 +756,7 @@ pub async fn gitops(cfg: &mut Config, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo cd deploy <name> ...` (and `hanzo universe deploy`) — front-door workload deploy
+/// `hanzo cd deploy <name> ...` — front-door workload deploy
 /// (`POST /v1/cd/deploy`) or rapid GitOps publish + sync + health wait + optional auto-rollback.
 pub async fn deploy(cfg: &mut Config, args: DeployArgs) -> Result<()> {
     if args.is_workload_release() {
@@ -1026,7 +1034,7 @@ pub(crate) async fn deploy_with_transport(
             "application": app,
             "revision": rev.as_deref().unwrap_or("HEAD"),
             "manifest": text,
-            "manifestSha256": cd_publish::sha256_hex(text.as_bytes()),
+            "manifestSha256": publish::sha256_hex(text.as_bytes()),
         });
         transport
             .request(Method::POST, &r_path, Some(body))
@@ -1107,7 +1115,7 @@ pub(crate) async fn deploy_with_transport(
     }
 }
 
-/// `hanzo cd upgrade` (and `hanzo universe upgrade`) — canary gate -> rollout -> health wait -> automatic rollback.
+/// `hanzo cd upgrade` (and `hanzo cd upgrade`) — canary gate -> rollout -> health wait -> automatic rollback.
 pub async fn upgrade(cfg: &mut Config, args: UpgradeArgs) -> Result<()> {
     let seam = open(cfg).await?;
     let transport = SeamTransport(&seam);
@@ -1303,7 +1311,7 @@ pub(crate) async fn upgrade_with_transport(
     })
 }
 
-/// `hanzo cd canary` (and `hanzo universe canary`) — native canary HTTP probe + CD health/diff check.
+/// `hanzo cd canary` — native canary HTTP probe + CD health/diff check.
 pub async fn canary(cfg: &mut Config, args: CanaryArgs) -> Result<()> {
     let seam = open(cfg).await?;
     let transport = SeamTransport(&seam);
@@ -1456,7 +1464,7 @@ async fn wait_for_app_healthy(
     }
 }
 
-/// `hanzo cd gate` (and `hanzo universe gate`) — unified native Rust pre/post/netpol CI/CD gate.
+/// `hanzo cd gate` — unified native Rust pre/post/netpol CI/CD gate.
 pub async fn gate(args: GateArgs) -> Result<()> {
     let report = run_gate(&args).await?;
     if args.json {

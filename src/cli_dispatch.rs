@@ -67,7 +67,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::K8s { args } => commands::k8s::run(args).await?,
         Commands::Shell { command } => commands::shell::run(&config, command).await?,
         Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
-        Commands::Universe(args) => commands::universe::run(&mut config, *args).await?,
         Commands::Auth { command } => {
             crate::cli_dispatch_extra::dispatch_auth(command, &mut config).await?
         }
@@ -392,7 +391,12 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
         return print_subcommand_help("cd");
     };
     match command {
-        CdCommands::Status { json } => commands::cd::status(config, json).await,
+        CdCommands::Status {
+            env: Some(env),
+            context,
+            json,
+        } => commands::cd::ctl::status(&env, context.as_deref(), json),
+        CdCommands::Status { json, .. } => commands::cd::status(config, json).await,
         CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
         CdCommands::Deploy(args) => commands::cd::deploy(config, *args).await,
         CdCommands::Releases { name, json } => commands::cd::releases(config, &name, json).await,
@@ -414,7 +418,16 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
             commands::cd::reconcile(config, source.as_deref(), json).await
         }
         CdCommands::Diff { app, json } => commands::cd::diff(config, &app, json).await,
-        CdCommands::Pin(args) => {
+        CdCommands::Pin(args) => commands::cd::pin::run(*args).await,
+        CdCommands::Guard(args) => commands::cd::guard::run(*args).await,
+        CdCommands::Health(args) => commands::cd::health::run(args).await,
+        CdCommands::Models(args) => commands::cd::models::run(config, *args).await,
+        CdCommands::Up(args) => commands::cd::ctl::up_env(*args),
+        CdCommands::Down(args) => commands::cd::ctl::down_env(*args),
+        CdCommands::Publish(args) => commands::cd::publish::run(config, *args).await,
+        CdCommands::Hooks(args) => commands::cd::hooks::run(args),
+        CdCommands::Review(args) => commands::cd::review::run(config, *args).await,
+        CdCommands::Verify(args) => {
             commands::release::run(config, commands::release::ReleaseCommands::PinCheck(args)).await
         }
         CdCommands::Checksums(args) => {

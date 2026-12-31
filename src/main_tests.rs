@@ -45,7 +45,6 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "k8s",
         "shell",
         "cloud",
-        "universe",
         "auth",
         "config",
         // 13 universal lifecycle verbs
@@ -172,6 +171,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "gpu",
         "deploy",
         "machines",
+        "universe",
     ] {
         assert!(
             merged.find_subcommand(gone).is_none(),
@@ -320,7 +320,7 @@ fn lifecycle_verbs_parse() {
     assert!(Cli::try_parse_from(["hanzo", "retry", "job-1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "inspect", "run-1", "--json"]).is_ok());
 
-    // Top-level symmetric `hanzo up` / `hanzo down`, `hanzo universe`, and rapid `hanzo cd` verbs parse cleanly.
+    // Top-level symmetric `hanzo up` / `hanzo down`, and `hanzo cd` verbs parse cleanly.
     for argv in [
         ["hanzo", "up"].as_slice(),
         ["hanzo", "up", "status"].as_slice(),
@@ -328,24 +328,21 @@ fn lifecycle_verbs_parse() {
         ["hanzo", "down"].as_slice(),
         ["hanzo", "down", "--vm"].as_slice(),
         ["hanzo", "down", "--all-workloads"].as_slice(),
-        ["hanzo", "universe", "guard", "--staged", "--json"].as_slice(),
-        ["hanzo", "universe", "health", "--timeout", "10", "--json"].as_slice(),
-        ["hanzo", "universe", "models", "--models", "zen5,enso"].as_slice(),
-        ["hanzo", "universe", "up", "devnet", "--dry-run"].as_slice(),
-        ["hanzo", "universe", "down", "devnet", "--dry-run"].as_slice(),
-        ["hanzo", "universe", "status", "all", "--json"].as_slice(),
-        ["hanzo", "universe", "cd-publish", "--dry-run", "--app", "cloud"].as_slice(),
-        ["hanzo", "universe", "deploy", "cloud", "--wait", "--auto-rollback"].as_slice(),
-        ["hanzo", "universe", "upgrade", "cloud", "--canary", "--auto-rollback"].as_slice(),
-        ["hanzo", "universe", "rollback", "cloud"].as_slice(),
-        ["hanzo", "universe", "canary", "cloud", "--url", "https://api.hanzo.ai/v1/health"].as_slice(),
-        ["hanzo", "universe", "gate", "--mode", "pre", "--json"].as_slice(),
-        ["hanzo", "universe", "pin", "--verify", "--offline"].as_slice(),
-        ["hanzo", "universe", "hooks", "--check"].as_slice(),
-        ["hanzo", "universe", "review", "--tier-only"].as_slice(),
+        ["hanzo", "cd", "guard", "--staged", "--json"].as_slice(),
+        ["hanzo", "cd", "health", "--timeout", "10", "--json"].as_slice(),
+        ["hanzo", "cd", "models", "--models", "zen5,enso"].as_slice(),
+        ["hanzo", "cd", "up", "devnet", "--dry-run"].as_slice(),
+        ["hanzo", "cd", "down", "devnet", "--dry-run"].as_slice(),
+        ["hanzo", "cd", "status", "all", "--json"].as_slice(),
+        ["hanzo", "cd", "publish", "--dry-run", "--app", "cloud"].as_slice(),
+        ["hanzo", "cd", "gate", "--mode", "pre", "--json"].as_slice(),
+        ["hanzo", "cd", "pin", "--verify", "--offline"].as_slice(),
+        ["hanzo", "cd", "hooks", "--check"].as_slice(),
+        ["hanzo", "cd", "review", "--tier-only"].as_slice(),
         ["hanzo", "cd", "deploy", "cloud", "--wait", "--auto-rollback"].as_slice(),
+        ["hanzo", "cd", "rollback", "cloud"].as_slice(),
         ["hanzo", "cd", "upgrade", "cloud", "--canary", "--auto-rollback"].as_slice(),
-        ["hanzo", "cd", "canary", "cloud"].as_slice(),
+        ["hanzo", "cd", "canary", "cloud", "--url", "https://api.hanzo.ai/v1/health"].as_slice(),
         ["hanzo", "cd", "gate", "--mode", "netpol"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} failed to parse");

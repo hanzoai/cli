@@ -1,8 +1,8 @@
-//! `hanzo universe hooks` — pure-Rust git hook installer (replaces `scripts/install-hooks.sh`).
+//! `hanzo cd hooks` — pure-Rust git hook installer (replaces `scripts/install-hooks.sh`).
 //!
 //! Writes minimal POSIX stubs that delegate 100% of logic to the native Rust
-//! `hanzo` binary (`exec hanzo universe guard --staged` and
-//! `exec hanzo universe guard --pre-push "$@"`).
+//! `hanzo` binary (`exec hanzo cd guard --staged` and
+//! `exec hanzo cd guard --pre-push "$@"`).
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -12,14 +12,14 @@ use std::process::Command;
 
 pub const PRE_COMMIT_STUB: &str = "\
 #!/bin/sh
-# Managed by `hanzo universe hooks` — pure-Rust security & invariant guard.
-exec hanzo universe guard --staged
+# Managed by `hanzo cd hooks` — pure-Rust security & invariant guard.
+exec hanzo cd guard --staged
 ";
 
 pub const PRE_PUSH_STUB: &str = "\
 #!/bin/sh
-# Managed by `hanzo universe hooks` — ZT-only Factory pre-push guard & audit log.
-exec hanzo universe guard --pre-push \"$1\" \"$2\"
+# Managed by `hanzo cd hooks` — ZT-only Factory pre-push guard & audit log.
+exec hanzo cd guard --pre-push \"$1\" \"$2\"
 ";
 
 #[derive(Args, Debug, Clone)]
@@ -50,9 +50,9 @@ pub fn run(args: HooksArgs) -> Result<()> {
 
     if args.check {
         let pc_ok = std::fs::read_to_string(&pre_commit_path)
-            .is_ok_and(|s| s.contains("hanzo universe guard --staged"));
+            .is_ok_and(|s| s.contains("hanzo cd guard --staged"));
         let pp_ok = std::fs::read_to_string(&pre_push_path)
-            .is_ok_and(|s| s.contains("hanzo universe guard --pre-push"));
+            .is_ok_and(|s| s.contains("hanzo cd guard --pre-push"));
         let report = HooksReport {
             hooks_dir: hooks_dir.display().to_string(),
             pre_commit: pre_commit_path.display().to_string(),
@@ -67,7 +67,7 @@ pub fn run(args: HooksArgs) -> Result<()> {
             println!("hooks missing or outdated in {}", report.hooks_dir);
         }
         if !report.installed {
-            bail!("git hooks not installed — run `hanzo universe hooks`");
+            bail!("git hooks not installed — run `hanzo cd hooks`");
         }
         return Ok(());
     }
@@ -87,7 +87,7 @@ pub fn run(args: HooksArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "installed: pre-commit (hanzo universe guard --staged), pre-push (hanzo universe guard --pre-push) in {}",
+            "installed: pre-commit (hanzo cd guard --staged), pre-push (hanzo cd guard --pre-push) in {}",
             report.hooks_dir
         );
     }
@@ -144,8 +144,8 @@ mod tests {
 
         let pc = std::fs::read_to_string(dir.path().join(".git/hooks/pre-commit")).unwrap();
         let pp = std::fs::read_to_string(dir.path().join(".git/hooks/pre-push")).unwrap();
-        assert!(pc.contains("exec hanzo universe guard --staged"));
-        assert!(pp.contains("exec hanzo universe guard --pre-push"));
+        assert!(pc.contains("exec hanzo cd guard --staged"));
+        assert!(pp.contains("exec hanzo cd guard --pre-push"));
 
         run(HooksArgs {
             root: dir.path().to_path_buf(),
