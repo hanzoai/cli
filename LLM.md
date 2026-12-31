@@ -1963,3 +1963,7 @@ local command of that name (the local verb wins a clash).
 `agent` and `compute` are gone as groups; `autopilot` and `monitor` are top
 level, and the generated `/v1/agent` and `/v1/compute` operations sit under `cloud`.
 
+
+`universe` is gone: its tools are `cd` verbs (`cd guard|health|models|publish|pin|
+hooks|review|up|down`, `cd status <env>`; the commit SHA check is `cd verify`).
+Sign in and out with `login` and `logout`; `auth` keeps the identity verbs.
