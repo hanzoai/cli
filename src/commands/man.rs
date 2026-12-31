@@ -9,7 +9,7 @@ use colored::Colorize;
 
 pub const CANONICAL_NOUNS: &[&str] = &[
     "dev", "console", "factory", "git", "ci", "cd", "science", "zoo", "model", "dataset",
-    "memory", "mcp", "bot", "inbox", "prompt", "rsi", "compute", "devices", "gpus", "vm",
+    "memory", "mcp", "bot", "inbox", "prompt", "rsi", "autopilot", "monitor", "devices", "gpus", "vm",
     "runner", "sandbox", "k8s", "shell", "cloud", "universe", "auth", "config",
 ];
 
@@ -222,7 +222,7 @@ mod tests {
             hand.find_subcommand("link").is_some(),
             "top-level `hanzo link` must be present"
         );
-        for name in ["compute", "devices"] {
+        for name in ["devices"] {
             let cmd = hand.find_subcommand(name).expect("command exists");
             assert!(
                 cmd.find_subcommand("link").is_none(),

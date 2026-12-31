@@ -1,12 +1,11 @@
 //! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
 
-use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
-use crate::{commands, config, iam, runtime};
+use crate::{commands, config, runtime};
 use crate::{
-    AgentCommands, AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
-    CloudCommands, Commands, ComputeCommands, ConfigCommands, GitCommands, HostCommands,
+    AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
+    CloudCommands, Commands, ConfigCommands, GitCommands, HostCommands,
     LinkCommands,
     MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
     UpCommands, ValidateCommands, WalletCommands,
@@ -31,7 +30,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
     match command {
         // ── 15 Canonical Nouns ───────────────────────────────────────────────
         Commands::Dev(args) => {
-            commands::dev::session(&mut config, (*args).dev("hanzo dev")?, Target::Repo).await?
+            commands::dev::session(&mut config, (*args).dev("hanzo dev")?).await?
         }
         Commands::Console(args) => commands::console::run(args).await?,
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
@@ -51,13 +50,13 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
         Commands::Dataset { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
-        Commands::Agent { command } => dispatch_agent(command, &mut config).await?,
+        Commands::Autopilot(args) => dispatch_autopilot(args, &mut config).await?,
         Commands::Mcp { command, args } => commands::mcp::run(command, args)?,
         Commands::Bot { command } => dispatch_bot(command, &config).await?,
         Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
         Commands::Prompt(args) => commands::prompt::run(args).await?,
         Commands::Rsi(args) => commands::forward::rsi(args).await?,
-        Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
+        Commands::Monitor(args) => commands::monitor::run(&args).await?,
         Commands::Devices(args) => commands::machines::run(&mut config, args).await?,
         Commands::Gpus(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
@@ -425,13 +424,27 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
     }
 }
 
-async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> Result<()> {
-    match command {
-        AgentCommands::Autopilot(args) => commands::forward::autopilot(args).await,
-        AgentCommands::Desktop(args) => {
-            commands::dev::session(config, *args, Target::Desktop).await
+/// The engine verbs run in `hanzo-gen`; the rest are `/v1/autopilot`.
+async fn dispatch_autopilot(
+    args: commands::cloud_os::AutopilotArgs,
+    config: &mut config::Config,
+) -> Result<()> {
+    use commands::cloud_os::AutopilotCommand as A;
+    let (verb, rest) = match args.command {
+        Some(A::Decontam(f)) => ("decontam", f),
+        Some(A::CacheKey(f)) => ("cache-key", f),
+        Some(A::VerifyBudget(f)) => ("verify-budget", f),
+        Some(A::Schema(f)) => ("schema", f),
+        command => {
+            let args = commands::cloud_os::AutopilotArgs {
+                command,
+                json: args.json,
+            };
+            return commands::cloud_os::run_autopilot(config, args).await;
         }
-    }
+    };
+    let args = std::iter::once(verb.to_string()).chain(rest.args).collect();
+    commands::forward::autopilot(commands::forward::Forward { args }).await
 }
 
 async fn dispatch_bot(command: BotCommands, config: &config::Config) -> Result<()> {
@@ -453,24 +466,13 @@ async fn dispatch_bot(command: BotCommands, config: &config::Config) -> Result<(
     }
 }
 
-async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config) -> Result<()> {
-    match command {
-        ComputeCommands::Monitor(args) => commands::monitor::run(&args).await,
-        ComputeCommands::Beat => {
-            let host = commands::dev::Store::host(config.clone());
-            hanzo_gen::target::present(host, &hanzo_gen::Root::need()?, iam::paths::DEFAULT_BRAND)
-                .await
-        }
-    }
-}
-
 async fn dispatch_sandbox(
     command: Option<SandboxCommands>,
     config: &mut config::Config,
 ) -> Result<()> {
     match command {
         Some(SandboxCommands::Run(args)) => {
-            commands::dev::session(config, *args, Target::Repo).await
+            commands::dev::session(config, *args).await
         }
         Some(SandboxCommands::Exec {
             vm,
@@ -977,7 +979,6 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Post(args) => commands::channels::run_post(config, args).await,
         CloudCommands::Plugins(args) => commands::cloud_os::run_plugins(config, args).await,
         CloudCommands::Sync(args) => commands::cloud_os::run_sync(config, args).await,
-        CloudCommands::Autopilot(args) => commands::cloud_os::run_autopilot(config, args).await,
         CloudCommands::NetworkReconcile(args) => {
             commands::network_reconcile::run(config, args).await
         }

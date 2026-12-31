@@ -8,7 +8,7 @@
 //!
 //! The routes are served (hanzo-inc/cloud f5831678ae) and not yet in the document
 //! `spec/cloud.json` pins, so their urls are built from the origin, as `unpublish`
-//! does; the next re-pin makes `hanzo agent targets folders` too.
+//! does; the next re-pin makes `hanzo cloud agent targets folders` too.
 
 use super::network::url_id;
 use super::Caller;

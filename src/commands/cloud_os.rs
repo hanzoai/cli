@@ -1,8 +1,9 @@
 //! Canonical Hanzo Cloud Business OS commands (HIP-1505):
 //! - `hanzo cloud plugins` (`/v1/plugins`: list, create, get, tools, discover, call, delete)
 //! - `hanzo cloud sync` (`/v1/sync`: list --refresh, get --refresh, create, update, run, webhook, delete)
-//! - `hanzo cloud autopilot` (`/v1/autopilot`: rules, compile, compile-flow, flows, runs)
+//! - `hanzo autopilot` (`/v1/autopilot`: rules, compile, compile-flow, flows, runs)
 
+use super::forward::Forward;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -611,7 +612,7 @@ pub async fn run_sync(cfg: &mut Config, args: SyncArgs) -> Result<()> {
     emit(&val)
 }
 
-// ── `hanzo cloud autopilot` (`/v1/autopilot`) ────────────────────────────────
+// ── `hanzo autopilot` (`/v1/autopilot`) ────────────────────────────────
 
 #[derive(Args, Debug, Clone)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -626,6 +627,18 @@ pub struct AutopilotArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AutopilotCommand {
+    /// Verify decontamination and split disjointness of a dev and a reserved set
+    #[command(disable_help_flag = true)]
+    Decontam(Forward),
+    /// Digest the 7-tuple key of a surgical evaluation
+    #[command(name = "cache-key", disable_help_flag = true)]
+    CacheKey(Forward),
+    /// Validate a budget and protocol configuration, failing closed
+    #[command(name = "verify-budget", disable_help_flag = true)]
+    VerifyBudget(Forward),
+    /// Print the `surgical-1by1-autopilot-v1` protocol schema
+    #[command(disable_help_flag = true)]
+    Schema(Forward),
     /// Manage declarative IFTTT autopilot rules (`/v1/autopilot/rules`)
     Rules {
         #[command(subcommand)]
@@ -746,6 +759,12 @@ pub(crate) async fn run_autopilot_with_seam(seam: &Seam, args: AutopilotArgs) ->
                     .await
             }
         },
+        Some(
+            AutopilotCommand::Decontam(_)
+            | AutopilotCommand::CacheKey(_)
+            | AutopilotCommand::VerifyBudget(_)
+            | AutopilotCommand::Schema(_),
+        ) => unreachable!("the engine verbs dispatch to hanzo-gen"),
         Some(AutopilotCommand::Compile { data, file, .. }) => {
             let body = load_json_input(data.as_deref(), file.as_ref())?;
             seam.send_json(
@@ -865,9 +884,9 @@ mod tests {
             &["hanzo", "cloud", "sync", "get", "syn_1", "--refresh"][..],
             &["hanzo", "cloud", "sync", "run", "syn_1"][..],
             &["hanzo", "cloud", "sync", "webhook", "--kind", "drive", "--provider", "google-drive", "--source-event-id", "ev_1"][..],
-            &["hanzo", "cloud", "autopilot", "rules", "list"][..],
-            &["hanzo", "cloud", "autopilot", "compile", "--data", r#"{"name":"r1","if":{},"then":[]}"#][..],
-            &["hanzo", "cloud", "autopilot", "compile-flow", "flw_1"][..],
+            &["hanzo", "autopilot", "rules", "list"][..],
+            &["hanzo", "autopilot", "compile", "--data", r#"{"name":"r1","if":{},"then":[]}"#][..],
+            &["hanzo", "autopilot", "compile-flow", "flw_1"][..],
             &["hanzo", "cloud", "post", "channels"][..],
             &["hanzo", "cloud", "post", "update", "pst_1", "--content", "updated"][..],
         ] {

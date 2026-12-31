@@ -158,15 +158,6 @@ pub fn profile(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// What a session is pointed at. The ONLY thing that ever differed between
-/// `hanzo dev` and the old `agent run --mode desktop`, now carried as a value
-/// instead of a second command with its own flag.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    Repo,
-    Desktop,
-}
-
 /// Extract the non-empty prompt text from a coding-session invocation, ignoring
 /// a bare leading `dev` backend operand when no explicit backend flag was given.
 fn session_prompt(args: &SessionArgs) -> String {
@@ -200,7 +191,6 @@ fn session_prompt(args: &SessionArgs) -> String {
 /// non-daemon backends, profiles, and cloud/server modes.
 pub(crate) fn should_route_to_hanzod(
     args: &SessionArgs,
-    target: Target,
     hanzod_available: bool,
 ) -> bool {
     if args.remote.daemon {
@@ -211,7 +201,6 @@ pub(crate) fn should_route_to_hanzod(
     }
     if args.remote.no_daemon
         || !hanzod_available
-        || target == Target::Desktop
         || args.remote.cloud_execution
         || args.remote.teleport.is_some()
         || args.remote.serve
@@ -286,7 +275,7 @@ pub(crate) fn resolve_auto_learn_url(
 ///
 /// Do not add a second launcher for a new spelling: add the spelling to
 /// `select` and let it land here like the rest.
-pub async fn session(config: &mut Config, mut args: SessionArgs, target: Target) -> Result<()> {
+pub async fn session(config: &mut Config, mut args: SessionArgs) -> Result<()> {
     if args.remote.debug {
         std::env::set_var("HANZO_DEBUG", "1");
         if std::env::var_os("RUST_LOG").is_none() {
@@ -354,7 +343,7 @@ pub async fn session(config: &mut Config, mut args: SessionArgs, target: Target)
     } else {
         super::daemon::is_available().await
     };
-    if should_route_to_hanzod(&args, target, hanzod_available) {
+    if should_route_to_hanzod(&args, hanzod_available) {
         let session_id = args.remote.daemon_session.or(args.local.resume);
         let effort = args.local.effort.or(configured_effort);
         if prompt.is_empty() {
@@ -380,7 +369,7 @@ pub async fn session(config: &mut Config, mut args: SessionArgs, target: Target)
         .await;
     }
     if args.remote.cloud_execution || args.remote.teleport.is_some() {
-        return super::cloud_sessions::run(config, args, target == Target::Desktop).await;
+        return super::cloud_sessions::run(config, args).await;
     }
     let _ = super::prompt::ensure_installed_prompt();
     onboarding::first_run(config, paths::DEFAULT_BRAND).await;
@@ -399,11 +388,6 @@ pub async fn session(config: &mut Config, mut args: SessionArgs, target: Target)
                 hanzo_gen::warn(&format!("project learning initialization skipped: {e}"));
             }
         }
-    }
-    if target == Target::Desktop {
-        // The browser/computer tools ARE how an agent drives a desktop, so this
-        // target cannot run without them and never inherits a persisted opt-out.
-        opts.mcp = true;
     }
     hanzo_gen::run(Store::host(config.clone()), opts).await
 }
@@ -464,54 +448,40 @@ mod network_tests {
         // never dropping into `daemon::run_interactive`, even when `hanzod` is running.
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo"]),
-            Target::Repo,
             false
         ));
         assert!(!should_route_to_hanzod(
-            &parse(&["hanzo"]),
-            Target::Desktop,
-            true
-        ));
-        assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--model", "zen6"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--dev", "--model", "zen6"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "dev"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "   "]),
-            Target::Repo,
             true
         ));
 
         // Explicit `--daemon` always routes to `hanzod` (interactive REPL or turn).
         assert!(should_route_to_hanzod(
             &parse(&["hanzo", "--daemon"]),
-            Target::Repo,
             false
         ));
         assert!(should_route_to_hanzod(
             &parse(&["hanzo", "--daemon"]),
-            Target::Repo,
             true
         ));
         assert!(should_route_to_hanzod(
             &parse(&["hanzo", "--daemon", "Create smoke.py"]),
-            Target::Repo,
             false
         ));
 
@@ -519,47 +489,38 @@ mod network_tests {
         // or targeting an explicit non-dev backend / profile / cloud mode.
         assert!(should_route_to_hanzod(
             &parse(&["hanzo", "--model", "zen6", "Create smoke.py"]),
-            Target::Repo,
             true
         ));
         assert!(should_route_to_hanzod(
             &parse(&["hanzo", "--dev", "--model", "zen6", "Create smoke.py"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--model", "zen6", "Create smoke.py"]),
-            Target::Repo,
             false
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--profile", "minimal", "Create smoke.py"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--claude", "fix it"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--backend", "codex", "fix it"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "claude", "fix it"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--cloud", "fix it"]),
-            Target::Repo,
             true
         ));
         assert!(!should_route_to_hanzod(
             &parse(&["hanzo", "--no-daemon", "Create smoke.py"]),
-            Target::Repo,
             true
         ));
     }
