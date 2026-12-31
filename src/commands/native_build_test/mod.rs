@@ -5,7 +5,7 @@
 //! (`go1.27.1` + `-race`), C++ (`cmake -G Ninja` + `ctest`), TypeScript
 //! (pure `bun build` / `bun test` + `--strict-native`), Python (`uv build` /
 //! `uv run pytest`), pure-Rust `HIPs/` & `ZIPs/` spec corpus validation,
-//! BuildKit container delegation, and `--cloud` (`POST /v1/build`, `POST /v1/test`).
+//! and native Factory runner VM builds (`POST /v1/build`, `POST /v1/test`).
 
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
@@ -16,9 +16,9 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 mod specs;
-mod toolchains;
 #[cfg(test)]
 mod tests;
+mod toolchains;
 
 pub use specs::validate_spec_corpus;
 #[cfg(test)]
@@ -114,7 +114,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Build a container image with BuildKit inside `hanzo-vm`
+    /// Submit a container image build to Hanzo Factory runner VMs (`POST /v1/build`)
     #[arg(long)]
     pub image: bool,
 
@@ -150,55 +150,28 @@ pub struct BuildArgs {
     #[arg(short = 't', long = "tag", value_name = "REF")]
     pub tags: Vec<String>,
 
-    /// Push the container image to its registry
+    /// Push the container image to its registry (always enabled on Factory `/v1/build`)
     #[arg(long)]
     pub push: bool,
-
-    /// Write the container image to FILE as an OCI archive
-    #[arg(short, long, value_name = "FILE")]
-    pub output: Option<PathBuf>,
 
     /// Target container platforms, e.g. linux/amd64,linux/arm64
     #[arg(long, value_delimiter = ',')]
     pub platform: Vec<String>,
-
-    /// A container build argument (repeatable)
-    #[arg(long = "build-arg", value_name = "KEY=VALUE")]
-    pub build_args: Vec<String>,
-
-    /// A secret for `RUN --mount=type=secret`: id=NAME,env=VAR or id=NAME,src=FILE
-    #[arg(long, value_name = "SPEC")]
-    pub secret: Vec<String>,
-
-    /// CPUs for the BuildKit microVM
-    #[arg(long)]
-    pub cpus: Option<u32>,
-
-    /// Memory for the BuildKit microVM, in MB
-    #[arg(long)]
-    pub memory: Option<u64>,
-
-    /// Disk for the BuildKit microVM, in MB
-    #[arg(long)]
-    pub disk_size: Option<u64>,
 }
 
 impl BuildArgs {
-    pub fn wants_container_or_web(&self) -> bool {
+    pub fn wants_container(&self) -> bool {
         self.image
-            || self.web
-            || self.cloud
             || self.file.is_some()
             || !self.tags.is_empty()
             || self.push
-            || self.output.is_some()
             || !self.platform.is_empty()
-            || !self.build_args.is_empty()
-            || !self.secret.is_empty()
-            || self
-                .target
-                .as_deref()
-                .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "container" | "docker" | "image"))
+            || self.target.as_deref().is_some_and(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "container" | "docker" | "image"
+                )
+            })
     }
 }
 
@@ -263,7 +236,8 @@ pub struct TestArgs {
 
 /// Detect all native project targets in `root`.
 /// Container (`Dockerfile`) is intentionally excluded from default detection and
-/// only activated when container/BuildKit flags are explicitly passed to `hanzo build`.
+/// always submitted to Hanzo Factory runner VMs (`POST /v1/build`) when container
+/// flags are passed to `hanzo build`.
 pub fn detect_targets(root: &Path) -> Vec<TargetKind> {
     let mut out = Vec::new();
     if root.join("Cargo.toml").is_file() {
@@ -292,20 +266,44 @@ pub fn detect_targets(root: &Path) -> Vec<TargetKind> {
 
 /// Entry point for `hanzo build`.
 pub async fn run_build(config: &mut Config, args: BuildArgs) -> Result<()> {
-    if args.cloud {
-        if (args.image || args.file.is_some() || !args.platform.is_empty())
-            && !args.tags.is_empty()
-        {
-            return commands::factory::build(
+    if args.web {
+        crate::commands::dev_server::run_static_build(&args.path)?;
+        return Ok(());
+    }
+
+    if args.wants_container() {
+        if args.cloud && args.tags.is_empty() && !args.image && args.file.is_none() {
+            let lang = args.lang.as_deref().or(args.target.as_deref());
+            return commands::project::run_cloud_build(
                 config,
-                &args.path,
-                args.file.as_deref(),
-                &args.tags[0],
-                &args.platform,
-                args.json,
+                commands::project::CloudBuildRequest {
+                    dir: &args.path,
+                    repo: args.repo.as_deref(),
+                    git_ref: args.git_ref.as_deref(),
+                    lang,
+                    kind: args.kind.as_deref(),
+                    tag: None,
+                    json: args.json,
+                },
             )
             .await;
         }
+        return commands::build::run(
+            config,
+            commands::build::Args {
+                context: args.path,
+                file: args.file,
+                tags: args.tags,
+                push: args.push,
+                platform: args.platform,
+                web: false,
+                json: args.json,
+            },
+        )
+        .await;
+    }
+
+    if args.cloud {
         let lang = args.lang.as_deref().or(args.target.as_deref());
         return commands::project::run_cloud_build(
             config,
@@ -319,34 +317,6 @@ pub async fn run_build(config: &mut Config, args: BuildArgs) -> Result<()> {
                 json: args.json,
             },
         )
-        .await;
-    }
-
-    if args.wants_container_or_web() {
-        let stage_target = args.target.clone().filter(|t| {
-            !matches!(
-                t.to_ascii_lowercase().as_str(),
-                "container" | "docker" | "image"
-            )
-        });
-        let cpus = args
-            .cpus
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() as u32));
-        return commands::build::run(commands::build::Args {
-            context: args.path,
-            file: args.file,
-            tags: args.tags,
-            push: args.push,
-            output: args.output,
-            platform: args.platform,
-            build_args: args.build_args,
-            target: stage_target,
-            secret: args.secret,
-            cpus,
-            memory: args.memory.unwrap_or(8192),
-            disk_size: args.disk_size.unwrap_or(32768),
-            web: args.web,
-        })
         .await;
     }
 
@@ -635,4 +605,3 @@ fn emit_receipt(receipt: &NativeRunReceipt, json: bool) -> Result<()> {
     }
     Ok(())
 }
-
