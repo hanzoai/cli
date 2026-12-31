@@ -555,7 +555,7 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
             })
             .to_string(),
         ),
-        ("GET", "/v1/zoo/release-index") => (
+        ("GET", "/v1/zoo/releases") => (
             "application/json",
             json!({
                 "visibility": "public",
@@ -690,7 +690,7 @@ fn parses_all_18_zoo_subcommands_and_global_flags() {
             "--fencing-token", "8", "--holder", "worker-1", "--track", "ptq1_0", "--force", "--org", "hanzo",
         ],
         &[
-            "hanzo", "zoo", "release-index", "--species", "zen", "--family", "zen",
+            "hanzo", "zoo", "releases", "--species", "zen", "--family", "zen",
             "--confirmed", "true", "--include-private",
         ],
         &[
@@ -820,8 +820,8 @@ async fn end_to_end_cli_executes_every_read_write_and_zap_replay_endpoint() {
             "Lease released",
         ),
         (
-            &["hanzo", "zoo", "release-index", "--species", "zen", "--confirmed", "true", "--include-private"],
-            "SPECIES/GEN",
+            &["hanzo", "zoo", "releases", "--species", "zen", "--confirmed", "true", "--include-private"],
+            "Zoo Releases",
         ),
         (
             &[
@@ -932,9 +932,9 @@ async fn end_to_end_cli_executes_every_read_write_and_zap_replay_endpoint() {
     assert_eq!(release_body["fencing_token"], json!(8));
     assert_eq!(release_body["track"], json!("ptq1_0"));
 
-    // Verify release-index, audit, and confirm.
+    // Verify releases, audit, and confirm.
     assert_eq!(reqs[21].method, "GET");
-    assert_eq!(reqs[21].target, "/v1/zoo/release-index?species=zen&confirmed=true&org=hanzo&include_private=true");
+    assert_eq!(reqs[21].target, "/v1/zoo/releases?species=zen&confirmed=true&org=hanzo&include_private=true");
 
     assert_eq!(reqs[22].method, "POST");
     assert_eq!(reqs[22].target, "/v1/zoo/families/zen/generations/zen7/audits");

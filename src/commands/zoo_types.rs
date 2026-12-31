@@ -476,7 +476,7 @@ pub enum ZooCommand {
     /// List cryptographic audit & gate receipts, or inspect receipts for one ID (`GET /v1/zoo/receipts[/{id}]`)
     Receipts(Box<ZooReceiptsArgs>),
 
-    /// List release matrix & certified releases (`GET /v1/zoo/releases` / `/v1/zoo/release-index`)
+    /// List release matrix & certified releases (`GET /v1/zoo/releases`)
     Releases(Box<ZooReleasesArgs>),
 
     /// List Open Intelligence hypotheses, or inspect one by ID (`GET /v1/zoo/hypotheses[/{id}]`)
@@ -793,19 +793,6 @@ pub enum ZooCommand {
         force: bool,
     },
 
-    /// Per-weight Release Audit Matrix across the lineage (`GET /v1/zoo/release-index`)
-    #[command(name = "release-index")]
-    ReleaseIndex {
-        /// Filter by canonical species ID
-        #[arg(long, value_name = "SPECIES")]
-        species: Option<String>,
-        /// Filter by family ID
-        #[arg(long, value_name = "FAMILY")]
-        family: Option<String>,
-        /// Filter by human confirmation state (`true` or `false`)
-        #[arg(long, value_name = "BOOL")]
-        confirmed: Option<bool>,
-    },
 
     /// Record a per-weight release audit artifact (`POST /v1/zoo/families/{species}/generations/{gen}/audits`)
     Audit {

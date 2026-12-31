@@ -81,6 +81,10 @@ pub const CURATED: &[Curated] = &[
     },
 ];
 
+/// Served operations that get no command, because another command is their one
+/// spelling: `hanzo zoo releases` is the release matrix.
+pub const OMITTED: &[(&str, &str)] = &[("GET", "/v1/zoo/release-index")];
+
 /// The entry deciding this product, if it is curated at all.
 pub fn curated(product: &str) -> Option<&'static Curated> {
     CURATED.iter().find(|c| c.product == product)

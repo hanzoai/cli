@@ -706,35 +706,6 @@ async fn clean_error_handling_for_401_404_and_5xx_and_live_fallbacks() {
                 "application/json",
                 json!({"error": "event bus offline"}).to_string(),
             ),
-            // Fallback check: /v1/zoo/releases -> 404 falls back cleanly to /v1/zoo/release-index.
-            "/v1/zoo/releases" => (
-                404,
-                "application/problem+json",
-                json!({"detail": "Not Found"}).to_string(),
-            ),
-            "/v1/zoo/release-index" => (
-                200,
-                "application/json",
-                json!({
-                    "visibility": "public",
-                    "total": 1,
-                    "summary": {"total": 1, "confirmed": 1, "unconfirmed": 0, "hf_matched": 1},
-                    "data": [{
-                        "species": "zen",
-                        "generation": "zen7",
-                        "artifact": "bf16:zenlm/zen7-35b-a3b",
-                        "format": "BF16",
-                        "hf_repo": "zenlm/zen7-35b-a3b",
-                        "sha256": "deadbeef99",
-                        "hf_match": true,
-                        "gates_passed": 12,
-                        "gates_total": 12,
-                        "confirmed": true,
-                        "confirmed_by": "z"
-                    }]
-                })
-                .to_string(),
-            ),
             _ => (404, "application/json", json!({"detail": "not found"}).to_string()),
         }
     })
@@ -764,15 +735,7 @@ async fn clean_error_handling_for_401_404_and_5xx_and_live_fallbacks() {
     let s500 = format!("{err500:#}");
     assert!(s500.contains("500") && s500.contains("event bus offline"), "{s500}");
 
-    // 4. Fallback on 404: `releases` -> `/v1/zoo/release-index`.
-    let mut rel_buf = Vec::new();
-    execute(&client, parse_zoo(&["hanzo", "zoo", "releases"]), &mut rel_buf)
-        .await
-        .unwrap();
-    let rel_text = String::from_utf8(rel_buf).unwrap();
-    assert!(rel_text.contains("Release Audit Matrix") && rel_text.contains("zenlm/zen7-35b-a3b"), "{rel_text}");
-
-    // 5. 503 on REST (after retry exhaustion -> clean 503 Server Error).
+    // 4. 503 on REST (after retry exhaustion -> clean 503 Server Error).
     // Spawn a dedicated 503 server that handles all retry attempts cleanly.
     let (base503, _) = spawn_router(4, |_req| {
         (
