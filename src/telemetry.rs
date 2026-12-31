@@ -125,6 +125,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Bot { .. } => "bot",
         Commands::Inbox(..) => "inbox",
         Commands::Prompt(..) => "prompt",
+        Commands::Gen(..) => "gen",
         Commands::Rsi(..) => "rsi",
         Commands::Monitor(_) => "monitor",
         Commands::Devices(..) => "devices",

@@ -1831,6 +1831,20 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["gen"],
+            "Run a prompt or a session on Hanzo's own harness",
+            obj_schema(
+                json!({
+                    "task": { "type": "string" },
+                    "model": { "type": "string" }
+                }),
+                &[],
+            ),
+            &["dev:write"],
+            true,
+            true,
+        ),
+        builtin(
             &["rsi"],
             "Run or inspect recursive self-improvement evaluation matrices",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),

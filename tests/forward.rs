@@ -1,4 +1,5 @@
-//! `hanzo rsi`, `hanzo wsp`, `hanzo autopilot` and `hanzo eval run`: the binary hands its
+//! `hanzo gen`, `hanzo rsi`, `hanzo model edit`, `hanzo autopilot` and
+//! `hanzo science eval run`: the binary hands its
 //! arguments to `hanzo-gen` unchanged, so what a user reads and is refused is Gen's.
 
 use std::process::{Command, Output};
@@ -33,6 +34,15 @@ fn refused(o: &Output) -> String {
         String::from_utf8_lossy(&o.stdout)
     );
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn gen_is_the_harness_by_either_name() {
+    let help = out(&hanzo(&["gen", "--help"]));
+    assert!(help.contains("gen app-server"), "{help}");
+    assert_eq!(help, out(&hanzo(&["harness", "--help"])));
+    let err = refused(&hanzo(&["gen", "eval", "run", "--mock", "--max-steps", "0"]));
+    assert!(err.contains("--max-steps"), "{err}");
 }
 
 #[test]

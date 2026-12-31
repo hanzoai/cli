@@ -1,4 +1,4 @@
-//! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
+//! Top-level `Commands` dispatcher for the Hanzo CLI.
 
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
@@ -63,6 +63,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Bot { command } => dispatch_bot(command, &config).await?,
         Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
         Commands::Prompt(args) => commands::prompt::run(args).await?,
+        Commands::Gen(args) => Box::pin(commands::forward::harness(args, config)).await?,
         Commands::Rsi(args) => commands::forward::rsi(args).await?,
         Commands::Monitor(args) => commands::monitor::run(&args).await?,
         Commands::Devices(args) => commands::machines::run(&mut config, args).await?,

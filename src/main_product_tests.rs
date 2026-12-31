@@ -322,6 +322,8 @@ fn mcp_rsi_bot_inbox_prompt_are_top_level() {
         ["hanzo", "mcp", "doctor", "--fix"].as_slice(),
         ["hanzo", "mcp", "install", "all", "--dry-run"].as_slice(),
         ["hanzo", "autopilot", "schema"].as_slice(),
+        ["hanzo", "gen", "fix the test"].as_slice(),
+        ["hanzo", "harness", "exec", "--json", "hi"].as_slice(),
         ["hanzo", "rsi", "matrix", "--json"].as_slice(),
         ["hanzo", "bot", "status"].as_slice(),
         ["hanzo", "inbox", "list", "--json"].as_slice(),

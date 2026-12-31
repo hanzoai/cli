@@ -1,8 +1,11 @@
-//! `hanzo rsi`, `hanzo wsp`, `hanzo autopilot`: the argument list goes unchanged to the
-//! `hanzo-gen` entry point of the same name. Parsing, help text and every refusal are Gen's.
+//! `hanzo gen`, `hanzo rsi`, `hanzo model edit` and `hanzo autopilot`: the argument list
+//! goes unchanged to `hanzo-gen`. Parsing, help text and every refusal are Gen's.
 
 use anyhow::{Context, Result};
 use clap::Args;
+
+use crate::commands::dev::Store;
+use crate::config::Config;
 
 #[derive(Debug, Clone, Args)]
 pub struct Forward {
@@ -12,6 +15,13 @@ pub struct Forward {
 
 fn here() -> Result<std::path::PathBuf> {
     std::env::current_dir().context("resolving current working directory")
+}
+
+/// The `gen` program, signed in as this CLI is.
+pub async fn harness(f: Forward, config: Config) -> Result<()> {
+    let argv = std::iter::once("gen".to_string()).chain(f.args).collect();
+    let host = async move { Store::host(config) };
+    hanzo_gen::cli::run(argv, hanzo_gen::Root::user(), host).await
 }
 
 pub async fn rsi(f: Forward) -> Result<()> {

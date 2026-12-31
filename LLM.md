@@ -41,9 +41,10 @@ brand a session runs as. Below,
 rev bump here; `[patch."https://github.com/hanzoai/cli"]` resolves Gen's `hanzo-client`
 to `crates/client`, so one copy links.
 
-`hanzo rsi`, `hanzo wsp`, `hanzo autopilot` and `hanzo eval run|suites|results|inspect|bench|fhe-keygen`
-are pass-throughs: `commands/forward.rs` and `commands/eval.rs` hand the argument list,
-unparsed, to `hanzo_gen::{rsi,wsp,autopilot}::cli::run_argv` and
+`hanzo gen` (alias `harness`), `hanzo rsi`, `hanzo model edit`, `hanzo autopilot` and
+`hanzo science eval run|suites|results|inspect|bench|fhe-keygen` are pass-throughs:
+`commands/forward.rs` and `commands/eval.rs` hand the argument list, unparsed, to
+`hanzo_gen::cli::run`, `hanzo_gen::{rsi,wsp,autopilot}::cli::run_argv` and
 `hanzo_gen::embedded::minimal::cli::run`. Parsing, `--help` and every refusal are Gen's; the
 CLI decides nothing (`tests/forward.rs`, `main_product_tests.rs`). A measured run (`eval run`,
 `rsi run`) names the engine's own URL and the base model it must serve, `--engine-url` with

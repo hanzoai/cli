@@ -62,11 +62,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 29 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (49 total).
-/// Zero aliases, zero hidden shims, zero duplicate verbs.
+/// 30 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (50 total).
+/// One alias (`harness` for `gen`), zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 29 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 30 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -151,7 +151,11 @@ enum Commands {
     /// Canonical unified Hanzo system prompt and progressive `hanzoskills.com` discovery
     Prompt(commands::prompt::PromptArgs),
 
-    /// RecursiveSI v1 runner (`matrix`, `run`, `verify-seal`)
+    /// Run a prompt or a session on Hanzo's own harness (`exec`, `eval`, `bench`, `solve`, `app-server`)
+    #[command(visible_alias = "harness", disable_help_flag = true)]
+    Gen(commands::forward::Forward),
+
+    /// Recursive self-improvement: run it, compare its arms, and check its reports (`matrix`, `run`, `verify-seal`)
     #[command(disable_help_flag = true)]
     Rsi(commands::forward::Forward),
 
@@ -607,7 +611,11 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
         2 => "debug",
         _ => "trace",
     };
-    tracing_subscriber::fmt().with_env_filter(log_level).init();
+    // Standard output is the answer: `gen exec --json` and `gen app-server` stream on it.
+    tracing_subscriber::fmt()
+        .with_env_filter(log_level)
+        .with_writer(std::io::stderr)
+        .init();
     if matches.subcommand_name() != Some("doctor") {
         commands::host::retire_shared();
     }

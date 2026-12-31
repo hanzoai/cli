@@ -13,12 +13,12 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
+fn strict_top_level_grammar_is_exactly_30_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 29 canonical nouns
+        // 30 canonical nouns
         "dev",
         "console",
         "factory",
@@ -36,6 +36,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "bot",
         "inbox",
         "prompt",
+        "gen",
         "rsi",
         "monitor",
         "devices",
@@ -71,7 +72,7 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 49);
+    assert_eq!(expected.len(), 50);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -84,13 +85,13 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 49"
+        "hand-written top-level commands must match exact 50"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 49 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 50 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 49);
+    assert_eq!(merged.get_subcommands().count(), 50);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -118,31 +119,31 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         .find_subcommand("applications")
         .is_some());
 
-    // Zero top-level aliases and zero hidden legacy shims.
+    // No top-level alias but `harness`, and zero hidden legacy shims.
     for sub in merged.get_subcommands() {
         assert!(
             !sub.is_hide_set(),
             "top-level command `{}` must not be hidden",
             sub.get_name()
         );
-        let allowed = 0;
+        // `harness` is what people call `gen`.
+        let allowed = usize::from(sub.get_name() == "gen");
         assert_eq!(
             sub.get_all_aliases().count(),
             allowed,
-            "top-level command `{}` must have zero aliases",
+            "top-level command `{}` must have {allowed} aliases",
             sub.get_name()
         );
         assert_eq!(
             sub.get_visible_aliases().count(),
             allowed,
-            "top-level command `{}` must have zero visible aliases",
+            "top-level command `{}` must have {allowed} visible aliases",
             sub.get_name()
         );
     }
 
     // Legacy top-level duplicates/shims must NOT exist.
     for gone in [
-        "gen",
         "daemon",
         "research",
         "eval",
