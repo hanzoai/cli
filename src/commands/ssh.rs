@@ -195,7 +195,7 @@ fn unified_zt_ssh_args(
     let mut a = vec![
         "-o".to_string(),
         format!(
-            "ProxyCommand={} link dial-stdio {service} 22",
+            "ProxyCommand={} devices link dial-stdio {service} 22",
             shell_quote(&hanzo_bin.display().to_string())
         ),
         "-o".to_string(),
@@ -411,7 +411,7 @@ mod tests {
             plain,
             [
                 "-o",
-                "ProxyCommand=/usr/local/bin/hanzo link dial-stdio ssh.dgx.hanzo 22",
+                "ProxyCommand=/usr/local/bin/hanzo devices link dial-stdio ssh.dgx.hanzo 22",
                 "-o",
                 "HostKeyAlias=dgx.hanzo",
                 "-o",
@@ -423,7 +423,7 @@ mod tests {
         let spaced = unified_zt_ssh_args(Path::new("/opt/my tools/hanzo"), "evo", None, &[]);
         assert_eq!(
             spaced[1],
-            "ProxyCommand='/opt/my tools/hanzo' link dial-stdio ssh.evo.hanzo 22"
+            "ProxyCommand='/opt/my tools/hanzo' devices link dial-stdio ssh.evo.hanzo 22"
         );
         assert_eq!(spaced.last().unwrap(), "ssh.evo.hanzo");
     }

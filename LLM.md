@@ -317,7 +317,7 @@ supervise`. Three things are worth knowing:
   hanzoai/vm) owns the fold — the CLI does not have a second copy of it.
 - identity/money: `hanzo auth login|logout|whoami|list|switch|token` (multi-identity, like `gh auth switch`), `hanzo usage`
 - cloud: `hanzo up` (+ `--attest`); network/wallet: `hanzo network`, `hanzo wallet` (PQ cloud custody KMS/MPC or local)
-- fabric/fleet: `hanzo link` (below), `hanzo k8s` (`kubectl` / `kube`, below), `hanzo fabric|runner`; ship: `hanzo init|share`, `hanzo scan`; tooling: `hanzo config`, `hanzo version`, `hanzo doctor` (paths, versions, auth, GPU runtime; `--verify` re-downloads current releases and checks provenance, `--offline` skips the network)
+- fabric/fleet: `hanzo devices link` (below), `hanzo k8s` (`kubectl` / `kube`, below), `hanzo fabric|runner`; ship: `hanzo init|share`, `hanzo scan`; tooling: `hanzo config`, `hanzo version`, `hanzo doctor` (paths, versions, auth, GPU runtime; `--verify` re-downloads current releases and checks provenance, `--offline` skips the network)
 - local cloud: `hanzo host start|status|stop` (see "Where cloud RUNS")
 - the whole cloud, one screen: `hanzo status` (see below)
 
@@ -331,7 +331,7 @@ without naming a record (this machine's `Sampler`, a target's heartbeat, a hanzo
 card, a k3s node) is grouped by the host name it reports, and the group joins a record
 ONLY by an id this CLI or cloud vouches for, most trusted first: this machine's own
 (`config.toml` `[device] id`, written by every link; a console started without one links
-once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo link`
+once, silently, to learn it; an unnamed link (that one, `ensure_linked`, `hanzo devices link`
 without `--name`) finds the record holding this machine's key by the heartbeat only that
 key signs and never POSTs a name over it, since cloud's link overwrites the name; a 409 or
 429 proves the key only with the device app's own `detail`, `heartbeat is not newer than
@@ -546,9 +546,11 @@ call: it prints a table on a terminal and JSON on a pipe, or JSON with `--json`.
 jittered doubling wait) and on a 500, 502, 503, 504 or a connection that failed, four tries; a POST only when its body
 carries a `requestId`, which a cloud session start and every operation that declares one gets, fresh per invocation.
 
-**`hanzo link` is the one way to link a computer** (`commands/link.rs`, `link/`).
+`hanzo links` is short links (`/v1/links`), dispatched like any capability.
+
+**`hanzo devices link` is the one way to link a computer** (`commands/link.rs`, `link/`).
 **Git to the Factory** (`link git`, `git-ssh`, `auth ssh-cert`):
-`hanzo auth login` then `hanzo link git` (leave it running) is all a clone or push
+`hanzo auth login` then `hanzo devices link git` (leave it running) is all a clone or push
 needs: `git@git.zt:<org>/<repo>.git`, or the same under `factory.zt`. `link git`
 sets git's global `core.sshCommand` to `hanzo git-ssh` (it refuses to replace a
 command that is not `git-ssh`; `doctor --fix` sets the same one), writes the
@@ -587,14 +589,14 @@ Controller `https://zt-api.hanzo.ai`, router `edge.zt.hanzo.ai:3022`. `hanzo net
 deleted; its verbs are these.
 
 ```
-hanzo link                                   identity on the org's network + run-target + shell
-hanzo link host [NAME HOST:PORT] [--install [--system]]   host what the identity binds; NAME publishes first
-hanzo link dial SERVICE PORT [--install [--system]]       local PORT → SERVICE (bare = <name>.<org>)
-hanzo link status                            identity, org services, zt processes, installed units
-hanzo link rm NAME                           unpublish
-hanzo link grant FOLDER                      let web-started runs work in FOLDER (and under it) here
-hanzo link revoke FOLDER                     stop that; the runner drops it on its next beat
-hanzo link folders                           this machine's granted folders
+hanzo devices link                                   identity on the org's network + run-target + shell
+hanzo devices link host [NAME HOST:PORT] [--install [--system]]   host what the identity binds; NAME publishes first
+hanzo devices link dial SERVICE PORT [--install [--system]]       local PORT → SERVICE (bare = <name>.<org>)
+hanzo devices link status                            identity, org services, zt processes, installed units
+hanzo devices link rm NAME                           unpublish
+hanzo devices link grant FOLDER                      let web-started runs work in FOLDER (and under it) here
+hanzo devices link revoke FOLDER                     stop that; the runner drops it on its next beat
+hanzo devices link folders                           this machine's granted folders
 --token-command CMD                          any of the network verbs as a machine's own IAM client
 ```
 
@@ -631,7 +633,7 @@ hanzo link folders                           this machine's granted folders
   too, which `/v1/network` never shows. On a machine that hosts, the dial runs as a
   separate identity via `--token-command`. A unit does not re-check after install:
   giving an installed dialer a host role later breaks it.
-- **`hanzo link host|dial` SUPERVISES zt; it never trusts zt to recover.** After a
+- **`hanzo devices link host|dial` SUPERVISES zt; it never trusts zt to recover.** After a
   controller restart zt 1.7.4's service refresh can 502 mid-restart and never be
   retried: the host keeps running with NO terminator (dgx's engine went dark until a
   manual restart). A proxy closes its listener for good when its service leaves
@@ -647,7 +649,7 @@ hanzo link folders                           this machine's granted folders
 - **Units** (`link/unit.rs`): one id, `hanzo-link-host` / `hanzo-link-dial-<svc>` for
   systemd (`~/.config/systemd/user` or `/etc/systemd/system` with `--system`),
   `com.ai.hanzo.link.<id>` for launchd. ExecStart is the supervisor itself —
-  `hanzo link host|dial … --token-command CMD` at the absolute path that installed
+  `hanzo devices link host|dial … --token-command CMD` at the absolute path that installed
   it — with `Restart=always`, `RestartSec=2`. A system unit runs that binary as
   root, so `--system` warns when anyone but root can write it. Rewritten +
   restarted on every `--install`. `zt` comes from PATH, else `~/.local/bin/zt`,
@@ -657,8 +659,8 @@ hanzo link folders                           this machine's granted folders
   into the Hanzo cloud as a node": hanzod + compute worker, `--daemon`), and it does
   not delegate the verb. Where it comes first on PATH — root's `sudo hanzo` on dgx
   resolves `/usr/local/bin/hanzo`, a stale Go build — `hanzo link …` is that
-  program, so run this one by path (`sudo ~/.local/bin/hanzo link …`). Two
-  `link`s is a one-way violation to settle in hanzo-inc/cloud.
+  program, so run this one by path (`sudo ~/.local/bin/hanzo devices link …`). Settle
+  it in hanzo-inc/cloud.
 - **Folder grants (hanzo-inc/app#310)** (`link/folders.rs`): `grant`, `revoke`,
   `folders` act on THIS machine's target — one heartbeat (`target::sync`, which
   registers it in the selected org when cloud has none) names its id — over
@@ -679,7 +681,7 @@ hanzo link folders                           this machine's granted folders
 
 **`hanzo k8s` (`hanzo kubectl` / `hanzo kube`) drives Kubernetes and Helm over the
 Zero-Trust fabric** (`commands/k8s.rs`). Ensures `127.0.0.1:26443` (`k8s.hanzo` via
-`hanzo-link-dial-k8s.hanzo.service`, installing the unit via `hanzo link dial
+`hanzo-link-dial-k8s.hanzo.service`, installing the unit via `hanzo devices link dial
 k8s.hanzo 26443 --install` if absent) before running `kubectl` or `helm` with
 `KUBECONFIG` defaulting to `~/.kube/hanzo-aws.yaml` and namespace defaulting to
 `hanzo`. Built-in verbs: `status` (default: ZT tunnel `:26443`, SQL forward `:5433`,
@@ -687,7 +689,7 @@ nodes, and `-n hanzo` workloads), `tunnel`/`connect`, `zt` (delegates to `hanzo
 link`), `helm [args...]`, `logs <workload> [args...]`, `restart <deploy>`, and full
 `kubectl` passthrough for every other invocation.
 
-**Fleet presence** is held by `hanzo link` and by a coding session
+**Fleet presence** is held by `hanzo devices link` and by a coding session
 (`gen:src/target.rs`); there is no standalone beat command.
 
 **`hanzo status` is the fleet view, and it is COMPOSED, never a new API**

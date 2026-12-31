@@ -1,4 +1,4 @@
-//! Loopback-only `.zt` HTTP CONNECT & direct HTTP proxy (`hanzo link browser`).
+//! Loopback-only `.zt` HTTP CONNECT & direct HTTP proxy (`hanzo devices link browser`).
 //!
 //! Allows Chrome, Firefox, Safari, and the Hanzo Browser Extension to resolve
 //! and connect to `https://git.zt`, `https://git.hanzo.zt`, `https://sql.zt`,
@@ -38,9 +38,9 @@ use crate::config::Config;
 
 use super::{fabric, network, stopped, zt, Caller, Signer};
 
-/// Default loopback listen port for `hanzo link browser`.
+/// Default loopback listen port for `hanzo devices link browser`.
 pub const DEFAULT_PORT: u16 = 9998;
-/// Default loopback bind address for `hanzo link browser`.
+/// Default loopback bind address for `hanzo devices link browser`.
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 /// Mode string returned by `/healthz` and `/v1/zt/status`.
 pub const PROXY_MODE: &str = "local-zt";
@@ -94,12 +94,12 @@ pub fn parse_loopback_bind(bind: &str, port: u16) -> Result<SocketAddr> {
         .unwrap_or(raw);
     let ip: IpAddr = unbracketed.parse().map_err(|_| {
         anyhow!(
-            "refusing non-loopback bind address {bind:?}: `hanzo link browser` binds strictly to loopback (`127.0.0.1` or `::1`)"
+            "refusing non-loopback bind address {bind:?}: `hanzo devices link browser` binds strictly to loopback (`127.0.0.1` or `::1`)"
         )
     })?;
     if !ip.is_loopback() {
         bail!(
-            "refusing non-loopback bind address {ip}: `hanzo link browser` binds strictly to loopback (`127.0.0.1` or `::1`)"
+            "refusing non-loopback bind address {ip}: `hanzo devices link browser` binds strictly to loopback (`127.0.0.1` or `::1`)"
         );
     }
     Ok(SocketAddr::new(ip, port))
@@ -314,7 +314,7 @@ impl NativeZtDialer {
             session = zt::Session::open(&caller.token).await?;
         }
         let session = session.ok_or_else(|| {
-            anyhow!("{who} has no identity on Hanzo ZT: run `hanzo link` to join the fabric")
+            anyhow!("{who} has no identity on Hanzo ZT: run `hanzo devices link` to join the fabric")
         })?;
         // Older zt builds host Bind-permitted services even in proxy mode; only
         // skip the preflight refusal when `zt tunnel proxy --dial-only` is supported.
@@ -554,7 +554,7 @@ pub async fn spawn_proxy<D: ZtDialer>(
     })
 }
 
-/// `hanzo link browser [--port 9998] [--bind 127.0.0.1]`.
+/// `hanzo devices link browser [--port 9998] [--bind 127.0.0.1]`.
 pub async fn run(cfg: &mut Config, port: u16, bind: String, signer: Signer) -> Result<()> {
     // Fail fast on non-loopback bind before touching IAM or spawning anything.
     let _ = parse_loopback_bind(&bind, port)?;
@@ -581,7 +581,7 @@ pub async fn run(cfg: &mut Config, port: u16, bind: String, signer: Signer) -> R
 
 /// Probe a local `.zt` browser proxy at `bind:port` (`GET /v1/zt/status`).
 ///
-/// Returns `Some(ProxyStatus)` in `<5ms` when a live `hanzo link browser`
+/// Returns `Some(ProxyStatus)` in `<5ms` when a live `hanzo devices link browser`
 /// instance answers on loopback, or `None` when none is running.
 pub async fn probe_status(bind: &str, port: u16) -> Option<ProxyStatus> {
     let addr = parse_loopback_bind(bind, port).ok()?;
@@ -614,14 +614,14 @@ pub async fn probe_status(bind: &str, port: u16) -> Option<ProxyStatus> {
     tokio::time::timeout(PROBE_TIMEOUT, fut).await.ok().flatten()
 }
 
-/// Format a human-readable status line for `hanzo link status` / `hanzo link`.
+/// Format a human-readable status line for `hanzo devices link status` / `hanzo devices link`.
 pub fn format_status_line(status: Option<&ProxyStatus>, bind: &str, port: u16) -> String {
     match status {
         Some(s) => format!(
             "running on {bind}:{} (mode={}, tld={})",
             s.port, s.mode, s.tld
         ),
-        None => format!("not running on {bind}:{port} (start with `hanzo link browser`)"),
+        None => format!("not running on {bind}:{port} (start with `hanzo devices link browser`)"),
     }
 }
 
@@ -1581,11 +1581,11 @@ mod tests {
         use clap::Parser;
 
         let default_cli =
-            crate::Cli::try_parse_from(["hanzo", "link", "browser"]).expect("default parse");
-        let Some(crate::Commands::Link {
+            crate::Cli::try_parse_from(["hanzo", "devices", "link", "browser"]).expect("default parse");
+        let Some(crate::LinkArgs {
             command: Some(crate::LinkCommands::Browser { port, bind, .. }),
             ..
-        }) = default_cli.command
+        }) = crate::linked(default_cli)
         else {
             panic!("expected LinkCommands::Browser");
         };
@@ -1594,6 +1594,7 @@ mod tests {
 
         let custom_cli = crate::Cli::try_parse_from([
             "hanzo",
+            "devices",
             "link",
             "browser",
             "--port",
@@ -1602,10 +1603,10 @@ mod tests {
             "::1",
         ])
         .expect("custom flags parse");
-        let Some(crate::Commands::Link {
+        let Some(crate::LinkArgs {
             command: Some(crate::LinkCommands::Browser { port, bind, .. }),
             ..
-        }) = custom_cli.command
+        }) = crate::linked(custom_cli)
         else {
             panic!("expected LinkCommands::Browser");
         };

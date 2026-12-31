@@ -805,7 +805,7 @@ async fn finish_link(cfg: &mut Config, cluster: Option<String>) -> Result<()> {
     let target = format!("127.0.0.1:{K3S_PORT}");
     let dns = link::publish(&caller, &format!("k8s-{cluster}"), &target).await?;
     println!(
-        "{} {} → {target} — `hanzo link --install` carries it",
+        "{} {} → {target} — `hanzo devices link --install` carries it",
         "✓".green(),
         dns.cyan().bold()
     );

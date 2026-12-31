@@ -327,11 +327,12 @@ fn the_wrapper_strips_a_name_down_to_something_safe() {
 }
 
 #[test]
-fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
+fn devices_link_takes_the_device_flags() {
     use clap::Parser;
 
     let parsed = crate::Cli::try_parse_from([
         "hanzo",
+        "devices",
         "link",
         "--name",
         "evo",
@@ -342,15 +343,15 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
         "--once",
         "--json",
     ])
-    .expect("top-level hanzo link accepts moved device-host flags");
+    .expect("top-level hanzo devices link accepts moved device-host flags");
 
-    let Some(crate::Commands::Link {
+    let Some(crate::LinkArgs {
         target,
         command,
         opts,
-    }) = parsed.command
+    }) = crate::linked(parsed)
     else {
-        panic!("expected Commands::Link");
+        panic!("expected devices link");
     };
     assert!(target.is_none());
     assert!(command.is_none());
@@ -372,35 +373,35 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     assert!(host.json);
     assert!(host.share_providers);
 
-    // Bare `hanzo link` defaults to org share (`private == false`) and no explicit device flags.
-    let bare = crate::Cli::try_parse_from(["hanzo", "link"]).expect("bare hanzo link parses");
-    let Some(crate::Commands::Link {
+    // Bare `hanzo devices link` defaults to org share (`private == false`) and no explicit device flags.
+    let bare = crate::Cli::try_parse_from(["hanzo", "devices", "link"]).expect("bare hanzo devices link parses");
+    let Some(crate::LinkArgs {
         target: None,
         command: None,
         opts: bare_opts,
-    }) = bare.command
+    }) = crate::linked(bare)
     else {
-        panic!("expected bare Commands::Link");
+        panic!("expected bare devices link");
     };
     assert!(!bare_opts.private);
     assert!(!bare_opts.once);
     assert!(!bare_opts.has_explicit_machine_flags());
 
-    // `hanzo link 3000` publishes a local port directly over Hanzo ZT.
+    // `hanzo devices link 3000` publishes a local port directly over Hanzo ZT.
     let port_link =
-        crate::Cli::try_parse_from(["hanzo", "link", "3000"]).expect("hanzo link 3000 parses");
-    let Some(crate::Commands::Link {
+        crate::Cli::try_parse_from(["hanzo", "devices", "link", "3000"]).expect("hanzo devices link 3000 parses");
+    let Some(crate::LinkArgs {
         target: Some(port),
         command: None,
         ..
-    }) = port_link.command
+    }) = crate::linked(port_link)
     else {
-        panic!("expected Commands::Link with port target");
+        panic!("expected devices link with port target");
     };
     assert_eq!(port, "3000");
 
     // Flags conflict cleanly with subcommands (`args_conflicts_with_subcommands = true`).
-    assert!(crate::Cli::try_parse_from(["hanzo", "link", "--private", "ls"]).is_err());
+    assert!(crate::Cli::try_parse_from(["hanzo", "devices", "link", "--private", "ls"]).is_err());
 
     // Nested duplicates and legacy host/dial ceremony are gone (strict one-way).
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "link"]).is_err());
@@ -408,8 +409,8 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     assert!(
         crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link", "--private"]).is_err()
     );
-    assert!(crate::Cli::try_parse_from(["hanzo", "link", "host", "ssh", "127.0.0.1:22"]).is_err());
-    assert!(crate::Cli::try_parse_from(["hanzo", "link", "dial", "git.hanzo", "2222"]).is_err());
+    assert!(crate::Cli::try_parse_from(["hanzo", "devices", "link", "host", "ssh", "127.0.0.1:22"]).is_err());
+    assert!(crate::Cli::try_parse_from(["hanzo", "devices", "link", "dial", "git.hanzo", "2222"]).is_err());
 }
 
 #[test]
@@ -423,7 +424,7 @@ fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh
         "/usr/local/bin/hanzo",
     )
     .expect("adds unified managed stanza");
-    assert!(added.contains("# Managed by hanzo link\nHost git.zt factory.zt git.hanzo.zt factory.hanzo.zt git-ssh.hanzo.zt ssh.hanzo.zt\n  HostName 127.0.0.1\n  Port 2224\n  User git\n  ProxyCommand none\n  StrictHostKeyChecking accept-new\nHost *.zt\n  ProxyCommand '/usr/local/bin/hanzo' link dial-stdio %h %p\n  CheckHostIP no\n  StrictHostKeyChecking accept-new\n# End managed by hanzo link\n"), "{added}");
+    assert!(added.contains("# Managed by hanzo link\nHost git.zt factory.zt git.hanzo.zt factory.hanzo.zt git-ssh.hanzo.zt ssh.hanzo.zt\n  HostName 127.0.0.1\n  Port 2224\n  User git\n  ProxyCommand none\n  StrictHostKeyChecking accept-new\nHost *.zt\n  ProxyCommand '/usr/local/bin/hanzo' devices link dial-stdio %h %p\n  CheckHostIP no\n  StrictHostKeyChecking accept-new\n# End managed by hanzo link\n"), "{added}");
     assert!(fabric::update_unified_ssh_config(&added, 2224, "/usr/local/bin/hanzo").is_none());
 
     let legacy = "Host dgx\n  HostName 10.0.0.19\n\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n  User git\n";
@@ -436,7 +437,7 @@ fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh
     assert!(migrated.contains("  Port 2224\n"), "{migrated}");
     assert!(!migrated.contains("  Port 2222\n"), "{migrated}");
     assert!(
-        migrated.contains("Host *.zt\n  ProxyCommand 'hanzo' link dial-stdio %h %p\n"),
+        migrated.contains("Host *.zt\n  ProxyCommand 'hanzo' devices link dial-stdio %h %p\n"),
         "{migrated}"
     );
     assert!(migrated.ends_with('\n'));
@@ -578,12 +579,12 @@ async fn socks5_reply_decoder_handles_ipv4_domain_ipv6_and_errors() {
 fn hidden_dial_stdio_subcommand_parses_with_default_and_explicit_port() {
     use clap::Parser;
 
-    let default_port = crate::Cli::try_parse_from(["hanzo", "link", "dial-stdio", "dgx.zt"])
+    let default_port = crate::Cli::try_parse_from(["hanzo", "devices", "link", "dial-stdio", "dgx.zt"])
         .expect("dial-stdio with default port parses");
-    let Some(crate::Commands::Link {
+    let Some(crate::LinkArgs {
         command: Some(crate::LinkCommands::DialStdio { host, port }),
         ..
-    }) = default_port.command
+    }) = crate::linked(default_port)
     else {
         panic!("expected LinkCommands::DialStdio");
     };
@@ -591,12 +592,12 @@ fn hidden_dial_stdio_subcommand_parses_with_default_and_explicit_port() {
     assert_eq!(port, 22);
 
     let explicit_port =
-        crate::Cli::try_parse_from(["hanzo", "link", "dial-stdio", "ssh.dgx.hanzo", "2222"])
+        crate::Cli::try_parse_from(["hanzo", "devices", "link", "dial-stdio", "ssh.dgx.hanzo", "2222"])
             .expect("dial-stdio with explicit port parses");
-    let Some(crate::Commands::Link {
+    let Some(crate::LinkArgs {
         command: Some(crate::LinkCommands::DialStdio { host, port }),
         ..
-    }) = explicit_port.command
+    }) = crate::linked(explicit_port)
     else {
         panic!("expected LinkCommands::DialStdio");
     };
@@ -623,14 +624,14 @@ fn a_first_run_on_an_empty_home_ends_with_a_passing_host_check() {
 fn hanzo_link_status_parses_cleanly_and_is_not_rejected_as_unknown_target() {
     use clap::Parser;
 
-    // `hanzo link status` MUST parse as LinkCommands::Status, not fail as unknown [TARGET].
-    let parsed = crate::Cli::try_parse_from(["hanzo", "link", "status"])
-        .expect("hanzo link status must parse");
-    let Some(crate::Commands::Link {
+    // `hanzo devices link status` MUST parse as LinkCommands::Status, not fail as unknown [TARGET].
+    let parsed = crate::Cli::try_parse_from(["hanzo", "devices", "link", "status"])
+        .expect("hanzo devices link status must parse");
+    let Some(crate::LinkArgs {
         target: None,
         command: Some(crate::LinkCommands::Status { json, signer }),
         ..
-    }) = parsed.command
+    }) = crate::linked(parsed)
     else {
         panic!("expected LinkCommands::Status");
     };
@@ -639,17 +640,18 @@ fn hanzo_link_status_parses_cleanly_and_is_not_rejected_as_unknown_target() {
 
     let parsed_json = crate::Cli::try_parse_from([
         "hanzo",
+        "devices",
         "link",
         "status",
         "--json",
         "--token-command",
         "/etc/hanzo/link/token",
     ])
-    .expect("hanzo link status --json parses");
-    let Some(crate::Commands::Link {
+    .expect("hanzo devices link status --json parses");
+    let Some(crate::LinkArgs {
         command: Some(crate::LinkCommands::Status { json, signer }),
         ..
-    }) = parsed_json.command
+    }) = crate::linked(parsed_json)
     else {
         panic!("expected LinkCommands::Status with --json");
     };
@@ -659,20 +661,20 @@ fn hanzo_link_status_parses_cleanly_and_is_not_rejected_as_unknown_target() {
         Some("/etc/hanzo/link/token")
     );
 
-    // `hanzo link ls --json` also parses.
-    let parsed_ls = crate::Cli::try_parse_from(["hanzo", "link", "ls", "--json"])
-        .expect("hanzo link ls --json parses");
-    let Some(crate::Commands::Link {
+    // `hanzo devices link ls --json` also parses.
+    let parsed_ls = crate::Cli::try_parse_from(["hanzo", "devices", "link", "ls", "--json"])
+        .expect("hanzo devices link ls --json parses");
+    let Some(crate::LinkArgs {
         command: Some(crate::LinkCommands::Ls { json, .. }),
         ..
-    }) = parsed_ls.command
+    }) = crate::linked(parsed_ls)
     else {
         panic!("expected LinkCommands::Ls");
     };
     assert!(json);
 
     // Unknown words still fail cleanly and list `status` in the hint.
-    let err = crate::Cli::try_parse_from(["hanzo", "link", "bogus"])
+    let err = crate::Cli::try_parse_from(["hanzo", "devices", "link", "bogus"])
         .err()
         .expect("unknown target must fail")
         .to_string();
@@ -795,30 +797,33 @@ async fn link_status_reports_git_zt_proxy_health_and_redacted_ssh_cert_window() 
 fn hanzo_link_rejects_contribute_flag_and_help_is_pure_zt_link() {
     use clap::{CommandFactory, Parser};
 
-    // `hanzo link --contribute` and `hanzo link --stake` are strictly decoupled onto `hanzo contribute`.
+    // `hanzo devices link --contribute` and `hanzo devices link --stake` are strictly decoupled onto `hanzo contribute`.
     for bad in [
-        ["hanzo", "link", "--contribute"].as_slice(),
-        ["hanzo", "link", "--name", "dgx", "--contribute"].as_slice(),
-        ["hanzo", "link", "--contribute", "--stake", "1000"].as_slice(),
-        ["hanzo", "link", "--stake", "1000"].as_slice(),
+        ["hanzo", "devices", "link", "--contribute"].as_slice(),
+        ["hanzo", "devices", "link", "--name", "dgx", "--contribute"].as_slice(),
+        ["hanzo", "devices", "link", "--contribute", "--stake", "1000"].as_slice(),
+        ["hanzo", "devices", "link", "--stake", "1000"].as_slice(),
     ] {
         assert!(
             crate::Cli::try_parse_from(bad).is_err(),
-            "{bad:?} must be rejected on `hanzo link`"
+            "{bad:?} must be rejected on `hanzo devices link`"
         );
     }
 
-    // `hanzo link --help` must not mention `--contribute` or Zen 8 Open Network.
+    // `hanzo devices link --help` must not mention `--contribute` or Zen 8 Open Network.
     let root = crate::Cli::command();
-    let mut link_cmd = root.find_subcommand("link").expect("link subcommand").clone();
+    let mut link_cmd = root
+        .find_subcommand("devices")
+        .and_then(|d| d.find_subcommand("link"))
+        .expect("link subcommand").clone();
     let help = link_cmd.render_help().to_string();
     assert!(
         !help.contains("--contribute"),
-        "`hanzo link --help` must not advertise --contribute:\n{help}"
+        "`hanzo devices link --help` must not advertise --contribute:\n{help}"
     );
     assert!(
         !help.contains("Zen 8"),
-        "`hanzo link --help` must not mention Zen 8:\n{help}"
+        "`hanzo devices link --help` must not mention Zen 8:\n{help}"
     );
 
     // Top-level `hanzo contribute` owns the entire opt-in and management surface.

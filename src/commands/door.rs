@@ -117,16 +117,16 @@ pub fn claim(tree: &clap::Command, argv: &[String]) -> Option<Claim> {
     })
 }
 
-/// The caller's own seam; anonymous once IAM has ended the identity.
-async fn seam(cfg: &mut Config) -> Result<Seam> {
+/// The caller's own connection; anonymous once IAM has ended the identity.
+async fn open(cfg: &mut Config) -> Result<Seam> {
     match Seam::open(cfg, paths::DEFAULT_BRAND).await {
         Err(e) if e.is::<store::Ended>() => Seam::anonymous(cfg).await,
         other => other,
     }
 }
 
-async fn get(seam: &Seam, path: &str, query: &[String]) -> Result<Value> {
-    let reply = seam.send(Method::GET, path, query, None).await?;
+async fn get(cloud: &Seam, path: &str, query: &[String]) -> Result<Value> {
+    let reply = cloud.send(Method::GET, path, query, None).await?;
     if !(200..300).contains(&reply.status) {
         bail!("{path} answered {}", reply.status);
     }
@@ -158,16 +158,16 @@ pub async fn run(cfg: &mut Config, claim: &mut Claim) -> Result<bool> {
     // Only a call, never a task: `list`, or a flag after the verb.
     let call_only = (svc == "list" && lone) || words.iter().skip(1).any(|w| w.starts_with("--"));
     let root = async {
-        let seam = seam(cfg).await?;
-        let root = get(&seam, "/v1", &[]).await?;
+        let cloud = open(cfg).await?;
+        let root = get(&cloud, "/v1", &[]).await?;
         let all = root["capabilities"]
             .as_array()
             .cloned()
             .ok_or_else(|| anyhow!("GET /v1 answered no capability list"))?;
-        anyhow::Ok((seam, all))
+        anyhow::Ok((cloud, all))
     }
     .await;
-    let (seam, all) = match root {
+    let (cloud, all) = match root {
         Ok(found) => found,
         Err(e) if call_only && !*local => return Err(e.context("listing capabilities")),
         // A local command reports its own unknown verb; anything else may be a task.
@@ -194,7 +194,7 @@ pub async fn run(cfg: &mut Config, claim: &mut Claim) -> Result<bool> {
     }
 
     let base = format!("/v1/{svc}");
-    let reply = seam.send(Method::GET, &base, &[], None).await?;
+    let reply = cloud.send(Method::GET, &base, &[], None).await?;
     let indexed = match reply.status {
         200..=299 => Some(reply.body)
             .filter(|v| v["name"].as_str() == Some(svc.as_str()))
@@ -208,7 +208,7 @@ pub async fn run(cfg: &mut Config, claim: &mut Claim) -> Result<bool> {
         Some(ops) => ops,
         None => {
             let query = [format!("capability={svc}")];
-            of_document(svc, &get(&seam, "/v1/openapi.json", &query).await?)
+            of_document(svc, &get(&cloud, "/v1/openapi.json", &query).await?)
         }
     };
 
@@ -231,7 +231,7 @@ pub async fn run(cfg: &mut Config, claim: &mut Claim) -> Result<bool> {
         op
     } else {
         let query = [format!("verb={verb}")];
-        serde_json::from_value(get(&seam, &base, &query).await?)
+        serde_json::from_value(get(&cloud, &base, &query).await?)
             .with_context(|| format!("describing {svc} {verb}"))?
     };
     let rest = &words[1..];
@@ -687,6 +687,15 @@ fn plan(
     Ok(Plan { path, query, body })
 }
 
+/// The org that fills `{org}`: `--as` when given, else the caller's own.
+fn org(cfg: &mut Config) -> Result<Option<String>> {
+    store::pin(cfg, paths::DEFAULT_BRAND)?;
+    Ok(cfg
+        .org
+        .clone()
+        .or_else(|| store::acting(cfg, paths::DEFAULT_BRAND).map(|i| i.owner)))
+}
+
 async fn call(cfg: &mut Config, op: &Op, rest: &[String]) -> Result<()> {
     let mut words = words(rest)?;
     let piped = words.args.as_deref() == Some("-");
@@ -702,7 +711,7 @@ async fn call(cfg: &mut Config, op: &Op, rest: &[String]) -> Result<()> {
         }
     };
     let output = words.json.then_some(Output::Json);
-    let owner = store::acting(cfg, paths::DEFAULT_BRAND).map(|i| i.owner);
+    let owner = org(cfg)?;
     let verb = op.verb.clone();
     let plan = plan(op, words, args, piped, owner.as_deref(), |key| {
         match secret::secret_source(None, secret::stdin_is_tty()) {
@@ -712,8 +721,8 @@ async fn call(cfg: &mut Config, op: &Op, rest: &[String]) -> Result<()> {
     })?;
     let method = product::parse_method(&op.method)?;
     if op.kind == "stream" && method == Method::GET {
-        let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
-        let mut reply = seam
+        let cloud = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
+        let mut reply = cloud
             .open_sse(&plan.path, &plan.query, Duration::from_secs(30))
             .await?;
         let tty = std::io::stdout().is_terminal();

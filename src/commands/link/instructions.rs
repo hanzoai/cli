@@ -1,4 +1,4 @@
-//! Local `AGENTS.md` instruction digest & cross-machine sync (`hanzo link instructions`).
+//! Local `AGENTS.md` instruction digest & cross-machine sync (`hanzo devices link instructions`).
 //!
 //! Linked machines include `instructionsHash` (SHA-256 of `~/.hanzo/dev/AGENTS.md`,
 //! honoring `HANZO_DEV_HOME`, `DEV_HOME`, and `HOME`) in their registration and
@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// `hanzo link instructions <hash|export|diff|apply>`.
+/// `hanzo devices link instructions <hash|export|diff|apply>`.
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum InstructionsCommands {
     /// Print the SHA-256 hash of local `~/.hanzo/dev/AGENTS.md`
@@ -118,7 +118,7 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Render the `instructions` section lines for `hanzo link status`.
+/// Render the `instructions` section lines for `hanzo devices link status`.
 pub(crate) fn status_lines(
     local_path: &Path,
     local_digest: Option<&str>,
@@ -157,7 +157,7 @@ pub(crate) fn status_lines(
     lines
 }
 
-/// Dispatch `hanzo link instructions <subcommand>`.
+/// Dispatch `hanzo devices link instructions <subcommand>`.
 pub async fn run(cfg: &mut Config, cmd: InstructionsCommands) -> Result<()> {
     let root = Root::need()?;
     let path = resolve_path(&root);

@@ -1,4 +1,4 @@
-//! `hanzo link` — the one way to link a computer to Hanzo cloud.
+//! `hanzo devices link` — the one way to link a computer to Hanzo cloud.
 //!
 //! A linked machine is three things, and this module is all of them:
 //!
@@ -166,7 +166,7 @@ const TTYD_SETTLE: Duration = Duration::from_millis(600);
 async fn start_ttyd(port: u16, shell: &Shell, writable: bool) -> Result<Ttyd> {
     // A SPAWN THAT SUCCEEDS PROVES A PROCESS WAS CREATED, NOT THAT IT IS SERVING.
     // ttyd exits immediately when the port is taken, and that exit lands after
-    // `spawn()` has already returned Ok — so a second `hanzo link` on this machine
+    // `spawn()` has already returned Ok — so a second `hanzo devices link` on this machine
     // sailed past, published a tunnel at 127.0.0.1:<port>, and put the FIRST
     // link's shell behind its own session row. Measured on this machine: two link
     // processes, ONE ttyd, and two tunnels claiming one share name.
@@ -174,7 +174,7 @@ async fn start_ttyd(port: u16, shell: &Shell, writable: bool) -> Result<Ttyd> {
     // The comment on TTYD_PORT has always promised this fails loudly. Now it does.
     if port_taken(port) {
         bail!(
-            "port {port} is already serving — another `hanzo link` is almost certainly \
+            "port {port} is already serving — another `hanzo devices link` is almost certainly \
              running on this machine. One link per machine: end that one first, or \
              attach to the shell it already published with `tmux attach -t hanzo`."
         );
@@ -224,7 +224,7 @@ async fn start_ttyd(port: u16, shell: &Shell, writable: bool) -> Result<Ttyd> {
     Ok(t)
 }
 
-/// Flags for `hanzo link` — the single canonical command to link this machine:
+/// Flags for `hanzo devices link` — the single canonical command to link this machine:
 /// Hanzo ZT network join, `/v1/devices` Ed25519 registration (with revoked-key
 /// auto-rotation, default `share_scope: "org"` + `--private` opt-out, local
 /// `hanzod :3690/v1/node/worker` SSE sync, and signed heartbeats), run-target,
@@ -309,7 +309,7 @@ async fn join_zt(caller: &Caller, quiet: bool) {
     }
 }
 
-/// `hanzo link [OPTIONS]`.
+/// `hanzo devices link [OPTIONS]`.
 pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     if opts.once {
         // Best-effort ZT join when an OAuth session is active (cron/CI using
@@ -336,7 +336,7 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
 
     // One unified ZT tunnel for git.zt (127.0.0.1:2224), *.zt SSH/SOCKS5
     // (127.0.0.1:1085), and bound service hosting — reuses an existing listener
-    // if already up. Held for the lifetime of `hanzo link`.
+    // if already up. Held for the lifetime of `hanzo devices link`.
     let _unified_tunnel = match fabric::ensure_unified_tunnel(
         cfg,
         &caller,
@@ -416,10 +416,10 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
         crate::warn(notice);
     }
 
-    // Fail loudly if another `hanzo link` already holds the loopback shell port.
+    // Fail loudly if another `hanzo devices link` already holds the loopback shell port.
     if port_taken(TTYD_PORT) {
         bail!(
-            "port {TTYD_PORT} is already serving — another `hanzo link` is almost certainly \
+            "port {TTYD_PORT} is already serving — another `hanzo devices link` is almost certainly \
              running on this machine. One link per machine: end that one first, or \
              attach to the shell it already published with `tmux attach -t hanzo`."
         );
@@ -863,7 +863,7 @@ async fn attach(tmux: &Tmux) -> Option<i32> {
 ///
 /// Only a clean exit means it did. Every other outcome means it never had the
 /// terminal: a non-zero exit ("open terminal failed: not a terminal" when there is
-/// no tty, "sessions should be nested with care" when `hanzo link` is run from
+/// no tty, "sessions should be nested with care" when `hanzo devices link` is run from
 /// INSIDE tmux), a tmux that is not installed, or one killed by a signal.
 ///
 /// This distinction is the whole difference between a link and a one-second link.

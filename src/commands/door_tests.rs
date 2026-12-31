@@ -126,6 +126,13 @@ fn an_org_segment_never_takes_a_positional() {
 }
 
 #[test]
+fn an_org_segment_follows_as() {
+    let mut cfg = Config::default();
+    cfg.org = Some("lux".into());
+    assert_eq!(org(&mut cfg).unwrap().as_deref(), Some("lux"));
+}
+
+#[test]
 fn a_composed_body_keeps_its_fields_and_headers_are_dropped() {
     let doc = json!({"paths": {"/v1/iam/users/{id}": {"put": {
         "operationId": "iam.set",

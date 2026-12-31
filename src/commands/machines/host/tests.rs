@@ -472,7 +472,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
     assert_eq!(records.lock().unwrap()[0].name, "dgx");
     assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
 
-    // `hanzo link --name isis` renames it, as asked.
+    // `hanzo devices link --name isis` renames it, as asked.
     let got = register(
         &seam,
         &mut cfg,
@@ -932,7 +932,7 @@ async fn ensure_linked_is_noop_when_signed_out() {
 #[test]
 fn host_link_opts_defaults_to_org_shared_not_private() {
     let opts = HostLinkOpts::default();
-    assert!(!opts.private, "default `hanzo link` must share with org");
+    assert!(!opts.private, "default `hanzo devices link` must share with org");
     assert_eq!(opts.requested_share_scope(), "org");
     assert!(!opts.once);
     assert!(!opts.json);

@@ -2861,14 +2861,14 @@ mod tests {
 
     #[test]
     fn contribute_is_standalone_top_level_and_decoupled_from_link() {
-        // `hanzo link --contribute` is no longer accepted on `link`.
+        // `hanzo devices link --contribute` is no longer accepted on `link`.
         assert!(
-            Cli::try_parse_from(["hanzo", "link", "--contribute"]).is_err(),
-            "`hanzo link --contribute` must be rejected"
+            Cli::try_parse_from(["hanzo", "devices", "link", "--contribute"]).is_err(),
+            "`hanzo devices link --contribute` must be rejected"
         );
         assert!(
-            Cli::try_parse_from(["hanzo", "link", "--contribute", "--stake", "1000"]).is_err(),
-            "`hanzo link --contribute --stake` must be rejected"
+            Cli::try_parse_from(["hanzo", "devices", "link", "--contribute", "--stake", "1000"]).is_err(),
+            "`hanzo devices link --contribute --stake` must be rejected"
         );
 
         // Standalone top-level `hanzo contribute` owns opt-in, status, enable/start, disable/stop, credits, mine.

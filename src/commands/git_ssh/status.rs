@@ -1,5 +1,5 @@
 //! Local `git.zt` tunnel health probe and redacted IAM SSH certificate status
-//! inspector for `hanzo link status` / `hanzo link ls`.
+//! inspector for `hanzo devices link status` / `hanzo devices link ls`.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use super::{
     resolved_home_dir, tunnel_port, ParsedUserCert, CERT_RENEW_SECS, DEFAULT_ZT_PORT,
 };
 
-/// Bounded connect + SSH banner read timeout for status probes so `hanzo link status`
+/// Bounded connect + SSH banner read timeout for status probes so `hanzo devices link status`
 /// stays snappy even when a local tunnel is stalled.
 pub(crate) const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -103,9 +103,9 @@ pub(crate) async fn probe_git_zt_proxy(
     let connect = tokio::time::timeout(timeout, TcpStream::connect(&target.addr)).await;
     let Ok(Ok(mut stream)) = connect else {
         let detail = if target.managed {
-            "not listening (run `hanzo link git`)"
+            "not listening (run `hanzo devices link git`)"
         } else {
-            "not listening (check HANZO_GIT_ZT_ADDR or run `unset HANZO_GIT_ZT_ADDR` and `hanzo link git`)"
+            "not listening (check HANZO_GIT_ZT_ADDR or run `unset HANZO_GIT_ZT_ADDR` and `hanzo devices link git`)"
         };
         return GitZtProxyStatus {
             addr: target.addr,
@@ -154,7 +154,7 @@ pub(crate) async fn probe_git_zt_proxy(
     }
 
     let detail = if target.managed {
-        "TCP connected but no SSH banner (tunnel stalled — run `hanzo link git`)"
+        "TCP connected but no SSH banner (tunnel stalled — run `hanzo devices link git`)"
     } else {
         "TCP connected but no SSH banner (restart proxy serving HANZO_GIT_ZT_ADDR)"
     };

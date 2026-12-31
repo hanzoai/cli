@@ -10,7 +10,7 @@
 //!   (`127.0.0.1:26443`) and Hanzo SQL port-forward (`127.0.0.1:5433`) are
 //!   listening (`hanzod` is the only host daemon).
 //! - `hanzo k8s zt [status | dial <svc> <port> | host …]` inspects or dials
-//!   services on the Hanzo Zero-Trust fabric (`hanzo link …`).
+//!   services on the Hanzo Zero-Trust fabric (`hanzo devices link …`).
 //! - `hanzo k8s helm [args…]` ensures the `:26443` ZT tunnel is up and execs
 //!   `helm` with `KUBECONFIG` set (defaulting to `-n hanzo` when no namespace
 //!   flag is given).
@@ -113,7 +113,7 @@ pub fn ensure_tunnel(kubeconfig: &Path, quiet: bool) -> Result<bool> {
     }
     if !quiet {
         eprintln!(
-            "{} Zero-Trust tunnel {K8S_SERVICE} → 127.0.0.1:{K8S_TUNNEL_PORT} is not listening (start `hanzod` or run `hanzo link`)",
+            "{} Zero-Trust tunnel {K8S_SERVICE} → 127.0.0.1:{K8S_TUNNEL_PORT} is not listening (start `hanzod` or run `hanzo devices link`)",
             "!".yellow(),
         );
     }
@@ -323,10 +323,10 @@ fn cmd_restart(kubeconfig: &Path, rest: &[String]) -> Result<()> {
 
 /// Entry point for `hanzo k8s [args…]`.
 pub async fn run(args: Vec<String>) -> Result<()> {
-    // `hanzo k8s zt [args…]` delegates directly to `hanzo link [args…]` (defaulting to `status`).
+    // `hanzo k8s zt [args…]` delegates directly to `hanzo devices link [args…]` (defaulting to `status`).
     if matches!(args.first().map(String::as_str), Some("zt" | "net")) {
         let exe = std::env::current_exe().context("resolving hanzo binary")?;
-        let mut link_args = vec!["link".to_string()];
+        let mut link_args = vec!["devices".to_string(), "link".to_string()];
         if args.len() == 1 {
             link_args.push("status".to_string());
         } else {

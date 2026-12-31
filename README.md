@@ -242,7 +242,7 @@ hanzo network list|current|use <name>|add <name> …   # sovereign L1: network_i
 hanzo wallet show|address|create [--local]|import|use|list   # PQ cloud custody (KMS/MPC) or local keychain
 ```
 
-### Fabric, Zero-Trust & Kubernetes — `hanzo link` & `hanzo k8s`
+### Fabric, Zero-Trust & Kubernetes — `hanzo devices link` & `hanzo k8s`
 
 ```bash
 hanzo k8s                       # ZT tunnel status (:26443 + :5433), nodes & workloads in -n hanzo
@@ -254,10 +254,10 @@ hanzo k8s tunnel                # ensure k8s.hanzo (:26443) and hanzo-sql (:5433
 hanzo k8s zt                    # inspect Hanzo ZT identity, published services, and active tunnels
 hanzo chain …                   # run/join the L1 chain node (hanzod); `fabric` is a deprecated alias
 hanzo runners list|create|start  # CI runners; `start` provides this machine
-hanzo link                      # link this machine: org network, fleet, a shell the console drives
-hanzo link host [name host:port] [--install]   # host services on Hanzo ZT; a name publishes it first
-hanzo link dial <service> <port> [--install]   # a local port onto a service on Hanzo ZT
-hanzo link status | rm <name>   # what is up here; unpublish
+hanzo devices link                      # link this machine: org network, fleet, a shell the console drives
+hanzo devices link host [name host:port] [--install]   # host services on Hanzo ZT; a name publishes it first
+hanzo devices link dial <service> <port> [--install]   # a local port onto a service on Hanzo ZT
+hanzo devices link status | rm <name>   # what is up here; unpublish
 ```
 
 `hanzo-cli` is not a second program: the installer writes it as a symlink to this same

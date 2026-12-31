@@ -1,4 +1,4 @@
-//! What `git-ssh` runs and `hanzo link git` share on disk: who is using the
+//! What `git-ssh` runs and `hanzo devices link git` share on disk: who is using the
 //! tunnel, and when it was last restarted.
 
 use std::fs::{File, OpenOptions};

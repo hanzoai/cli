@@ -21,7 +21,7 @@ fn the_top_level_grammar_is_the_hand_written_commands() {
         "dev", "console", "factory", "ci", "cd", "science", "benchmarks", "zoo", "model", "dataset", "memory", "autopilot", "mcp", "bot", "prompt", "rsi", "monitor", "devices", "gpus", "vm", "runners", "sandbox", "k8s", "shell", "auth", "config",
         "start", "restart", "reset", "service", "app", "host", "network", "wallet", "chain", "kms", "release", "status", "rollback", "reconcile", "verify", "ssh", "scan", "preview", "validate", "mine", "prove", "earnings", "knowledge",
         "up", "down", "build", "test", "serve", "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
-        "login", "logout", "init", "link", "contribute", "upgrade", "doctor",
+        "login", "logout", "init", "contribute", "upgrade", "doctor",
     ];
 
     let hand_names: Vec<&str> = hand
@@ -65,7 +65,7 @@ fn the_top_level_grammar_is_the_hand_written_commands() {
     for gone in [
         "gen", "daemon", "research", "eval", "learn", "weights", "engine", "pull", "version",
         "wsp", "agent", "compute", "desktop", "code", "pr", "issue", "data", "gpu", "deploy",
-        "machines", "universe", "cloud", "git", "inbox",
+        "machines", "universe", "cloud", "git", "inbox", "link",
     ] {
         assert!(
             hand.find_subcommand(gone).is_none(),
@@ -504,6 +504,16 @@ fn misspelled_handles_zero_one_and_multiple_nested_matches() {
 }
 
 #[test]
+fn link_names_its_new_home() {
+    let tree = Cli::command();
+    for line in ["hanzo devices link", "hanzo devices link git", "hanzo --as lux link ls"] {
+        let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let e = misspelled(&tree, &argv).expect(line);
+        assert!(e.contains("`hanzo devices link`"), "{e}");
+    }
+}
+
+#[test]
 fn core_top_level_commands_parse_and_never_fall_through() {
     let tree = Cli::command();
 
@@ -511,7 +521,7 @@ fn core_top_level_commands_parse_and_never_fall_through() {
         ["hanzo", "doctor"].as_slice(),
         ["hanzo", "gpus"].as_slice(),
         ["hanzo", "auth", "ssh-cert"].as_slice(),
-        ["hanzo", "link", "git"].as_slice(),
+        ["hanzo", "devices", "link", "git"].as_slice(),
     ] {
         let vec_argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         assert!(
@@ -664,7 +674,7 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         m.get_one::<String>("org").map(String::as_str),
         Some("admin")
     );
-    assert_eq!(path(&parse("--as admin link ls")), ["link", "ls"]);
+    assert_eq!(path(&parse("--as admin devices link ls")), ["devices", "link", "ls"]);
     let m = parse("--as admin claude status");
     assert!(path(&m).is_empty());
 
@@ -677,25 +687,25 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     assert_eq!(args, ["run", "--cpus", "2", "echo", "hi"]);
 
     for good in [
-        ["hanzo", "link"].as_slice(),
-        ["hanzo", "link", "--shell", "bash", "--read-only"].as_slice(),
-        ["hanzo", "link", "3000"].as_slice(),
-        ["hanzo", "link", "127.0.0.1:8080", "--name", "web"].as_slice(),
-        ["hanzo", "link", "ssh"].as_slice(),
-        ["hanzo", "link", "ssh", "dgx"].as_slice(),
-        ["hanzo", "link", "ssh", "--port", "2222"].as_slice(),
-        ["hanzo", "link", "git"].as_slice(),
-        ["hanzo", "link", "git", "--port", "2222"].as_slice(),
-        ["hanzo", "link", "browser"].as_slice(),
-        ["hanzo", "link", "browser", "--port", "9998", "--bind", "127.0.0.1"].as_slice(),
-        ["hanzo", "link", "status"].as_slice(),
-        ["hanzo", "link", "status", "--json"].as_slice(),
-        ["hanzo", "link", "ls"].as_slice(),
-        ["hanzo", "link", "ls", "--json"].as_slice(),
-        ["hanzo", "link", "rm", "engine"].as_slice(),
-        ["hanzo", "link", "grant", "/home/me/site"].as_slice(),
-        ["hanzo", "link", "revoke", "site"].as_slice(),
-        ["hanzo", "link", "folders"].as_slice(),
+        ["hanzo", "devices", "link"].as_slice(),
+        ["hanzo", "devices", "link", "--shell", "bash", "--read-only"].as_slice(),
+        ["hanzo", "devices", "link", "3000"].as_slice(),
+        ["hanzo", "devices", "link", "127.0.0.1:8080", "--name", "web"].as_slice(),
+        ["hanzo", "devices", "link", "ssh"].as_slice(),
+        ["hanzo", "devices", "link", "ssh", "dgx"].as_slice(),
+        ["hanzo", "devices", "link", "ssh", "--port", "2222"].as_slice(),
+        ["hanzo", "devices", "link", "git"].as_slice(),
+        ["hanzo", "devices", "link", "git", "--port", "2222"].as_slice(),
+        ["hanzo", "devices", "link", "browser"].as_slice(),
+        ["hanzo", "devices", "link", "browser", "--port", "9998", "--bind", "127.0.0.1"].as_slice(),
+        ["hanzo", "devices", "link", "status"].as_slice(),
+        ["hanzo", "devices", "link", "status", "--json"].as_slice(),
+        ["hanzo", "devices", "link", "ls"].as_slice(),
+        ["hanzo", "devices", "link", "ls", "--json"].as_slice(),
+        ["hanzo", "devices", "link", "rm", "engine"].as_slice(),
+        ["hanzo", "devices", "link", "grant", "/home/me/site"].as_slice(),
+        ["hanzo", "devices", "link", "revoke", "site"].as_slice(),
+        ["hanzo", "devices", "link", "folders"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(good).is_ok(), "{good:?}");
     }
@@ -703,14 +713,13 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "compute", "link"].as_slice(),
         ["hanzo", "compute", "link", "status"].as_slice(),
         ["hanzo", "compute", "devices"].as_slice(),
-        ["hanzo", "devices", "link"].as_slice(),
-        ["hanzo", "link", "ssh", "--port", "2222", "--install"].as_slice(),
-        ["hanzo", "link", "git", "--port", "2222", "--install"].as_slice(),
-        ["hanzo", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
-        ["hanzo", "link", "dial", "k8s.hanzo", "26443"].as_slice(),
-        ["hanzo", "link", "--contribute"].as_slice(),
-        ["hanzo", "link", "--stake", "1000"].as_slice(),
-        ["hanzo", "link", "0"].as_slice(),
+        ["hanzo", "devices", "link", "ssh", "--port", "2222", "--install"].as_slice(),
+        ["hanzo", "devices", "link", "git", "--port", "2222", "--install"].as_slice(),
+        ["hanzo", "devices", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
+        ["hanzo", "devices", "link", "dial", "k8s.hanzo", "26443"].as_slice(),
+        ["hanzo", "devices", "link", "--contribute"].as_slice(),
+        ["hanzo", "devices", "link", "--stake", "1000"].as_slice(),
+        ["hanzo", "devices", "link", "0"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} should fail");
     }

@@ -1138,7 +1138,7 @@ async fn cancel(cfg: &mut Config, job_id: &str, as_json: bool) -> Result<()> {
 
 pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
     if gpus.is_empty() {
-        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo devices`\n"
+        return "no GPUs found — run `hanzo devices link` on a GPU host or check `hanzo devices`\n"
             .to_string();
     }
     let mut out = String::new();

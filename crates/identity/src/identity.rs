@@ -42,7 +42,7 @@ struct Claims {
 /// The address a token claims, or `None`.
 ///
 /// The SAME unverified decode as [`Identity::from_access_token`], for the same
-/// kind of use: a label, never a decision. `hanzo link` hands this to the
+/// kind of use: a label, never a decision. `hanzo devices link` hands this to the
 /// share's frontend as the one address that may open the published shell, and
 /// the frontend then asks hanzo.ai who the visitor actually is — so a wrong
 /// value here can only lock the publisher out of their own terminal, never let
@@ -279,7 +279,7 @@ mod tests {
     use super::testjwt::{claims_jwt, jwt};
     use super::*;
 
-    // `hanzo link` publishes a shell FOR an address, so an address that is not
+    // `hanzo devices link` publishes a shell FOR an address, so an address that is not
     // there has to be absent rather than empty: the frontend reads it as a glob,
     // and an empty glob matches nothing — a terminal its own publisher cannot
     // open. Refusing to publish says so; publishing an unopenable one does not.

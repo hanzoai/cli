@@ -98,7 +98,7 @@ if (rawName === "hanzo-mcp" || rawName === "mcp") {
       required.push("mcp");
     } else if (sub === "engine" && argv[1] === "serve") {
       required.push("engine");
-    } else if (sub === "link" || sub === "zt") {
+    } else if ((sub === "devices" && argv[1] === "link") || sub === "zt") {
       required.push("zt");
     } else if (sub === "vm" || sub === "up" || sub === "build") {
       required.push("vm");

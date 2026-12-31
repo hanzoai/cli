@@ -2,7 +2,7 @@
 # hanzo-ios — the iOS run-target capability on a linked Mac.
 #
 # A simulator is a window; you watch it through the SAME link this Mac already
-# has (`hanzo link` frames this shell) or by publishing the Mac display with
+# has (`hanzo devices link` frames this shell) or by publishing the Mac display with
 # `hanzo share 5900`. There is no second streaming path: a simulator is
 # macOS-only and can never be a Linux sandbox pod, so the desktop-class
 # Xvfb+VNC+noVNC screen path does not apply here — the fabric shell is the view.

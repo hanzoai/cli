@@ -1,6 +1,6 @@
 //! `hanzo devices` — every linked and cloud machine,
 //! CPU pools, GPUs, provider accounts, usage, and target selection.
-//! Link this host with `hanzo link`.
+//! Link this host with `hanzo devices link`.
 //!
 //! Talks to Hanzo Cloud (`/v1/devices`, `/v1/gpus`,
 //! `/v1/devices/accounts`, `/v1/devices/usage`) through [`Seam`] using the
@@ -41,6 +41,9 @@ pub struct MachinesArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum MachinesCommand {
+    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Link(Box<crate::LinkArgs>),
     /// List linked and cloud machines (`GET /v1/devices`)
     #[command(visible_alias = "ls")]
     List {
@@ -176,6 +179,7 @@ pub struct MachinesResponse {
 
 pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
     match args.command {
+        Some(MachinesCommand::Link(args)) => crate::cli_dispatch::link(cfg, *args).await,
         None => list(cfg, args.class.as_deref(), args.state.as_deref(), args.json).await,
         Some(MachinesCommand::List { class, state, json }) => {
             list(cfg, class.as_deref(), state.as_deref(), json).await
@@ -320,7 +324,7 @@ pub(crate) fn memory(gb: f64) -> String {
 
 pub(crate) fn render_machines_table(machines: &[Machine], active_id: Option<&str>) -> String {
     if machines.is_empty() {
-        return "no machines found — run `hanzo link` to link this host\n".to_string();
+        return "no machines found — run `hanzo devices link` to link this host\n".to_string();
     }
     let mut out = String::new();
     for m in machines {
@@ -385,7 +389,7 @@ pub(crate) fn render_accounts_table(val: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo devices accounts add`\n".to_string();
+        return "no unified provider accounts found — run `hanzo devices link --share-providers` or `hanzo devices accounts add`\n".to_string();
     }
     let mut out = String::new();
     for a in accounts {
@@ -665,7 +669,7 @@ mod tests {
     #[test]
     fn empty_tables_point_at_link() {
         let empty_machines = render_machines_table(&[], None);
-        assert!(empty_machines.contains("hanzo link"), "{empty_machines}");
+        assert!(empty_machines.contains("hanzo devices link"), "{empty_machines}");
         assert!(
             !empty_machines.contains("hanzo devices"),
             "{empty_machines}"
@@ -673,7 +677,7 @@ mod tests {
 
         let empty_accounts = render_accounts_table(&json!({ "accounts": [] }));
         assert!(
-            empty_accounts.contains("hanzo link --share-providers"),
+            empty_accounts.contains("hanzo devices link --share-providers"),
             "{empty_accounts}"
         );
         assert!(

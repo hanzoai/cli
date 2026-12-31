@@ -368,18 +368,6 @@ enum Commands {
         memory: commands::init::MemoryArgs,
     },
 
-    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet
-    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-    Link {
-        /// Optional local port or URL to publish over Hanzo ZT (e.g. `3000`, `127.0.0.1:8080`)
-        #[arg(value_parser = parse_link_target)]
-        target: Option<String>,
-        #[command(subcommand)]
-        command: Option<LinkCommands>,
-        #[command(flatten)]
-        opts: commands::link::LinkOpts,
-    },
-
     /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`, `credits`, `mine`)
     Contribute {
         /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
@@ -574,6 +562,18 @@ fn main() -> std::process::ExitCode {
     }
 
     report_outcome(run_parsed(raw_args))
+}
+
+/// The `devices link` arguments of a parsed line.
+#[cfg(test)]
+pub(crate) fn linked(cli: Cli) -> Option<LinkArgs> {
+    match cli.command? {
+        Commands::Devices(commands::machines::MachinesArgs {
+            command: Some(commands::machines::MachinesCommand::Link(args)),
+            ..
+        }) => Some(*args),
+        _ => None,
+    }
 }
 
 /// Load the config and settle the acting org.
@@ -797,6 +797,9 @@ fn format_suggestions(paths: &[String], extra: usize) -> String {
 pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String> {
     let at = leading_globals(argv);
     let word = argv.get(at)?;
+    if word == "link" {
+        return Some("no command `link`: it is `hanzo devices link`".to_string());
+    }
     let lone =
         argv.len() == at + 1 && !word.starts_with('-') && !word.contains(char::is_whitespace);
     if !lone || cmd.find_subcommand(word).is_some() || hanzo_gen::backend::BackendKind::names(word)

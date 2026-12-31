@@ -14,8 +14,8 @@ use std::path::PathBuf;
 /// The Hanzo ZT controller every tunnel signs in to.
 pub const CONTROLLER: &str = "https://api.hanzo.ai/v1/zt";
 
-/// Default loopback SOCKS5 port exposed by the unified `hanzo link` ZT tunnel
-/// for `*.zt` dialing (`ssh dgx.zt`, `hanzo ssh dgx`, `hanzo link dial-stdio`).
+/// Default loopback SOCKS5 port exposed by the unified `hanzo devices link` ZT tunnel
+/// for `*.zt` dialing (`ssh dgx.zt`, `hanzo ssh dgx`, `hanzo devices link dial-stdio`).
 pub const DEFAULT_SOCKS_PORT: u16 = 1085;
 
 /// The hanzozt/zt release this CLI installs when no `zt` is on the machine.

@@ -316,15 +316,26 @@ pub(crate) fn parse_link_target(raw: &str) -> Result<String, String> {
         Ok(s.to_string())
     } else {
         Err(format!(
-            "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo link 3000`), \
+            "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo devices link 3000`), \
              or one of: status, ssh, git, browser, ls, rm"
         ))
     }
 }
 
-#[derive(Subcommand)]
-pub(crate) enum LinkCommands {
-    /// Enable IAM-secured `ssh.zt` on this machine, or connect to a remote machine (`hanzo link ssh [MACHINE]`)
+#[derive(clap::Args, Debug, Clone)]
+pub struct LinkArgs {
+    /// Optional local port or URL to publish over Hanzo ZT (e.g. `3000`, `127.0.0.1:8080`)
+    #[arg(value_parser = parse_link_target)]
+    pub target: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<LinkCommands>,
+    #[command(flatten)]
+    pub opts: commands::link::LinkOpts,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum LinkCommands {
+    /// Enable IAM-secured `ssh.zt` on this machine, or connect to a remote machine (`hanzo devices link ssh [MACHINE]`)
     Ssh {
         /// Optional remote machine name to connect to over Hanzo ZT
         machine: Option<String>,

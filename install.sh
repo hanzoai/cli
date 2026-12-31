@@ -508,7 +508,7 @@ if [ "$SKIP_DOWNLOAD" = 0 ]; then
   # Stage inside $PREFIX, chmod +x, then atomically rename into place. Never
   # overwrite a live binary in place: on macOS, mutating a mapped executable's
   # vnode triggers kernel OS_REASON_CODESIGNING kills on running launch agents
-  # (such as `hanzo link`).
+  # (such as `hanzo devices link`).
   staged_bin="$PREFIX/.${BIN}${ext}.tmp.$$"
   rm -f "$staged_bin"
   cp "$tmp/$BIN$ext" "$staged_bin"

@@ -2766,7 +2766,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(" machine  ", Style::default().fg(Color::DarkGray)),
             Span::styled("g", Style::default().fg(Color::Cyan)),
             Span::styled(" GPU on/off  ", Style::default().fg(Color::DarkGray)),
-            Span::styled("hanzo link", Style::default().fg(Color::Cyan)),
+            Span::styled("hanzo devices link", Style::default().fg(Color::Cyan)),
             Span::styled(" adds one", Style::default().fg(Color::DarkGray)),
         ],
         DashboardView::Savings => vec![

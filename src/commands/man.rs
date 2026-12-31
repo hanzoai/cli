@@ -17,7 +17,7 @@ pub const LIFECYCLE_VERBS: &[&str] = &[
     "retry", "inspect",
 ];
 
-pub const ONBOARDING_VERBS: &[&str] = &["login", "logout", "init", "link", "contribute", "upgrade", "doctor"];
+pub const ONBOARDING_VERBS: &[&str] = &["login", "logout", "init", "contribute", "upgrade", "doctor"];
 
 fn b(s: &str) -> String {
     s.bold().to_string()
@@ -208,18 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn hanzo_link_is_the_only_link_command() {
+    fn link_lives_under_devices() {
         let hand = crate::Cli::command();
-        assert!(
-            hand.find_subcommand("link").is_some(),
-            "top-level `hanzo link` must be present"
-        );
-        for name in ["devices"] {
-            let cmd = hand.find_subcommand(name).expect("command exists");
-            assert!(
-                cmd.find_subcommand("link").is_none(),
-                "nested `hanzo {name} link` must not exist"
-            );
-        }
+        assert!(hand.find_subcommand("link").is_none());
+        let devices = hand.find_subcommand("devices").expect("devices");
+        assert!(devices.find_subcommand("link").is_some());
     }
 }

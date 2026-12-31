@@ -101,7 +101,7 @@ fn unlinked(why: &str) -> String {
         "registering it failed"
     };
     format!(
-        "you are signed in. This machine was not added to your devices: {cause} ({why}). `hanzo link git` and git push do not need it."
+        "you are signed in. This machine was not added to your devices: {cause} ({why}). `hanzo devices link git` and git push do not need it."
     )
 }
 
@@ -536,7 +536,7 @@ fn interval(reply: &Value) -> u64 {
 }
 
 /// Guard holding the background signed Ed25519 `/v1/devices/{id}/heartbeat`
-/// task while `hanzo link` stays alive. Aborted on drop.
+/// task while `hanzo devices link` stays alive. Aborted on drop.
 pub struct HeartbeatGuard(tokio::task::JoinHandle<()>);
 
 impl Drop for HeartbeatGuard {
@@ -545,7 +545,7 @@ impl Drop for HeartbeatGuard {
     }
 }
 
-/// Options passed from `hanzo link` for `/v1/devices` registration and
+/// Options passed from `hanzo devices link` for `/v1/devices` registration and
 /// signed Ed25519 heartbeats.
 #[derive(Debug, Clone, Default)]
 pub struct HostLinkOpts {
@@ -1064,7 +1064,7 @@ pub fn node_id(kp: &Ed25519KeyPair) -> String {
 }
 
 pub fn load_or_create_keypair(path: &Path) -> Result<Ed25519KeyPair> {
-    // Two first-time `hanzo link` processes must share one device key.
+    // Two first-time `hanzo devices link` processes must share one device key.
     // The lock lives beside the key, so it also guards a not-yet-created file.
     let _guard = crate::config::Lock::acquire(path)?;
     if path.is_file() {

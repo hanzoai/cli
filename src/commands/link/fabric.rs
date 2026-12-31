@@ -1,4 +1,4 @@
-//! Zero-Trust service hosting, dialing, supervision, and status (`hanzo link`).
+//! Zero-Trust service hosting, dialing, supervision, and status (`hanzo devices link`).
 
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
@@ -46,7 +46,7 @@ impl Signer {
     }
 }
 
-/// `hanzo link ssh [MACHINE] [--port PORT] [-l USER]` — enable IAM-secured
+/// `hanzo devices link ssh [MACHINE] [--port PORT] [-l USER]` — enable IAM-secured
 /// `ssh.zt` automatically (or connect directly to a remote machine over Hanzo ZT).
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_ssh(
@@ -75,10 +75,10 @@ pub async fn connect_ssh(
     tunnel(cfg, &signer, zt::Mode::Host).await
 }
 
-/// Default local SSH port when hosting `git.zt` (`hanzo link git --host`).
+/// Default local SSH port when hosting `git.zt` (`hanzo devices link git --host`).
 pub(super) const DEFAULT_GIT_HOST_PORT: u16 = 2222;
 
-/// Default local port for `hanzo link git`: `2224` for client proxy (avoids
+/// Default local port for `hanzo devices link git`: `2224` for client proxy (avoids
 /// colliding with the git server's `127.0.0.1:2222`), `2222` for `--host`.
 pub(super) fn default_git_port(host_mode: bool) -> u16 {
     if host_mode {
@@ -88,7 +88,7 @@ pub(super) fn default_git_port(host_mode: bool) -> u16 {
     }
 }
 
-/// `hanzo link git [--port PORT] [--host]` — configure and connect PQ `git.zt`
+/// `hanzo devices link git [--port PORT] [--host]` — configure and connect PQ `git.zt`
 /// automatically over Hanzo ZT (or host local git over ZT with `--host`).
 pub async fn connect_git(
     cfg: &mut Config,
@@ -123,12 +123,12 @@ pub async fn connect_git(
     let caps = zt::proxy_caps(&bin)?;
     let mut session = zt::Session::open(&caller.token).await?;
     if session.is_none() {
-        // A first link: put this identity on the fabric, as `hanzo link` does.
+        // A first link: put this identity on the fabric, as `hanzo devices link` does.
         join(&caller, None).await?;
         session = zt::Session::open(&caller.token).await?;
     }
     let session = session.ok_or_else(|| {
-        anyhow!("{who} has no identity on Hanzo ZT: run `hanzo link` to join the fabric")
+        anyhow!("{who} has no identity on Hanzo ZT: run `hanzo devices link` to join the fabric")
     })?;
     let checked = if caps.dial_only {
         Ok(())
@@ -191,7 +191,7 @@ fn render_managed_ssh_block(git_port: u16, hanzo_bin: &str) -> String {
         "  ProxyCommand none".to_string(),
         "  StrictHostKeyChecking accept-new".to_string(),
         "Host *.zt".to_string(),
-        format!("  ProxyCommand {bin} link dial-stdio %h %p"),
+        format!("  ProxyCommand {bin} devices link dial-stdio %h %p"),
         "  CheckHostIP no".to_string(),
         "  StrictHostKeyChecking accept-new".to_string(),
         MANAGED_LINK_END.to_string(),
@@ -229,7 +229,7 @@ fn managed_block_end(lines: &[&str], start: usize, unified: bool) -> usize {
 
 /// Add or update the single `# Managed by hanzo link` block configuring BOTH
 /// `Host git.zt ...` (`127.0.0.1:<git_port>`) and `Host *.zt` (`ProxyCommand`
-/// via `hanzo link dial-stdio %h %p`). Upgrades any legacy `# Managed by hanzo
+/// via `hanzo devices link dial-stdio %h %p`). Upgrades any legacy `# Managed by hanzo
 /// link git` block cleanly in-place. Returns `None` when already up to date or
 /// when an unmanaged `Host git.zt` block is present.
 pub(super) fn update_unified_ssh_config(
@@ -322,7 +322,7 @@ pub(crate) fn unified_socks_ready(port: u16) -> bool {
     loopback_port_ready(port)
 }
 
-/// Handle to a background unified `zt` tunnel owned by `hanzo link`.
+/// Handle to a background unified `zt` tunnel owned by `hanzo devices link`.
 /// Kills the child process on drop so an ended link leaves no orphan tunnel.
 pub(crate) struct UnifiedTunnel {
     child: Option<tokio::process::Child>,
@@ -541,7 +541,7 @@ impl AsyncWrite for StdioStream {
     }
 }
 
-/// `hanzo link dial-stdio <HOST> [PORT]` — connect to `HOST:PORT` through the
+/// `hanzo devices link dial-stdio <HOST> [PORT]` — connect to `HOST:PORT` through the
 /// unified Hanzo ZT SOCKS5 listener (`127.0.0.1:1085` or `HANZO_ZT_SOCKS_ADDR`)
 /// and bidirectionally proxy stdin/stdout to the socket (used by SSH `ProxyCommand`).
 pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
@@ -556,7 +556,7 @@ pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
         Ok(Ok(s)) => s,
         _ => {
             bail!(
-                "Hanzo Link ZT tunnel is not running on {addr} — run `hanzo link` or enable Hanzo Link in the menu bar"
+                "Hanzo Link ZT tunnel is not running on {addr} — run `hanzo devices link` or enable Hanzo Link in the menu bar"
             );
         }
     };
@@ -612,7 +612,7 @@ pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
     }
 }
 
-/// `hanzo link host [NAME HOST:PORT]` — host this identity's services on the
+/// `hanzo devices link host [NAME HOST:PORT]` — host this identity's services on the
 /// network. With a name, publish it first and take its host role.
 #[allow(dead_code)]
 pub async fn host(
@@ -660,7 +660,7 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
         if me.platform() && caller.selected().is_none() {
             bail!(
                 "{} is the platform's identity, and its roles are universe's link-fabric.sh to set: \
-                 host what it is bound to with `hanzo link` alone, or publish under an org's identity with `--as <org>`",
+                 host what it is bound to with `hanzo devices link` alone, or publish under an org's identity with `--as <org>`",
                 me.name
             );
         }
@@ -668,7 +668,7 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
     let fqn = format!("{name}.{}", caller.org);
     let dns = if caller.services().await?.iter().any(|s| s.service == fqn) {
         println!(
-            "{} {fqn} is already published (`hanzo link rm {name}` first to point it elsewhere)",
+            "{} {fqn} is already published (`hanzo devices link rm {name}` first to point it elsewhere)",
             "·".dimmed()
         );
         format!("{fqn}.zt")
@@ -681,7 +681,7 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
     Ok(dns)
 }
 
-/// `hanzo link dial SERVICE PORT` — carry local `PORT` to a service.
+/// `hanzo devices link dial SERVICE PORT` — carry local `PORT` to a service.
 #[allow(dead_code)]
 pub async fn dial(cfg: &mut Config, service: String, port: u16, signer: Signer) -> Result<()> {
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
@@ -998,7 +998,7 @@ pub(crate) struct LinkStatusReport {
     pub instructions: Option<InstructionsStatus>,
 }
 
-/// `hanzo link status` / `hanzo link ls` — this identity on the network,
+/// `hanzo devices link status` / `hanzo devices link ls` — this identity on the network,
 /// active linked services, local ZT tunnels, `git.zt` proxy health, and
 /// redacted IAM SSH certificate validity window.
 pub async fn status(cfg: &mut Config, signer: Signer, json: bool) -> Result<()> {
@@ -1217,7 +1217,7 @@ pub(super) fn render_status_text(report: &LinkStatusReport) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "  not in {org}'s list: `hanzo link` joins it (an identity the platform holds is never listed)"
+                "  not in {org}'s list: `hanzo devices link` joins it (an identity the platform holds is never listed)"
             );
         }
     } else {
@@ -1480,7 +1480,7 @@ pub(super) fn tunnels(ps: &str) -> Vec<Tunnel> {
         .collect()
 }
 
-/// `hanzo link rm NAME` — take a published service off the org's network.
+/// `hanzo devices link rm NAME` — take a published service off the org's network.
 pub async fn rm(cfg: &mut Config, name: String, signer: Signer) -> Result<()> {
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let fqn = caller.scope(&name)?;

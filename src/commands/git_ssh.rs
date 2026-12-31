@@ -4,7 +4,7 @@
 //! For a Factory host it is the whole client:
 //! - Strict PQ KEX ONLY (`mlkem768x25519-sha256` + `kex-strict-c-v00@openssh.com`, zero classical downgrade).
 //! - AEAD transport cipher `aes256-gcm@openssh.com` (RFC 5647 + OpenSSH 4-byte unencrypted length AAD).
-//! - Fail-closed Hanzo ZT transport: the local `hanzo link git` tunnel, never public TCP.
+//! - Fail-closed Hanzo ZT transport: the local `hanzo devices link git` tunnel, never public TCP.
 //! - `~/.ssh/known_hosts` verification (plain, `[host]:port`, wildcards, `!` negation, `|1|` HMAC-SHA1 hashes, `@revoked`),
 //!   rejecting classical NIST ECDSA host keys.
 //! - One identity: the IAM user certificate `hanzo auth ssh-cert` writes beside
@@ -736,7 +736,7 @@ struct TransportStream {
 }
 
 /// The loopback port of the tunnel: the one `~/.ssh/config` names for a tunnel
-/// on this machine (`hanzo link git --port`), else the default.
+/// on this machine (`hanzo devices link git --port`), else the default.
 fn tunnel_port(connect_host: &str, port: &str) -> u16 {
     let local = matches!(connect_host, "127.0.0.1" | "localhost");
     match port.parse() {
@@ -754,7 +754,7 @@ async fn dial_transport(
         (
             "hanzo-zt",
             anyhow!(
-                "Hanzo ZT tunnel unreachable at {addr} for {raw_host:?} (run `hanzo link git`; no public TCP fallback)"
+                "Hanzo ZT tunnel unreachable at {addr} for {raw_host:?} (run `hanzo devices link git`; no public TCP fallback)"
             ),
         )
     };

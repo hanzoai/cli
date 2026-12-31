@@ -5,9 +5,8 @@ use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, runtime};
 use crate::{
     AppCommands, AutopilotCommands, BenchmarksCommands, BotCommands, CdCommands, ChainCommands,
-    CiCommands, CiRunsCommands, Cli, Commands, ConfigCommands, HostCommands, LinkCommands,
-    LocalCommands,
-    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
+    CiCommands, CiRunsCommands, Cli, Commands, ConfigCommands, HostCommands, LinkArgs,
+    LinkCommands, LocalCommands, MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
     UpCommands, ValidateCommands, WalletCommands,
 };
 use anyhow::Result;
@@ -244,59 +243,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 commands::init::run(template, name, force).await?;
             }
         }
-        Commands::Link {
-            target,
-            command,
-            opts,
-        } => match command {
-            None => {
-                if let Some(port_or_url) = target {
-                    let backend_mode = if std::path::Path::new(&port_or_url).is_dir() {
-                        "static".to_string()
-                    } else {
-                        "proxy".to_string()
-                    };
-                    commands::share::run(&mut config, port_or_url, backend_mode, opts.name).await?;
-                } else {
-                    commands::link::run(&mut config, opts).await?;
-                }
-            }
-            Some(LinkCommands::Ssh {
-                machine,
-                port,
-                user,
-                signer,
-                args,
-            }) => {
-                commands::link::connect_ssh(&mut config, machine, port, user, signer, args).await?;
-            }
-            Some(LinkCommands::Git { port, host, signer }) => {
-                commands::link::connect_git(&mut config, port, host, signer).await?;
-            }
-            Some(LinkCommands::Browser { port, bind, signer }) => {
-                commands::link::browser::run(&mut config, port, bind, signer).await?;
-            }
-            Some(LinkCommands::Status { json, signer })
-            | Some(LinkCommands::Ls { json, signer }) => {
-                commands::link::status(&mut config, signer, json).await?
-            }
-            Some(LinkCommands::Rm { name, signer }) => {
-                commands::link::rm(&mut config, name, signer).await?;
-            }
-            Some(LinkCommands::Grant { folder }) => {
-                commands::link::folders::grant(&mut config, folder).await?;
-            }
-            Some(LinkCommands::Revoke { folder }) => {
-                commands::link::folders::revoke(&mut config, folder).await?;
-            }
-            Some(LinkCommands::Folders) => commands::link::folders::list(&mut config).await?,
-            Some(LinkCommands::Instructions { command }) => {
-                commands::link::instructions::run(&mut config, command).await?;
-            }
-            Some(LinkCommands::DialStdio { host, port }) => {
-                commands::link::dial_stdio(&host, port).await?;
-            }
-        },
         Commands::Contribute {
             zen8_beta,
             stake,
@@ -926,4 +872,63 @@ async fn list_models(cfg: &mut crate::config::Config) -> Result<()> {
 async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
     let target = model.unwrap_or("zen7");
     commands::engine::pull(target, node).await
+}
+
+/// `hanzo devices link`.
+pub(crate) async fn link(config: &mut Config, args: LinkArgs) -> Result<()> {
+    let LinkArgs {
+        target,
+        command,
+        opts,
+    } = args;
+    match command {
+        None => {
+            if let Some(port_or_url) = target {
+                let backend_mode = if std::path::Path::new(&port_or_url).is_dir() {
+                    "static".to_string()
+                } else {
+                    "proxy".to_string()
+                };
+                commands::share::run(config, port_or_url, backend_mode, opts.name).await?;
+            } else {
+                commands::link::run(config, opts).await?;
+            }
+        }
+        Some(LinkCommands::Ssh {
+            machine,
+            port,
+            user,
+            signer,
+            args,
+        }) => {
+            commands::link::connect_ssh(config, machine, port, user, signer, args).await?;
+        }
+        Some(LinkCommands::Git { port, host, signer }) => {
+            commands::link::connect_git(config, port, host, signer).await?;
+        }
+        Some(LinkCommands::Browser { port, bind, signer }) => {
+            commands::link::browser::run(config, port, bind, signer).await?;
+        }
+        Some(LinkCommands::Status { json, signer })
+        | Some(LinkCommands::Ls { json, signer }) => {
+            commands::link::status(config, signer, json).await?
+        }
+        Some(LinkCommands::Rm { name, signer }) => {
+            commands::link::rm(config, name, signer).await?;
+        }
+        Some(LinkCommands::Grant { folder }) => {
+            commands::link::folders::grant(config, folder).await?;
+        }
+        Some(LinkCommands::Revoke { folder }) => {
+            commands::link::folders::revoke(config, folder).await?;
+        }
+        Some(LinkCommands::Folders) => commands::link::folders::list(config).await?,
+        Some(LinkCommands::Instructions { command }) => {
+            commands::link::instructions::run(config, command).await?;
+        }
+        Some(LinkCommands::DialStdio { host, port }) => {
+            commands::link::dial_stdio(&host, port).await?;
+        }
+    }
+    Ok(())
 }

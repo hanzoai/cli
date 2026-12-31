@@ -1,5 +1,5 @@
 //! The folders of THIS machine the web may start runs in (hanzo-inc/app#310):
-//! `hanzo link grant|revoke|folders`, over `/v1/agent/targets/{id}/folders`.
+//! `hanzo devices link grant|revoke|folders`, over `/v1/agent/targets/{id}/folders`.
 //!
 //! A grant lets a run started from the web work in that folder and under it. Only
 //! the machine's owner grants or revokes; cloud answers anyone else 403. A folder
@@ -121,11 +121,11 @@ async fn this_machine(caller: &Caller) -> Result<String> {
         .ok_or_else(|| anyhow!("this machine ({host}) has no target"))
 }
 
-/// Notice printed on `hanzo link` startup when this machine has zero granted folders.
+/// Notice printed on `hanzo devices link` startup when this machine has zero granted folders.
 pub const NO_FOLDER_GRANTED_NOTICE: &str =
-    "no folder granted: cloud runs cannot access your files until you run: hanzo link grant <folder>";
+    "no folder granted: cloud runs cannot access your files until you run: hanzo devices link grant <folder>";
 
-/// Best-effort startup check for `hanzo link`: returns [`NO_FOLDER_GRANTED_NOTICE`]
+/// Best-effort startup check for `hanzo devices link`: returns [`NO_FOLDER_GRANTED_NOTICE`]
 /// when the target is reachable and has zero granted folders, or `None` when at least
 /// one folder is granted or when the network query fails (never failing startup).
 pub(super) async fn startup_notice(
@@ -176,7 +176,7 @@ pub(super) async fn startup_notice(
         .flatten()
 }
 
-/// `hanzo link grant FOLDER`.
+/// `hanzo devices link grant FOLDER`.
 pub async fn grant(cfg: &mut Config, folder: PathBuf) -> Result<()> {
     let folder = real(&folder)?;
     let caller = Caller::sign_in(cfg, None).await?;
@@ -190,7 +190,7 @@ pub async fn grant(cfg: &mut Config, folder: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo link revoke FOLDER`: a folder no longer on disk is revoked as spelled,
+/// `hanzo devices link revoke FOLDER`: a folder no longer on disk is revoked as spelled,
 /// made absolute.
 pub async fn revoke(cfg: &mut Config, folder: PathBuf) -> Result<()> {
     let folder = match real(&folder) {
@@ -208,13 +208,13 @@ pub async fn revoke(cfg: &mut Config, folder: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo link folders`.
+/// `hanzo devices link folders`.
 pub async fn list(cfg: &mut Config) -> Result<()> {
     let caller = Caller::sign_in(cfg, None).await?;
     let id = this_machine(&caller).await?;
     let grants = caller.folders(&id).await?;
     if grants.is_empty() {
-        println!("no folder on this machine ({id}) is granted to the web: `hanzo link grant <folder>` grants one");
+        println!("no folder on this machine ({id}) is granted to the web: `hanzo devices link grant <folder>` grants one");
     }
     for g in &grants {
         println!(

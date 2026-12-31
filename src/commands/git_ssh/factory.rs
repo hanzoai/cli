@@ -23,7 +23,7 @@ const HOST_KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAw9mZmfVwfUmnKg5T1Rzz8huXxbGE08wGo6+Sq3qYRk";
 
 /// Keys this CLI pinned before [`HOST_KEY`]. A rotation moves the old one here,
-/// and the next `hanzo link git` replaces it where it finds it.
+/// and the next `hanzo devices link git` replaces it where it finds it.
 const FORMER_KEYS: &[&str] = &[];
 
 pub(super) fn is_zt_name(host: &str) -> bool {

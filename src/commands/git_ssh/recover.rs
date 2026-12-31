@@ -55,7 +55,7 @@ pub(super) async fn drive<R: Run>(run: &mut R, user_addr: Option<&str>) -> Resul
         let mended = match (failed.fault, user_addr) {
             (Some(Fault::Silent), Some(addr)) => {
                 return Err(format!(
-                    "{}\nHANZO_GIT_ZT_ADDR names {addr}, a tunnel hanzo does not manage: restart the proxy that serves it, or run `unset HANZO_GIT_ZT_ADDR` and `hanzo link git`",
+                    "{}\nHANZO_GIT_ZT_ADDR names {addr}, a tunnel hanzo does not manage: restart the proxy that serves it, or run `unset HANZO_GIT_ZT_ADDR` and `hanzo devices link git`",
                     failed.message
                 ))
             }
@@ -80,7 +80,7 @@ pub(super) async fn drive<R: Run>(run: &mut R, user_addr: Option<&str>) -> Resul
 /// Who runs the tunnel on a port, read off `ps -eo pid=,ppid=,args=`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Tunnel {
-    /// `hanzo link git` supervises it; the zt process, unless it is between two.
+    /// `hanzo devices link git` supervises it; the zt process, unless it is between two.
     Supervised(Option<u32>),
     /// A zt proxy nothing of ours will start again.
     Orphan(u32),
@@ -153,7 +153,7 @@ pub(super) async fn mend<H: Host>(
     peer: Duration,
 ) -> Result<&'static str> {
     if !host.supported() {
-        bail!("restarting the tunnel is not supported on Windows yet: run `hanzo link git` again");
+        bail!("restarting the tunnel is not supported on Windows yet: run `hanzo devices link git` again");
     }
     drop(held.take());
     let done = revive(host, home, port, wait, peer).await?;
@@ -198,10 +198,10 @@ async fn revive<H: Host>(
     let secs = limit.as_secs();
     match ended {
         Ended::Proxy => bail!(
-            "ended the stuck tunnel process, and 127.0.0.1:{port} still gives no SSH banner after {secs}s: see `hanzo link status`"
+            "ended the stuck tunnel process, and 127.0.0.1:{port} still gives no SSH banner after {secs}s: see `hanzo devices link status`"
         ),
         Ended::Nothing => bail!(
-            "127.0.0.1:{port} still gives no SSH banner after {secs}s, and there was no zt process to end: see `hanzo link status`"
+            "127.0.0.1:{port} still gives no SSH banner after {secs}s, and there was no zt process to end: see `hanzo devices link status`"
         ),
         Ended::Peer => bail!(
             "127.0.0.1:{port} still gives no SSH banner while another run sees to the tunnel: try again shortly"
@@ -210,7 +210,7 @@ async fn revive<H: Host>(
 }
 
 /// With the tunnel held alone, and only for this long: end the zt process
-/// `hanzo link git` supervises, unless another run did within `wait`.
+/// `hanzo devices link git` supervises, unless another run did within `wait`.
 fn end_proxy<H: Host>(host: &H, home: &Path, port: u16, wait: Duration) -> Result<Ended> {
     let recent = || session::restarted(home, port).is_some_and(|age| age < wait);
     if recent() {
@@ -234,10 +234,10 @@ fn end_proxy<H: Host>(host: &H, home: &Path, port: u16, wait: Duration) -> Resul
             }
         }
         Tunnel::Orphan(pid) => bail!(
-            "the tunnel on 127.0.0.1:{port} (pid {pid}) is not one `hanzo link git` is running: run `kill {pid}`, then `hanzo link git`"
+            "the tunnel on 127.0.0.1:{port} (pid {pid}) is not one `hanzo devices link git` is running: run `kill {pid}`, then `hanzo devices link git`"
         ),
         Tunnel::Absent => {
-            bail!("no tunnel is running here: run `hanzo link git` and leave it running")
+            bail!("no tunnel is running here: run `hanzo devices link git` and leave it running")
         }
     }
 }
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn the_tunnel_is_ours_only_under_link_git() {
-        let ours = format!("  10 1 /usr/bin/hanzo link git\n  11 10 {PROXY}\n");
+        let ours = format!("  10 1 /usr/bin/hanzo devices link git\n  11 10 {PROXY}\n");
         assert_eq!(tunnel_on(&ours, 2224), Tunnel::Supervised(Some(11)));
         assert_eq!(
             tunnel_on(&format!("11 1 {PROXY}\n"), 2224),
@@ -358,7 +358,7 @@ mod tests {
         );
         assert_eq!(tunnel_on(&ours, 22260), Tunnel::Supervised(None));
         assert_eq!(
-            tunnel_on("10 1 hanzo link git --host\n", 2224),
+            tunnel_on("10 1 hanzo devices link git --host\n", 2224),
             Tunnel::Absent
         );
         assert_eq!(tunnel_on(&format!("11 1 {PROXY}\n"), 22260), Tunnel::Absent);
@@ -401,7 +401,7 @@ mod tests {
     const PEER: Duration = Duration::from_millis(1200);
 
     fn ours() -> String {
-        format!("10 1 hanzo link git\n11 10 {PROXY}\n")
+        format!("10 1 hanzo devices link git\n11 10 {PROXY}\n")
     }
 
     async fn mended(m: &Machine, home: &Path) -> Result<&'static str> {
@@ -459,7 +459,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let m = machine(format!("11 1 {PROXY}\n"), &[false]);
         let e = mended(&m, home.path()).await.unwrap_err().to_string();
-        assert!(e.contains("kill 11") && e.contains("hanzo link git"), "{e}");
+        assert!(e.contains("kill 11") && e.contains("hanzo devices link git"), "{e}");
         assert_eq!(m.killed.get(), None);
     }
 
@@ -506,7 +506,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_ended_is_never_called_a_restart() {
         let home = tempfile::tempdir().unwrap();
-        let between = "10 1 hanzo link git\n".to_string();
+        let between = "10 1 hanzo devices link git\n".to_string();
         let m = machine(between.clone(), &[false, true]);
         assert_eq!(
             mended(&m, home.path()).await.unwrap(),
