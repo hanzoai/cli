@@ -134,7 +134,6 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::K8s { .. } => "k8s",
         Commands::Shell { .. } => "shell",
         Commands::Cloud { .. } => "cloud",
-        Commands::Universe(..) => "universe",
         Commands::Auth { .. } => "auth",
         Commands::Config { .. } => "config",
         Commands::Up(..) => "up",

@@ -1,4 +1,4 @@
-//! `hanzo universe health` — pure-Rust async parallel read-only production health
+//! `hanzo cd health` — pure-Rust async parallel read-only production health
 //! & negative auth gate verifier (replaces `scripts/health.sh`).
 
 use anyhow::{bail, Result};

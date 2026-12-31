@@ -1458,8 +1458,8 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["cd", "pin"],
-            "Pin a release artifact digest immutably for delivery",
+            &["cd", "verify"],
+            "Verify an immutable Git commit SHA pin",
             obj_schema(
                 json!({
                     "artifact": { "type": "string" },

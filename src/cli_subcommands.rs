@@ -87,6 +87,11 @@ pub(crate) enum CiCommands {
 pub(crate) enum CdCommands {
     /// Delivery plane health and SQL-backed Hanzo CD release status (`/v1/cd/health`, `/v1/cd`)
     Status {
+        /// Show an environment's workloads (`devnet`, `testnet`, `mainnet`, `prod`, `all`)
+        env: Option<String>,
+        /// Kubernetes context for the environment's workloads
+        #[arg(long, env = "KCTX")]
+        context: Option<String>,
         /// Print as JSON
         #[arg(long)]
         json: bool,
@@ -154,7 +159,25 @@ pub(crate) enum CdCommands {
         json: bool,
     },
     /// Verify an immutable 40-char Git commit SHA pin (and optional repo HEAD / version / tag match)
-    Pin(commands::release::PinCheckArgs),
+    Verify(commands::release::PinCheckArgs),
+    /// Verify or update immutable OCI digest pins in `charts/app/values` and `releases/lockfile.yaml`
+    Pin(Box<commands::cd::pin::PinArgs>),
+    /// Security, invariant, provider-credential, isolation and pre-push guards
+    Guard(Box<commands::cd::guard::GuardArgs>),
+    /// Parallel read-only health and negative auth gate checks
+    Health(commands::cd::health::HealthArgs),
+    /// Smoke-test the `/v1/models` catalog and streaming `/v1/chat/completions`
+    Models(Box<commands::cd::models::ModelsArgs>),
+    /// Restore the workloads of an environment
+    Up(Box<commands::cd::ctl::CtlArgs>),
+    /// Scale an environment's workloads to zero (`--confirm-prod` for prod and mainnet)
+    Down(Box<commands::cd::ctl::CtlArgs>),
+    /// Publish releases to `/v1/cd/applications/<app>/releases` and the signed `/v1/cd/webhook/git`
+    Publish(Box<commands::cd::publish::PublishArgs>),
+    /// Install git hooks that run `hanzo cd guard`
+    Hooks(commands::cd::hooks::HooksArgs),
+    /// Fail-closed AI security and defect review of a diff via `https://api.hanzo.ai`
+    Review(Box<commands::cd::review::ReviewArgs>),
     /// Generate or strictly verify cross-platform SHA-256 release checksum manifests (`SHA256SUMS`)
     Checksums(commands::release::ChecksumsArgs),
 }

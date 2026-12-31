@@ -1959,7 +1959,7 @@ until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud
 ## Command tree: one top-level name per capability (2026-12-30)
 
 `hanzo <name>` is `/v1/<name>`. Generated operations of a name are absorbed into the
-local command of that name (the local verb wins a clash). `agent` and `compute` keep
-nothing: `agent` and `compute` are gone as groups; `autopilot` and `monitor` are top
+local command of that name (the local verb wins a clash).
+`agent` and `compute` are gone as groups; `autopilot` and `monitor` are top
 level, and the generated `/v1/agent` and `/v1/compute` operations sit under `cloud`.
 

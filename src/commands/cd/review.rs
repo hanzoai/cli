@@ -1,4 +1,4 @@
-//! `hanzo universe review` — pure-Rust diff/tier/policy reviewer via
+//! `hanzo cd review` — pure-Rust diff/tier/policy reviewer via
 //! `https://api.hanzo.ai` (replaces `.hanzo/review/review.sh` + `gate.sh`, zero Python!).
 //!
 //! Preserves every fail-closed guarantee:
@@ -895,7 +895,7 @@ mod tests {
             RiskTier::Low
         );
         assert_eq!(
-            classify_risk_tier(&["src/commands/universe/mod.rs".into()]),
+            classify_risk_tier(&["src/commands/cd/mod.rs".into()]),
             RiskTier::Medium
         );
         assert_eq!(

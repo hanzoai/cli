@@ -1,4 +1,4 @@
-//! `hanzo universe guard` — pure-Rust security, invariant, provider-credential,
+//! `hanzo cd guard` — pure-Rust security, invariant, provider-credential,
 //! container-isolation, strict-PQ/CA, push-isolation, and pre-push ZT scanner.
 //!
 //! Replaces `scripts/security-guards.sh`, `scripts/ci/provider-credentials.sh`,
@@ -137,7 +137,7 @@ pub async fn run(args: GuardArgs) -> Result<()> {
     print_report(&report, args.json)?;
     if !report.passed {
         bail!(
-            "universe guard failed: {} error(s), {} warning(s)",
+            "cd guard failed: {} error(s), {} warning(s)",
             report.errors,
             report.warnings
         );
@@ -236,14 +236,14 @@ pub fn scan_repo(root: &Path, staged: bool) -> Result<GuardReport> {
             );
         }
 
-        // 2. Ad-hoc security/ops shell scripts replaced by `hanzo universe` / `hanzo cd`.
+        // 2. Ad-hoc security/ops shell scripts replaced by `hanzo cd`.
         if is_banned_adhoc_security_script(rel) {
             report.push(
                 Severity::Error,
                 "no-adhoc-security-script",
                 rel,
                 None,
-                "ad-hoc security/CI shell script superseded by native Rust `hanzo universe` / `hanzo cd`",
+                "ad-hoc security/CI shell script superseded by native Rust `hanzo cd`",
                 None,
             );
         }
@@ -725,7 +725,7 @@ fn is_excluded_src(rel: &str) -> bool {
         || base.contains("test")
         || base.contains("spec")
         || base == "security-guards.sh"
-        || rel.ends_with("src/commands/universe/guard.rs")
+        || rel.ends_with("src/commands/cd/guard.rs")
     {
         return true;
     }
@@ -825,7 +825,7 @@ fn is_poison_exempt(rel: &str) -> bool {
         || base == "CLAUDE.md"
         || base == "LLM.md"
         || rel.ends_with("scripts/security-guards.sh")
-        || rel.ends_with("src/commands/universe/guard.rs")
+        || rel.ends_with("src/commands/cd/guard.rs")
         || rel.starts_with("tests/")
 }
 

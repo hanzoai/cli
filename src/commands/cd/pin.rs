@@ -1,4 +1,4 @@
-//! `hanzo universe pin` — pure-Rust immutable image digest pin checker & updater
+//! `hanzo cd pin` — pure-Rust immutable image digest pin checker & updater
 //! for `charts/app/values/*/*.yaml` and `releases/lockfile.yaml` (replaces `charts/app/pin.sh`).
 //!
 //! Resolves `tag` + `Docker-Content-Digest` from ONE OCI registry manifest HEAD
@@ -109,7 +109,7 @@ pub async fn run(args: PinArgs) -> Result<()> {
     }
 
     if args.targets.len() < 2 {
-        bail!("usage: hanzo universe pin <service>... <version> | hanzo universe pin --verify [service...]");
+        bail!("usage: hanzo cd pin <service>... <version> | hanzo cd pin --verify [service...]");
     }
 
     let version_raw = args.targets.last().unwrap().clone();
