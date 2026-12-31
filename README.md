@@ -88,6 +88,10 @@ installs it. Another tool is a flag: `--claude`, `--codex`, `--cursor` (`--agent
 `--metered` runs it on Hanzo's metered models instead. Hanzo's own agent uses Hanzo's account, so
 it uses the cloud when you are signed in.
 
+`hanzo gen` (or `hanzo harness`) is the harness itself: `hanzo gen "…"` runs a prompt on it,
+`hanzo gen exec --json` streams the run, and `eval`, `bench` and `solve` measure it. `hanzo rsi`
+runs recursive self-improvement on top.
+
 In a terminal it opens the full interface: the conversation, live output, diffs,
 approvals, `/model`, `/resume` and the rest of the slash commands. With a task on the
 command line it answers and exits.

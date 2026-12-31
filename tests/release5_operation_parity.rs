@@ -50,7 +50,7 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
     let reg = OperationRegistry::canonical();
     assert!(!reg.is_empty(), "canonical registry must not be empty");
 
-    // Verify all 26 canonical top-level commands are represented in the unified registry.
+    // Verify the canonical top-level commands are represented in the unified registry.
     let top_commands: BTreeSet<&str> = reg
         .operations()
         .iter()
@@ -58,7 +58,7 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
         .collect();
     for canonical in [
         "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
-        "mcp", "devices",
+        "mcp", "gen", "rsi", "devices",
         "monitor", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "resume",
         "retry", "inspect", "login", "init", "link", "doctor",
     ] {

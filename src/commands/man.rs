@@ -1,7 +1,7 @@
 //! The root man page — what `hanzo --help` prints.
 //!
-//! Renders strictly the 49 canonical top-level commands read directly off the
-//! Clap parser: 29 canonical nouns, 13 universal lifecycle verbs, and 7 onboarding
+//! Renders strictly the 50 canonical top-level commands read directly off the
+//! Clap parser: 30 canonical nouns, 13 universal lifecycle verbs, and 7 onboarding
 //! & connection verbs (`login`, `init`, `link`, `contribute`, `doctor`) plus `upgrade`. Generated
 //! cloud products live cleanly beneath `hanzo cloud <product>`.
 
@@ -9,7 +9,7 @@ use colored::Colorize;
 
 pub const CANONICAL_NOUNS: &[&str] = &[
     "dev", "console", "factory", "git", "ci", "cd", "science", "benchmarks", "zoo", "model", "dataset",
-    "memory", "mcp", "bot", "inbox", "prompt", "rsi", "autopilot", "monitor", "devices", "gpus", "vm",
+    "memory", "mcp", "bot", "inbox", "prompt", "gen", "rsi", "autopilot", "monitor", "devices", "gpus", "vm",
     "runners", "sandbox", "k8s", "shell", "cloud", "auth", "config",
 ];
 
@@ -53,7 +53,7 @@ fn about_of(cmd: &clap::Command, name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Render the consolidated root man page for the 49 canonical top-level commands.
+/// Render the consolidated root man page for the 50 canonical top-level commands.
 pub fn page(cmd: &clap::Command) -> String {
     let mut cmd = cmd.clone();
     cmd.build();
@@ -85,7 +85,7 @@ pub fn page(cmd: &clap::Command) -> String {
     o.push_str(
         "    The hanzo CLI consolidates development, research, model weights, datasets,\n\
          \x20   HMEM memory banks, agents, compute fleets, and cloud products into one\n\
-         \x20   orthogonal pure-Rust grammar: 29 canonical nouns, 13 lifecycle verbs, and\n\
+         \x20   orthogonal pure-Rust grammar: 30 canonical nouns, 13 lifecycle verbs, and\n\
          \x20   7 onboarding/connection/upgrade verbs.\n\n\
          \x20   `hanzo` on its own starts an AI coding session (`hanzo dev` is the same).\n\
          \x20   Sign in with `hanzo login`; stream live events with\n\
@@ -115,7 +115,7 @@ pub fn page(cmd: &clap::Command) -> String {
         o.push_str(&format!("     {}\n        {}\n\n", b(f), d));
     }
 
-    o.push_str(&format!("{}\n", b("NOUNS (29)")));
+    o.push_str(&format!("{}\n", b("NOUNS (30)")));
     for &name in CANONICAL_NOUNS {
         entry(&mut o, name, &about_of(cmd, name));
     }
@@ -169,7 +169,7 @@ mod tests {
             .chain(ONBOARDING_VERBS.iter())
             .copied()
             .collect();
-        assert_eq!(expected.len(), 49);
+        assert_eq!(expected.len(), 50);
 
         let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
         let actual_set: std::collections::BTreeSet<&str> = merged
@@ -177,7 +177,7 @@ mod tests {
             .map(clap::Command::get_name)
             .collect();
         assert_eq!(actual_set, expected_set);
-        assert_eq!(merged.get_subcommands().count(), 49);
+        assert_eq!(merged.get_subcommands().count(), 50);
 
         for name in &expected {
             let sub = hand.find_subcommand(name).expect("command exists");

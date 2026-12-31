@@ -1754,7 +1754,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.3.2"
-source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=ddd3ea369f82134d775ec1609e62994375e1ec23#ddd3ea369f82134d775ec1609e62994375e1ec23"
+source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=cc35114f753f8e9b477a52f21fdf9db04101e7e1#cc35114f753f8e9b477a52f21fdf9db04101e7e1"
 dependencies = [
  "anyhow",
  "arrow-array",
