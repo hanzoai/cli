@@ -57,9 +57,9 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
         .filter_map(|op| op.path.first().map(String::as_str))
         .collect();
     for canonical in [
-        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "agent",
+        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
         "mcp", "devices",
-        "compute", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "resume",
+        "monitor", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "resume",
         "retry", "inspect", "login", "init", "link", "doctor",
     ] {
         assert!(

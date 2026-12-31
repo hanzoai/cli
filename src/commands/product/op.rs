@@ -400,7 +400,7 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "ci" | "cd" | "agent" | "compute" | "auth" | "cloud" | "build"
+        "dev" | "git" | "ci" | "cd" | "autopilot" | "auth" | "cloud" | "build"
     )
 }
 
@@ -1892,8 +1892,8 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
         ),
         builtin(
-            &["agent", "autopilot"],
-            "Run or inspect Hanzo agent autopilot workflows",
+            &["autopilot"],
+            "Run or inspect autopilot rules, flows and runs",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["agent:write"],
             true,
@@ -1920,20 +1920,6 @@ fn builtin_operations() -> Vec<OperationSpec> {
             "Inspect and respond to agent inbox items",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["agent:read"],
-            true,
-            true,
-        ),
-        builtin(
-            &["agent", "desktop"],
-            "Launch a desktop coding agent session",
-            obj_schema(
-                json!({
-                    "model": { "type": "string" },
-                    "task": { "type": "string" }
-                }),
-                &[],
-            ),
-            &["agent:write"],
             true,
             true,
         ),

@@ -694,15 +694,8 @@ nodes, and `-n hanzo` workloads), `tunnel`/`connect`, `zt` (delegates to `hanzo
 link`), `helm [args...]`, `logs <workload> [args...]`, `restart <deploy>`, and full
 `kubectl` passthrough for every other invocation.
 
-**Fleet presence outlives the session** (`hanzo compute beat`, `gen:src/target.rs::present`).
-A target is live only while something beats, and the beat was held ONLY inside
-`hanzo dev` and `hanzo link` — so a lab box at an idle prompt, or one whose last
-session ended an hour ago, read OFFLINE to the console and to whatever places the
-next session, while being the least loaded machine in the room. `hanzo compute beat` is
-that guard standalone: same refreshed-credential loop, same `Sampler`, foreground,
-no shell. Residency is the service manager's job — `units/hanzo-beat.service`
-(systemd user, `loginctl enable-linger`) and `units/com.ai.hanzo.beat.plist`
-(launchd), one per machine.
+**Fleet presence** is held by `hanzo link` and by a coding session
+(`gen:src/target.rs`); there is no standalone beat command.
 
 **`hanzo status` is the fleet view, and it is COMPOSED, never a new API**
 (`commands/status.rs`). It reads three routes cloud already serves, concurrently,
@@ -1967,5 +1960,6 @@ until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud
 
 `hanzo <name>` is `/v1/<name>`. Generated operations of a name are absorbed into the
 local command of that name (the local verb wins a clash). `agent` and `compute` keep
-only what has no other home: `agent autopilot|desktop`, `compute monitor|beat`.
+nothing: `agent` and `compute` are gone as groups; `autopilot` and `monitor` are top
+level, and the generated `/v1/agent` and `/v1/compute` operations sit under `cloud`.
 

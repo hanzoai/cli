@@ -30,13 +30,13 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "model",
         "dataset",
         "memory",
-        "agent",
+        "autopilot",
         "mcp",
         "bot",
         "inbox",
         "prompt",
         "rsi",
-        "compute",
+        "monitor",
         "devices",
         "gpus",
         "vm",
@@ -157,7 +157,8 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
         "service",
         "app",
         "wsp",
-        "autopilot",
+        "agent",
+        "compute",
         "desktop",
         "code",
         "network",
@@ -177,16 +178,6 @@ fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_
             "legacy top-level command `{gone}` must be gone"
         );
     }
-    // Nested `hanzo compute link` must NOT exist (top-level `hanzo link` is the one way).
-    assert!(
-        merged
-            .find_subcommand("compute")
-            .expect("compute")
-            .find_subcommand("link")
-            .is_none(),
-        "nested `hanzo compute link` must be gone"
-    );
-
     // `hanzo watch` is the SOLE watch command — no `science watch` or `science curve watch`.
     let science = merged.find_subcommand("science").expect("science");
     assert!(science.find_subcommand("watch").is_none());
@@ -281,25 +272,7 @@ fn bare_hanzo_carries_top_level_code_flags() {
 }
 
 #[test]
-fn agent_desktop_and_canonical_nouns_parse() {
-    let cli = Cli::try_parse_from([
-        "hanzo",
-        "agent",
-        "desktop",
-        "--model",
-        "enso",
-        "browse docs",
-    ])
-    .expect("`hanzo agent desktop` parses");
-    let Some(Commands::Agent {
-        command: AgentCommands::Desktop(code),
-    }) = cli.command
-    else {
-        panic!("expected agent desktop")
-    };
-    assert_eq!(code.model.as_deref(), Some("enso"));
-    assert_eq!(code.positional.as_deref(), Some("browse docs"));
-
+fn lifecycle_verbs_parse() {
     // Universal lifecycle verbs parse cleanly (including local & `--cloud` `build`, `test`, `serve`).
     assert!(Cli::try_parse_from(["hanzo", "build", "--release", "--json"]).is_ok());
     assert!(

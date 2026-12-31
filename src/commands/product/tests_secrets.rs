@@ -457,13 +457,13 @@ fn exactly_one_agent_run_has_the_async_controls() {
     assert!(
         merged
             .clone()
-            .try_get_matches_from(["hanzo", "agent", "coding", "create", "--async"])
+            .try_get_matches_from(["hanzo", "cloud", "agent", "coding", "create", "--async"])
             .is_err(),
         "--async must not leak to another op"
     );
     assert!(
         merged
-            .try_get_matches_from(["hanzo", "agent", "run", "agt_1", "--wait"])
+            .try_get_matches_from(["hanzo", "cloud", "agent", "run", "agt_1", "--wait"])
             .is_err(),
         "--wait without --async must be refused"
     );
@@ -479,13 +479,14 @@ fn agent_run_stays_sync_unless_asked_and_parses_the_wait_deadline() {
         submit
     };
     assert_eq!(
-        submit(&["hanzo", "agent", "run", "agt_1"]),
+        submit(&["hanzo", "cloud", "agent", "run", "agt_1"]),
         Submit::Sync,
         "the default contract is unchanged"
     );
     assert_eq!(
         submit(&[
             "hanzo",
+            "cloud",
             "agent",
             "run",
             "agt_1",
@@ -495,16 +496,17 @@ fn agent_run_stays_sync_unless_asked_and_parses_the_wait_deadline() {
         Submit::Sync
     );
     assert_eq!(
-        submit(&["hanzo", "agent", "run", "agt_1", "--async"]),
+        submit(&["hanzo", "cloud", "agent", "run", "agt_1", "--async"]),
         Submit::Async
     );
     assert_eq!(
-        submit(&["hanzo", "agent", "run", "agt_1", "--async", "--wait"]),
+        submit(&["hanzo", "cloud", "agent", "run", "agt_1", "--async", "--wait"]),
         Submit::Wait(300)
     );
     assert_eq!(
         submit(&[
             "hanzo",
+            "cloud",
             "agent",
             "run",
             "agt_1",
@@ -519,6 +521,7 @@ fn agent_run_stays_sync_unless_asked_and_parses_the_wait_deadline() {
         augment(hand())
             .try_get_matches_from([
                 "hanzo",
+                "cloud",
                 "agent",
                 "run",
                 "agt_1",
@@ -651,6 +654,7 @@ fn repeatable_json_flag_accepts_both_array_and_repeated_objects() {
 fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     let m = matches_of(&[
         "hanzo",
+        "cloud",
         "agent",
         "coding",
         "create",
@@ -679,7 +683,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     assert_eq!(wire["timeoutSeconds"], json!(900));
 
     // Omitted when unset
-    let m_unset = matches_of(&["hanzo", "agent", "coding", "create", "--prompt", "hi"]);
+    let m_unset = matches_of(&["hanzo", "cloud", "agent", "coding", "create", "--prompt", "hi"]);
     let Some(Resolved::Leaf {
         body: LeafBody::Typed(unset),
         ..
@@ -694,6 +698,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     for bad in [
         vec![
             "hanzo",
+            "cloud",
             "agent",
             "coding",
             "create",
@@ -702,6 +707,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
         ],
         vec![
             "hanzo",
+            "cloud",
             "agent",
             "coding",
             "create",
@@ -710,6 +716,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
         ],
         vec![
             "hanzo",
+            "cloud",
             "agent",
             "coding",
             "create",
@@ -718,6 +725,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
         ],
         vec![
             "hanzo",
+            "cloud",
             "agent",
             "coding",
             "create",

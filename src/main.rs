@@ -28,7 +28,6 @@ mod main_tests;
 pub use hanzo_gen::warn;
 
 use cli_subcommands::*;
-use commands::dev::Target;
 
 #[derive(Parser)]
 #[command(name = "hanzo")]
@@ -122,11 +121,8 @@ enum Commands {
         command: MemoryCommands,
     },
 
-    /// Desktop coding sessions and the autopilot runner, beside `/v1/agent`
-    Agent {
-        #[command(subcommand)]
-        command: AgentCommands,
-    },
+    /// Autopilot rules, flows and runs (`/v1/autopilot`), and the surgical engine
+    Autopilot(commands::cloud_os::AutopilotArgs),
 
     /// Run or configure the Hanzo MCP server (bare `hanzo mcp` serves stdio)
     #[command(args_conflicts_with_subcommands = true)]
@@ -153,11 +149,8 @@ enum Commands {
     #[command(disable_help_flag = true)]
     Rsi(commands::forward::Forward),
 
-    /// Compute clusters, the live cluster monitor, and fleet presence
-    Compute {
-        #[command(subcommand)]
-        command: ComputeCommands,
-    },
+    /// Live telemetry dashboard for the GPU inference cluster and its models
+    Monitor(commands::monitor::Args),
 
     /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/devices`)
     Devices(commands::machines::MachinesArgs),
@@ -699,7 +692,7 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                 let mut code = cli.code;
                 code.link = true;
                 let started = std::time::Instant::now();
-                let outcome = commands::dev::session(&mut config, code, Target::Repo).await;
+                let outcome = commands::dev::session(&mut config, code).await;
                 if let Err(ref err) = outcome {
                     if telemetry::should_capture_error(err) {
                         telemetry.capture_error(

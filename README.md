@@ -186,10 +186,10 @@ Windows) or an owner-only `0600` file otherwise.
 ### Cloud
 
 ```bash
-hanzo agent run <ref>                    # run one of your org's agents, keep the run
-hanzo compute clusters create|list|rm    # the compute you rent, and BYO clusters
-hanzo compute clusters pools create|rm|scale   # node pools on a cluster
-hanzo compute fleet get                  # everything you bring: BYO machines + clusters (DO / AWS / GCP)
+hanzo cloud agent run <ref>                    # run one of your org's agents, keep the run
+hanzo cloud compute clusters create|list|rm    # the compute you rent, and BYO clusters
+hanzo cloud compute clusters pools create|rm|scale   # node pools on a cluster
+hanzo cloud compute fleet get                  # everything you bring: BYO machines + clusters (DO / AWS / GCP)
 hanzo engine serve <model>               # serve a model locally on an OpenAI-compatible endpoint
 hanzo up [--link <cluster>]     # local k3s in a microVM; writes ~/.hanzo/kube.yml
 hanzo host serve [service]      # the Hanzo Cloud API from this machine (was `hanzo up`)

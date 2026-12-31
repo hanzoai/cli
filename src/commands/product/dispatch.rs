@@ -56,7 +56,7 @@ pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
             let id = accepted_session(reply)?;
             println!("Agent run started: {id}");
             println!(
-                "Follow: hanzo agent sessions get {id}  ·  hanzo agent sessions events get {id}"
+                "Follow: hanzo cloud agent sessions get {id}  ·  hanzo cloud agent sessions events get {id}"
             );
             match submit {
                 Submit::Wait(seconds) => follow_session(&seam, &id, seconds).await,
@@ -129,7 +129,7 @@ pub(super) fn accepted_session(Reply { status, body }: Reply) -> Result<String> 
     Ok(id.to_owned())
 }
 
-/// Poll the same session GET `hanzo agent sessions get` uses until the run ends
+/// Poll the same session GET `hanzo cloud agent sessions get` uses until the run ends
 /// or the deadline. Each request is short and independent, so losing this
 /// terminal costs the FOLLOW, never the run itself.
 async fn follow_session(seam: &Seam, id: &str, seconds: u64) -> Result<()> {
@@ -161,7 +161,7 @@ async fn follow_session(seam: &Seam, id: &str, seconds: u64) -> Result<()> {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("agent run {id} is still {current} after {seconds}s; follow it with `hanzo agent sessions get {id}`");
+            bail!("agent run {id} is still {current} after {seconds}s; follow it with `hanzo cloud agent sessions get {id}`");
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }

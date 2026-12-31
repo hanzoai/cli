@@ -160,7 +160,7 @@ fn tmp() -> tempfile::TempDir {
 #[test]
 fn agent_run_offers_an_async_path_without_changing_the_default() {
     let out = hanzo()
-        .args(["agent", "run", "--help"])
+        .args(["cloud", "agent", "run", "--help"])
         .assert()
         .success()
         .get_output()
@@ -176,7 +176,7 @@ fn agent_run_offers_an_async_path_without_changing_the_default() {
     );
 
     hanzo()
-        .args(["agent", "run", "agt_1", "--wait"])
+        .args(["cloud", "agent", "run", "agt_1", "--wait"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("--async"));
@@ -184,7 +184,7 @@ fn agent_run_offers_an_async_path_without_changing_the_default() {
     // A control that leaked to every generated write would invent a shape the
     // document never declared.
     hanzo()
-        .args(["agent", "coding", "create", "--async"])
+        .args(["cloud", "agent", "coding", "create", "--async"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("--async"));
@@ -431,8 +431,8 @@ fn help_lists_the_resource_nouns() {
     let out = hanzo().arg("--help").assert().success();
     let help = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     for surface in [
-        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "agent",
-        "mcp", "devices", "gpus", "compute", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
+        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
+        "mcp", "devices", "gpus", "monitor", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
         "watch", "stop", "resume", "retry", "inspect", "login", "init", "link", "doctor",
     ] {
         assert!(
