@@ -536,13 +536,6 @@ fn mount_cwd(mounts: &[(PathBuf, String)]) -> Option<PathBuf> {
     (common != Path::new("/")).then_some(common)
 }
 
-/// Create checkpoint `name` when the store lacks it — in the FOREGROUND, with
-/// inherited stdio, so its one-time download is visible rather than a silent
-/// minute.
-pub(crate) fn ensure_checkpoint(bin: &Path, name: &str, install: &str) -> Result<()> {
-    ensure_checkpoint_with(bin, name, install, &CheckpointOptions::default())
-}
-
 /// Create checkpoint `name` when the store lacks it using explicit VM options
 /// (CPU count, network gating, and read-only host mounts).
 pub(crate) fn ensure_checkpoint_with(

@@ -206,7 +206,6 @@ enum Commands {
         command: Option<CloudCommands>,
     },
 
-
     /// Hanzo IAM identities, org context, SSH keys, and credentials
     Auth {
         #[command(subcommand)]
@@ -226,7 +225,7 @@ enum Commands {
     /// Stop workloads in the local Hanzo environment while keeping the runtime warm (symmetric with `hanzo up`)
     Down(DownArgs),
 
-    /// Native polyglot build (Bun, Rust, Go, C++, Python, BuildKit container, or `--cloud`)
+    /// Native polyglot build (Bun, Rust, Go, C++, Python) or Factory `/v1/build` runner VM (`--image` / `--cloud`)
     Build(commands::native_build_test::BuildArgs),
 
     /// Native polyglot test & spec corpus validator (`bun test`, `cargo-nextest`, `go1.27.1 -race`, `ctest`, `uv run pytest`, HIPs/ZIPs, or `--cloud`)
@@ -672,7 +671,9 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
             return match command {
                 ConfigCommands::List => commands::config::list(&config),
                 ConfigCommands::Get { key } => commands::config::get(&config, &key),
-                ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value),
+                ConfigCommands::Set { key, value } => {
+                    commands::config::set(&mut config, &key, &value)
+                }
                 ConfigCommands::Schema {
                     format,
                     capabilities,

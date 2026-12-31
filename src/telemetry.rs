@@ -167,7 +167,7 @@ pub fn label(command: &Commands) -> &'static str {
 /// paging Sentinel as CLI client bugs:
 ///
 /// - Transparent child binary non-zero exits (`launch::ChildExited`: `kubectl`,
-///   `helm`, `hanzo-vm`, `buildctl`, …) — the exit code belongs to the child tool.
+///   `helm`, `hanzo-vm`, …) — the exit code belongs to the child tool.
 /// - Upstream HTTP status responses (`product::HttpStatusError`, or a formatted
 ///   `-> 4xx/5xx:` / `HTTP 4xx/5xx:` status refusal): 4xx are normal user/auth/
 ///   validation refusals, and 5xx are server/edge faults already alerted server-side.

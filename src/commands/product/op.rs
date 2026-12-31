@@ -400,7 +400,16 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "ci" | "cd" | "benchmarks" | "runners" | "autopilot" | "auth" | "cloud" | "build"
+        "dev"
+            | "git"
+            | "ci"
+            | "cd"
+            | "benchmarks"
+            | "runners"
+            | "autopilot"
+            | "auth"
+            | "cloud"
+            | "build"
     )
 }
 
@@ -565,7 +574,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
         // ── 11 Universal Lifecycle Verbs ─────────────────────────────────────
         builtin(
             &["build"],
-            "Build a project locally (Bun, Rust, Go, C++, Python, or BuildKit microVM) or in Hanzo Cloud",
+            "Build a project (Bun, Rust, Go, C++, Python) or submit a container build to Hanzo Factory runner VMs (/v1/build)",
             obj_schema(
                 json!({
                     "dir": { "type": "string", "description": "Project directory (defaults to .)" },

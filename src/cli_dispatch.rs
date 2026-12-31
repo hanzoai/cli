@@ -4,11 +4,10 @@ use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, runtime};
 use crate::{
-    AppCommands, BenchmarksCommands, BotCommands, CdCommands, ChainCommands, CiCommands, CiRunsCommands, Cli,
-    CloudCommands, Commands, ConfigCommands, GitCommands, HostCommands,
-    LinkCommands,
-    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
-    UpCommands, ValidateCommands, WalletCommands,
+    AppCommands, BenchmarksCommands, BotCommands, CdCommands, ChainCommands, CiCommands,
+    CiRunsCommands, Cli, CloudCommands, Commands, ConfigCommands, GitCommands, HostCommands,
+    LinkCommands, MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
+    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
 };
 use anyhow::Result;
 use clap::CommandFactory;
@@ -118,7 +117,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             )
             .await?
         }
-        Commands::Down(d) => lifecycle::env_down(&mut config, d.vm, d.cloud, d.all_workloads).await?,
+        Commands::Down(d) => {
+            lifecycle::env_down(&mut config, d.vm, d.cloud, d.all_workloads).await?
+        }
         Commands::Build(args) => commands::native_build_test::run_build(&mut config, args).await?,
         Commands::Test(args) => commands::native_build_test::run_test(&mut config, args).await?,
         Commands::Serve(args) => commands::project::run_serve(args, &mut config).await?,
@@ -481,9 +482,7 @@ async fn dispatch_sandbox(
     config: &mut config::Config,
 ) -> Result<()> {
     match command {
-        Some(SandboxCommands::Run(args)) => {
-            commands::dev::session(config, *args).await
-        }
+        Some(SandboxCommands::Run(args)) => commands::dev::session(config, *args).await,
         Some(SandboxCommands::Exec {
             vm,
             allow_net,
@@ -508,9 +507,7 @@ async fn dispatch_sandbox(
         }
         Some(SandboxCommands::Stop { name }) => resources::sandbox_stop(config, name).await,
         Some(SandboxCommands::Models) => list_models(config).await,
-        Some(SandboxCommands::Pull { model, node }) => {
-            commands::engine::pull(&model, &node).await
-        }
+        Some(SandboxCommands::Pull { model, node }) => commands::engine::pull(&model, &node).await,
         Some(SandboxCommands::Load { node, model }) => {
             load_cluster_fleet(&node, model.as_deref()).await
         }
@@ -871,7 +868,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
                 .await
             }
         }
-        CloudCommands::Build(args) => commands::build::run(args).await,
+        CloudCommands::Build(args) => commands::build::run(config, args).await,
         CloudCommands::Report { args } => commands::doctor::share_report(&args).await,
         CloudCommands::Discover { json } => commands::participation::discover(json),
         CloudCommands::Contribute {

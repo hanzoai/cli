@@ -166,7 +166,7 @@ pub(crate) enum CloudCommands {
     },
     /// Serve, bundle, and preview local web SPAs and static sites
     Serve(commands::serve::Args),
-    /// Build a container image with BuildKit inside a `hanzo-vm` microVM
+    /// Submit a container image build to Hanzo Factory runner VMs (`POST /v1/build`)
     Build(commands::build::Args),
     /// Collect and share a redacted coding session & diagnostic report
     Report {

@@ -13,7 +13,7 @@ use std::process::{Command, ExitStatus};
 use crate::config::Config;
 
 /// A transparently launched child binary exited non-zero (`kubectl`, `helm`,
-/// `hanzo-vm`, `buildctl`, …). The non-zero exit belongs to the child tool, not
+/// `hanzo-vm`, …). The non-zero exit belongs to the child tool, not
 /// a `hanzo` CLI crash, so error telemetry skips filing it as `CommandError`.
 #[derive(Debug)]
 pub struct ChildExited {
