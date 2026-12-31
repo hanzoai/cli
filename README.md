@@ -364,6 +364,23 @@ Skipping recall leaves saved data and any active Engine weights intact. For a
 blind baseline also isolate the workspace, use clean weights and avoid tools
 that can read memory files.
 
+## Managed GPU work
+
+Use `hanzo gpu queue` to see the jobs your identity can access. `hanzo science who`
+reads the same Cloud view and shows claimed work separately from waiting jobs.
+A requested device is a placement constraint. Only a valid worker lease shows
+that a job is running.
+
+Submit through `hanzo science dispatch`. Cloud assigns an eligible worker unless
+you pin a target. Reuse the same idempotency key and target on a retry.
+If a request times out, check its existing ID with `hanzo science status` before
+doing anything else. Older jobs keep their execution IDs and appear in the
+same view until they finish. Never resubmit a job to move it between queues.
+
+An idle limit such as `--max-gpu-util-pct 5` measures GPU utilization at
+admission. Declare the full peak memory separately with `--peak-memory-gb`.
+Record experimental evidence through Science.
+
 ## Configuration
 
 - `hanzo config list | get <key> | set <key> <value>` — non-secret local settings,
