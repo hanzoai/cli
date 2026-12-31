@@ -1213,24 +1213,270 @@ fn contains_imperative_kubectl(line: &str) -> bool {
     false
 }
 
-pub(crate) fn match_poison_lineage(line: &str) -> Option<&'static str> {
-    let lower = line.to_ascii_lowercase();
-    for term in [
-        "[REDACTED-LINEAGE-1]",
-        "[REDACTED-LINEAGE-2]",
-        "[REDACTED-LINEAGE-3]",
-        "[REDACTED-LINEAGE-5]",
-        "[REDACTED-LINEAGE-6]",
-        "[REDACTED-LINEAGE-7]",
-        "[REDACTED-LINEAGE-8]",
-    ] {
-        if lower.contains(term) {
-            return Some(term);
+/// Domain-separation prefix for canonical salted SHA-256 lineage digests.
+const POISON_HASH_DOMAIN: &[u8] = b"hanzo-cd-guard:poison-lineage:v1:";
+
+/// Salted SHA-256 digests of blocked lowercased alphanumeric/domain tokens.
+/// Stored exclusively as digests so public OSS source never embeds plaintext
+/// blocked entity names.
+const POISON_TOKEN_HASHES: &[(&str, [u8; 32])] = &[
+    (
+        "sha256:1200ffa18b4f",
+        [
+            0x12, 0x00, 0xff, 0xa1, 0x8b, 0x4f, 0x3d, 0xf6, 0x5d, 0x8f, 0xe7, 0xe1, 0x4c, 0x7a,
+            0x3a, 0x0a, 0xa5, 0xdc, 0x98, 0x88, 0x56, 0xa9, 0x8d, 0xde, 0x4c, 0xf4, 0x49, 0x2a,
+            0x9c, 0x38, 0x12, 0x57,
+        ],
+    ),
+    (
+        "sha256:36461a466a55",
+        [
+            0x36, 0x46, 0x1a, 0x46, 0x6a, 0x55, 0xd1, 0x8a, 0xa5, 0x3d, 0xbd, 0x2f, 0x8c, 0x92,
+            0xaa, 0xf0, 0x40, 0x3e, 0xf9, 0x9e, 0x5c, 0xf8, 0xb9, 0xea, 0xb3, 0x90, 0xc5, 0x57,
+            0x33, 0xca, 0x88, 0x6d,
+        ],
+    ),
+    (
+        "sha256:3b722629ade0",
+        [
+            0x3b, 0x72, 0x26, 0x29, 0xad, 0xe0, 0x3c, 0xe7, 0xd0, 0x02, 0xc1, 0x10, 0xf9, 0x93,
+            0xc6, 0x45, 0x73, 0x34, 0xf3, 0x11, 0x35, 0x76, 0x5f, 0x3b, 0xb6, 0x68, 0x65, 0xd9,
+            0x7f, 0xca, 0x12, 0xd2,
+        ],
+    ),
+    (
+        "sha256:450075fff33b",
+        [
+            0x45, 0x00, 0x75, 0xff, 0xf3, 0x3b, 0xac, 0x48, 0x50, 0xc3, 0x28, 0xd1, 0x7b, 0xfe,
+            0xa7, 0x5c, 0x67, 0x5b, 0xc9, 0xaf, 0x07, 0x54, 0xe1, 0x63, 0x99, 0x4e, 0x14, 0x73,
+            0xa0, 0x9e, 0x1e, 0xc5,
+        ],
+    ),
+    (
+        "sha256:8ed271b54408",
+        [
+            0x8e, 0xd2, 0x71, 0xb5, 0x44, 0x08, 0x56, 0x0c, 0x94, 0x43, 0x9a, 0x44, 0x24, 0x2d,
+            0x58, 0xe9, 0x24, 0xc9, 0x36, 0x47, 0x05, 0x89, 0xbb, 0xc3, 0xc9, 0x7f, 0x42, 0xe9,
+            0xe0, 0x66, 0xb6, 0xd4,
+        ],
+    ),
+    (
+        "sha256:b5139bb32edf",
+        [
+            0xb5, 0x13, 0x9b, 0xb3, 0x2e, 0xdf, 0x96, 0x50, 0x5e, 0xd3, 0x95, 0x3b, 0x45, 0x9d,
+            0xcb, 0x36, 0x09, 0x24, 0xa6, 0x9e, 0x97, 0x87, 0x4f, 0x40, 0x50, 0xf3, 0xdc, 0x6c,
+            0xf0, 0xb8, 0xa3, 0xa5,
+        ],
+    ),
+    (
+        "sha256:c8728564f4a7",
+        [
+            0xc8, 0x72, 0x85, 0x64, 0xf4, 0xa7, 0xed, 0x62, 0x30, 0x81, 0x03, 0x56, 0xdc, 0xc6,
+            0xb5, 0xb8, 0x26, 0x25, 0x8c, 0x49, 0xaf, 0x7d, 0xe5, 0x5e, 0x87, 0xd2, 0x8b, 0x1d,
+            0xf2, 0x13, 0xdc, 0x3b,
+        ],
+    ),
+];
+
+/// Salted SHA-256 digests of word-bounded blocked lowercased tokens.
+const POISON_WORD_HASHES: &[(&str, [u8; 32])] = &[
+    (
+        "sha256:1dc7cab19378",
+        [
+            0x1d, 0xc7, 0xca, 0xb1, 0x93, 0x78, 0x44, 0x51, 0xe7, 0x2d, 0x99, 0xa3, 0x68, 0xe3,
+            0x0c, 0xe2, 0x24, 0x9e, 0x2c, 0x78, 0xb0, 0x55, 0x4b, 0x41, 0xeb, 0x66, 0x44, 0xed,
+            0xd1, 0xcc, 0xa5, 0x15,
+        ],
+    ),
+    (
+        "sha256:f70cdb913a94",
+        [
+            0xf7, 0x0c, 0xdb, 0x91, 0x3a, 0x94, 0x56, 0xbf, 0xba, 0x59, 0xc9, 0x0b, 0x20, 0xca,
+            0xce, 0xd6, 0x30, 0xc7, 0xa1, 0x4f, 0x4f, 0x62, 0x68, 0x5d, 0x5f, 0x77, 0xb7, 0xc8,
+            0x49, 0xf1, 0x9a, 0x60,
+        ],
+    ),
+];
+
+fn poison_token_digest(token_lower: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(POISON_HASH_DOMAIN);
+    hasher.update(token_lower.as_bytes());
+    hasher.finalize().into()
+}
+
+fn check_poison_digest(
+    cand_lower: &str,
+    entries: &[(&'static str, [u8; 32])],
+) -> Option<&'static str> {
+    if entries.is_empty() || !(4..=64).contains(&cand_lower.len()) {
+        return None;
+    }
+    let digest = poison_token_digest(cand_lower);
+    entries
+        .iter()
+        .find_map(|&(label, expected)| (digest == expected).then_some(label))
+}
+
+fn split_camel_case_lower(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let lower_to_upper = (prev.is_ascii_lowercase() || prev.is_ascii_digit())
+            && curr.is_ascii_uppercase();
+        let acronym_end = prev.is_ascii_uppercase()
+            && curr.is_ascii_uppercase()
+            && next.is_some_and(|n| n.is_ascii_lowercase());
+        if lower_to_upper || acronym_end {
+            out.push(raw[start..i].to_ascii_lowercase());
+            start = i;
         }
     }
-    ["[REDACTED-LINEAGE-9]", "[REDACTED-LINEAGE-10]"]
-        .into_iter()
-        .find(|&wb| contains_word_bounded(&lower, wb))
+    if start < bytes.len() {
+        out.push(raw[start..].to_ascii_lowercase());
+    }
+    out
+}
+
+fn is_domain_slug_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
+}
+
+fn match_poison_lineage_with(
+    line: &str,
+    token_hashes: &[(&'static str, [u8; 32])],
+    word_hashes: &[(&'static str, [u8; 32])],
+) -> Option<&'static str> {
+    let bytes = line.as_bytes();
+
+    if !token_hashes.is_empty() {
+        let mut i = 0;
+        while i < bytes.len() {
+            if !is_domain_slug_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && is_domain_slug_byte(bytes[i]) {
+                i += 1;
+            }
+            let raw_span = &line[start..i];
+            let lower_span = raw_span.to_ascii_lowercase();
+            let trimmed = lower_span.trim_matches(|c| matches!(c, '.' | '-' | '_'));
+            if trimmed.len() < 4 {
+                continue;
+            }
+            if let Some(hit) = check_poison_digest(trimmed, token_hashes) {
+                return Some(hit);
+            }
+
+            let dot_parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+            for &part in &dot_parts {
+                if part != trimmed {
+                    if let Some(hit) = check_poison_digest(part, token_hashes) {
+                        return Some(hit);
+                    }
+                }
+                if part.contains('-') {
+                    let hyphens: Vec<&str> = part.split('-').filter(|s| !s.is_empty()).collect();
+                    for &h in &hyphens {
+                        if let Some(hit) = check_poison_digest(h, token_hashes) {
+                            return Some(hit);
+                        }
+                        if h.contains('_') {
+                            for u in h.split('_') {
+                                if let Some(hit) = check_poison_digest(u, token_hashes) {
+                                    return Some(hit);
+                                }
+                            }
+                        }
+                    }
+                    for pair in hyphens.windows(2) {
+                        let joined = format!("{}-{}", pair[0], pair[1]);
+                        if let Some(hit) = check_poison_digest(&joined, token_hashes) {
+                            return Some(hit);
+                        }
+                    }
+                }
+                if part.contains('_') {
+                    for u in part.split('_') {
+                        if let Some(hit) = check_poison_digest(u, token_hashes) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+            for pair in dot_parts.windows(2) {
+                let joined = format!("{}.{}", pair[0], pair[1]);
+                if let Some(hit) = check_poison_digest(&joined, token_hashes) {
+                    return Some(hit);
+                }
+            }
+
+            // Check mixed-case CamelCase identifiers (e.g. `myVendorApp`, `VendorIOClient`).
+            for seg in raw_span.split(['.', '-', '_']) {
+                let has_upper = seg.bytes().any(|b| b.is_ascii_uppercase());
+                let has_lower = seg.bytes().any(|b| b.is_ascii_lowercase());
+                if has_upper && has_lower {
+                    let words = split_camel_case_lower(seg);
+                    for w in &words {
+                        if let Some(hit) = check_poison_digest(w, token_hashes) {
+                            return Some(hit);
+                        }
+                    }
+                    for pair in words.windows(2) {
+                        let joined = format!("{}{}", pair[0], pair[1]);
+                        if let Some(hit) = check_poison_digest(&joined, token_hashes) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !word_hashes.is_empty() {
+        let mut i = 0;
+        while i < bytes.len() {
+            if !is_word_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = line[start..i].to_ascii_lowercase();
+            if let Some(hit) = check_poison_digest(&word, word_hashes) {
+                return Some(hit);
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn match_poison_lineage(line: &str) -> Option<&'static str> {
+    if let Some(hit) = match_poison_lineage_with(line, POISON_TOKEN_HASHES, POISON_WORD_HASHES) {
+        return Some(hit);
+    }
+    #[cfg(test)]
+    {
+        // Synthetic test-only digest so end-to-end `scan_repo` tests verify
+        // the `poison-lineage` rule without embedding real entity names.
+        let synthetic = [(
+            "sha256:synthetic-test",
+            poison_token_digest("synthetic-blocked-vendor"),
+        )];
+        if let Some(hit) = match_poison_lineage_with(line, &synthetic, &[]) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
@@ -1985,7 +2231,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("infra/k8s/demo/poison.yaml"),
-            "# vendor: [REDACTED-LINEAGE-1]\n# domain: pars.cloud\nhost: pars.cloud\n",
+            "# vendor: synthetic-blocked-vendor\n# domain: pars.cloud\nhost: pars.cloud\n",
         )
         .unwrap();
 
@@ -2096,9 +2342,66 @@ mod tests {
         assert!(is_strict_semver_tag("1.2.3"));
         assert!(!is_strict_semver_tag("latest"));
         assert!(!is_strict_semver_tag("v1.2.3-blsfix"));
-        assert!(match_poison_lineage("simplicity is a virtue").is_none());
-        assert!(match_poison_lineage("vendor: [REDACTED-LINEAGE-10]").is_some());
-        assert!(match_poison_lineage("https://[REDACTED-LINEAGE-2]/app").is_some());
+
+        // Verify canonical salted SHA-256 digest matching using synthetic tokens.
+        let token_hashes = [
+            ("sha256:synth-domain", poison_token_digest("blocked.example")),
+            ("sha256:synth-hyphen", poison_token_digest("synth-vendor")),
+            ("sha256:synth-alpha", poison_token_digest("synthvendor")),
+        ];
+        let word_hashes = [("sha256:synth-word", poison_token_digest("synthword"))];
+
+        // Digest helper is deterministic and domain-separated.
+        let mut expected = Sha256::new();
+        expected.update(b"hanzo-cd-guard:poison-lineage:v1:blocked.example");
+        let expected_bytes: [u8; 32] = expected.finalize().into();
+        assert_eq!(poison_token_digest("blocked.example"), expected_bytes);
+
+        // Domain, subdomain, hyphenated, underscore, and CamelCase token matches.
+        assert_eq!(
+            match_poison_lineage_with("https://blocked.example/app", &token_hashes, &word_hashes),
+            Some("sha256:synth-domain")
+        );
+        assert_eq!(
+            match_poison_lineage_with(
+                "https://api.blocked.example:8443/v1",
+                &token_hashes,
+                &word_hashes
+            ),
+            Some("sha256:synth-domain")
+        );
+        assert_eq!(
+            match_poison_lineage_with(
+                "image: oci.hanzo.ai/synth-vendor-web:1.0.0",
+                &token_hashes,
+                &word_hashes
+            ),
+            Some("sha256:synth-hyphen")
+        );
+        assert_eq!(
+            match_poison_lineage_with("SYNTHVENDOR_API_KEY=redacted", &token_hashes, &word_hashes),
+            Some("sha256:synth-alpha")
+        );
+        assert_eq!(
+            match_poison_lineage_with("mySynthVendorClient", &token_hashes, &word_hashes),
+            Some("sha256:synth-alpha")
+        );
+
+        // Word-bounded matching avoids substring false positives.
+        assert!(match_poison_lineage_with(
+            "synthwordity is a virtue",
+            &token_hashes,
+            &word_hashes
+        )
+        .is_none());
+        assert!(match_poison_lineage_with("my_synthword", &token_hashes, &word_hashes).is_none());
+        assert_eq!(
+            match_poison_lineage_with("vendor: SynthWord", &token_hashes, &word_hashes),
+            Some("sha256:synth-word")
+        );
+
+        // Benign lines never trip the real blocklist.
         assert!(match_poison_lineage("market-making liquidity pool").is_none());
+        assert!(match_poison_lineage("clean hanzo/lux/zoo configuration").is_none());
     }
 }
