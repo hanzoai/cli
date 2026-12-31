@@ -423,6 +423,23 @@ impl<'a> Lookup<'a> {
             }
         }
         let keyed = digest.is_some_and(|d| self.digests().any(|known| known == d));
+        let shared = |q: &str| {
+            matches!(
+                q,
+                DEFAULT_FLOW_NAMESPACE | DEFAULT_WORKFLOW_NAMESPACE | LEGACY_GPU_NAMESPACE
+            )
+        };
+        let same_destination = queue == self.queue
+            || (key_namespace(self.ns) == DEFAULT_FLOW_NAMESPACE
+                && shared(queue)
+                && shared(self.queue));
+        let named = queue != self.queue
+            && queue.strip_prefix("gpu:").is_some_and(|old| {
+                self.prior_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(old))
+                    || queue.eq_ignore_ascii_case(self.queue)
+            });
         // An older CLI included a host name in the digest. Do not infer
         // ownership or redispatch while a matching job is still running.
         if !keyed && kind == self.kind && !is_terminal_activity(row) {
@@ -433,11 +450,29 @@ impl<'a> Lookup<'a> {
                         && check_payload(input, stable, true).is_ok()
                 } else {
                     id.starts_with("job-")
-                        && queue == self.queue
+                        && (same_destination || named)
                         && input.as_object().is_some_and(|v| {
+                            // The digest collapses whitespace even in quoted arguments.
+                            // A queue alias alone cannot justify that equivalence.
+                            if queue != self.queue && v.get("command") != stable.get("command") {
+                                return false;
+                            }
                             let mut payload = v.clone();
                             strip_dispatch_metadata(&mut payload);
-                            command_key(key_namespace(self.ns), queue, kind, &payload, None)
+                            if named {
+                                // A legacy pin used the same spelling in both places.
+                                // It can block a retry, never establish ownership.
+                                let Some(target) = self.queue.strip_prefix("gpu:") else {
+                                    return false;
+                                };
+                                if payload.get("target_machine").and_then(Value::as_str)
+                                    != queue.strip_prefix("gpu:")
+                                {
+                                    return false;
+                                }
+                                payload.insert("target_machine".into(), Value::from(target));
+                            }
+                            command_key(key_namespace(self.ns), self.queue, kind, &payload, None)
                                 == self.primary
                         })
                 };
@@ -471,13 +506,6 @@ impl<'a> Lookup<'a> {
             return Ok(Some(checked));
         }
 
-        let named = queue != self.queue
-            && queue.strip_prefix("gpu:").is_some_and(|old| {
-                self.prior_names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(old))
-                    || queue.eq_ignore_ascii_case(self.queue)
-            });
         let historic = digest.is_some_and(|d| self.prior_digests.iter().any(|old| old == d));
         ensure!(
             !historic || (named && kind == self.kind),
@@ -508,16 +536,6 @@ impl<'a> Lookup<'a> {
                 return Ok(Some(checked));
             }
         }
-        let shared = |q: &str| {
-            matches!(
-                q,
-                DEFAULT_FLOW_NAMESPACE | DEFAULT_WORKFLOW_NAMESPACE | LEGACY_GPU_NAMESPACE
-            )
-        };
-        let same_destination = queue == self.queue
-            || (key_namespace(self.ns) == DEFAULT_FLOW_NAMESPACE
-                && shared(queue)
-                && shared(self.queue));
         if !same_destination || kind != self.kind {
             ensure!(!keyed, "prior activity scope disagrees with request");
             // Older clients chose a device before hashing an unpinned request.

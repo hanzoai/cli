@@ -686,6 +686,64 @@ fn moving_clients_keeps_command_identity_and_detects_older_active_work() {
 }
 
 #[test]
+fn moving_clients_blocks_only_matching_active_legacy_queue_aliases() {
+    let pin = format!("gpu:{DEVICE}");
+    let names = ["worker".to_owned()];
+    for (queue, previous) in [
+        (pin.as_str(), "gpu:worker"),
+        ("gpu", "gpu-jobs"),
+        ("gpu", "runs"),
+    ] {
+        let (mut body, _) = command_row(queue, None, None);
+        body.insert("command".into(), json!("echo 'one  two'"));
+        let mut old = body.clone();
+        if queue == pin {
+            old.insert("target_machine".into(), json!("worker"));
+        }
+        let digest = compute_dedup_key("gpu-jobs", previous, KIND, &old, None);
+        let id = slot(&digest, false);
+        old.insert("_dedup_key".into(), json!(digest));
+        old.insert("_stamp".into(), json!("workflow"));
+        let mut row = activity(&digest, "ACTIVITY_TASK_STATE_SCHEDULED");
+        row["execution"] = json!({"workflowId":id,"runId":id});
+        row["taskQueue"] = json!(previous);
+        row["input"] = Value::Object(old);
+
+        body.insert("by".into(), json!("second computer"));
+        let primary = command_key("runs", queue, KIND, &body, None);
+        body.insert("_dedup_key".into(), json!(primary));
+        let mut lookup =
+            Lookup::new("gpu-jobs", queue, KIND, None, &primary).with_legacy_input(&body);
+        if queue == pin {
+            lookup = lookup.with_prior_names(&names, &body);
+        }
+        assert!(!lookup.slots().any(|known| known == digest.as_str()));
+        assert!(lookup
+            .page(&json!({"activities":[row],"nextCursor":""}))
+            .is_err());
+        assert!(lookup.listed.is_empty());
+        for (field, value) in [
+            ("agent_model", json!("other")),
+            ("project", json!("other")),
+            ("command", json!("echo 'one two'")),
+            ("when_idle_only", json!(false)),
+            ("target_machine", json!("other")),
+        ] {
+            let mut different = row.clone();
+            different["input"][field] = value;
+            assert!(lookup.matching(&different).unwrap().is_none());
+        }
+        row["input"].as_object_mut().unwrap().remove("_dedup_key");
+        assert!(lookup.matching(&row).is_err());
+        row["status"] = json!("ACTIVITY_TASK_STATE_FAILED");
+        lookup
+            .page(&json!({"activities":[row],"nextCursor":""}))
+            .unwrap();
+        assert!(lookup.request_plan(&body).unwrap().prior.is_none());
+    }
+}
+
+#[test]
 fn science_auto_requires_the_original_physical_attempt_for_reattachment() {
     let (input, mut row) = command_row("gpu", Some(KEY), None);
     let digest = input["_dedup_key"].as_str().unwrap();
