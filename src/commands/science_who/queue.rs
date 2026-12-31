@@ -2,6 +2,7 @@
 //! queue target to a machine name, research run, or local process.
 
 use crate::commands::gpu::{classify, GpuJob, State};
+use crate::runtime::jobs::LEGACY_GPU_NAMESPACE;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -21,6 +22,9 @@ pub struct QueueCounts {
     pub total: usize,
     pub reported_running: usize,
     pub waiting: usize,
+    /// Subset of waiting work still stored under its pre-cutover identity.
+    #[serde(default)]
+    pub legacy_waiting: usize,
     pub paused: usize,
     pub stalled: usize,
     pub terminal: usize,
@@ -64,6 +68,9 @@ pub(super) fn project(jobs: Vec<GpuJob>, limit: usize) -> QueueView {
             }
             State::Waiting => {
                 counts.waiting += 1;
+                if job.namespace == LEGACY_GPU_NAMESPACE {
+                    counts.legacy_waiting += 1;
+                }
                 &mut view.active_jobs
             }
             State::Paused => {
@@ -131,6 +138,38 @@ mod tests {
         assert_eq!(classify("timed_out"), State::Terminal);
         assert_eq!(classify(""), State::Unknown);
         assert_eq!(classify("unknown"), State::Unknown);
+    }
+
+    #[test]
+    fn legacy_waiting_is_a_subset_and_never_a_second_total() {
+        let rows = [
+            ("gpu", "queued"),
+            (LEGACY_GPU_NAMESPACE, "queued"),
+            (LEGACY_GPU_NAMESPACE, "scheduled"),
+            (LEGACY_GPU_NAMESPACE, "running"),
+            (LEGACY_GPU_NAMESPACE, "failed"),
+            (LEGACY_GPU_NAMESPACE, "paused"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (namespace, status))| GpuJob {
+            id: i.to_string(),
+            namespace: namespace.into(),
+            status: status.into(),
+            ..GpuJob::default()
+        })
+        .collect();
+        let q = project(rows, 0);
+        let counts = q.queue_counts.unwrap();
+        assert_eq!(
+            (counts.total, counts.waiting, counts.legacy_waiting),
+            (6, 3, 2)
+        );
+        assert_eq!(q.active_jobs.len(), 5);
+        assert_eq!(counts.reported_running, 1);
+        assert_eq!(counts.paused, 1);
+        assert_eq!(counts.terminal, 1);
+        assert_eq!(serde_json::to_value(counts).unwrap()["legacy_waiting"], 2);
     }
 
     #[test]

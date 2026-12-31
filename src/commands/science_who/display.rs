@@ -206,16 +206,23 @@ fn render_queue(out: &mut String, report: &ScienceWhoReport) {
             "  {} reported running · {} waiting · {} paused · {} stalled · {} terminal · {} unknown\n",
             c.reported_running, c.waiting, c.paused, c.stalled, c.terminal, c.unknown
         ));
+        if c.legacy_waiting > 0 {
+            out.push_str(&format!(
+                "  {} of {} waiting jobs predate the queue migration. Check the original IDs before retrying.\n",
+                c.legacy_waiting, c.waiting
+            ));
+        }
         if !queue.active_jobs.is_empty() || !queue.unknown_jobs.is_empty() {
             out.push_str(&format!(
-                "  {:<24} {:<11} {:<10} {:<21} {}\n",
-                "JOB ID", "STATUS", "ATTEMPT", "TARGET", "REPORTED WORKER"
+                "  {:<24} {:<10} {:<11} {:<10} {:<21} {}\n",
+                "JOB ID", "SOURCE", "STATUS", "ATTEMPT", "TARGET", "REPORTED WORKER"
             ));
             for j in queue.active_jobs.iter().chain(&queue.unknown_jobs) {
                 let target = j.gpu.as_deref().or(j.device.as_deref()).unwrap_or("—");
                 out.push_str(&format!(
-                    "  {:<24} {:<11} {:<10} {:<21} {}\n",
+                    "  {:<24} {:<10} {:<11} {:<10} {:<21} {}\n",
                     clip(&j.id, 24),
+                    clip(j.namespace.as_deref().unwrap_or("—"), 10),
                     clip(&j.status, 11),
                     j.attempt
                         .map(|n| n.to_string())

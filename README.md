@@ -375,7 +375,9 @@ Submit through `hanzo science dispatch`. Cloud assigns an eligible worker unless
 you pin a target. Reuse the same idempotency key and target on a retry.
 If a request times out, check its existing ID with `hanzo science status` before
 doing anything else. Older jobs keep their execution IDs and appear in the
-same view until they finish. Never resubmit a job to move it between queues.
+same view until they finish. The `legacy_waiting` count in `hanzo science who --json`
+is part of `waiting`. Current workers poll `gpu`. Reconcile older `gpu-jobs` entries
+with their owners by ID. Never resubmit a job to move it between queues.
 
 A model can stay loaded while the GPU is idle. `hanzo science who` shows
 the primary engine's most recent report of loaded models. `unknown` means
