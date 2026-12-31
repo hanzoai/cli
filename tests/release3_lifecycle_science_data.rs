@@ -7,6 +7,7 @@
 //!    `memory build -> memory mount -> memory list -> memory publish` E2E flow.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,19 @@ use tokio::net::TcpListener;
 
 const MODEL_SHA: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const DATA_SHA: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+const DEVICE: &str = "dev_11111111111111111111111111111111";
+const ACTIVITIES: &str = "/v1/workflow/namespaces/gpu/activities/";
+
+fn devices() -> Resp {
+    Resp::Json(
+        200,
+        json!({"devices": [{
+            "id":DEVICE, "hostname":"dgx-hanzod", "status":"online", "busy":false, "backends":["CUDA"],
+            "taskQueue":format!("gpu:{DEVICE}"), "gpus":[{"name":"NVIDIA GB10","vram_gb":128}]
+        }]}),
+    )
+}
 
 #[derive(Debug, Clone)]
 struct ReqLog {
@@ -143,7 +157,7 @@ fn run_in(
 }
 
 fn assert_no_internal_leaks(text: &str) {
-    for forbidden in ["dev_", "queue:", "gpu-jobs", "hanzod.run"] {
+    for forbidden in ["dev_", "src_", "queue:", "gpu-jobs", "hanzod.run"] {
         assert!(
             !text.contains(forbidden),
             "output leaked forbidden internal token `{forbidden}`:\n{text}"
@@ -154,57 +168,74 @@ fn assert_no_internal_leaks(text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     let home = tempfile::tempdir().unwrap();
-    let submitted = Mutex::new(std::collections::BTreeMap::<String, Value>::new());
+    let completed = json!({
+        "namespace":"gpu", "execution":{"workflowId":"run-done-0","runId":"run-done-0"},
+        "status":"ACTIVITY_TASK_STATE_COMPLETED", "attempt":1, "type":{"name":"research.train"},
+        "taskQueue":"gpu:src_22222222222222222222222222222222"
+    });
+    let submitted = Mutex::new(std::collections::BTreeMap::from([(
+        "run-done-0/run-done-0".to_owned(),
+        completed,
+    )]));
     let (api_url, reqs) = spawn_mock_api(move |req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/devices") => Resp::Json(
-            200,
-            json!({
-                "devices": [{
-                    "id": "dev_dgx_999",
-                    "hostname": "dgx-hanzod",
-                    "status": "online",
-                    "busy": false,
-                    "taskQueue": "queue:dgx.hanzod.run",
-                    "gpus": [{"name": "NVIDIA GB10", "vram_gb": 128}]
-                }]
-            }),
-        ),
-        ("GET", "/v1/agent/targets") => Resp::Json(200, json!({"targets": []})),
+        ("GET", "/v1/devices") => devices(),
         ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100") => {
-            let mut rows = submitted.lock().unwrap().values().cloned().collect::<Vec<_>>();
-            rows.push(json!({
-                "execution": {"workflowId": "run-done-0", "runId": "run-done-0"},
-                "status": "ACTIVITY_TASK_STATE_COMPLETED", "attempt": 1,
-                "taskQueue": "queue:evo.hanzod.run", "type": {"name": "research.train"}
-            }));
-            Resp::Json(200, json!({"nextCursor": "", "activities": rows}))
-        }
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
-            let id = req.body["activityId"].as_str().unwrap();
-            let run = req.body["runId"].as_str().unwrap();
-            let activity = json!({
-                "execution": {"workflowId": id, "runId": run},
-                "type": req.body["activityType"],
-                "taskQueue": req.body["taskQueue"],
-                "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                "attempt": 1,
-                "input": req.body["input"]
-            });
-            // The operator paused the submitted activity before the first listing.
-            let mut paused = activity.clone();
-            paused["status"] = json!("ACTIVITY_TASK_STATE_PAUSED");
-            submitted.lock().unwrap().insert(format!("{id}/{run}"), paused);
-            Resp::Json(200, activity)
+            Resp::Json(200, json!({"nextCursor": "", "activities": []}))
         }
         ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-            let key = p.trim_start_matches("/v1/workflow/namespaces/gpu-jobs/activities/");
+            Resp::Json(404, json!({"error": "activity not found", "code": 404}))
+        }
+        ("GET", "/v1/workflow/namespaces/gpu/activities?pageSize=100") => {
+            let rows = submitted.lock().unwrap();
+            Resp::Json(200, json!({"nextCursor":"", "activities":rows.values().collect::<Vec<_>>()}))
+        }
+        ("GET", "/v1/gpus/queue") => {
+            // One history. Project the Tasks rows without a worker or a lease.
+            let jobs: Vec<_> = submitted.lock().unwrap().values().map(|row| {
+                let status = row["status"].as_str().unwrap().strip_prefix("ACTIVITY_TASK_STATE_").unwrap();
+                let gpu = row["taskQueue"].as_str().unwrap().strip_prefix("gpu:").unwrap();
+                json!({
+                    "id":row["execution"]["workflowId"], "runId":row["execution"]["runId"],
+                    "namespace":row["namespace"], "attempt":row["attempt"], "type":row["type"]["name"],
+                    "status":status.to_ascii_lowercase(), "gpu":gpu
+                })
+            }).collect();
+            Resp::Json(200, json!({"jobs":jobs}))
+        }
+        ("POST", "/v1/science/runs") => {
+            let body = &req.body;
+            let logical = body["run_id"].as_str().unwrap();
+            let key = body["idempotency_key"].as_str().unwrap();
+            let id = format!("science-{:x}", Sha256::digest(format!("hanzo\0{logical}\0{key}")));
+            let mut input = json!({
+                "kind":"command", "project":"default", "run_id":logical, "_dedup_key":body["dedup_key"],
+                "target":DEVICE, "target_machine":DEVICE, "command":body["command"],
+                "required_backend":"CUDA", "runtime_class":"kvm", "max_compute_seconds":body["timeout_seconds"],
+                "when_idle_only":true, "allow_when_busy":false
+            });
+            if let Some(gb) = body["min_memory_gb"].as_f64() {
+                input["min_memory_gb"] = json!(gb.ceil() as u64);
+            }
+            // Paused after submission, before Tasks readback. The reply must use the latter.
+            submitted.lock().unwrap().insert(format!("{id}/{id}"), json!({
+                "namespace":"gpu", "execution":{"workflowId":id,"runId":id},
+                "type":{"name":"research.bench"}, "taskQueue":format!("gpu:{DEVICE}"),
+                "status":"ACTIVITY_TASK_STATE_PAUSED", "attempt":1, "input":input
+            }));
+            Resp::Json(200, json!({
+                "kind":"command", "run_id":logical, "dispatched":true, "machine":DEVICE, "factory_task_id":id,
+                "factory_response":{"id":id, "runId":id, "gpu":DEVICE, "type":"research.bench", "namespace":"gpu", "status":"queued"}
+            }))
+        }
+        ("GET", p) if p.starts_with(ACTIVITIES) => {
+            let key = p.trim_start_matches(ACTIVITIES);
             match submitted.lock().unwrap().get(key) {
                 Some(row) => Resp::Json(200, row.clone()),
                 None => Resp::Json(404, json!({"error": "activity not found", "code": 404})),
             }
         }
-        ("POST", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-            let path = p.trim_start_matches("/v1/workflow/namespaces/gpu-jobs/activities/");
+        ("POST", p) if p.starts_with(ACTIVITIES) => {
+            let path = p.trim_start_matches(ACTIVITIES);
             let (key, action) = path.rsplit_once('/').unwrap();
             let mut rows = submitted.lock().unwrap();
             let row = rows.get_mut(key).unwrap();
@@ -233,7 +264,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 "evt-100"
             };
             let sse = format!(
-                "event: activity.log\nid: {next_id}-log\ndata: {{\"kind\":\"activity.log\",\"namespace\":\"runs\",\"workflow_id\":\"{run_id}\",\"run_id\":\"{run_id}\",\"line\":\"epoch 1 loss=0.42\"}}\n\nevent: activity.completed\nid: {next_id}\ndata: {{\"kind\":\"activity.completed\",\"namespace\":\"runs\",\"workflow_id\":\"{run_id}\",\"run_id\":\"{run_id}\"}}\n\n"
+                "event: activity.log\nid: {next_id}-log\ndata: {{\"kind\":\"activity.log\",\"namespace\":\"gpu\",\"workflow_id\":\"{run_id}\",\"run_id\":\"{run_id}\",\"line\":\"epoch 1 loss=0.42\"}}\n\nevent: activity.completed\nid: {next_id}\ndata: {{\"kind\":\"activity.completed\",\"namespace\":\"gpu\",\"workflow_id\":\"{run_id}\",\"run_id\":\"{run_id}\"}}\n\n"
             );
             Resp::Sse(sse)
         }
@@ -244,32 +275,54 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     })
     .await;
 
-    // 1. `hanzo run zen7 --on dgx --detach --json` records `~/.hanzo/state/last-run.json`
+    // 1. The saved lookup retains the specific Tasks execution and selected org.
+    let home = home.path();
     let cli = |args: &[&str]| {
-        run_in(
-            home.path(),
-            home.path(),
-            args,
-            Some(&api_url),
-            Some("tok-r3"),
-        )
+        let args = [&["--as", "hanzo"][..], args].concat();
+        run_in(home, home, &args, Some(&api_url), Some("tok-r3"))
     };
     let run_out = cli(&["run", "zen7", "--on", "dgx", "--detach", "--json"]);
     let run_stdout = String::from_utf8_lossy(&run_out.stdout);
     assert!(
         run_out.status.success(),
-        "run failed: stdout={run_stdout}\nstderr={}",
+        "{}",
         String::from_utf8_lossy(&run_out.stderr)
     );
     assert_no_internal_leaks(&run_stdout);
-    let last_run_file = home.path().join(".hanzo/state/last-run.json");
-    assert!(last_run_file.is_file(), "last-run.json must be persisted");
-    let last_run: Value =
-        serde_json::from_str(&std::fs::read_to_string(&last_run_file).unwrap()).unwrap();
+    let bytes = std::fs::read(home.join(".hanzo/state/last-run.json")).unwrap();
+    let last_run: Value = serde_json::from_slice(&bytes).unwrap();
     let recorded_id = last_run["run_id"].as_str().unwrap().to_string();
-    assert!(!recorded_id.is_empty());
+    let receipt: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(receipt["run_id"], recorded_id);
+    assert_eq!(receipt["display_target"], "dgx");
+    assert_eq!(receipt["status"], "ACTIVITY_TASK_STATE_PAUSED");
+    assert_eq!(receipt["details"]["attempt"], 1);
+    let path = format!("{ACTIVITIES}{recorded_id}/{recorded_id}");
+    {
+        let log = reqs.lock().unwrap();
+        let post = log.iter().find(|r| r.method == "POST").unwrap();
+        assert_eq!(post.path, "/v1/science/runs");
+        let body = &post.body;
+        assert_eq!(body["dispatch"], true);
+        assert_eq!(body["kind"], "command");
+        assert_eq!(body["activity_type"], "research.bench");
+        assert_eq!(body["target"], DEVICE);
+        assert_eq!(body["command"], "hanzo run --on local zen7");
+        let logical = body["run_id"].as_str().unwrap();
+        assert_eq!(body["idempotency_key"], format!("req-{logical}"));
+        assert_ne!(logical, recorded_id);
+        assert!(recorded_id.starts_with("science-"));
+        let readback = log.last().unwrap();
+        assert_eq!(readback.method, "GET");
+        assert_eq!(readback.path, path);
+    }
+    assert_eq!(last_run["namespace"], "gpu");
+    assert_eq!(last_run["origin"], "workflow");
+    assert_eq!(last_run["org"], "hanzo");
+    assert_eq!(last_run["execution_run_id"], recorded_id);
 
     // 2. `hanzo ps --json` (active only) vs `hanzo ps --all --json` (includes completed), zero leaks
+    let before_ps = reqs.lock().unwrap().len();
     let ps_active = cli(&["ps", "--json"]);
     let ps_active_out = String::from_utf8_lossy(&ps_active.stdout);
     assert!(ps_active.status.success(), "{ps_active_out}");
@@ -278,15 +331,30 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     assert_eq!(ps_active_json["remote"], "complete");
     assert_eq!(ps_active_json["runs"].as_array().unwrap().len(), 1);
     assert_eq!(ps_active_json["runs"][0]["id"], recorded_id);
+    assert_eq!(ps_active_json["runs"][0]["run_id"], recorded_id);
+    assert_eq!(ps_active_json["runs"][0]["namespace"], "gpu");
     assert_eq!(ps_active_json["runs"][0]["status"], "Paused");
-    assert_eq!(ps_active_json["runs"][0]["target"], json!("dgx"));
+    assert!(ps_active_json["runs"][0].get("target").is_none());
+    assert_eq!(reqs.lock().unwrap().len(), before_ps + 1);
 
     let ps_all = cli(&["ps", "--all", "--json"]);
     let ps_all_out = String::from_utf8_lossy(&ps_all.stdout);
     assert!(ps_all.status.success(), "{ps_all_out}");
     assert_no_internal_leaks(&ps_all_out);
     let ps_all_json: Value = serde_json::from_str(&ps_all_out).unwrap();
-    assert_eq!(ps_all_json["runs"].as_array().unwrap().len(), 2);
+    let all = ps_all_json["runs"].as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all
+        .iter()
+        .any(|row| row["id"] == "run-done-0" && row["status"] == "Completed"));
+    {
+        let log = reqs.lock().unwrap();
+        let reads = &log[before_ps..];
+        assert_eq!(reads.len(), 2, "one Cloud queue read per ps invocation");
+        assert!(reads
+            .iter()
+            .all(|r| r.method == "GET" && r.path == "/v1/gpus/queue"));
+    }
 
     // 3. Control one execution. Only retry may advance the attempt.
     for (verb, expected, attempt) in [
@@ -319,31 +387,38 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         let log = reqs.lock().unwrap();
         let posts: Vec<_> = log
             .iter()
-            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/workflow/"))
-            .map(|r| r.path.rsplit('/').next().unwrap())
+            .filter(|r| r.method == "POST")
+            .map(|r| r.path.clone())
             .collect();
-        assert_eq!(posts, ["activities", "resume", "cancel", "retry"]);
+        assert_eq!(
+            posts,
+            [
+                "/v1/science/runs".to_owned(),
+                format!("{path}/resume"),
+                format!("{path}/cancel"),
+                format!("{path}/retry")
+            ]
+        );
     }
 
-    // 4. `hanzo watch --last --json` streams SSE, persists cursor in sse-cursor, exits cleanly on terminal event
+    // 4. A watch follows the exact execution and retains its SSE cursor.
     let watch_out = cli(&["watch", "--last", "--json"]);
     let watch_stdout = String::from_utf8_lossy(&watch_out.stdout);
     assert!(
         watch_out.status.success(),
-        "watch failed: stdout={watch_stdout}\nstderr={}",
+        "{}",
         String::from_utf8_lossy(&watch_out.stderr)
     );
     assert!(
         watch_stdout.contains("activity.completed"),
         "{watch_stdout}"
     );
-    let cursor_file = home.path().join(".hanzo/state/sse-cursor");
-    assert_eq!(
-        std::fs::read_to_string(&cursor_file).unwrap().trim(),
-        "evt-100"
-    );
+    let cursor = || std::fs::read_to_string(home.join(".hanzo/state/sse-cursor")).unwrap();
+    assert_eq!(cursor().trim(), "evt-100");
 
-    // 5. `hanzo logs --last --follow --json` sends `Last-Event-ID: evt-100` and advances cursor to `evt-101`!
+    // 5. The execution is already terminal. Exact logs use the Tasks snapshot
+    // and must not consume the generic watch cursor or open a second stream.
+    let before_logs = reqs.lock().unwrap().len();
     let logs_out = cli(&["logs", "--last", "--follow", "--json"]);
     let logs_stdout = String::from_utf8_lossy(&logs_out.stdout);
     assert!(
@@ -351,22 +426,32 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
         "logs --follow failed: stdout={logs_stdout}\nstderr={}",
         String::from_utf8_lossy(&logs_out.stderr)
     );
-    assert!(logs_stdout.contains("epoch 1 loss=0.42"), "{logs_stdout}");
-    assert_eq!(
-        std::fs::read_to_string(&cursor_file).unwrap().trim(),
-        "evt-101"
-    );
+    let snapshot: Value = serde_json::from_str(&logs_stdout).unwrap();
+    assert_eq!(snapshot["namespace"], "gpu");
+    assert_eq!(snapshot["execution"]["workflowId"], recorded_id);
+    assert_eq!(snapshot["execution"]["runId"], recorded_id);
+    assert_eq!(snapshot["status"], "ACTIVITY_TASK_STATE_COMPLETED");
+    assert_no_internal_leaks(&logs_stdout);
+    {
+        let requests = reqs.lock().unwrap();
+        let reads = &requests[before_logs..];
+        assert!(reads.iter().any(|r| r.method == "GET" && r.path == path));
+        assert!(!reads.iter().any(|r| r.path.contains("/events")));
+    }
+    assert_eq!(cursor().trim(), "evt-100");
+
+    // Only a subsequent generic watch resumes from its own Last-Event-ID.
+    let resumed = cli(&["watch", "--last", "--json"]);
+    assert!(resumed.status.success());
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("epoch 1 loss=0.42"));
+    assert_eq!(cursor().trim(), "evt-101");
     {
         let log = reqs.lock().unwrap();
         let sse_reqs: Vec<&ReqLog> = log
             .iter()
             .filter(|r| r.method == "GET" && r.path.starts_with("/v1/flow/events"))
             .collect();
-        assert_eq!(
-            sse_reqs.len(),
-            2,
-            "expected 1 SSE for watch + 1 SSE for logs --follow"
-        );
+        assert_eq!(sse_reqs.len(), 2, "only generic watches use the Flow SSE");
         assert_eq!(sse_reqs[1].last_event_id.as_deref(), Some("evt-100"));
         assert!(sse_reqs.iter().all(|r| r.path.ends_with(&recorded_id)));
     }
@@ -375,23 +460,12 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn high_level_science_verbs_and_fail_closed_gates() {
     let home = tempfile::tempdir().unwrap();
-    let (api_url, requests) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/devices") => Resp::Json(
-            200,
-            json!({
-                "devices": [{
-                    "id": "dgx",
-                    "hostname": "dgx",
-                    "status": "online",
-                    "busy": false,
-                    "gpus": [{"name": "NVIDIA GB10", "vram_gb": 128}]
-                }]
-            }),
-        ),
+    let (api_url, reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/devices") => devices(),
         ("GET", p) if p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/runs") => {
-            let id = p.split_once('?').and_then(|(_, q)| {
-                q.split('&').find_map(|pair| pair.strip_prefix("id="))
-            });
+            let id = p
+                .split_once('?')
+                .and_then(|(_, q)| q.split('&').find_map(|pair| pair.strip_prefix("id=")));
             if id == Some("run-pinned-1") {
                 return Resp::Json(
                     200,
@@ -470,28 +544,32 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     })
     .await;
 
+    let cli = |args: &[&str]| {
+        run_in(
+            home.path(),
+            home.path(),
+            args,
+            Some(&api_url),
+            Some("tok-sci"),
+        )
+    };
+
     // 1. `science eval <model> --suite <suite>` with ExecFlags `--dry-run --json`
-    let eval_res = run_in(
-        home.path(),
-        home.path(),
-        &[
-            "science",
-            "eval",
-            "zen7",
-            "--suite",
-            "gpqa",
-            "--on",
-            "dgx",
-            "--budget",
-            "10",
-            "--timeout",
-            "1h",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let eval_res = cli(&[
+        "science",
+        "eval",
+        "zen7",
+        "--suite",
+        "gpqa",
+        "--on",
+        "dgx",
+        "--budget",
+        "10",
+        "--timeout",
+        "1h",
+        "--dry-run",
+        "--json",
+    ]);
     assert!(
         eval_res.status.success(),
         "{}",
@@ -502,13 +580,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert_eq!(eval_plan["display_target"], json!("dgx"));
 
     // 2. `science compare <a> <b> --json` withholds tests without an exact paired item set
-    let cmp_res = run_in(
-        home.path(),
-        home.path(),
-        &["science", "compare", "zen7", "zen7-v2", "--json"],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let cmp_res = cli(&["science", "compare", "zen7", "zen7-v2", "--json"]);
     assert!(
         cmp_res.status.success(),
         "{}",
@@ -520,27 +592,21 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert_eq!(cmp["b"]["found"], false);
 
     // 3. `science evolve`: passes with valid --target & --protect, fails closed on empty target or overlap
-    let ev_ok = run_in(
-        home.path(),
-        home.path(),
-        &[
-            "science",
-            "evolve",
-            "zen7",
-            "--target",
-            "math,code",
-            "--protect",
-            "safety",
-            "--budget",
-            "10",
-            "--on",
-            "dgx",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let ev_ok = cli(&[
+        "science",
+        "evolve",
+        "zen7",
+        "--target",
+        "math,code",
+        "--protect",
+        "safety",
+        "--budget",
+        "10",
+        "--on",
+        "dgx",
+        "--dry-run",
+        "--json",
+    ]);
     assert!(
         ev_ok.status.success(),
         "{}",
@@ -564,13 +630,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
             "--dry-run",
         ],
     ] {
-        let r = run_in(
-            home.path(),
-            home.path(),
-            bad_ev,
-            Some(&api_url),
-            Some("tok-sci"),
-        );
+        let r = cli(bad_ev);
         assert!(
             !r.status.success(),
             "expected evolve refusal for {bad_ev:?}"
@@ -578,13 +638,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     }
 
     // 4. `science frontier`, `science radar` (text + json), `science report`
-    let fr = run_in(
-        home.path(),
-        home.path(),
-        &["science", "frontier", "zen7", "--json"],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let fr = cli(&["science", "frontier", "zen7", "--json"]);
     assert!(
         fr.status.success(),
         "{}",
@@ -596,13 +650,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert_eq!(fr_j["withheld"], 2);
     assert_eq!(fr_j["diagnostic_only"], true);
 
-    let rad_txt = run_in(
-        home.path(),
-        home.path(),
-        &["science", "radar", "zen7"],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let rad_txt = cli(&["science", "radar", "zen7"]);
     assert!(rad_txt.status.success());
     let rad_s = String::from_utf8_lossy(&rad_txt.stdout);
     assert!(
@@ -610,13 +658,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
         "{rad_s}"
     );
 
-    let rep = run_in(
-        home.path(),
-        home.path(),
-        &["science", "report", "zen7", "--json"],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let rep = cli(&["science", "report", "zen7", "--json"]);
     assert!(
         rep.status.success(),
         "{}",
@@ -630,21 +672,15 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert!(rep_j["runs"][0]["wilson_ci_95"].is_object());
 
     // 5. `science run satori` works; `science start` and `science watch` are REJECTED!
-    let srun = run_in(
-        home.path(),
-        home.path(),
-        &[
-            "science",
-            "run",
-            "satori",
-            "--on",
-            "dgx",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let srun = cli(&[
+        "science",
+        "run",
+        "satori",
+        "--on",
+        "dgx",
+        "--dry-run",
+        "--json",
+    ]);
     assert!(
         srun.status.success(),
         "{}",
@@ -654,45 +690,27 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     assert_eq!(srun_j["operation"], json!("science.run"));
     assert_eq!(srun_j["model"], json!("satori"));
 
-    let sw = run_in(
-        home.path(),
-        home.path(),
-        &["science", "watch"],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let sw = cli(&["science", "watch"]);
     assert!(
         !sw.status.success(),
         "`hanzo science watch` MUST be rejected"
     );
-    let ss = run_in(
-        home.path(),
-        home.path(),
-        &["science", "start"],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let ss = cli(&["science", "start"]);
     assert!(
         !ss.status.success(),
         "`hanzo science start` MUST be rejected"
     );
 
     // 6. `science reproduce`: succeeds on pinned run, fails closed on unpinned run
-    let repro_ok = run_in(
-        home.path(),
-        home.path(),
-        &[
-            "science",
-            "reproduce",
-            "run-pinned-1",
-            "--on",
-            "dgx",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let repro_ok = cli(&[
+        "science",
+        "reproduce",
+        "run-pinned-1",
+        "--on",
+        "dgx",
+        "--dry-run",
+        "--json",
+    ]);
     assert!(
         repro_ok.status.success(),
         "{}",
@@ -701,25 +719,22 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
     let repro_j: Value = serde_json::from_slice(&repro_ok.stdout).unwrap();
     assert_eq!(repro_j["status"], "metadata_only");
     assert_eq!(repro_j["dispatch_supported"], false);
-    assert_eq!(repro_j["pinned"]["commit"], "deadbeef1234deadbeef1234deadbeef1234aaaa");
+    assert_eq!(
+        repro_j["pinned"]["commit"],
+        "deadbeef1234deadbeef1234deadbeef1234aaaa"
+    );
     assert_eq!(repro_j["pinned"]["model_sha256"], json!(MODEL_SHA));
     assert_eq!(repro_j["pinned"]["dataset_sha256"], json!(DATA_SHA));
 
-    let repro_bad = run_in(
-        home.path(),
-        home.path(),
-        &[
-            "science",
-            "reproduce",
-            "run-unpinned-1",
-            "--on",
-            "dgx",
-            "--dry-run",
-            "--json",
-        ],
-        Some(&api_url),
-        Some("tok-sci"),
-    );
+    let repro_bad = cli(&[
+        "science",
+        "reproduce",
+        "run-unpinned-1",
+        "--on",
+        "dgx",
+        "--dry-run",
+        "--json",
+    ]);
     assert!(
         !repro_bad.status.success(),
         "unpinned reproduce must fail closed"
@@ -727,30 +742,28 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
 
     // Require server-side protection before any candidate mutation.
     for bad_cand in ["zen7-qualified", "zen7-unverified", "zen7-regressed"] {
-        let r = run_in(
-            home.path(),
-            home.path(),
-            &[
-                "science",
-                "promote",
-                bad_cand,
-                "--study",
-                "s-qual",
-                "--benchmarks",
-                "aime_2025",
-                "--protect",
-                "safety",
-                "--json",
-            ],
-            Some(&api_url),
-            Some("tok-sci"),
-        );
+        let r = cli(&[
+            "science",
+            "promote",
+            bad_cand,
+            "--study",
+            "s-qual",
+            "--benchmarks",
+            "aime_2025",
+            "--protect",
+            "safety",
+            "--json",
+        ]);
         assert!(
             !r.status.success(),
             "promote MUST fail closed for {bad_cand}"
         );
     }
-    assert!(!requests.lock().unwrap().iter().any(|r| r.path == "/v1/science/review"));
+    assert!(!reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.path == "/v1/science/review"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

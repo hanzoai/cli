@@ -136,7 +136,7 @@ pub struct BuildArgs {
     /// Package name for the compiled `.hmem` bank (e.g. `chem-kb`)
     #[arg(id = "memory_name", value_name = "NAME")]
     pub name: Option<String>,
-    /// Corpus input path or `s3://` URI (omitted ingests `.hanzo/data/manifest.json`)
+    /// File or directory on the execution host. Local builds can use the workspace data manifest.
     #[arg(long)]
     pub from: Option<String>,
     /// Domain slug (e.g. `science.chemistry`; defaults to `general` in package mode)
@@ -505,10 +505,6 @@ fn validate_wei(raw: &str, field: &str) -> Result<String> {
     Ok(s.to_string())
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
-
 /// Strictly validate `.hmem` binary framing (`HMEM` magic + LE u32 v1 + LE u64 len + JSON object)
 /// and compute its lowercase SHA-256 digest.
 pub(crate) fn validate_hmem_bytes(bytes: Vec<u8>, label: &str) -> Result<ValidatedHmem> {
@@ -603,28 +599,6 @@ async fn verify_chain_tx(seam: &Seam, tx_hash: &str) -> Result<Option<String>> {
         .get("blockNumber")
         .and_then(Value::as_str)
         .map(str::to_string))
-}
-
-fn build_remote_compile_command(
-    from: &str,
-    domain: &str,
-    base_model_sha256: Option<&str>,
-    out: &str,
-    quant: MemoryQuant,
-    manifest: &str,
-) -> String {
-    let mut cmd = format!(
-        "hanzo memory build --from {from_q} --domain {domain_q} --out {out_q} --quant {quant_q} --manifest {manifest_q} --json",
-        from_q = sh_quote(from),
-        domain_q = sh_quote(domain),
-        out_q = sh_quote(out),
-        quant_q = sh_quote(quant.as_str()),
-        manifest_q = sh_quote(manifest),
-    );
-    if let Some(bm) = base_model_sha256 {
-        cmd.push_str(&format!(" --base-model {}", sh_quote(bm)));
-    }
-    cmd
 }
 
 fn collect_hmem_facts_from_path(
@@ -944,12 +918,11 @@ pub(crate) fn compile_hmem_v1_sources(
 struct ResolvedBuildInputs {
     pkg_name: Option<String>,
     local_inputs: Vec<PathBuf>,
-    remote_from: Option<String>,
+    request: runtime::target::PlacementRequest,
     domain: String,
     base_model_sha256: Option<String>,
     license: String,
     out_path: PathBuf,
-    register_pkg: bool,
 }
 
 fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
@@ -966,6 +939,39 @@ fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
         None => None,
     };
 
+    for path in [&args.from, &args.out, &args.manifest]
+        .into_iter()
+        .flatten()
+    {
+        let path = path.trim();
+        anyhow::ensure!(!path.is_empty(), "memory build paths cannot be empty");
+        if let Some((scheme, _)) = path.split_once("://") {
+            if scheme.len() > 1
+                && scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+            {
+                bail!("memory build requires filesystem paths on the execution host, not URIs");
+            }
+        }
+    }
+    let request = args.exec.to_request(
+        "memory.build",
+        base_model_sha256.clone().or_else(|| pkg_name.clone()),
+        true,
+    )?;
+    let remote = matches!(request.target, ExecTarget::Cloud | ExecTarget::Node(_));
+    if remote {
+        args.exec.validate_managed_worker()?;
+        anyhow::ensure!(
+            request.budget_usd.is_none(),
+            "Science cannot enforce a monetary budget for this workload"
+        );
+        anyhow::ensure!(
+            args.from.is_some(),
+            "remote memory build requires --from on the worker"
+        );
+    }
     let out_path = match non_empty_opt(args.out.as_deref()) {
         Some(out) => {
             if !out.ends_with(".hmem") || out.len() <= 5 {
@@ -983,17 +989,17 @@ fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
         }
     };
 
-    let from_raw = non_empty_opt(args.from.as_deref());
-    let (local_inputs, remote_from, detected_license) = match from_raw {
-        Some(src) if src.starts_with("s3://") => (Vec::new(), Some(src), None),
+    let (local_inputs, detected_license) = match non_empty_opt(args.from.as_deref()) {
+        // A worker path need not exist here. Never attach the caller's local file identity.
+        Some(_) if remote => (Vec::new(), None),
         Some(src) => {
-            let p = PathBuf::from(&src);
-            if p.exists() {
-                let det = detect_spdx_license(&p);
-                (vec![p], None, det)
-            } else {
-                (Vec::new(), Some(src), None)
-            }
+            let p = PathBuf::from(src);
+            anyhow::ensure!(
+                p.is_file() || p.is_dir(),
+                "--from must be an accessible local file or directory"
+            );
+            let license = detect_spdx_license(&p);
+            (vec![p], license)
         }
         None => {
             // Package-manager mode: ingest `.hanzo/data/manifest.json`
@@ -1012,153 +1018,145 @@ fn resolve_build_plan_inputs(args: &BuildArgs) -> Result<ResolvedBuildInputs> {
                 if first_lic.is_none() {
                     first_lic = Some(rec.license.clone());
                 }
-                paths.push(PathBuf::from(&rec.path));
+                let p = PathBuf::from(&rec.path);
+                anyhow::ensure!(
+                    p.is_file() || p.is_dir(),
+                    "workspace corpus input unavailable"
+                );
+                paths.push(p);
             }
-            (paths, None, first_lic)
+            (paths, first_lic)
         }
     };
 
-    let license = match non_empty_opt(args.license.as_deref()) {
-        Some(l) => validate_license(&l)?,
-        None => match detected_license {
-            Some(l) => validate_license(&l)?,
-            None => "apache-2.0".to_string(),
-        },
-    };
-    let register_pkg = pkg_name.is_some();
+    let license = validate_license(
+        args.license
+            .as_deref()
+            .or(detected_license.as_deref())
+            .unwrap_or("apache-2.0"),
+    )?;
     Ok(ResolvedBuildInputs {
         pkg_name,
         local_inputs,
-        remote_from,
+        request,
         domain,
         base_model_sha256,
         license,
         out_path,
-        register_pkg,
     })
 }
 
-/// Compile a `.hmem` bank locally in pure Rust, or schedule a remote run in `runs`
-/// when `--on` resolves to a node/cloud target or an `s3://` URI is specified.
-pub(crate) async fn build_bank(seam: Option<&Seam>, args: &BuildArgs) -> Result<Value> {
-    let ResolvedBuildInputs {
-        pkg_name,
-        local_inputs,
-        remote_from,
-        domain,
-        base_model_sha256,
-        license,
-        out_path,
-        register_pkg,
-    } = resolve_build_plan_inputs(args)?;
-
-    let manifest = args
-        .manifest
+fn exclusion_manifest(args: &BuildArgs) -> &str {
+    args.manifest
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_EXCLUSION_MANIFEST);
+        .unwrap_or(DEFAULT_EXCLUSION_MANIFEST)
+}
 
-    let local_source = !local_inputs.is_empty() && remote_from.is_none();
-    let req = args.exec.to_request(
-        "memory.build",
-        base_model_sha256.clone().or_else(|| pkg_name.clone()),
-        local_source,
-    )?;
-
-    let eff_on = args.exec.effective_on();
-    let wants_local = match &eff_on {
-        ExecTarget::Local => true,
-        ExecTarget::Auto => local_source && args.exec.gpu.is_none() && args.exec.vram.is_none(),
-        ExecTarget::Cloud | ExecTarget::Node(_) => false,
-    };
-
-    if args.exec.dry_run {
-        let local = runtime::probe_local_capabilities();
-        let (workers, authorized) = match seam {
-            Some(s) if !wants_local => {
-                let tok_ok = s.current_token().ok().is_some_and(|t| !t.trim().is_empty());
-                let w = if tok_ok && matches!(eff_on, ExecTarget::Auto | ExecTarget::Node(_)) {
-                    runtime::fetch_fleet_workers(s).await.unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                (w, tok_ok)
-            }
-            _ => (Vec::new(), false),
-        };
-        let plan = runtime::resolve_placement(&req, &workers, &local, authorized)?;
-        return Ok(serde_json::to_value(&plan)?);
+// Paths refer to the selected worker. Its local compiler must never submit a second job.
+fn worker_build_argv(args: &BuildArgs, inputs: &ResolvedBuildInputs) -> Result<Vec<String>> {
+    let from = non_empty_opt(args.from.as_deref())
+        .context("remote memory build requires --from on the worker")?;
+    let mut argv = vec![
+        "hanzo".into(),
+        "memory".into(),
+        "build".into(),
+        "--on".into(),
+        "local".into(),
+        "--json".into(),
+        format!("--from={from}"),
+        format!("--domain={}", inputs.domain),
+        format!("--quant={}", args.quant.as_str()),
+        format!("--manifest={}", exclusion_manifest(args)),
+    ];
+    if let Some(base) = &inputs.base_model_sha256 {
+        argv.push(format!("--base-model={base}"));
     }
+    if let Some(out) = non_empty_opt(args.out.as_deref()) {
+        argv.push(format!("--out={out}"));
+    }
+    if args.license.is_some() {
+        argv.push(format!("--license={}", inputs.license));
+    }
+    if let Some(study) = non_empty_opt(args.study.as_deref()) {
+        argv.push(format!("--study={study}"));
+    }
+    if let Some(name) = &inputs.pkg_name {
+        argv.extend(["--".to_owned(), name.clone()]);
+    }
+    Ok(argv)
+}
 
-    if wants_local && local_source {
-        if matches!(eff_on, ExecTarget::Local)
-            || args.exec.gpu.is_some()
-            || args.exec.vram.is_some()
-        {
-            let local = runtime::probe_local_capabilities();
-            runtime::resolve_placement(&req, &[], &local, false)?;
-        }
-        return compile_hmem_v1_sources(
-            pkg_name.as_deref(),
-            &local_inputs,
-            &domain,
-            base_model_sha256.as_deref(),
-            &license,
-            &out_path,
-            args.quant,
-            manifest,
-            register_pkg,
+fn worker_build_options(
+    args: &BuildArgs,
+    inputs: &ResolvedBuildInputs,
+    plan: &runtime::target::PlacementPlan,
+) -> Result<GpuQueueDispatchOptions> {
+    args.exec.validate_managed_worker()?;
+    anyhow::ensure!(
+        plan.mode != PlacementMode::Local,
+        "cannot dispatch a local build"
+    );
+    anyhow::ensure!(
+        plan.budget_usd.is_none(),
+        "Science cannot enforce a monetary budget for this workload"
+    );
+    Ok(GpuQueueDispatchOptions {
+        command: crate::commands::gpu::format_shell_command(&worker_build_argv(args, inputs)?)?,
+        target: plan.dispatch_target(),
+        activity_type: Some("hanzod.run".into()),
+        min_memory_gb: inputs.request.vram_gib.map(|v| v as f64),
+        max_compute_seconds: plan.timeout_secs,
+        namespace: Some(DEFAULT_RUNS_NAMESPACE.to_owned()),
+        study_id: non_empty_opt(args.study.as_deref()),
+        wait: plan.watch && !plan.detach,
+        wait_timeout_seconds: plan.timeout_secs,
+        reproducibility: plan.reproducibility.clone(),
+        ..Default::default()
+    })
+}
+
+fn compile_local_bank(args: &BuildArgs, inputs: &ResolvedBuildInputs) -> Result<Value> {
+    compile_hmem_v1_sources(
+        inputs.pkg_name.as_deref(),
+        &inputs.local_inputs,
+        &inputs.domain,
+        inputs.base_model_sha256.as_deref(),
+        &inputs.license,
+        &inputs.out_path,
+        args.quant,
+        exclusion_manifest(args),
+        inputs.pkg_name.is_some(),
+    )
+}
+
+async fn build_bank(cfg: &mut Config, args: &BuildArgs) -> Result<()> {
+    let inputs = resolve_build_plan_inputs(args)?;
+    let (plan, seam) = runtime::resolve_placement_live(cfg, &inputs.request).await?;
+    let managed = plan.mode != PlacementMode::Local;
+    let options = managed
+        .then(|| worker_build_options(args, &inputs, &plan))
+        .transpose()?;
+    if args.exec.dry_run {
+        return runtime::emit_plan(&plan, args.exec.json);
+    }
+    if let Some(options) = options {
+        let seam = seam.context("remote memory build requires an authenticated cloud session")?;
+        let queued = dispatch_gpu_queue(&seam, &options).await?;
+        return runtime::emit_receipt(
+            &runtime::receipt_from_dispatch(&plan, &queued),
+            args.exec.json,
         );
     }
-
-    let seam = seam.ok_or_else(|| {
-        anyhow::anyhow!("remote `.hmem` build requires an authenticated cloud session")
-    })?;
-    let from = remote_from
-        .or_else(|| local_inputs.first().map(|p| p.display().to_string()))
-        .ok_or_else(|| anyhow::anyhow!("--from is required for remote memory build"))?;
-    let local_dataset_sha256 = (!from.starts_with("s3://") && Path::new(&from).is_file())
-        .then(|| std::fs::read(&from).ok().map(|b| sha256_hex(&b)))
-        .flatten();
-    let target = match &eff_on {
-        ExecTarget::Node(n) => Some(n.clone()),
-        ExecTarget::Cloud | ExecTarget::Auto | ExecTarget::Local => None,
-    };
-    let timeout_secs = args.exec.timeout_secs()?;
-    let out_str = out_path.display().to_string();
-    let opts = GpuQueueDispatchOptions {
-        command: build_remote_compile_command(
-            &from,
-            &domain,
-            base_model_sha256.as_deref(),
-            &out_str,
-            args.quant,
-            manifest,
-        ),
-        target,
-        min_memory_gb: args.exec.vram_gib()?.map(|v| v as f64),
-        max_compute_seconds: timeout_secs,
-        namespace: Some(DEFAULT_RUNS_NAMESPACE.to_string()),
-        study_id: non_empty_opt(args.study.as_deref()),
-        wait: args.exec.watch && !args.exec.detach,
-        wait_timeout_seconds: timeout_secs,
-        ..Default::default()
-    };
-    let mut queued = dispatch_gpu_queue(seam, &opts).await?;
-    let compilation = json!({
-        "from": from, "domain": domain, "base_model_sha256": base_model_sha256,
-        "dataset_sha256": local_dataset_sha256, "decontam_policy": DECONTAM_POLICY,
-        "stamps": ["base_model_sha256", "dataset_sha256", "decontam_proof_sha256"],
-        "out": out_str, "quant": args.quant.as_str(), "study_id": opts.study_id,
-        "namespace": DEFAULT_RUNS_NAMESPACE,
-    });
-    if let Some(obj) = queued.as_object_mut() {
-        obj.insert("compilation".into(), compilation);
-        Ok(queued)
-    } else {
-        Ok(json!({ "dispatch": queued, "compilation": compilation }))
-    }
+    let out = compile_local_bank(args, &inputs)?;
+    emit(&out, args.exec.json, |v| {
+        let hash = v["sha256"].as_str().unwrap_or("");
+        format!(
+            "Compiled {} (HMEM v1, sha256={}…)",
+            inputs.out_path.display(),
+            &hash[..12.min(hash.len())]
+        )
+    })
 }
 
 pub(crate) fn inspect_bank(args: &InspectArgs) -> Result<Value> {
@@ -1885,37 +1883,7 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 });
             }
         }
-        MemoryCommands::Build(a) if a.exec.dry_run => {
-            let resolved = resolve_build_plan_inputs(&a)?;
-            let local_source = !resolved.local_inputs.is_empty() && resolved.remote_from.is_none();
-            let req = a.exec.to_request(
-                "memory.build",
-                resolved.base_model_sha256.or(resolved.pkg_name),
-                local_source,
-            )?;
-            let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
-            return runtime::emit_plan(&plan, a.exec.json);
-        }
-        MemoryCommands::Build(a)
-            if matches!(a.exec.effective_on(), ExecTarget::Local | ExecTarget::Auto)
-                && a.exec.gpu.is_none()
-                && a.exec.vram.is_none()
-                && a.from
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(|s| !s.starts_with("s3://") && Path::new(s).exists()) =>
-        {
-            let out_val = build_bank(None, &a).await?;
-            let label = out_val["out"].as_str().unwrap_or("memory.hmem").to_string();
-            return emit(&out_val, a.exec.json, |v| {
-                format!(
-                    "Compiled {} (HMEM v1, sha256={}…)",
-                    label,
-                    &v["sha256"].as_str().unwrap_or("")
-                        [..12.min(v["sha256"].as_str().unwrap_or("").len())]
-                )
-            });
-        }
+        MemoryCommands::Build(a) => return build_bank(cfg, &a).await,
         _ => {}
     }
 
@@ -1926,30 +1894,6 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
             .map_or_else(|| "?".into(), |r| r.to_string())
     };
     match command {
-        MemoryCommands::Build(a) => {
-            let resolved = resolve_build_plan_inputs(&a)?;
-            let req = a.exec.to_request(
-                "memory.build",
-                resolved.base_model_sha256.or(resolved.pkg_name),
-                false,
-            )?;
-            let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
-            let out = build_bank(Some(&seam), &a).await?;
-            if matches!(plan.mode, PlacementMode::Local) {
-                let label = out["out"].as_str().unwrap_or("memory.hmem").to_string();
-                emit(&out, a.exec.json, |v| {
-                    format!(
-                        "Compiled {} (HMEM v1, sha256={}…)",
-                        label,
-                        &v["sha256"].as_str().unwrap_or("")
-                            [..12.min(v["sha256"].as_str().unwrap_or("").len())]
-                    )
-                })
-            } else {
-                let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                runtime::emit_receipt(&receipt, a.exec.json)
-            }
-        }
         MemoryCommands::Publish(a) => {
             let label = a
                 .name
@@ -2000,7 +1944,8 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
             format!("Memory bank earnings: {total}")
         }),
-        MemoryCommands::Inspect(_)
+        MemoryCommands::Build(_)
+        | MemoryCommands::Inspect(_)
         | MemoryCommands::Verify(_)
         | MemoryCommands::PleBank { .. } => unreachable!(),
     }
@@ -2178,7 +2123,7 @@ mod tests {
             "hanzo",
             "build",
             "--from",
-            "s3://hanzo/chem.jsonl",
+            "worker-data/chem.jsonl",
             "--domain",
             "science.chemistry",
             "--base-model",
@@ -2288,124 +2233,173 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn build_compiles_local_hmem_pure_rust_and_queues_remote_flow_jobs() {
+    fn parse_build(flags: &[&str]) -> BuildArgs {
+        let argv = ["memory", "build"].into_iter().chain(flags.iter().copied());
+        let MemoryCommands::Build(args) = TestCli::try_parse_from(argv).unwrap().memory else {
+            panic!("expected memory build")
+        };
+        args
+    }
+
+    #[test]
+    fn worker_build_round_trips_and_compiles_local_hmem_pure_rust() {
         let dir = tempfile::tempdir().unwrap();
-        let corpus = dir.path().join("chem.jsonl");
+        let corpus = dir.path().join("worker's corpus.jsonl");
+        let out = dir.path().join("local bank.hmem");
+        let parent = parse_build(&[
+            "--from",
+            corpus.to_str().unwrap(),
+            "--domain",
+            "science.chemistry",
+            "--base-model",
+            MODEL_SHA,
+            "--out",
+            out.to_str().unwrap(),
+            "--license",
+            "MIT",
+            "--on",
+            "cloud",
+            "--quant",
+            "int8",
+            "--study",
+            "study-chem-1",
+        ]);
+        let inputs = resolve_build_plan_inputs(&parent).unwrap();
+        let argv = worker_build_argv(&parent, &inputs).unwrap();
+        let worker = parse_build(&argv[3..].iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(worker.exec.effective_on(), ExecTarget::Local);
+        assert_eq!(worker.study, parent.study);
+        assert_eq!(worker.from, parent.from);
+        assert_eq!(worker.out, parent.out);
+        assert!(resolve_build_plan_inputs(&worker).is_err());
         std::fs::write(
             &corpus,
             "{\"text\":\"Organic synthesis catalyst stability note\"}\n",
         )
         .unwrap();
-        let out_hmem = dir.path().join("local_chem.hmem");
-        let local_res = build_bank(
-            None,
-            &BuildArgs {
-                name: None,
-                from: Some(corpus.display().to_string()),
-                domain: Some("science.chemistry".into()),
-                base_model: Some(MODEL_SHA.into()),
-                out: Some(out_hmem.display().to_string()),
-                quant: MemoryQuant::Int4,
-                license: Some("apache-2.0".into()),
-                manifest: None,
-                study: None,
-                exec: ExecFlags {
-                    json: true,
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(local_res["mode"], json!("local-pure-rust"));
+        let result =
+            compile_local_bank(&worker, &resolve_build_plan_inputs(&worker).unwrap()).unwrap();
+        assert_eq!(result["mode"], "local-pure-rust");
+        assert_eq!(result["compilation"]["license"], "mit");
+        assert_eq!(result["compilation"]["quant"], "int8");
+        assert_eq!(result["compilation"]["domain"], "science.chemistry");
         let verified = verify_bank(&VerifyArgs {
-            file: out_hmem.clone(),
-            expected_sha256: local_res["sha256"].as_str().map(str::to_string),
+            file: out,
+            expected_sha256: result["sha256"].as_str().map(str::to_string),
             base_model: Some(MODEL_SHA.into()),
             json: true,
         })
         .unwrap();
-        assert_eq!(verified["verified"], json!(true));
+        assert_eq!(verified["verified"], true);
+    }
 
-        let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/devices") => MockResp::Json(
-                200,
-                json!({"devices": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
-            ),
-            ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
-            ("GET", p)
-                if p == "/v1/workflow/namespaces/gpu-jobs/activities"
-                    || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
-            {
-                MockResp::Json(200, json!({"activities": [], "nextCursor": ""}))
+    #[test]
+    fn build_rejects_unsupported_sources_and_flags_before_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent");
+        let path = absent.to_str().unwrap();
+        for target in ["local", "auto", "cloud", "worker"] {
+            for source in [
+                "s3://bucket/key",
+                "S3://bucket/key",
+                "https://example.org/data",
+                " ",
+            ] {
+                let args = parse_build(&["pkg", "--on", target, "--from", source, "--dry-run"]);
+                assert!(resolve_build_plan_inputs(&args).is_err());
             }
-            ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
-                MockResp::Json(404, json!({"error": "activity not found", "code": 404}))
-            }
-            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(
-                200,
-                json!({
-                    "execution": {"workflowId": req.body["activityId"], "runId": req.body["runId"]},
-                    "type": req.body["activityType"],
-                    "taskQueue": req.body["taskQueue"],
-                    "status": "ACTIVITY_TASK_STATE_SCHEDULED",
-                    "attempt": 1,
-                    "input": req.body["input"]
-                }),
-            ),
-            _ => MockResp::Json(404, json!({"error": "not found"})),
-        })
-        .await;
-
-        let seam = Seam::for_http_test(&base_url, "tok-train", None);
-        let out = build_bank(
-            Some(&seam),
-            &BuildArgs {
-                name: None,
-                from: Some("s3://hanzo-datasets/chem.jsonl".into()),
-                domain: Some("science.chemistry".into()),
-                base_model: Some(MODEL_SHA.into()),
-                out: Some("chem_v1.hmem".into()),
-                quant: MemoryQuant::Int4,
-                license: None,
-                manifest: None,
-                study: Some("study-chem-1".into()),
-                exec: ExecFlags {
-                    on: Some(ExecTarget::Node("dgx".into())),
-                    json: true,
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            (
-                &out["compilation"]["base_model_sha256"],
-                &out["compilation"]["namespace"]
-            ),
-            (&json!(MODEL_SHA), &json!("runs"))
-        );
-
-        let log = reqs.lock().unwrap();
-        let post = log
-            .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
-            .unwrap();
-        let cmd = post.body["input"]["command"].as_str().unwrap();
-        assert!(
-            !cmd.contains("python"),
-            "must not shell out to python: {cmd}"
-        );
-        for needle in [
-            "hanzo memory build",
-            "gpqa-exclusion-manifest-v1",
-            "--base-model",
-            "--quant",
-        ] {
-            assert!(cmd.contains(needle), "missing {needle} in {cmd}");
         }
+        for target in ["local", "auto"] {
+            let args = parse_build(&["pkg", "--on", target, "--from", path]);
+            assert!(resolve_build_plan_inputs(&args).is_err());
+        }
+        let mut remote = parse_build(&["pkg", "--on", "cloud"]);
+        assert!(resolve_build_plan_inputs(&remote).is_err());
+        remote.from = Some(path.to_owned());
+        remote.exec.gpu = Some(2);
+        assert!(resolve_build_plan_inputs(&remote).is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_build_requires_exact_science_execution_after_acceptance() {
+        const DEVICE: &str = "dev_11111111111111111111111111111111";
+        fn devices() -> Value {
+            json!({"devices":[{"id":DEVICE,"hostname":"worker","status":"online","busy":false}]})
+        }
+        let args = parse_build(&[
+            "kb",
+            "--on=worker",
+            "--from=worker data",
+            "--study=study-chem-1",
+            "--timeout=5m",
+        ]);
+        fn physical(body: &Value) -> String {
+            let run = body["run_id"].as_str().unwrap();
+            let key = body["idempotency_key"].as_str().unwrap();
+            format!(
+                "science-{}",
+                sha256_hex(format!("test\0{run}\0{key}").as_bytes())
+            )
+        }
+        let inputs = resolve_build_plan_inputs(&args).unwrap();
+        let workers = runtime::target::workers_from_fleet_json(&devices());
+        let plan = runtime::resolve_placement(
+            &inputs.request,
+            &workers,
+            &runtime::probe_local_capabilities(),
+            true,
+        )
+        .unwrap();
+        let opts = worker_build_options(&args, &inputs, &plan).unwrap();
+        let (base_url, reqs) =
+            spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/devices") => MockResp::Json(200, devices()),
+                (
+                    "GET",
+                    "/v1/workflow/namespaces/gpu/activities?pageSize=100"
+                    | "/v1/workflow/namespaces/gpu-jobs/activities?pageSize=100",
+                ) => MockResp::Json(200, json!({"activities": [], "nextCursor": ""})),
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/") => {
+                    MockResp::Json(404, json!({"error": "activity not found", "code": 404}))
+                }
+                ("POST", "/v1/science/runs") => {
+                    let job = physical(&req.body);
+                    MockResp::Json(
+                        200,
+                        json!({
+                            "kind":"command", "run_id":req.body["run_id"], "dispatched":true,
+                            "machine":DEVICE, "factory_task_id":job, "factory_response":{
+                                "id":job, "runId":job, "type":req.body["activity_type"],
+                                "status":"queued", "gpu":DEVICE, "namespace":"gpu"
+                            }
+                        }),
+                    )
+                }
+                _ => MockResp::Json(404, json!({"error": "not found"})),
+            })
+            .await;
+        let seam = Seam::for_http_test(&base_url, "tok-train", None);
+        let err = dispatch_gpu_queue(&seam, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("Reconcile its execution"));
+        let log = reqs.lock().unwrap();
+        let mut writes = log.iter().filter(|r| r.method == "POST");
+        let post = writes.next().unwrap();
+        assert!(writes.next().is_none());
+        assert_eq!(post.path, "/v1/science/runs");
+        assert_eq!(post.body["target"], DEVICE);
+        assert_eq!(post.body["activity_type"], "hanzod.run");
+        assert_eq!(post.body["study_id"], "study-chem-1");
+        assert_eq!(post.body["timeout_seconds"], 300);
+        let cmd = post.body["command"].as_str().unwrap();
+        assert!(cmd.starts_with("hanzo memory build --on local --json "));
+        assert!(cmd.contains("'--from=worker data'"));
+        assert!(cmd.ends_with(" -- kb"));
+        assert!(!cmd.contains("--out"));
+        let job = physical(&post.body);
+        assert_eq!(
+            log.last().unwrap().path,
+            format!("/v1/workflow/namespaces/gpu/activities/{job}/{job}")
+        );
     }
 
     #[tokio::test]

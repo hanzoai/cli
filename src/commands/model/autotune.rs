@@ -7,12 +7,10 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 use crate::commands::launch;
-use crate::commands::product::Seam;
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
-use crate::iam::paths::DEFAULT_BRAND;
-use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
+use crate::runtime::{self, ExecFlags};
 
 const ENGINE_ENV: &str = "HANZO_ENGINE_BIN";
 const ENGINE_BINS: &[&str] = &["hanzo-engine"];
@@ -270,6 +268,36 @@ pub fn load_autotune_profiles(
     Ok(out)
 }
 
+fn calibration_command(
+    model: &str,
+    profile: Option<&Path>,
+    budget_secs: Option<u64>,
+    target: Option<&str>,
+) -> Result<String> {
+    let mut argv = vec![
+        "hanzo".into(),
+        "model".into(),
+        "autotune".into(),
+        "calibrate".into(),
+        "--on".into(),
+        "local".into(),
+        format!("--model={model}"),
+    ];
+    if let Some(p) = profile {
+        let path = p
+            .to_str()
+            .context("managed calibration needs a UTF-8 profile path")?;
+        argv.push(format!("--profile={path}"));
+    }
+    if let Some(seconds) = budget_secs {
+        argv.push(format!("--budget-secs={seconds}"));
+    }
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        argv.push(format!("--target={t}"));
+    }
+    crate::commands::gpu::format_shell_command(&argv)
+}
+
 pub async fn run(cfg: &mut Config, args: AutotuneArgs) -> Result<()> {
     // Handle remote calibration dispatch via Science idle-only GPU queue if requested.
     if let Some(AutotuneCommand::Calibrate {
@@ -279,37 +307,30 @@ pub async fn run(cfg: &mut Config, args: AutotuneArgs) -> Result<()> {
         ref target,
         remote,
         ref exec,
-        ..
+        ref passthrough,
     }) = args.command
     {
-        let mut eff_exec = (**exec).clone();
-        let wants_remote = remote
-            || eff_exec.gpu.is_some()
-            || matches!(
-                eff_exec.on,
-                Some(ExecTarget::Cloud) | Some(ExecTarget::Node(_))
-            );
-        if wants_remote && eff_exec.on.is_none() {
-            eff_exec.on = Some(ExecTarget::Cloud);
-        }
-        if wants_remote || eff_exec.has_placement_override() {
+        let eff_exec = super::bench::benchmark_exec(exec, remote)?;
+        if eff_exec.has_placement_override() {
             let resolved_model = model
                 .clone()
                 .or_else(|| eff_exec.model.clone())
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
                 .ok_or_else(|| anyhow!("model ID is required for remote autotune calibration"))?;
             let req = eff_exec.to_request("model.autotune", Some(resolved_model.clone()), false)?;
             let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
-            if wants_remote || !matches!(plan.mode, PlacementMode::Local) {
-                let mut cmd = format!("hanzo model autotune calibrate {resolved_model}");
-                if let Some(p) = profile {
-                    cmd.push_str(&format!(" --profile {}", p.display()));
-                }
-                if let Some(s) = budget_secs {
-                    cmd.push_str(&format!(" --budget-secs {s}"));
-                }
-                if let Some(t) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    cmd.push_str(&format!(" --target {t}"));
-                }
+            if super::bench::uses_worker(&eff_exec, remote, &plan)? {
+                anyhow::ensure!(
+                    passthrough.is_empty(),
+                    "managed calibration cannot use engine passthrough"
+                );
+                let cmd = calibration_command(
+                    &resolved_model,
+                    profile.as_deref(),
+                    budget_secs,
+                    target.as_deref(),
+                )?;
                 if eff_exec.dry_run {
                     if eff_exec.json {
                         println!(
@@ -324,16 +345,13 @@ pub async fn run(cfg: &mut Config, args: AutotuneArgs) -> Result<()> {
                     }
                     return runtime::emit_plan(&plan, false);
                 }
-                let seam = match seam {
-                    Some(s) => s,
-                    None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
-                };
+                let seam = seam.context("remote calibration requires authenticated placement")?;
                 let out = dispatch_gpu_queue(
                     &seam,
                     &GpuQueueDispatchOptions {
                         command: cmd,
                         target: plan.dispatch_target(),
-                        min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                        min_memory_gb: req.vram_gib.map(|v| v as f64),
                         allow_when_busy: false,
                         max_compute_seconds: plan.timeout_secs,
                         activity_type: Some("research.bench".to_string()),
@@ -418,4 +436,33 @@ pub async fn run(cfg: &mut Config, args: AutotuneArgs) -> Result<()> {
             launch::exec(&bin, &argv).with_context(|| "executing `hanzo-engine autotune`")
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn managed_calibration_stays_on_the_leased_host() -> Result<()> {
+    use clap::Parser;
+    let command = calibration_command("zen7", None, Some(90), Some("throughput"))?;
+    let cli = crate::Cli::try_parse_from(command.split_whitespace())?;
+    let Some(crate::Commands::Model {
+        command: super::ModelCommands::Autotune(args),
+    }) = cli.command
+    else {
+        anyhow::bail!("expected model autotune");
+    };
+    let Some(AutotuneCommand::Calibrate {
+        ref exec,
+        remote,
+        budget_secs,
+        ..
+    }) = args.command
+    else {
+        anyhow::bail!("expected calibration");
+    };
+    assert!(!remote);
+    assert_eq!(budget_secs, Some(90));
+    let flags = super::bench::benchmark_exec(exec, remote)?;
+    assert_eq!(flags.on, Some(runtime::ExecTarget::Local));
+    assert_eq!(flags.model.as_deref(), Some("zen7"));
+    Ok(())
 }

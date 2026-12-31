@@ -104,16 +104,28 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                     return Ok(());
                 }
                 if !matches!(plan.mode, runtime::PlacementMode::Local) {
+                    exec.validate_managed_worker()?;
+                    anyhow::ensure!(
+                        plan.budget_usd.is_none(),
+                        "Science cannot enforce a monetary budget for this workload"
+                    );
                     let seam = seam.ok_or_else(|| {
                         anyhow::anyhow!(
                             "remote execution requires authentication — run `hanzo login`"
                         )
                     })?;
-                    let mut cmd = format!("hanzo run {}", target.trim());
+                    let mut worker = vec![
+                        "hanzo".into(),
+                        "run".into(),
+                        "--on".into(),
+                        "local".into(),
+                        target.trim().to_owned(),
+                    ];
                     if !args.is_empty() {
-                        cmd.push(' ');
-                        cmd.push_str(&args.join(" "));
+                        worker.push("--".into());
+                        worker.extend(args);
                     }
+                    let cmd = commands::gpu::format_shell_command(&worker)?;
                     let out = dispatch_gpu_queue(
                         &seam,
                         &GpuQueueDispatchOptions {
@@ -131,12 +143,6 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                     )
                     .await?;
                     let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                    let _ = runtime::jobs::record_last_run(
-                        &receipt.run_id,
-                        commands::watch::DEFAULT_FLOW_NAMESPACE,
-                        Some(&plan.display_target),
-                        "run",
-                    );
                     runtime::emit_receipt(&receipt, exec.json)?;
                     return Ok(());
                 }

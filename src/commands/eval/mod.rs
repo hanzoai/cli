@@ -44,7 +44,7 @@ pub use types::{
     HardwareProvenance, HarnessManifest, RunParams, StudySpec, RECEIPT_SCHEMA_VERSION,
 };
 #[cfg(test)]
-pub use types::{EvalConsent, HarnessItem, CANONICAL_RECEIPT_SCHEMA};
+pub use types::{EvalConsent, HarnessItem};
 
 const DEFAULT_LOOPBACK_ENGINE_URL: &str = "http://127.0.0.1:36900";
 const DEFAULT_HANZOD_URL: &str = "http://127.0.0.1:3690";
@@ -868,6 +868,11 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             return runtime::emit_plan(&plan, false);
         }
         if !matches!(plan.mode, PlacementMode::Local) {
+            args.exec.validate_managed_worker()?;
+            anyhow::ensure!(
+                plan.budget_usd.is_none(),
+                "Science cannot enforce a monetary budget for this workload"
+            );
             let seam = seam.ok_or_else(|| {
                 anyhow!("remote evaluation requires authentication — run `hanzo login`")
             })?;
@@ -890,12 +895,6 @@ pub async fn run(cfg: &mut Config, mut args: EvalArgs) -> Result<()> {
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
-            let _ = runtime::jobs::record_last_run(
-                &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
-                Some(&plan.display_target),
-                "science.eval",
-            );
             return runtime::emit_receipt(&receipt, args.exec.json);
         }
     }

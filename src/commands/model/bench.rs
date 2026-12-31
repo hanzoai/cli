@@ -80,7 +80,8 @@ pub struct ModelBenchArgs {
     #[arg(long = "receipt-out", value_name = "FILE")]
     pub receipt_out: Option<PathBuf>,
 
-    /// Science study ID to attach the benchmark receipt to
+    /// Record a private receipt hash in the Science Ledger for this default-project
+    /// study using your signed-in IAM identity. Local only. Measurements stay local.
     #[arg(long)]
     pub study: Option<String>,
 
@@ -331,59 +332,238 @@ fn default_receipt_path() -> PathBuf {
         .join(format!("bench-{ts}.json"))
 }
 
-pub fn build_remote_bench_command(
-    args: &ModelBenchArgs,
-    model: &str,
-    pa_ctx: Option<u64>,
-) -> String {
-    let mut cmd = format!(
-        "hanzo model bench {} --prompt-len {} --gen-len {} --repetitions {} --concurrency {}",
-        model.trim(),
-        args.prompt_len,
-        args.gen_len,
-        args.repetitions,
-        args.concurrency,
-    );
-    if let Some(ref fmt) = args.format {
-        cmd.push_str(&format!(" --format {}", fmt.trim()));
+// Benchmark and calibration share the same placement flags. A GPU count
+// defaults to Cloud only when the caller did not choose a destination.
+pub(super) fn benchmark_exec(exec: &ExecFlags, remote: bool) -> Result<ExecFlags> {
+    let mut flags = exec.clone();
+    if remote {
+        flags.validate_managed_worker()?;
     }
-    if let Some(pa) = pa_ctx {
-        cmd.push_str(&format!(" --pa-context-len {pa}"));
+    if flags.on.is_none() && (remote || flags.gpu.is_some()) {
+        flags.on = Some(ExecTarget::Cloud);
     }
-    if let Some(ref study) = args.study {
-        cmd.push_str(&format!(" --study {}", study.trim()));
-    }
-    cmd
+    Ok(flags)
 }
 
-async fn try_record_cloud_receipt(cfg: &mut Config, receipt: &ModelBenchReceipt) -> Option<String> {
-    let study_id = receipt.study_id.as_deref()?;
-    let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await.ok()?;
-    let path = format!("/v1/research/studies/{study_id}/artifacts");
-    let body = json!({
-        "kind": "benchmark_receipt",
-        "schema": BENCH_RECEIPT_SCHEMA,
-        "sha256": receipt.receipt_sha256,
-        "payload": receipt,
+pub(super) fn uses_worker(
+    exec: &ExecFlags,
+    remote: bool,
+    plan: &runtime::target::PlacementPlan,
+) -> Result<bool> {
+    if matches!(plan.mode, PlacementMode::Local) {
+        anyhow::ensure!(
+            !remote,
+            "--remote conflicts with the resolved local placement"
+        );
+        return Ok(false);
+    }
+    exec.validate_managed_worker()?;
+    anyhow::ensure!(
+        plan.budget_usd.is_none(),
+        "Science cannot enforce a monetary budget for this workload"
+    );
+    Ok(true)
+}
+
+fn build_remote_bench_command(args: &ModelBenchArgs, model: &str) -> Result<String> {
+    anyhow::ensure!(
+        args.study.is_none(),
+        "remote benchmarks cannot return a receipt to the submitting IAM session for --study"
+    );
+    anyhow::ensure!(
+        args.tokenizer.is_none()
+            && args.out.is_none()
+            && args.receipt_out.is_none()
+            && args.unified_memory_gb.is_none()
+            && !args.no_pa_guard
+            && args.passthrough.is_empty(),
+        "managed benchmarks cannot use local paths, memory overrides or engine passthrough"
+    );
+    // Pin the child to the leased host, even when its own project prefers Cloud.
+    let mut argv = vec![
+        "hanzo".into(),
+        "model".into(),
+        "bench".into(),
+        "--on".into(),
+        "local".into(),
+        format!("--model={model}"),
+        format!("--prompt-len={}", args.prompt_len),
+        format!("--gen-len={}", args.gen_len),
+        format!("--repetitions={}", args.repetitions),
+        format!("--concurrency={}", args.concurrency),
+    ];
+    if let Some(ref fmt) = args.format {
+        argv.push(format!("--format={}", fmt.trim()));
+    }
+    if let Some(ref file) = args.quantized_file {
+        argv.push(format!("--quantized-file={}", file.trim()));
+    }
+    if let Some(pa) = args.pa_context_len {
+        argv.push(format!("--pa-context-len={pa}"));
+    }
+    crate::commands::gpu::format_shell_command(&argv)
+}
+
+const LEDGER: &str = "/v1/research/evidence";
+
+fn check_registration(study: &str, project: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        study
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && study
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c)),
+        "--study requires a study ID, not a path"
+    );
+    anyhow::ensure!(
+        matches!(project, None | Some("default")),
+        "benchmark hash registration only supports the active IAM organization's default project"
+    );
+    Ok(())
+}
+
+// The receipt seal identifies the local document. The evidence hash identifies
+// only this link. Neither represents a Cloud run, a score or a publication.
+fn receipt_link(study: &str, seal: &str) -> Result<Value> {
+    anyhow::ensure!(
+        seal.strip_prefix("sha256:").is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        }),
+        "invalid benchmark receipt seal"
+    );
+    let content = json!({
+        "project":"default", "study_id":study,
+        "receipt_schema":BENCH_RECEIPT_SCHEMA, "receipt_sha256":seal,
     });
-    let resp = seam
+    let hash = sha256_hex(crate::commands::science::canonicalize_json(&content).as_bytes());
+    Ok(json!({
+        "uri":format!("urn:hanzo:bench:{hash}"), "hash":hash, "kind":"document",
+        "source":{"system":"hanzo.model.bench"}, "visibility":"private", "content":content
+    }))
+}
+
+fn check_study(response: &Value, study: &str) -> Result<()> {
+    anyhow::ensure!(
+        response["total"] == 1
+            && response["data"].as_array().is_some_and(|rows| {
+                matches!(rows.as_slice(), [row]
+                    if row["id"] == study && row["project"] == "default"
+                        && row["canonical"] == true
+                        && matches!(row["revision"].as_str(), Some("original" | "corrected")))
+            }),
+        "Science did not confirm one canonical study in the default project"
+    );
+    Ok(())
+}
+
+fn checked_link_id<'a>(request: &Value, posted: &'a Value) -> Result<&'a str> {
+    anyhow::ensure!(
+        ["uri", "hash", "kind", "source", "visibility", "content"]
+            .iter()
+            .all(|&key| posted[key] == request[key])
+            && posted["version"].as_u64().is_some_and(|v| v > 0)
+            && posted["by"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && (posted["links"].is_null() || posted["links"].as_array().is_some_and(Vec::is_empty)),
+        "Science did not acknowledge the exact private benchmark hash link"
+    );
+    posted["id"]
+        .as_str()
+        .filter(|id| {
+            id.strip_prefix("ev_").is_some_and(|s| {
+                s.len() == 32
+                    && s.bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
+        })
+        .context("Science did not return an evidence ID")
+}
+
+async fn record_hash(
+    cfg: &mut Config,
+    study: &str,
+    seal: &str,
+    project_org: Option<&str>,
+) -> Result<String> {
+    let request = receipt_link(study, seal)?;
+    let seam = Seam::open(cfg, DEFAULT_BRAND)
+        .await
+        .map_err(|_| anyhow!("Science Ledger authentication unavailable"))?;
+    // An unopened X-Org-Id can fall back to the identity's home org. Evidence
+    // does not echo the org, so refuse a selection outside that identity.
+    let identity = crate::iam::store::within(cfg, DEFAULT_BRAND)
+        .map_err(|_| anyhow!("sign in to the selected organization to record evidence"))?
+        .or_else(|| crate::iam::store::active(cfg, DEFAULT_BRAND))
+        .context("recording benchmark evidence requires a signed-in IAM identity")?;
+    anyhow::ensure!(
+        seam.org.as_deref().is_none_or(|org| org == identity.owner)
+            && project_org.is_none_or(|org| org == identity.owner),
+        "the project and selected IAM organization must match the signed-in identity"
+    );
+    // All three operations use the same IAM organization. The write project
+    // comes from the server and this client sends no X-Project-Id override.
+    let studies = seam
         .send_json(
-            Method::POST,
-            &path,
-            &[],
-            Some(body),
-            "recording benchmark receipt",
+            Method::GET,
+            "/v1/research/studies",
+            &[format!("id={study}"), "project=default".into()],
+            None,
+            "verify benchmark study",
         )
         .await
-        .ok()?;
-    resp.get("id")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .or(Some(path))
+        .map_err(|_| anyhow!("cannot confirm the study in the active IAM scope"))?;
+    check_study(&studies, study)?;
+    let posted = seam
+        .send_json(
+            Method::POST,
+            LEDGER,
+            &[],
+            Some(request.clone()),
+            "record benchmark receipt hash",
+        )
+        .await
+        .map_err(|_| {
+            anyhow!("Science Ledger delivery unconfirmed. Check the ledger before retrying")
+        })?;
+    let id = checked_link_id(&request, &posted)?;
+    let readback = seam
+        .send_json(
+            Method::GET,
+            &format!("{LEDGER}/{id}"),
+            &[],
+            None,
+            "verify benchmark receipt hash",
+        )
+        .await
+        .map_err(|_| anyhow!("Science Ledger readback unavailable. Reconcile evidence {id}"))?;
+    anyhow::ensure!(
+        readback == posted,
+        "Science Ledger readback differs for {id}"
+    );
+    Ok(id.to_owned())
 }
 
 pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
     let project = runtime::discover_cwd_project()?;
+    let workspace = project.as_ref().map(|p| &p.config.project);
+    if let Some(study) = &args.study {
+        check_registration(
+            study,
+            args.exec
+                .project
+                .as_deref()
+                .or_else(|| workspace.and_then(|p| p.name.as_deref())),
+        )?;
+        anyhow::ensure!(
+            std::env::var_os("HANZO_ADMISSION_LEASE_ID").is_none()
+                && std::env::var_os("HANZO_API_KEY_FILE").is_none()
+                && std::env::var_os("HANZO_API_KEY").is_none(),
+            "record benchmark evidence locally using the submitting IAM session, outside a worker or machine-key context"
+        );
+    }
     let model = args
         .target
         .clone()
@@ -395,18 +575,8 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
             anyhow!("model ID or checkpoint path is required (e.g. `hanzo model bench zen7`)")
         })?;
 
-    let mut eff_exec = args.exec.clone();
-    let wants_remote = args.remote
-        || eff_exec.gpu.is_some()
-        || matches!(
-            eff_exec.on,
-            Some(ExecTarget::Cloud) | Some(ExecTarget::Node(_))
-        );
-    if wants_remote && eff_exec.on.is_none() {
-        eff_exec.on = Some(ExecTarget::Cloud);
-    }
-
-    if wants_remote || eff_exec.has_placement_override() {
+    let eff_exec = benchmark_exec(&args.exec, args.remote)?;
+    if eff_exec.has_placement_override() {
         let req = eff_exec.to_request_with_project(
             "model.bench",
             Some(model.clone()),
@@ -415,8 +585,8 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
             None,
         )?;
         let (plan, seam) = runtime::resolve_placement_live(cfg, &req).await?;
-        if wants_remote || !matches!(plan.mode, PlacementMode::Local) {
-            let cmd = build_remote_bench_command(&args, &model, args.pa_context_len);
+        if uses_worker(&eff_exec, args.remote, &plan)? {
+            let cmd = build_remote_bench_command(&args, &model)?;
             if eff_exec.dry_run {
                 if eff_exec.json {
                     println!(
@@ -431,21 +601,17 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
                 }
                 return runtime::emit_plan(&plan, false);
             }
-            let seam = match seam {
-                Some(s) => s,
-                None => Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?,
-            };
+            let seam = seam.context("remote benchmark requires authenticated placement")?;
             let out = dispatch_gpu_queue(
                 &seam,
                 &GpuQueueDispatchOptions {
                     command: cmd,
                     target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
+                    min_memory_gb: req.vram_gib.map(|v| v as f64),
                     allow_when_busy: false,
                     max_compute_seconds: plan.timeout_secs,
                     activity_type: Some("research.bench".to_string()),
                     namespace: Some(DEFAULT_FLOW_NAMESPACE.to_string()),
-                    study_id: args.study.clone(),
                     wait: plan.watch && !plan.detach,
                     wait_timeout_seconds: plan.timeout_secs,
                     reproducibility: plan.reproducibility.clone(),
@@ -454,25 +620,27 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
             )
             .await?;
             let receipt = runtime::receipt_from_dispatch(&plan, &out);
-            let _ = runtime::jobs::record_last_run(
-                &receipt.run_id,
-                DEFAULT_FLOW_NAMESPACE,
-                Some(&plan.display_target),
-                "model.bench",
-            );
             return runtime::emit_receipt(&receipt, eff_exec.json);
         }
     }
 
     let mem = detect_unified_memory(args.unified_memory_gb);
-    let pa_guard = guard_pa_context_len(args.pa_context_len, &mem, args.no_pa_guard, &args.passthrough);
+    let pa_guard = guard_pa_context_len(
+        args.pa_context_len,
+        &mem,
+        args.no_pa_guard,
+        &args.passthrough,
+    );
     if let Some(ref note) = pa_guard.note {
         if !args.exec.json {
             eprintln!("[model bench] {note}");
         }
     }
 
-    let receipt_path = args.receipt_out.clone().unwrap_or_else(default_receipt_path);
+    let receipt_path = args
+        .receipt_out
+        .clone()
+        .unwrap_or_else(default_receipt_path);
     let raw_out_path = args
         .out
         .clone()
@@ -544,26 +712,158 @@ pub async fn run(cfg: &mut Config, args: ModelBenchArgs) -> Result<()> {
     std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt)?)
         .with_context(|| format!("writing bench receipt {}", receipt_path.display()))?;
 
-    let cloud_ref = try_record_cloud_receipt(cfg, &receipt).await;
+    if let Some(study) = receipt.study_id.as_deref() {
+        let id = record_hash(
+            cfg,
+            study,
+            &receipt.receipt_sha256,
+            workspace.and_then(|p| p.org.as_deref()),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Receipt {} saved locally. Ledger registration unconfirmed",
+                receipt.receipt_sha256
+            )
+        })?;
+        if args.exec.json {
+            println!(
+                "{}",
+                json!({
+                    "receipt": {"schema": receipt.schema, "receipt_sha256": receipt.receipt_sha256},
+                    "cloud_receipt": id, "cloud_receipt_kind": "private_hash_link"
+                })
+            );
+        } else {
+            println!(
+                "Benchmark receipt saved locally ({}). Private Science Ledger hash link {id}",
+                receipt.receipt_sha256
+            );
+        }
+        return Ok(());
+    }
     if args.exec.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "receipt": receipt,
                 "receipt_path": receipt_path.display().to_string(),
-                "cloud_receipt": cloud_ref,
+                "cloud_receipt": null,
             }))?
         );
     } else {
         println!(
-            "Science bench receipt recorded: {} (sha256={}{})",
+            "Benchmark receipt saved locally: {} ({})",
             receipt_path.display(),
-            receipt.receipt_sha256,
-            cloud_ref
-                .as_deref()
-                .map(|r| format!(", cloud={r}"))
-                .unwrap_or_default()
+            receipt.receipt_sha256
         );
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn benchmark_evidence_only_links_the_local_receipt_hash() -> Result<()> {
+    // Exercise the serializer with a digest of real source bytes, no measured result.
+    let seal = format!("sha256:{}", sha256_hex(include_bytes!("bench.rs")));
+    let request = receipt_link("bench", &seal)?;
+    let canonical = format!(
+        r#"{{"project":"default","receipt_schema":"{BENCH_RECEIPT_SCHEMA}","receipt_sha256":"{seal}","study_id":"bench"}}"#
+    );
+    let hash = sha256_hex(canonical.as_bytes());
+    assert_eq!(
+        request,
+        json!({
+            "kind":"document", "source":{"system":"hanzo.model.bench"},
+            "visibility":"private", "uri":format!("urn:hanzo:bench:{hash}"), "hash":hash,
+            "content":serde_json::from_str::<Value>(&canonical)?
+        })
+    );
+    assert_ne!(request["uri"], receipt_link("another", &seal)?["uri"]);
+    assert!(receipt_link("bench", &seal[7..]).is_err());
+    assert!(receipt_link("bench", &seal[..seal.len() - 1]).is_err());
+    assert!(receipt_link("bench", "sha256:invalid").is_err());
+    // Neither the original POST body, a URL nor an empty envelope is an acknowledgement.
+    assert!(checked_link_id(&request, &request).is_err());
+    assert!(checked_link_id(&request, &json!({"id": LEDGER})).is_err());
+    assert!(checked_link_id(&request, &json!({})).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn benchmark_registration_refuses_unscoped_studies() -> Result<()> {
+    check_registration("bench", None)?;
+    check_registration("bench:1", Some("default"))?;
+    for study in ["", " ../local", "name/path", "a&project=other", "a?query"] {
+        assert!(check_registration(study, None).is_err());
+    }
+    assert!(check_registration("bench", Some("other")).is_err());
+    let mut studies = json!({"total":1,"data":[{
+        "id":"bench","project":"default","canonical":true,"revision":"original"
+    }]});
+    check_study(&studies, "bench")?;
+    assert!(check_study(&studies, "different").is_err());
+    studies["data"][0]["revision"] = json!("corrected");
+    check_study(&studies, "bench")?;
+    for (key, bad) in [
+        ("project", json!("other")),
+        ("canonical", json!(false)),
+        ("revision", json!("retracted")),
+    ] {
+        let mut invalid = studies.clone();
+        invalid["data"][0][key] = bad;
+        assert!(check_study(&invalid, "bench").is_err());
+    }
+    studies["total"] = json!(2);
+    assert!(check_study(&studies, "bench").is_err());
+    assert!(check_study(&json!({"total":0,"data":[]}), "bench").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn managed_bench_stays_on_the_leased_host() -> Result<()> {
+    use clap::Parser;
+    let parse = |cmd: &str| -> Result<_> {
+        let cli = crate::Cli::try_parse_from(cmd.split_whitespace())?;
+        let Some(crate::Commands::Model {
+            command: super::ModelCommands::Bench(args),
+        }) = cli.command
+        else {
+            anyhow::bail!("expected a model benchmark");
+        };
+        Ok(args)
+    };
+    let args = parse("hanzo model bench zen7 --remote --gpu 1 --quantized-file model.gguf")?;
+    let recording = parse("hanzo model bench zen7 --remote --study benchmark")?;
+    assert!(build_remote_bench_command(&recording, "zen7").is_err());
+    let exec = benchmark_exec(&args.exec, args.remote)?;
+    assert_eq!(exec.on, Some(ExecTarget::Cloud));
+    let cpu = runtime::target::LocalCapabilities {
+        available: true,
+        backend: "CPU".into(),
+        gpu_count: 0,
+        vram_gib: 0,
+    };
+    let mut req = exec.to_request_with_project("model.bench", None, false, None, None)?;
+    req.budget_usd = Some(1.0);
+    let capped = runtime::resolve_placement(&req, &[], &cpu, true)?;
+    assert!(uses_worker(&exec, args.remote, &capped).is_err());
+    let command = build_remote_bench_command(&args, "zen7")?;
+    let mut child = parse(&command)?;
+    assert_eq!(child.exec.model.as_deref(), Some("zen7"));
+    assert_eq!(child.quantized_file, args.quantized_file);
+    assert!(!child.remote);
+    let req = child
+        .exec
+        .to_request_with_project("model.bench", None, false, None, None)?;
+    let plan = runtime::resolve_placement(&req, &[], &cpu, false)?;
+    assert!(!uses_worker(&child.exec, false, &plan)?);
+    assert!(uses_worker(&child.exec, true, &plan).is_err());
+    child.exec.gpu = Some(1);
+    let local = benchmark_exec(&child.exec, child.remote)?;
+    assert_eq!(local.on, Some(ExecTarget::Local));
+    assert!(benchmark_exec(&local, true).is_err());
     Ok(())
 }
