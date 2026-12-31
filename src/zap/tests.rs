@@ -166,22 +166,66 @@ async fn send_bytes_with_org_streams_pure_binary_zap_over_websocket() {
 
 #[test]
 fn parse_endpoint_defaults_zap_to_pq_tls_and_rejects_plaintext_or_empty() {
+    assert_eq!(DEFAULT_ZAP_PORT, 9999);
+
+    let default_ep = parse_endpoint("zap://zap.hanzo.ai").unwrap();
     assert_eq!(
-        parse_endpoint("zap://zap.hanzo.ai").unwrap(),
+        default_ep,
         ZapEndpoint::Tls {
             host: "zap.hanzo.ai".into(),
-            port: DEFAULT_ZAP_TLS_PORT,
+            port: DEFAULT_ZAP_PORT,
             sni: "zap.hanzo.ai".into(),
         }
     );
+    assert_eq!(default_ep.display_uri(), "zap://zap.hanzo.ai");
+
+    let explicit_default = parse_endpoint("zap://cloud.zt:9999").unwrap();
     assert_eq!(
-        parse_endpoint("zap://api.hanzo.ai:9651").unwrap(),
+        explicit_default,
+        ZapEndpoint::Tls {
+            host: "cloud.zt".into(),
+            port: 9999,
+            sni: "cloud.zt".into(),
+        }
+    );
+    assert_eq!(explicit_default.display_uri(), "zap://cloud.zt");
+
+    let cutover_ep = parse_endpoint("zap://cloud.zt:9653").unwrap();
+    assert_eq!(
+        cutover_ep,
+        ZapEndpoint::Tls {
+            host: "cloud.zt".into(),
+            port: 9653,
+            sni: "cloud.zt".into(),
+        }
+    );
+    assert_eq!(cutover_ep.display_uri(), "zap://cloud.zt:9653");
+
+    let v6_default = parse_endpoint("zap://[::1]").unwrap();
+    assert_eq!(
+        v6_default,
+        ZapEndpoint::Tls {
+            host: "::1".into(),
+            port: DEFAULT_ZAP_PORT,
+            sni: "::1".into(),
+        }
+    );
+    assert_eq!(v6_default.display_uri(), "zap://[::1]");
+
+    let v6_explicit = parse_endpoint("zap://[::1]:9653").unwrap();
+    assert_eq!(v6_explicit.display_uri(), "zap://[::1]:9653");
+
+    let explicit_9651 = parse_endpoint("zap://api.hanzo.ai:9651").unwrap();
+    assert_eq!(
+        explicit_9651,
         ZapEndpoint::Tls {
             host: "api.hanzo.ai".into(),
             port: 9651,
             sni: "api.hanzo.ai".into(),
         }
     );
+    assert_eq!(explicit_9651.display_uri(), "zap://api.hanzo.ai:9651");
+
     assert_eq!(
         parse_endpoint("zap://127.0.0.1:9650").unwrap(),
         ZapEndpoint::Tls {
@@ -194,7 +238,7 @@ fn parse_endpoint_defaults_zap_to_pq_tls_and_rejects_plaintext_or_empty() {
         parse_endpoint("zap+pq://zap.hanzo.ai").unwrap(),
         ZapEndpoint::Tls {
             host: "zap.hanzo.ai".into(),
-            port: DEFAULT_ZAP_TLS_PORT,
+            port: DEFAULT_ZAP_PORT,
             sni: "zap.hanzo.ai".into(),
         }
     );
@@ -202,7 +246,7 @@ fn parse_endpoint_defaults_zap_to_pq_tls_and_rejects_plaintext_or_empty() {
         parse_endpoint("zap+native+pq://zap.hanzo.ai").unwrap(),
         ZapEndpoint::Tls {
             host: "zap.hanzo.ai".into(),
-            port: DEFAULT_ZAP_TLS_PORT,
+            port: DEFAULT_ZAP_PORT,
             sni: "zap.hanzo.ai".into(),
         }
     );

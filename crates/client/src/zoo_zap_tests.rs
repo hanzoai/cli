@@ -127,6 +127,10 @@ fn subjects_and_urls_match_canonical_contract() {
         "wss://api.hanzo.ai/v1/ws"
     );
     assert_eq!(
+        ws_url_for("zap://cloud.zt:9653").unwrap(),
+        "wss://cloud.zt:9653/v1/ws"
+    );
+    assert_eq!(
         ws_url_for("zap+pq://api.hanzo.ai").unwrap(),
         "wss://api.hanzo.ai/v1/ws"
     );

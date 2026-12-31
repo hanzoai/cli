@@ -73,8 +73,9 @@ const RESP_PAYLOAD: usize = 16;
 #[cfg(test)]
 const WS_OP_BIN: u8 = ::zap::ws::OP_BIN;
 
-/// Default port for TLS Pure-PQ ZAP endpoints (`zap://host`).
-pub(crate) const DEFAULT_ZAP_TLS_PORT: u16 = 9651;
+/// Canonical default port for Pure-PQ ZAP endpoints (`zap://host`), analogous
+/// to `:443` for `https://`.
+pub(crate) const DEFAULT_ZAP_PORT: u16 = 9999;
 /// Default port for explicit loopback plaintext ZAP endpoints (`zap+tcp://127.0.0.1`).
 pub(crate) const DEFAULT_ZAP_TCP_PORT: u16 = 9650;
 
@@ -95,12 +96,26 @@ pub enum ZapEndpoint {
 
 impl ZapEndpoint {
     /// Human-readable display URI for diagnostics and error messages.
+    ///
+    /// Omits the canonical default port (`:9999`) for `zap://` endpoints, just
+    /// like `https://` omits `:443`; explicit non-default ports are preserved.
     pub fn display_uri(&self) -> String {
         match self {
             #[cfg(unix)]
             Self::Unix(p) => format!("unix://{}", p.display()),
             Self::TcpLoopback { host, port } => format!("zap+tcp://{host}:{port}"),
-            Self::Tls { host, port, .. } => format!("zap://{host}:{port}"),
+            Self::Tls { host, port, .. } => {
+                let host_disp = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.clone()
+                };
+                if *port == DEFAULT_ZAP_PORT {
+                    format!("zap://{host_disp}")
+                } else {
+                    format!("zap://{host_disp}:{port}")
+                }
+            }
         }
     }
 
@@ -182,7 +197,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ZapEndpoint> {
         || lower.starts_with("zap+tls://")
     {
         let rest = s.split_once("://").map(|(_, r)| r).unwrap_or_default();
-        let (host, port) = parse_host_port(rest, DEFAULT_ZAP_TLS_PORT)?;
+        let (host, port) = parse_host_port(rest, DEFAULT_ZAP_PORT)?;
         let sni = host.clone();
         return Ok(ZapEndpoint::Tls { host, port, sni });
     }

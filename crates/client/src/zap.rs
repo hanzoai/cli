@@ -20,6 +20,10 @@ use serde_json::{json, Value};
 use crate::error::Error;
 use crate::http::{Method, Reply, Request, Transport};
 
+/// Canonical default port for Pure-PQ ZAP endpoints (`zap://host`), analogous
+/// to `:443` for `https://`.
+pub const DEFAULT_ZAP_PORT: u16 = 9999;
+
 pub const CANONICAL_ZAP_PATH: &str = "/v1/zap";
 pub const CANONICAL_WS_PATH: &str = "/v1/ws";
 pub const CANONICAL_ZAPFACE_PATH: &str = "/zap";
@@ -859,9 +863,14 @@ mod tests {
 
     #[test]
     fn zap_scheme_defaults_to_pure_pq_and_fails_closed_on_empty_or_plaintext() {
+        assert_eq!(DEFAULT_ZAP_PORT, 9999);
         assert_eq!(
             ws_url_for("zap://api.hanzo.ai", CANONICAL_WS_PATH).unwrap(),
             "zap+pq://api.hanzo.ai/v1/ws"
+        );
+        assert_eq!(
+            ws_url_for("zap://cloud.zt:9653", CANONICAL_WS_PATH).unwrap(),
+            "zap+pq://cloud.zt:9653/v1/ws"
         );
         assert_eq!(
             ws_url_for("ZAP://api.hanzo.ai/", CANONICAL_WS_PATH).unwrap(),
