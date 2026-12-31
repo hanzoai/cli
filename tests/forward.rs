@@ -65,9 +65,9 @@ fn wsp_and_autopilot_print_gens_schemas() {
     let wsp: Value = serde_json::from_str(&out(&hanzo(&["model", "edit", "schema"]))).unwrap();
     assert_eq!(wsp["tools"].as_array().unwrap().len(), 12);
     assert!(out(&hanzo(&["model", "edit", "--help"])).contains("Usage: hanzo wsp"));
-    let autopilot: Value = serde_json::from_str(&out(&hanzo(&["agent", "autopilot", "schema"]))).unwrap();
+    let autopilot: Value = serde_json::from_str(&out(&hanzo(&["autopilot", "schema"]))).unwrap();
     assert_eq!(autopilot["protocol"], "surgical-1by1-autopilot-v1");
-    assert!(out(&hanzo(&["agent", "autopilot", "--help"])).contains("Usage: hanzo autopilot"));
+    assert!(out(&hanzo(&["autopilot", "--help"])).contains("Usage: hanzo autopilot"));
 }
 
 #[test]

@@ -66,10 +66,10 @@ hanzo provider github user connect --help  # connect your GitHub identity
 hanzo provider github installations        # repository installations
 hanzo environment list
 hanzo environment set --help
-hanzo cloud agent coding changes SESSION_ID
-hanzo cloud agent coding artifacts SESSION_ID
-hanzo cloud agent sessions pause SESSION_ID
-hanzo cloud agent sessions stop SESSION_ID
+hanzo dev changes SESSION_ID
+hanzo dev artifacts SESSION_ID
+hanzo dev sessions pause SESSION_ID
+hanzo dev sessions stop SESSION_ID
 hanzo auto automations --help
 ```
 

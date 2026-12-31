@@ -198,6 +198,7 @@ fn main() {
             if let Some(parent) = curation::under(&product) {
                 nodes.insert(0, std::mem::replace(&mut product, parent.to_string()));
             }
+            curation::place(&mut product, &mut nodes, &f.verb);
             // Typed flags: body properties (writes) + query parameters (all ops).
             let write = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
             let schema = write.then(|| body_schema(&spec, op)).flatten();

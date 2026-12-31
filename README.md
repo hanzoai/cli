@@ -301,9 +301,10 @@ hanzo init NAME --template rust # scaffold a new project
 hanzo init --learn .            # enable Gen memory in an existing trusted project
 hanzo build [path] -t <ref> --push  # an image built by BuildKit in its own microVM; -o <file> for an OCI archive
 hanzo factory status            # the Factory's runners, its queue, the latest run of each repository
-hanzo factory runs [--repo owner/name]   # recent runs; `cancel` / `rerun` owner/name RUN act on one
-hanzo factory build -t <ref>    # build the pushed commit on the Factory's runners; prints image@digest
-hanzo factory watch <build-id> # reconnect to an accepted image build after disconnecting
+hanzo factory runs list [--repo owner/name]   # recent runs
+hanzo factory runs get|logs|cancel|rerun <id>  # one run
+hanzo build --cloud             # build the pushed commit on the Factory's runners
+hanzo factory runs watch <build-id> # reconnect to an accepted image build after disconnecting
 hanzo share <port|host:port|url># public https://<token>.share.hanzo.ai URL on the zero-trust fabric
 hanzo scan <path>               # find exposed secrets before you commit (non-zero on a find)
 hanzo mcp                       # every tool your org can call, in one list
