@@ -916,15 +916,11 @@ pub(crate) enum WalletCommands {
 pub(crate) enum AuthCommands {
     /// Who is signed in: the active identity and its org
     Whoami {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         json: bool,
     },
     /// Every identity this machine holds, the active one marked
     List {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         json: bool,
     },
@@ -932,17 +928,11 @@ pub(crate) enum AuthCommands {
     Switch {
         #[arg(value_name = "TARGET")]
         identity: Option<String>,
-        #[arg(long = "org", value_name = "ORG", conflicts_with = "clear_org")]
-        context_org: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "org")]
         clear_org: bool,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
     },
     /// Print the active identity's short-lived access token
     Token {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         network: Option<String>,
         /// Print a new one that lasts no longer than `90s`, `15m`, `8h`
@@ -955,8 +945,6 @@ pub(crate) enum AuthCommands {
         /// Git credential operation (`get`, `store`, or `erase`)
         #[arg(value_enum)]
         operation: commands::auth::GitCredentialOp,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
     },
     /// Manage SSH public keys via Hanzo IAM (`list`, `add`, `delete`)
     #[command(name = "ssh-key")]
@@ -967,8 +955,6 @@ pub(crate) enum AuthCommands {
     /// Request a short-lived OpenSSH user certificate from Hanzo IAM (`/v1/iam/ssh/certificate`)
     #[command(name = "ssh-cert")]
     SshCert {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         network: Option<String>,
         /// Private key path (defaults to `~/.ssh/hanzo_ed25519`; generated if absent)
@@ -983,7 +969,7 @@ pub(crate) enum AuthCommands {
         /// Optional comma-separated IP/CIDR list for the `source-address` critical option
         #[arg(long, value_name = "CIDR")]
         source_address: Option<String>,
-        /// Override the IAM issuer origin (defaults to the active brand's IAM origin)
+        /// Override the IAM issuer origin (defaults to Hanzo IAM)
         #[arg(long, value_name = "URL")]
         issuer: Option<String>,
         /// Upsert a managed PQ SSH stanza for `ssh.hanzo.ai`, `git.zt`, and `ssh.*.hanzo` in `~/.ssh/config`
@@ -1005,8 +991,6 @@ pub(crate) enum SshKeyCommands {
         api: String,
         #[arg(long)]
         repo: Option<String>,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         json: bool,
     },
@@ -1022,8 +1006,6 @@ pub(crate) enum SshKeyCommands {
         read_only: bool,
         #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
         api: String,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         json: bool,
     },
@@ -1032,8 +1014,6 @@ pub(crate) enum SshKeyCommands {
         id: String,
         #[arg(long, env = "HANZO_API_URL", default_value = commands::ssh_key::DEFAULT_API_URL)]
         api: String,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         json: bool,
     },

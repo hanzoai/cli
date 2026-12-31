@@ -54,15 +54,17 @@ impl Store {
         paths::realm(brand, issuer)
     }
 
-    /// The command that prints a fresh token for `brand`: this build, bound to
-    /// the session's network and holding it to the realm the session started
-    /// with, so the helper refuses rather than print another network's.
-    fn helper(&self, exe: String, brand: &str) -> Vec<String> {
-        let realm = self.realm(brand).unwrap_or_else(|_| brand.to_string());
-        std::iter::once(exe)
-            .chain(hanzo_gen::host::token(&realm))
-            .chain(["--network".to_string(), self.network.name.clone()])
-            .collect()
+    /// The command that prints a fresh token for this session's network: this
+    /// build, bound to the session's network so the helper refuses rather than
+    /// print another network's.
+    fn helper(&self, exe: String, _brand: &str) -> Vec<String> {
+        vec![
+            exe,
+            "auth".to_string(),
+            "token".to_string(),
+            "--network".to_string(),
+            self.network.name.clone(),
+        ]
     }
 }
 
@@ -420,15 +422,7 @@ mod network_tests {
         };
         assert_eq!(
             store.helper("hanzo".into(), "hanzo"),
-            [
-                "hanzo",
-                "auth",
-                "token",
-                "--brand",
-                "hanzo@id-dev.hanzo.ai",
-                "--network",
-                "devnet"
-            ]
+            ["hanzo", "auth", "token", "--network", "devnet"]
         );
     }
 

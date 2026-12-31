@@ -41,7 +41,7 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Act as this org instead of your own
-    #[arg(long = "as", value_name = "ORG", global = true, overrides_with = "org")]
+    #[arg(long = "as", visible_alias = "org", value_name = "ORG", global = true, overrides_with = "org")]
     org: Option<String>,
 
     /// Increase logging verbosity
@@ -345,8 +345,6 @@ enum Commands {
     // ── 4 Onboarding & Connection Verbs ──────────────────────────────────────
     /// Sign in with Hanzo IAM (or another provider via `--provider`)
     Login {
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         /// Provider to sign in with (defaults to `hanzo`)
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
@@ -363,8 +361,6 @@ enum Commands {
     Logout {
         #[arg(value_name = "IDENTITY")]
         identity: Option<String>,
-        #[arg(long, default_value_t = iam::paths::DEFAULT_BRAND.to_string())]
-        brand: String,
         #[arg(long)]
         all: bool,
     },
@@ -735,7 +731,7 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
     })
 }
 
-const VALUED: [&str; 3] = ["--config", "-c", "--as"];
+const VALUED: [&str; 4] = ["--config", "-c", "--as", "--org"];
 
 fn leading_globals(argv: &[String]) -> usize {
     let mut i = 1;
@@ -745,6 +741,7 @@ fn leading_globals(argv: &[String]) -> usize {
         } else if a == "--verbose"
             || a.starts_with("--config=")
             || a.starts_with("--as=")
+            || a.starts_with("--org=")
             || (a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b == b'v'))
         {
             i += 1;

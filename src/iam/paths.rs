@@ -159,13 +159,10 @@ pub fn realm(brand: &str, issuer: &str) -> anyhow::Result<String> {
 /// The default brand for the `hanzo` CLI.
 pub const DEFAULT_BRAND: &str = "hanzo";
 
-/// The `--brand` suffix to suggest in a message, omitted for the default brand.
-/// One place, so every hint the CLI prints is copy-pasteable.
-pub fn brand_flag(realm: &str) -> String {
-    match brand_of(realm) {
-        DEFAULT_BRAND => String::new(),
-        brand => format!(" --brand {brand}"),
-    }
+/// Trailing brand flag suffix for CLI hints (empty: `--brand` is removed; org
+/// scoping uses `--as` / `--org`).
+pub fn brand_flag(_realm: &str) -> String {
+    String::new()
 }
 
 /// Strip trailing slashes from a server origin so paths concatenate cleanly.

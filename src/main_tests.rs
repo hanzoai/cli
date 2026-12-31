@@ -737,7 +737,11 @@ fn auth_owns_the_identity_verbs() {
     assert!(
         Cli::try_parse_from(["hanzo", "auth", "switch", "--org", "acme", "--clear-org"]).is_err()
     );
-    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "--org", "x"]).is_err());
+    assert!(
+        Cli::try_parse_from(["hanzo", "auth", "switch", "--as", "acme", "--clear-org"]).is_err()
+    );
+    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "--org", "x"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "auth", "whoami", "--brand", "x"]).is_err());
     assert!(Cli::try_parse_from(["hanzo", "auth", "list", "-o", "json"]).is_err());
 
     let root_cmd = Cli::command();
@@ -812,6 +816,33 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         m.get_one::<String>("org").map(String::as_str),
         Some("admin")
     );
+    for line in [
+        "--org admin login",
+        "--org=admin login",
+        "login --as admin",
+        "login --org admin",
+        "auth switch --org admin",
+        "auth switch --as admin",
+    ] {
+        let m = parse(line);
+        assert_eq!(
+            m.get_one::<String>("org").map(String::as_str),
+            Some("admin"),
+            "expected org=admin for `{line}`"
+        );
+    }
+    for bad in [
+        ["hanzo", "login", "--brand", "admin"].as_slice(),
+        ["hanzo", "logout", "--brand", "hanzo"].as_slice(),
+        ["hanzo", "auth", "whoami", "--brand", "hanzo"].as_slice(),
+        ["hanzo", "auth", "token", "--brand", "hanzo"].as_slice(),
+        ["hanzo", "auth", "switch", "--brand", "hanzo"].as_slice(),
+    ] {
+        assert!(
+            Cli::try_parse_from(bad).is_err(),
+            "removed `--brand` flag must be rejected for `{bad:?}`"
+        );
+    }
     assert_eq!(path(&parse("--as admin link ls")), ["link", "ls"]);
     let m = parse("--as admin claude status");
     assert!(path(&m).is_empty());

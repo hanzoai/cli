@@ -23,7 +23,7 @@ use super::token::TokenSet;
 use super::ttl::Ttl;
 use super::{device, oauth, store};
 
-/// `hanzo login [--brand] [--account A]`: interactive OIDC sign-in. ADDS an
+/// `hanzo login [--as <ORG> | --org <ORG>] [--account A]`: interactive OIDC sign-in. ADDS an
 /// identity (never clobbers another). It becomes the active identity when the
 /// person chose it — in the chooser, or by `--account` — or when nothing else
 /// was active; an account other than the one `--account` named is added beside
@@ -495,7 +495,7 @@ pub async fn whoami_json(cfg: &mut Config, brand: &str) -> Result<serde_json::Va
     Ok(format_whoami_json(&who))
 }
 
-/// `hanzo auth whoami [--brand]`: the ACTIVE identity; `hanzo auth list`: every identity.
+/// `hanzo auth whoami`: the ACTIVE identity; `hanzo auth list`: every identity.
 ///
 /// Listing lives here rather than behind a separate `identities` verb: one
 /// question ("who am I?"), one command, one way.
@@ -580,7 +580,7 @@ fn listing(cfg: &Config, brand: &str) -> String {
         .join("\n")
 }
 
-/// `hanzo logout [IDENTITY] [--brand] [--all]`: remove one identity, or every
+/// `hanzo logout [IDENTITY] [--all]`: remove one identity, or every
 /// identity for the brand. Signing out of the active identity signs you OUT — it
 /// never silently promotes whatever identity remains.
 ///

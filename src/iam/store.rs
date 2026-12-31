@@ -1782,7 +1782,7 @@ mod tests {
         );
         assert_eq!(
             relogin("lux", &ident("lux/a")),
-            "hanzo --as lux login --account lux/a --brand lux"
+            "hanzo --as lux login --account lux/a"
         );
         let err = adopted("hanzo", &ident(ADMIN), tokens(&jwt("hanzo", "z"))).unwrap_err();
         assert!(

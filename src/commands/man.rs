@@ -68,7 +68,7 @@ pub fn page(cmd: &clap::Command) -> String {
 
     o.push_str(&format!("{}\n", b("SYNOPSIS")));
     o.push_str(&format!(
-        "    {} {} | {} [{}] [--config=FILE] [--as=ORG] [--verbose] [--version]\n",
+        "    {} {} | {} [{}] [--config=FILE] [--as=ORG|--org=ORG] [--verbose] [--version]\n",
         b("hanzo"),
         "NOUN".underline(),
         "VERB".underline(),
@@ -99,7 +99,7 @@ pub fn page(cmd: &clap::Command) -> String {
             "Use a custom CLI config file for this invocation.",
         ),
         (
-            "--as=ORG",
+            "--as=ORG, --org=ORG",
             "Act as this org, as your identity in it when you hold one.",
         ),
         (
