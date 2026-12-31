@@ -463,7 +463,7 @@ fn exactly_one_agent_run_has_the_async_controls() {
     );
     assert!(
         merged
-            .try_get_matches_from(["hanzo", "cloud", "agent", "run", "agt_1", "--wait"])
+            .try_get_matches_from(["hanzo", "agent", "run", "agt_1", "--wait"])
             .is_err(),
         "--wait without --async must be refused"
     );
@@ -479,14 +479,13 @@ fn agent_run_stays_sync_unless_asked_and_parses_the_wait_deadline() {
         submit
     };
     assert_eq!(
-        submit(&["hanzo", "cloud", "agent", "run", "agt_1"]),
+        submit(&["hanzo", "agent", "run", "agt_1"]),
         Submit::Sync,
         "the default contract is unchanged"
     );
     assert_eq!(
         submit(&[
             "hanzo",
-            "cloud",
             "agent",
             "run",
             "agt_1",
@@ -496,17 +495,16 @@ fn agent_run_stays_sync_unless_asked_and_parses_the_wait_deadline() {
         Submit::Sync
     );
     assert_eq!(
-        submit(&["hanzo", "cloud", "agent", "run", "agt_1", "--async"]),
+        submit(&["hanzo", "agent", "run", "agt_1", "--async"]),
         Submit::Async
     );
     assert_eq!(
-        submit(&["hanzo", "cloud", "agent", "run", "agt_1", "--async", "--wait"]),
+        submit(&["hanzo", "agent", "run", "agt_1", "--async", "--wait"]),
         Submit::Wait(300)
     );
     assert_eq!(
         submit(&[
             "hanzo",
-            "cloud",
             "agent",
             "run",
             "agt_1",
@@ -521,7 +519,6 @@ fn agent_run_stays_sync_unless_asked_and_parses_the_wait_deadline() {
         augment(hand())
             .try_get_matches_from([
                 "hanzo",
-                "cloud",
                 "agent",
                 "run",
                 "agt_1",

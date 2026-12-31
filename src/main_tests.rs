@@ -847,10 +847,20 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     ] {
         assert!(Cli::try_parse_from(good).is_ok(), "{good:?}");
     }
-    for bad in [
+    for no_subcommand in [
         ["hanzo", "compute", "link"].as_slice(),
-        ["hanzo", "compute", "link", "status"].as_slice(),
         ["hanzo", "compute", "devices"].as_slice(),
+    ] {
+        assert!(
+            matches!(
+                Cli::try_parse_from(no_subcommand),
+                Err(_) | Ok(Cli { command: None, .. })
+            ),
+            "{no_subcommand:?} must not parse as a subcommand"
+        );
+    }
+    for bad in [
+        ["hanzo", "compute", "link", "status"].as_slice(),
         ["hanzo", "devices", "link"].as_slice(),
         ["hanzo", "link", "ssh", "--port", "2222", "--install"].as_slice(),
         ["hanzo", "link", "git", "--port", "2222", "--install"].as_slice(),

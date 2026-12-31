@@ -403,7 +403,11 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
     assert!(crate::Cli::try_parse_from(["hanzo", "link", "--private", "ls"]).is_err());
 
     // Nested duplicates and legacy host/dial ceremony are gone (strict one-way).
-    assert!(crate::Cli::try_parse_from(["hanzo", "compute", "link"]).is_err());
+    // `compute` is no longer a top-level noun, so two bare words fall into coding-session args (no subcommand).
+    assert!(matches!(
+        crate::Cli::try_parse_from(["hanzo", "compute", "link"]),
+        Err(_) | Ok(crate::Cli { command: None, .. })
+    ));
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link"]).is_err());
     assert!(
         crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link", "--private"]).is_err()
