@@ -184,7 +184,7 @@ fn agent_run_offers_an_async_path_without_changing_the_default() {
     // A control that leaked to every generated write would invent a shape the
     // document never declared.
     hanzo()
-        .args(["cloud", "agent", "coding", "create", "--async"])
+        .args(["dev",  "create", "--async"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("--async"));
@@ -431,7 +431,7 @@ fn help_lists_the_resource_nouns() {
     let out = hanzo().arg("--help").assert().success();
     let help = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     for surface in [
-        "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
+        "dev", "factory", "git", "cd", "science", "model", "dataset", "memory", "autopilot",
         "mcp", "devices", "gpus", "monitor", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
         "watch", "stop", "resume", "retry", "inspect", "login", "init", "link", "doctor",
     ] {

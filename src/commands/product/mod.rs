@@ -442,7 +442,7 @@ fn leaf_named_skipping(
             continue;
         }
         let mut arg = field_arg(f);
-        if is_agent_coding_create(op) && f.flag == "budget-micro-usd" {
+        if is_coding_create(op) && f.flag == "budget-micro-usd" {
             arg = arg.value_parser(clap::value_parser!(i64).range(1..));
         }
         c = c.arg(arg);
@@ -490,7 +490,7 @@ fn leaf_named_skipping(
                     .help("with --wait, stop following after SECONDS (default 300)"),
             );
     }
-    if is_agent_coding_create(op) {
+    if is_coding_create(op) {
         if !op.fields.iter().any(|f| f.flag == "budget-micro-usd") {
             c = c.arg(
                 Arg::new("field.budget_micro_usd")
@@ -530,8 +530,8 @@ fn is_agent_run(op: &Op) -> bool {
     op.product == "agent" && op.nodes.is_empty() && op.verb == "run" && op.method == "POST"
 }
 
-fn is_agent_coding_create(op: &Op) -> bool {
-    op.product == "agent" && op.nodes == ["coding"] && op.verb == "create" && op.method == "POST"
+fn is_coding_create(op: &Op) -> bool {
+    op.product == "dev" && op.nodes.is_empty() && op.verb == "create" && op.method == "POST"
 }
 
 /// How an answer is printed: a table or JSON. One formatter serves every generated command.
@@ -927,7 +927,7 @@ fn typed_body(op: &Op, m: &ArgMatches) -> Value {
             insert_path(&mut map, f.key, v);
         }
     }
-    if is_agent_coding_create(op) {
+    if is_coding_create(op) {
         if !op.fields.iter().any(|f| f.flag == "budget-micro-usd") {
             if let Some(v) = m.get_one::<u64>("field.budget_micro_usd") {
                 insert_path(&mut map, "budget_micro_usd", json!(v));

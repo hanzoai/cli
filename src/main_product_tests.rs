@@ -28,7 +28,7 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
         assert!(accounts.find_subcommand(verb).is_some(), "auth link {verb}");
     }
 
-    // `factory` keeps status/runs/build/cancel/rerun — NO nested `factory git` or `factory ci`.
+    // `factory` is the one home for CI, with NO nested `factory git` or `factory ci`.
     let factory = merged.find_subcommand("factory").expect("factory");
     assert!(
         factory.find_subcommand("git").is_none(),
@@ -38,7 +38,7 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
         factory.find_subcommand("ci").is_none(),
         "factory ci must be removed"
     );
-    for verb in ["status", "runs", "cancel", "rerun", "build"] {
+    for verb in ["status", "runs", "runners", "pools", "workflows", "releases"] {
         assert!(factory.find_subcommand(verb).is_some(), "factory {verb}");
     }
 
@@ -72,7 +72,7 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
             ["hanzo", "git", "repos", "refs", "clear", "cli", "--ref", "feat/old"].as_slice(),
             "/v1/git/repos/{name}/refs",
         ),
-        (["hanzo", "ci", "runs", "list"].as_slice(), "/v1/ci/runs"),
+        (["hanzo", "factory", "releases"].as_slice(), "/v1/ci/releases"),
         (
             ["hanzo", "cd", "applications", "list"].as_slice(),
             "/v1/cd/applications",

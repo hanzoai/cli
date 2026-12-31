@@ -4,14 +4,14 @@
 //! Every verb is a route cloud already serves, sent as the person signed in
 //! (`product::Seam`): no token to paste, no org to name, no host to configure.
 //!
-//! | verb     | routes                                                  |
-//! |----------|---------------------------------------------------------|
-//! | `status` | `GET /v1/git/runners`, `GET /v1/ci/runs`                |
-//! | `runs`   | `GET /v1/ci/runs`                                       |
-//! | `cancel` | `POST /v1/git/runs/{id}/cancel`                         |
-//! | `rerun`  | `POST /v1/git/runs/{id}/rerun`                          |
-//! | `build`  | `POST /v1/build`, then `GET /v1/build/{id}` to its end  |
-//! | `watch`  | `GET /v1/build/{id}` until the accepted build finishes |
+//! | verb         | routes                                                  |
+//! |--------------|---------------------------------------------------------|
+//! | `status`     | `GET /v1/git/runners`, `GET /v1/ci/runs`                |
+//! | `runs list`  | `GET /v1/ci/runs`                                       |
+//! | `runs watch` | `GET /v1/build/{id}` until the accepted build finishes  |
+//!
+//! The generated operations of `/v1/ci` and of `/v1/git`'s runs, runners, pools
+//! and workflows mount beside these. `build --cloud` starts a run.
 //!
 //! `status` is a view, and its law is the one `hanzo status` keeps: what is
 //! broken leads, and a surface that did not answer is UNAVAILABLE, never zero. A
@@ -23,7 +23,7 @@ use clap::Subcommand;
 use colored::*;
 use hanzo_client::{Method, Reply};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -47,8 +47,17 @@ pub enum FactoryCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Recent runs, newest first
+    /// Runs: list and watch here, get, logs, cancel, rerun, jobs and artifacts beside them
     Runs {
+        #[command(subcommand)]
+        command: RunsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RunsCommands {
+    /// Recent runs, newest first
+    List {
         /// Only this repository, owner/name
         #[arg(long)]
         repo: Option<String>,
@@ -61,46 +70,8 @@ pub enum FactoryCommands {
     },
     /// Resume tracking an accepted image build without submitting another build
     Watch {
-        /// Build job ID printed by factory build
+        /// Build job ID printed by `build --cloud`
         id: String,
-        /// Print the finished build as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop a run that has not finished
-    Cancel {
-        /// The repository, owner/name
-        repo: String,
-        /// The run's id
-        run: u64,
-        /// Print the run as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Start a finished run again
-    Rerun {
-        /// The repository, owner/name
-        repo: String,
-        /// The run's id
-        run: u64,
-        /// Print the run as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Build the checked-out commit on the Factory's runners and print the image digest
-    Build {
-        /// A checkout of the repository to build; its commit must be pushed
-        #[arg(default_value = ".")]
-        context: PathBuf,
-        /// The Dockerfile [default: Dockerfile]
-        #[arg(short, long, value_name = "FILE")]
-        file: Option<PathBuf>,
-        /// The image to push, registry/repository:tag
-        #[arg(short = 't', long = "tag", value_name = "REF")]
-        tag: String,
-        /// Target platform such as linux/amd64. Multiple platforms require a supported Factory lane.
-        #[arg(long, value_delimiter = ',')]
-        platform: Vec<String>,
         /// Print the finished build as JSON
         #[arg(long)]
         json: bool,
@@ -109,23 +80,16 @@ pub enum FactoryCommands {
 
 pub async fn run(cmd: FactoryCommands, cfg: &mut Config) -> Result<()> {
     match cmd {
-        FactoryCommands::Watch { id, json } => {
+        FactoryCommands::Status { json } => status(cfg, json).await,
+        FactoryCommands::Runs {
+            command: RunsCommands::List { repo, limit, json },
+        } => runs(cfg, repo.as_deref(), limit, json).await,
+        FactoryCommands::Runs {
+            command: RunsCommands::Watch { id, json },
+        } => {
             validate_build_id(&id)?;
             watch(&open(cfg).await?, &id, None, json).await
         }
-        FactoryCommands::Status { json } => status(cfg, json).await,
-        FactoryCommands::Runs { repo, limit, json } => {
-            runs(cfg, repo.as_deref(), limit, json).await
-        }
-        FactoryCommands::Cancel { repo, run, json } => act(cfg, "cancel", &repo, run, json).await,
-        FactoryCommands::Rerun { repo, run, json } => act(cfg, "rerun", &repo, run, json).await,
-        FactoryCommands::Build {
-            context,
-            file,
-            tag,
-            platform,
-            json,
-        } => build(cfg, &context, file.as_deref(), &tag, &platform, json).await,
     }
 }
 
@@ -197,7 +161,7 @@ fn warn_stale(meta: &Value) {
     }
 }
 
-pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
+async fn status(cfg: &mut Config, json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let (runners, runs) = tokio::join!(get(&seam, RUNNERS_ROUTE, &[]), get(&seam, RUNS_ROUTE, &[]));
     let meta = runs.as_ref().ok().map(snapshot);
@@ -484,7 +448,7 @@ async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) ->
     Ok(())
 }
 
-// ---- cancel, rerun ----------------------------------------------------------
+// ---- repositories -----------------------------------------------------------
 
 /// `owner/name` split into its two segments, or why it is not one.
 fn owner_name(repo: &str) -> Result<(String, String)> {
@@ -501,42 +465,6 @@ fn owner_name(repo: &str) -> Result<(String, String)> {
         }
         _ => bail!("a repository is owner/name, got `{repo}`"),
     }
-}
-
-pub(crate) async fn act(
-    cfg: &mut Config,
-    verb: &str,
-    repo: &str,
-    run: u64,
-    json: bool,
-) -> Result<()> {
-    let (owner, name) = owner_name(repo)?;
-    let seam = open(cfg).await?;
-    let path = format!("/v1/git/runs/{run}/{verb}");
-    let Reply { status, body } = seam
-        .send(
-            Method::POST,
-            &path,
-            &[],
-            Some(json!({ "repo": format!("{owner}/{name}") })),
-        )
-        .await?;
-    if !(200..300).contains(&status) {
-        bail!("{path}: {}", reason(status, &body));
-    }
-    if let Some(msg) = envelope_error(&body) {
-        bail!("{path}: {msg}");
-    }
-    if json {
-        println!("{}", serde_json::to_string_pretty(&body)?);
-    } else {
-        let now = payload(&body)
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        println!("{verb} {owner}/{name} #{run}: {now}");
-    }
-    Ok(())
 }
 
 // ---- build ------------------------------------------------------------------
@@ -636,7 +564,7 @@ pub(crate) async fn build(
     json: bool,
 ) -> Result<()> {
     let origin = git(context, &["remote", "get-url", "origin"])
-        .context("`hanzo factory build` needs a git `origin` remote")?;
+        .context("`hanzo build --cloud` needs a git `origin` remote")?;
     let repo = clone_url(&origin)?;
     let branch = git(context, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
     let sha = git(context, &["rev-parse", "HEAD"])?;
@@ -673,7 +601,7 @@ pub(crate) async fn build(
         .ok_or_else(|| anyhow!("{BUILD_ROUTE} accepted the build and named no id"))?
         .to_string();
     validate_build_id(&id)?;
-    eprintln!("build {id} queued for {tag}. Resume with `hanzo factory watch {id}`");
+    eprintln!("build {id} queued for {tag}. Resume with `hanzo factory runs watch {id}`");
     watch(&seam, &id, Some((tag, &accepted)), json).await
 }
 
@@ -694,7 +622,7 @@ async fn watch(seam: &Seam, id: &str, submitted: Option<(&str, &Value)>, json: b
     let mut interval = POLL;
     loop {
         let answer = get(seam, &path, &[]).await.map_err(|e| {
-            anyhow!("Could not read build {id} ({e}). Resume with `hanzo factory watch {id}`")
+            anyhow!("Could not read build {id} ({e}). Resume with `hanzo factory runs watch {id}`")
         })?;
         match standing(&answer).with_context(|| format!("build {id}"))? {
             Standing::Going(s) => {
@@ -731,20 +659,6 @@ async fn watch(seam: &Seam, id: &str, submitted: Option<(&str, &Value)>, json: b
             Standing::Failed(why) => bail!("build {id} failed: {why} (GET {path}/logs)"),
         }
     }
-}
-
-/// Read a Factory Git/CI JSON surface (`GET /v1/git/runners`, `/v1/git/pools`, `/v1/git/workflows`).
-pub(crate) async fn fetch_surface(cfg: &mut Config, path: &str, as_json: bool) -> Result<()> {
-    let seam = open(cfg).await?;
-    let body = get(&seam, path, &[])
-        .await
-        .map_err(|e| anyhow!("{path}: {e}"))?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&body)?);
-    } else {
-        println!("{}", serde_json::to_string_pretty(payload(&body))?);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

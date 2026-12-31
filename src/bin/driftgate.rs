@@ -778,7 +778,7 @@ fn resolves(hanzo: &Path, spelling: &str) -> bool {
 fn claim(c: &Curated) -> Option<String> {
     match c.instead {
         Instead::Under(parent) => Some(format!("{parent} {}", c.product)),
-        Instead::Claimed(name) => Some(name.to_string()),
+        Instead::Claimed(name) | Instead::Moved(name) => Some(name.to_string()),
         Instead::Nothing => None,
     }
 }

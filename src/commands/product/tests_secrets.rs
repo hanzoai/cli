@@ -457,7 +457,7 @@ fn exactly_one_agent_run_has_the_async_controls() {
     assert!(
         merged
             .clone()
-            .try_get_matches_from(["hanzo", "cloud", "agent", "coding", "create", "--async"])
+            .try_get_matches_from(["hanzo", "dev",  "create", "--async"])
             .is_err(),
         "--async must not leak to another op"
     );
@@ -654,9 +654,8 @@ fn repeatable_json_flag_accepts_both_array_and_repeated_objects() {
 fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     let m = matches_of(&[
         "hanzo",
-        "cloud",
-        "agent",
-        "coding",
+        "dev",
+        
         "create",
         "--prompt",
         "fix tests",
@@ -673,7 +672,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
         ..
     }) = resolve(&hand(), &m)
     else {
-        panic!("expected typed leaf for agent coding create");
+        panic!("expected typed leaf for dev create");
     };
     let wire = named(op, raw);
     assert_eq!(wire["prompt"], json!("fix tests"));
@@ -683,7 +682,7 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     assert_eq!(wire["timeoutSeconds"], json!(900));
 
     // Omitted when unset
-    let m_unset = matches_of(&["hanzo", "cloud", "agent", "coding", "create", "--prompt", "hi"]);
+    let m_unset = matches_of(&["hanzo", "dev",  "create", "--prompt", "hi"]);
     let Some(Resolved::Leaf {
         body: LeafBody::Typed(unset),
         ..
@@ -698,36 +697,32 @@ fn agent_coding_create_serializes_budget_micro_usd_and_idempotency_key() {
     for bad in [
         vec![
             "hanzo",
-            "cloud",
-            "agent",
-            "coding",
+            "dev",
+            
             "create",
             "--budget-micro-usd",
             "0",
         ],
         vec![
             "hanzo",
-            "cloud",
-            "agent",
-            "coding",
+            "dev",
+            
             "create",
             "--budget-micro-usd",
             "-10",
         ],
         vec![
             "hanzo",
-            "cloud",
-            "agent",
-            "coding",
+            "dev",
+            
             "create",
             "--idempotency-key",
             "",
         ],
         vec![
             "hanzo",
-            "cloud",
-            "agent",
-            "coding",
+            "dev",
+            
             "create",
             "--idempotency-key",
             "   ",

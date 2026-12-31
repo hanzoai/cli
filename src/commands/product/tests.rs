@@ -324,7 +324,7 @@ pub(super) fn matches_of(argv: &[&str]) -> clap::ArgMatches {
 
 #[test]
 fn a_simple_leaf_resolves_and_fills() {
-    let m = matches_of(&["hanzo", "cloud", "agent", "sessions", "get", "sess_1"]);
+    let m = matches_of(&["hanzo", "dev", "sessions", "get", "sess_1"]);
     let Some(Resolved::Leaf { op, values, .. }) = resolve(&hand(), &m) else {
         panic!("expected a leaf");
     };

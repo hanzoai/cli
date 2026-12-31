@@ -131,7 +131,7 @@ fn production_cloud_instruction_follows_the_new_session() {
     for _ in 0..30 {
         let state = s
             .cmd()
-            .args(["cloud", "agent", "sessions", "get", id])
+            .args(["dev", "sessions", "get", id])
             .assert()
             .success();
         let value: serde_json::Value = serde_json::from_slice(&state.get_output().stdout).unwrap();
@@ -155,7 +155,7 @@ fn production_cloud_instruction_follows_the_new_session() {
         .assert();
     // Stop the original if the redirection was refused; stopping an already
     // finished original is harmless. Each accepted run also has a 120s budget.
-    let _ = s.cmd().args(["cloud", "agent", "sessions", "stop", id]).output();
+    let _ = s.cmd().args(["dev", "sessions", "stop", id]).output();
     let followed = followed.success();
     let text = String::from_utf8_lossy(&followed.get_output().stdout);
     assert!(
