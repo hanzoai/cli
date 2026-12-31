@@ -270,3 +270,179 @@ fn audit_is_mounted_with_its_exit_codes() {
         Some(2)
     );
 }
+
+/// A run of the binary with a session pointed at a closed port, so that a
+/// command that passes its gates fails on the network and nothing is sent.
+fn signed_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hanzo"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"))
+        .env("HANZO_TELEMETRY", "0")
+        .env("HANZO_API_URL", "http://127.0.0.1:9")
+        .env("HANZO_API_KEY", "test-key")
+        .env_remove("HANZO_MEMORY_STORE_DIR")
+        .output()
+        .expect("execute hanzo binary")
+}
+
+#[test]
+fn no_unmeasured_output_claims_a_pass() {
+    let dir = workspace(true);
+    let verify = run(dir.path(), &["dataset", "verify", "corpus", "--json"]);
+    let report = parsed(&verify);
+    assert_eq!(report["verified"], json!(false), "{report}");
+    assert_eq!(report["decontam"]["passed"], json!(false), "{report}");
+    assert_eq!(report["decontam"]["proof_sha256"], json!(null), "{report}");
+}
+
+#[test]
+fn filter_without_a_reference_is_not_measured() {
+    let dir = workspace(true);
+    let filter = run(dir.path(), &["dataset", "filter", "corpus", "--json"]);
+    assert_eq!(filter.status.code(), Some(2), "{}", text(&filter));
+    let report = parsed(&filter);
+    assert_eq!(report["passed"], json!(false), "{report}");
+    assert_eq!(report["measured"], json!(false), "{report}");
+    let said = text(&run(dir.path(), &["dataset", "filter", "corpus"]));
+    assert!(said.contains("not measured: no reference set"), "{said}");
+    assert!(!said.contains("PASS"), "{said}");
+
+    let with = ["dataset", "filter", "corpus", "--manifest", "reference.txt"];
+    let ok = run(dir.path(), &with);
+    assert!(
+        ok.status.success() && text(&ok).contains("PASS"),
+        "{}",
+        text(&ok)
+    );
+}
+
+#[test]
+fn the_certifying_paths_need_a_reference() {
+    let dir = workspace(true);
+    let row = "{\"text\":\"a plain synthetic row\",\"license\":\"mit\",\"repo_id\":\"o/r\"}\n";
+    std::fs::write(dir.path().join("rows.jsonl"), row).unwrap();
+    for args in [
+        [
+            "dataset",
+            "filter",
+            "rows.jsonl",
+            "--out",
+            "clean.jsonl",
+            "--limit",
+            "5",
+        ]
+        .as_slice(),
+        [
+            "dataset",
+            "filter",
+            "rows.jsonl",
+            "--out",
+            "clean.jsonl",
+            "--cert-out",
+            "cert.json",
+        ]
+        .as_slice(),
+        ["dataset", "compile", "rows.jsonl", "--out", "bank.hmem"].as_slice(),
+    ] {
+        let out = run(dir.path(), args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+        assert!(
+            text(&out).contains("not measured: no reference set"),
+            "{}",
+            text(&out)
+        );
+    }
+    for written in ["clean.jsonl", "cert.json", "bank.hmem"] {
+        assert!(!dir.path().join(written).exists(), "{written} was written");
+    }
+}
+
+#[test]
+fn a_bank_built_without_a_reference_says_so_and_cannot_be_published() {
+    let dir = workspace(true);
+    let build = run(
+        dir.path(),
+        &["memory", "build", "kb", "--from", "corpus", "--json"],
+    );
+    assert_eq!(build.status.code(), Some(2), "{}", text(&build));
+    assert!(text(&build).contains("not measured: no reference set"));
+    let manifest =
+        std::fs::read_to_string(dir.path().join(".hanzo/memory/packages/kb.manifest.json"))
+            .unwrap_or_else(|e| panic!("{e}: {}", text(&build)));
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["decontam_passed"], json!(false), "{manifest}");
+    assert_eq!(manifest["decontam_proof_sha256"], json!(null), "{manifest}");
+    let publish = signed_in(dir.path(), &["memory", "publish", "kb"]);
+    assert_eq!(publish.status.code(), Some(2), "{}", text(&publish));
+    assert!(
+        text(&publish).contains("not measured"),
+        "{}",
+        text(&publish)
+    );
+
+    let measured = run(
+        dir.path(),
+        &[
+            "memory",
+            "build",
+            "ok",
+            "--from",
+            "corpus",
+            "--manifest",
+            "reference.txt",
+        ],
+    );
+    assert!(measured.status.success(), "{}", text(&measured));
+    let publish = signed_in(dir.path(), &["memory", "publish", "ok"]);
+    assert!(
+        !text(&publish).contains("not measured"),
+        "{}",
+        text(&publish)
+    );
+    assert!(!text(&publish).contains("decontam"), "{}", text(&publish));
+}
+
+/// A bank made before: its certificate names only the built-in sentences.
+#[test]
+fn an_earlier_certificate_from_nothing_is_not_published() {
+    let dir = workspace(true);
+    let meta = json!({
+        "bank_id": "old", "license": "mit", "decontam_passed": true,
+        "decontam_manifest": "gpqa-exclusion-manifest-v1",
+        "decontam_proof_sha256": "a".repeat(64),
+    })
+    .to_string();
+    let mut bytes = b"HMEM".to_vec();
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(meta.as_bytes());
+    std::fs::write(dir.path().join("old.hmem"), bytes).unwrap();
+    let out = signed_in(dir.path(), &["memory", "publish", "old.hmem"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("not measured"), "{}", text(&out));
+}
+
+#[test]
+fn memory_build_invents_no_licence() {
+    let dir = workspace(false);
+    let base = [
+        "memory",
+        "build",
+        "kb",
+        "--from",
+        "corpus",
+        "--manifest",
+        "reference.txt",
+    ];
+    let out = run(dir.path(), &base);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("unknown"), "{}", text(&out));
+    // A plan makes nothing, so it needs no licence.
+    let plan = run(dir.path(), &[&base[..], &["--dry-run"]].concat());
+    assert!(plan.status.success(), "{}", text(&plan));
+    let named = run(dir.path(), &[&base[..], &["--license", "mit"]].concat());
+    assert!(named.status.success(), "{}", text(&named));
+}

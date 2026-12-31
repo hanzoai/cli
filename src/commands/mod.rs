@@ -18,6 +18,7 @@ pub mod config;
 pub mod console;
 pub mod contribute;
 pub mod data;
+pub mod decontam;
 pub mod doctor;
 pub mod engine;
 pub mod eval;

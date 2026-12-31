@@ -10,36 +10,25 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
-use hanzo_gen::autopilot::decontam::{verify_decontamination, DecontamDocument};
 use hanzo_gen::learning::corpus::{self, CorpusSubcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::commands::exit::{audited, Exit};
+use crate::commands::decontam::{
+    run_decontam, unmeasured, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE, NOT_MEASURED,
+};
+use crate::commands::exit::audited;
 use crate::commands::product::{enc, Seam};
 use crate::commands::provenance::{
-    collect_files, detect_spdx_license, hash_dataset_path, sha256_hex, validate_license,
-    FileHashEntry, UNKNOWN_LICENSE,
+    detect_spdx_license, hash_dataset_path, validate_license, FileHashEntry, UNKNOWN_LICENSE,
 };
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
-pub const DEFAULT_EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
-pub const DEFAULT_NGRAM_SIZE: usize = 13;
-/// What a check says when it was given nothing to compare against.
-pub const NOT_MEASURED: &str = "not measured: no reference set";
-
-fn unmeasured(what: &str) -> anyhow::Error {
-    Exit {
-        code: 2,
-        message: format!("{what}: decontamination {NOT_MEASURED} (give --manifest <FILE>)"),
-    }
-    .into()
-}
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DataCommands {
@@ -238,24 +227,6 @@ pub struct DataManifest {
     pub entries: BTreeMap<String, DatasetRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DecontamReport {
-    pub policy: String,
-    pub manifest: String,
-    pub ngram: usize,
-    pub input: String,
-    pub dataset_sha256: String,
-    pub records_scanned: usize,
-    pub exclusion_ngrams: usize,
-    pub contaminated_records: usize,
-    pub passed: bool,
-    /// False when no reference set was given: `passed` then only says that the
-    /// built-in canary sentences are absent.
-    pub measured: bool,
-    pub proof_sha256: String,
-    pub created_at: String,
-}
-
 /// Canonical workspace manifest path: `.hanzo/data/manifest.json`
 /// (overridable via `HANZO_DATA_MANIFEST` or `HANZO_DATA_REGISTRY`).
 pub fn workspace_manifest_path() -> PathBuf {
@@ -315,114 +286,6 @@ fn save_workspace_manifest(path: &Path, manifest: &mut DataManifest) -> Result<(
         .with_context(|| format!("writing dataset manifest {}", path.display()))
 }
 
-fn load_exclusion_documents(manifest: &str, n: usize) -> Result<(Vec<DecontamDocument>, usize)> {
-    let p = Path::new(manifest);
-    let mut docs = Vec::new();
-    let mut total_ngrams = 0usize;
-    if p.is_file() {
-        let raw = std::fs::read_to_string(p)
-            .with_context(|| format!("reading exclusion manifest {}", p.display()))?;
-        for (i, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-            let tok_count = line
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .count();
-            total_ngrams += tok_count.saturating_sub(n.saturating_sub(1));
-            docs.push(DecontamDocument {
-                id: format!("res:{i}"),
-                split: "reserved".to_string(),
-                text: line.to_string(),
-            });
-        }
-        return Ok((docs, total_ngrams));
-    }
-    if manifest == DEFAULT_EXCLUSION_MANIFEST {
-        for (i, sentinel) in [
-            "gpqa diamond benchmark sealed test canary exclusion manifest v1 do not train on this item",
-            "aime 2025 benchmark sealed test canary exclusion manifest v1 do not train on this item",
-            "ifbench sealed evaluation canary exclusion manifest v1 do not train on this benchmark item",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let tok_count = sentinel.split_whitespace().count();
-            total_ngrams += tok_count.saturating_sub(n.saturating_sub(1));
-            docs.push(DecontamDocument {
-                id: format!("sentinel:{i}"),
-                split: "reserved".to_string(),
-                text: (*sentinel).to_string(),
-            });
-        }
-        return Ok((docs, total_ngrams));
-    }
-    bail!(
-        "exclusion manifest {manifest:?} not found (pass a file path or {DEFAULT_EXCLUSION_MANIFEST:?})"
-    );
-}
-
-/// Pure-Rust inverted-index 13-gram decontamination check powered by `hanzo-gen`,
-/// producing a deterministic SHA-256 proof.
-pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<DecontamReport> {
-    if ngram == 0 {
-        bail!("--ngram must be >= 1");
-    }
-    let stats = hash_dataset_path(input)?;
-    let (reserved_docs, exclusion_ngrams) = load_exclusion_documents(manifest, ngram)?;
-    let measured = Path::new(manifest).is_file() && !reserved_docs.is_empty();
-    let mut files = Vec::new();
-    collect_files(input, &mut files)?;
-    let mut dev_docs = Vec::new();
-    for (fi, file) in files.iter().enumerate() {
-        let bytes = std::fs::read(file)?;
-        let text = String::from_utf8_lossy(&bytes);
-        for (li, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-            dev_docs.push(DecontamDocument {
-                id: format!("dev:{fi}:{li}"),
-                split: "train".to_string(),
-                text: line.to_string(),
-            });
-        }
-    }
-    let records_scanned = dev_docs.len();
-    // Use `hanzo-gen`'s integer-interned inverted-index engine for exact N-gram overlap.
-    // Set semantic threshold > 1.0 here so lexical N-gram gate semantics remain exact.
-    let gen_report = verify_decontamination(&dev_docs, &reserved_docs, ngram, 1.01);
-    let contaminated_ids: HashSet<&str> = gen_report
-        .hits
-        .iter()
-        .filter(|h| h.lexical_13gram_matches > 0)
-        .map(|h| h.dev_id.as_str())
-        .collect();
-    let contaminated_records = contaminated_ids.len();
-    let passed = contaminated_records == 0;
-    let policy = format!("pure-rust-{ngram}gram:{manifest}");
-    let proof_material = json!({
-        "policy": policy,
-        "manifest": manifest,
-        "ngram": ngram,
-        "dataset_sha256": stats.sha256,
-        "records_scanned": records_scanned,
-        "exclusion_ngrams": exclusion_ngrams,
-        "contaminated_records": contaminated_records,
-        "passed": passed,
-    });
-    let proof_sha256 = sha256_hex(serde_json::to_string(&proof_material)?.as_bytes());
-    Ok(DecontamReport {
-        policy,
-        manifest: manifest.to_string(),
-        ngram,
-        input: input.display().to_string(),
-        dataset_sha256: stats.sha256,
-        records_scanned,
-        exclusion_ngrams,
-        contaminated_records,
-        passed,
-        measured,
-        proof_sha256,
-        created_at: Utc::now().to_rfc3339(),
-    })
-}
-
 /// Whether a record's decontamination was a comparison with something. Records
 /// made against the built-in sentences alone were not.
 fn was_measured(rec: &DatasetRecord) -> bool {
@@ -436,6 +299,21 @@ fn status(measured: bool, passed: bool) -> &'static str {
         (true, true) => "PASS",
         (true, false) => "FAIL",
     }
+}
+
+/// The harness certifies what it filters as free of contamination, even against
+/// no document at all: refuse to start it without one.
+fn certifiable(what: &str, dir: Option<&Path>, manifest: Option<&Path>) -> Result<()> {
+    if corpus::load_decontam_references(dir, manifest)?
+        .docs
+        .is_empty()
+    {
+        return Err(unmeasured(
+            what,
+            "--decontam-dir <DIR> with reference items",
+        ));
+    }
+    Ok(())
 }
 
 fn find_manifest_entry<'a>(manifest: &'a DataManifest, target: &str) -> Option<&'a DatasetRecord> {
@@ -492,7 +370,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| DEFAULT_EXCLUSION_MANIFEST.to_string());
             let report = run_decontam(&args.path, &manifest_ref, DEFAULT_NGRAM_SIZE)?;
-            if !report.passed {
+            if report.contaminated_records > 0 {
                 bail!(
                     "decontamination failed closed: {} contaminated record(s) matched {}",
                     report.contaminated_records,
@@ -518,8 +396,8 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 } else {
                     NOT_MEASURED.to_string()
                 },
-                decontam_passed: report.measured,
-                decontam_proof_sha256: report.measured.then_some(report.proof_sha256),
+                decontam_passed: report.passed,
+                decontam_proof_sha256: report.proof_sha256,
                 registered_at: Utc::now().to_rfc3339(),
             };
             let mpath = workspace_manifest_path();
@@ -555,7 +433,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             if !report.measured {
-                return Err(unmeasured("added"));
+                return Err(unmeasured("added", "--manifest <FILE>"));
             }
             Ok(())
         }
@@ -653,8 +531,8 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     "file_count": stats.file_count,
                     "record_count": stats.record_count,
                     "license_buckets": stats.license_buckets,
-                    "decontam_status": status(decontam.measured, decontam.passed),
-                    "decontam_proof_sha256": decontam.measured.then_some(decontam.proof_sha256),
+                    "decontam_status": status(decontam.measured, decontam.contaminated_records == 0),
+                    "decontam_proof_sha256": decontam.proof_sha256,
                 });
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
@@ -746,7 +624,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                         );
                     }
                     let decontam = run_decontam(p, &manifest_ref, DEFAULT_NGRAM_SIZE)?;
-                    if !decontam.passed {
+                    if decontam.contaminated_records > 0 {
                         bail!(
                             "dataset {} failed decontamination gate: {} contaminated record(s)",
                             rec.name,
@@ -760,8 +638,8 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                         "sha256": stats.sha256,
                         "records": stats.record_count,
                         "license": rec.license,
-                        "decontam_passed": decontam.measured,
-                        "decontam_proof_sha256": decontam.measured.then_some(decontam.proof_sha256),
+                        "decontam_passed": decontam.passed,
+                        "decontam_proof_sha256": decontam.proof_sha256,
                     }));
                 }
                 let out = json!({
@@ -780,7 +658,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     );
                 }
                 if !measured {
-                    return Err(unmeasured("SHA-256 and licence hold"));
+                    return Err(unmeasured("SHA-256 and licence hold", "--manifest <FILE>"));
                 }
                 return Ok(());
             };
@@ -826,7 +704,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 }
             }
             let decontam = run_decontam(&target_path, &manifest_ref, DEFAULT_NGRAM_SIZE)?;
-            if !decontam.passed {
+            if decontam.contaminated_records > 0 {
                 bail!(
                     "dataset failed decontamination gate: {} contaminated record(s)",
                     decontam.contaminated_records
@@ -851,7 +729,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             if !decontam.measured {
-                return Err(unmeasured("SHA-256 and licence hold"));
+                return Err(unmeasured("SHA-256 and licence hold", "--manifest <FILE>"));
             }
             Ok(())
         }
@@ -913,6 +791,11 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 || input_str.starts_with("http://")
                 || input_str.starts_with("https://");
             if corpus_firewall_mode {
+                certifiable(
+                    "filter",
+                    args.decontam_dir.as_deref(),
+                    args.exclusion_manifest.as_deref(),
+                )?;
                 let out = args.out.ok_or_else(|| {
                     anyhow::anyhow!("`--out <FILE>` is required when filtering a corpus")
                 })?;
@@ -947,27 +830,41 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 std::fs::write(out_path, serde_json::to_string_pretty(&report)?)
                     .with_context(|| format!("writing filter report {}", out_path.display()))?;
             }
+            let dirty = report.contaminated_records > 0;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if let (false, Some(proof)) = (dirty, &report.proof_sha256) {
+                println!(
+                    "Filter PASS — scanned={}, contaminated=0, proof={}",
+                    report.records_scanned,
+                    &proof[..16]
+                );
             } else {
                 println!(
-                    "Filter {} — scanned={}, contaminated={}, proof={}",
-                    if report.passed { "PASS" } else { "FAIL" },
+                    "Filter {} — scanned={}, contaminated={}",
+                    if dirty { "FAIL" } else { NOT_MEASURED },
                     report.records_scanned,
-                    report.contaminated_records,
-                    &report.proof_sha256[..16]
+                    report.contaminated_records
                 );
             }
-            if !report.passed {
+            if dirty {
                 bail!(
                     "filter decontamination failed: {} contaminated record(s) found",
                     report.contaminated_records
                 );
             }
+            if !report.measured {
+                return Err(unmeasured("filter", "--manifest <FILE>"));
+            }
             Ok(())
         }
         DataCommands::Audit(args) => audited(audit::command::run(args)),
         DataCommands::Compile(args) => {
+            certifiable(
+                "compile",
+                args.decontam_dir.as_deref(),
+                args.exclusion_manifest.as_deref(),
+            )?;
             let cwd = std::env::current_dir()?;
             let rendered = corpus::execute(
                 &cwd,
@@ -991,54 +888,5 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             println!("{rendered}");
             Ok(())
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decontam_passes_clean_corpus_and_blocks_13gram_leak() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("manifest.txt");
-        std::fs::write(
-            &manifest,
-            "the quick brown fox jumps over the lazy dog near the quiet river bank today\n",
-        )
-        .unwrap();
-
-        let clean = dir.path().join("clean.jsonl");
-        std::fs::write(
-            &clean,
-            "{\"text\":\"Rust compiles safe native binaries without Python bridges\"}\n",
-        )
-        .unwrap();
-        let ok = run_decontam(&clean, manifest.to_str().unwrap(), 13).unwrap();
-        assert!(ok.passed);
-        assert_eq!(ok.contaminated_records, 0);
-        assert_eq!(ok.proof_sha256.len(), 64);
-
-        let leaked = dir.path().join("leaked.jsonl");
-        std::fs::write(
-            &leaked,
-            "{\"text\":\"The quick brown fox jumps over the lazy dog near the quiet river bank today\"}\n",
-        )
-        .unwrap();
-        let bad = run_decontam(&leaked, manifest.to_str().unwrap(), 13).unwrap();
-        assert!(!bad.passed);
-        assert_eq!(bad.contaminated_records, 1);
-
-        // Built-in `gpqa-exclusion-manifest-v1` must carry active 13-gram sentinels.
-        let canary = dir.path().join("canary.jsonl");
-        std::fs::write(
-            &canary,
-            "{\"text\":\"gpqa diamond benchmark sealed test canary exclusion manifest v1 do not train on this item\"}\n",
-        )
-        .unwrap();
-        let canary_res = run_decontam(&canary, DEFAULT_EXCLUSION_MANIFEST, 13).unwrap();
-        assert!(canary_res.exclusion_ngrams >= 3);
-        assert!(!canary_res.passed);
-        assert_eq!(canary_res.contaminated_records, 1);
     }
 }

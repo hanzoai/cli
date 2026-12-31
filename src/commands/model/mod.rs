@@ -40,7 +40,7 @@ pub(crate) enum ModelCommands {
         #[arg(long, default_value_t = 1000)]
         steps: u64,
         /// Exclusion manifest enforced on training data
-        #[arg(long = "exclusion-manifest", default_value = commands::data::DEFAULT_EXCLUSION_MANIFEST)]
+        #[arg(long = "exclusion-manifest", default_value = commands::decontam::DEFAULT_EXCLUSION_MANIFEST)]
         exclusion_manifest: String,
         /// Science study ID to link the training run
         #[arg(long)]

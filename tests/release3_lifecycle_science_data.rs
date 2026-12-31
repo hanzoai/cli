@@ -841,7 +841,14 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let add = run_in(
         ws.path(),
         ws.path(),
-        &["dataset", "add", "corpus", "--manifest", "reference.txt", "--json"],
+        &[
+            "dataset",
+            "add",
+            "corpus",
+            "--manifest",
+            "reference.txt",
+            "--json",
+        ],
         None,
         None,
     );
@@ -891,7 +898,16 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         ws.path(),
         ws.path(),
         &[
-            "memory", "build", "chem-kb", "--from", "corpus", "--quant", "int4", "--json",
+            "memory",
+            "build",
+            "chem-kb",
+            "--from",
+            "corpus",
+            "--quant",
+            "int4",
+            "--json",
+            "--manifest",
+            "reference.txt",
         ],
         None,
         None,
@@ -919,7 +935,16 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let bld_fp16 = run_in(
         ws.path(),
         ws.path(),
-        &["memory", "build", "chem-fp16", "--quant", "fp16", "--json"],
+        &[
+            "memory",
+            "build",
+            "chem-fp16",
+            "--quant",
+            "fp16",
+            "--json",
+            "--manifest",
+            "reference.txt",
+        ],
         None,
         None,
     );

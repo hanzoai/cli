@@ -1967,8 +1967,11 @@ no reference set" and exit 2; the built-in canary sentences can still fail a
 corpus but never pass one. An undetected licence is recorded `unknown`, which
 `verify` refuses. `--remote` registers and reads the record at
 `/v1/train/datasets`, and never sends a pass that was not measured.
-Still claiming a pass on the built-in sentences: `dataset filter`, `memory build`
-and `memory publish`; `memory build --from` still defaults a licence to apache-2.0.
+`commands/decontam.rs` is the one rule: without a comparison `passed` is false and
+there is no proof. `filter`, `compile` and `memory build` refuse or mark the same
+way, `memory publish` refuses such a bank (and earlier ones certified against the
+built-in name), and no licence is assumed. Still inside Gen: its corpus reader
+gives an unlicensed row apache-2.0.
 
 `hanzo dataset audit corpus|contamination|probes|thresholds` is `crates/audit`
 (its README is the contract: the `hanzo.audit/1` report, matching, limits, exit

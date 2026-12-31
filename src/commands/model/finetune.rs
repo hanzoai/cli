@@ -136,7 +136,7 @@ pub struct FinetuneArgs {
     /// Exclusion manifest enforced on training data
     #[arg(
         long = "exclusion-manifest",
-        default_value = crate::commands::data::DEFAULT_EXCLUSION_MANIFEST
+        default_value = crate::commands::decontam::DEFAULT_EXCLUSION_MANIFEST
     )]
     pub exclusion_manifest: String,
 
