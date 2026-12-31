@@ -3,7 +3,6 @@
 //! - `hanzo cloud sync` (`/v1/sync`: list --refresh, get --refresh, create, update, run, webhook, delete)
 //! - `hanzo autopilot` (`/v1/autopilot`: rules, compile, compile-flow, flows, runs)
 
-use super::forward::Forward;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -11,6 +10,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use hanzo_client::Method;
 use serde_json::{json, Map, Value};
 
+use super::forward::Forward;
 use crate::commands::product::{enc, Seam};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
