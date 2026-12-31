@@ -194,7 +194,6 @@ pub(crate) async fn execute(
         | ZooCommand::Federated
         | ZooCommand::Chain
         | ZooCommand::Health
-        | ZooCommand::ReleaseIndex { .. }
         | ZooCommand::Dashboard { .. } => {
             Box::pin(execute_catalog_read(client, cmd, scope, org, include_private, as_json, out))
                 .await
@@ -463,23 +462,6 @@ async fn execute_catalog_read(
                 .map_err(|e| map_zoo_err(e, "GET /v1/zoo/health"))?;
             emit(&res, as_json, zoo_render::render_health, out)?;
         }
-        ZooCommand::ReleaseIndex {
-            species,
-            family,
-            confirmed,
-        } => {
-            let res = client
-                .release_index(&ReleaseIndexQuery {
-                    species,
-                    family,
-                    confirmed,
-                    org,
-                    include_private,
-                })
-                .await
-                .map_err(|e| map_zoo_err(e, "GET /v1/zoo/release-index"))?;
-            emit(&res, as_json, zoo_render::render_release_index, out)?;
-        }
         ZooCommand::Dashboard { open } => {
             let url = client.dashboard_url();
             if as_json {
@@ -735,19 +717,6 @@ async fn execute_open_surface(
                         |v| zoo_open_render::render_resource_value("Zoo Releases", v),
                         out,
                     )?;
-                }
-                Err(err) if is_not_found(&err) => {
-                    let idx = client
-                        .release_index(&ReleaseIndexQuery {
-                            species: r.species,
-                            family: r.family,
-                            confirmed: r.confirmed,
-                            org,
-                            include_private,
-                        })
-                        .await
-                        .map_err(|e| map_zoo_err(e, "GET /v1/zoo/release-index"))?;
-                    emit(&idx, as_json, zoo_render::render_release_index, out)?;
                 }
                 Err(err) => return Err(map_zoo_err(err, "GET /v1/zoo/releases")),
             }

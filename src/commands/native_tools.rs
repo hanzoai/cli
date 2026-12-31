@@ -6,7 +6,7 @@
 //! - `hanzo model pack`     — pure-Rust packaging, audit, SHA256SUMS, specialist proof, and HF release
 //! - `hanzo science index`  — HIP-0311 HII v1.0, SEI v1.0 & RSI-I v1.0 scoring, ledger & verification
 //! - `hanzo science gate`   — 12-gate model qualification suite
-//! - `hanzo memory ple-bank` — zero-VRAM NVMe-mmap ML-DSA-65 signed `.plebank` builder & verifier
+//! - `hanzo memory ple` — zero-VRAM NVMe-mmap ML-DSA-65 signed `.plebank` builder & verifier
 //!
 //! Every subcommand resolves its native sibling binary via env override -> executable sibling ->
 //! `~/.hanzo/bin` / `~/.local/bin` -> `PATH`, streams stdio faithfully, and propagates exit codes.
@@ -164,10 +164,10 @@ pub(crate) const MEMORY_PLE_BANK_HELP: &str = "\
 Zero-VRAM NVMe-mmap ML-DSA-65 signed `.plebank` construction, verification, and query
 
 Usage:
-  hanzo memory ple-bank build [OPTIONS]   Build a signed `.plebank` factual memory bank from JSONL
-  hanzo memory ple-bank verify [OPTIONS]  Verify BLAKE3 and ML-DSA-65 cryptographic integrity of a `.plebank`
-  hanzo memory ple-bank query [OPTIONS]   Query nearest entries from a `.plebank` via zero-copy mmap
-  hanzo memory ple-bank bench [OPTIONS]   Benchmark NVMe-mmap lookup latency and throughput
+  hanzo memory ple build [OPTIONS]   Build a signed `.plebank` factual memory bank from JSONL
+  hanzo memory ple verify [OPTIONS]  Verify BLAKE3 and ML-DSA-65 cryptographic integrity of a `.plebank`
+  hanzo memory ple query [OPTIONS]   Query nearest entries from a `.plebank` via zero-copy mmap
+  hanzo memory ple bench [OPTIONS]   Benchmark NVMe-mmap lookup latency and throughput
 ";
 
 fn is_top_help(args: &[String]) -> bool {
@@ -871,16 +871,16 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hanzo",
             "memory",
-            "ple-bank",
+            "ple",
             "verify",
             "--bank",
             "facts.plebank",
         ])
-        .expect("memory ple-bank parses");
+        .expect("memory ple parses");
         assert!(matches!(
             cli.command,
             Some(Commands::Memory {
-                command: MemoryCommands::PleBank { ref args }
+                command: MemoryCommands::Ple { ref args }
             }) if args == &s(&["verify", "--bank", "facts.plebank"])
         ));
     }
@@ -910,8 +910,8 @@ mod tests {
         let mut memory = cmd.find_subcommand("memory").expect("memory").clone();
         let memory_help = memory.render_help().to_string();
         assert!(
-            memory_help.contains("ple-bank"),
-            "`hanzo memory --help` missing `ple-bank`:\n{memory_help}"
+            memory_help.contains("ple "),
+            "`hanzo memory --help` missing `ple`:\n{memory_help}"
         );
     }
 

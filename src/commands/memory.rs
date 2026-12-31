@@ -2,7 +2,7 @@
 //! local mount registry, and marketplace CLI.
 //!
 //! One verb per operation (zero aliases; zero Python bridges; `--json` only):
-//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`, `ple-bank`.
+//! `build`, `mount`, `unmount`, `list`, `publish`, `inspect`, `verify`, `buy`, `earnings`, `ple`.
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -1825,7 +1825,7 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
                 )
             });
         }
-        MemoryCommands::PleBank { args } => {
+        MemoryCommands::Ple { args } => {
             return crate::commands::native_tools::memory_ple_bank(args);
         }
         MemoryCommands::List(a) if !a.remote && a.creator.is_none() => {
@@ -2002,7 +2002,7 @@ pub async fn run(cfg: &mut Config, command: MemoryCommands) -> Result<()> {
         }),
         MemoryCommands::Inspect(_)
         | MemoryCommands::Verify(_)
-        | MemoryCommands::PleBank { .. } => unreachable!(),
+        | MemoryCommands::Ple { .. } => unreachable!(),
     }
 }
 
@@ -2155,7 +2155,7 @@ mod tests {
             names,
             vec![
                 "build", "mount", "unmount", "list", "publish", "inspect", "verify", "buy",
-                "earnings", "ple-bank"
+                "earnings", "ple"
             ]
         );
 
