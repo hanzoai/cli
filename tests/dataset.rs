@@ -1,0 +1,242 @@
+//! `hanzo dataset`: no pass without a reference, no invented licence, no file
+//! registration on the event-snapshot plane.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hanzo"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"))
+        .env("HANZO_TELEMETRY", "0")
+        .env_remove("HANZO_DATA_MANIFEST")
+        .env_remove("HANZO_DATA_REGISTRY")
+        .output()
+        .expect("execute hanzo binary")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn parsed(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(out)))
+}
+
+const ROW: &str = "{\"text\":\"a plain synthetic row about rivers\"}\n";
+
+/// A directory holding a licensed corpus and a reference unlike it.
+fn workspace(licence: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("corpus")).unwrap();
+    std::fs::write(dir.path().join("corpus/rows.jsonl"), ROW).unwrap();
+    if licence {
+        std::fs::write(
+            dir.path().join("corpus/LICENSE"),
+            "SPDX-License-Identifier: MIT\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("reference.txt"),
+        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn without_a_reference_nothing_passes() {
+    let dir = workspace(true);
+    let add = run(dir.path(), &["dataset", "add", "corpus", "--json"]);
+    assert_eq!(add.status.code(), Some(2), "{}", text(&add));
+    let record = parsed(&add);
+    assert_eq!(record["decontam_passed"], json!(false));
+    assert_eq!(record["decontam_proof_sha256"], json!(null));
+    assert!(record["decontam_policy"]
+        .as_str()
+        .unwrap()
+        .contains("not measured: no reference set"));
+
+    for args in [
+        ["dataset", "inspect", "--json"].as_slice(),
+        ["dataset", "inspect", "corpus", "--json"].as_slice(),
+    ] {
+        let out = run(dir.path(), args);
+        assert_eq!(
+            parsed(&out)["decontam_status"],
+            json!("NOT_MEASURED"),
+            "{args:?}"
+        );
+    }
+    for args in [
+        ["dataset", "verify"].as_slice(),
+        ["dataset", "verify", "corpus"].as_slice(),
+    ] {
+        let out = run(dir.path(), args);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        let said = text(&out);
+        assert!(said.contains("not measured: no reference set"), "{said}");
+        assert!(
+            !said.contains("PASS") && !said.contains("VERIFIED"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn with_a_reference_it_passes() {
+    let dir = workspace(true);
+    let add = run(
+        dir.path(),
+        &[
+            "dataset",
+            "add",
+            "corpus",
+            "--manifest",
+            "reference.txt",
+            "--json",
+        ],
+    );
+    assert!(add.status.success(), "{}", text(&add));
+    assert_eq!(parsed(&add)["decontam_passed"], json!(true));
+    let inspect = run(dir.path(), &["dataset", "inspect", "--json"]);
+    assert_eq!(parsed(&inspect)["decontam_status"], json!("PASS"));
+    let verify = run(
+        dir.path(),
+        &["dataset", "verify", "--manifest", "reference.txt"],
+    );
+    assert!(verify.status.success(), "{}", text(&verify));
+    assert!(text(&verify).contains("VERIFIED"));
+}
+
+#[test]
+fn an_undetected_licence_is_unknown_and_not_compliant() {
+    let dir = workspace(false);
+    let add = run(
+        dir.path(),
+        &[
+            "dataset",
+            "add",
+            "corpus",
+            "--manifest",
+            "reference.txt",
+            "--json",
+        ],
+    );
+    assert!(add.status.success(), "{}", text(&add));
+    let record = parsed(&add);
+    assert_eq!(record["license"], json!("unknown"));
+    assert_eq!(record["files"][0]["license"], json!("unknown"));
+    for args in [
+        ["dataset", "verify", "--manifest", "reference.txt"].as_slice(),
+        [
+            "dataset",
+            "verify",
+            "corpus/rows.jsonl",
+            "--manifest",
+            "reference.txt",
+        ]
+        .as_slice(),
+    ] {
+        let out = run(dir.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains("unknown"), "{}", text(&out));
+    }
+}
+
+/// A server that answers every request 200 and hands back what it was sent.
+fn served() -> (String, std::sync::mpsc::Receiver<(String, String)>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: 2\r\nconnection: close\r\n\r\n{}";
+            reader.get_mut().write_all(reply.as_bytes()).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            if sent.send((request.trim().to_string(), body)).is_err() {
+                break;
+            }
+        }
+    });
+    (url, received)
+}
+
+#[test]
+fn a_remote_record_claims_nothing_that_was_not_measured() {
+    let dir = workspace(false);
+    let (url, received) = served();
+    let remote = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hanzo"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+            .env("HANZO_TELEMETRY", "0")
+            .env("HANZO_API_URL", &url)
+            .env("HANZO_API_KEY", "test-key")
+            .output()
+            .unwrap()
+    };
+    let next = || {
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    };
+
+    let add = remote(&["dataset", "add", "corpus", "--remote"]);
+    assert_eq!(add.status.code(), Some(2), "{}", text(&add));
+    let (line, body) = next();
+    assert!(line.starts_with("POST /v1/train/datasets "), "{line}");
+    let record: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(record["decontam_passed"], json!(false), "{record}");
+    assert_eq!(record["decontam_proof_sha256"], json!(null), "{record}");
+    assert_eq!(record["license"], json!("unknown"), "{record}");
+
+    for (args, path) in [
+        (
+            ["dataset", "inspect", "corpus", "--remote"].as_slice(),
+            "GET /v1/train/datasets/corpus ",
+        ),
+        (
+            ["dataset", "list", "--remote"].as_slice(),
+            "GET /v1/train/datasets ",
+        ),
+    ] {
+        let out = remote(args);
+        assert!(out.status.success(), "{}", text(&out));
+        let (line, _) = next();
+        assert!(line.starts_with(path), "{line}");
+    }
+    let help = text(&run(dir.path(), &["dataset", "add", "--help"]));
+    assert!(help.contains("/v1/train/datasets"), "{help}");
+    assert!(!help.contains("train/artifacts"), "{help}");
+}

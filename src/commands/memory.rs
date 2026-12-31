@@ -19,10 +19,11 @@ use std::path::{Path, PathBuf};
 
 use crate::cli_subcommands::MemoryCommands;
 use crate::commands::data::{
-    detect_spdx_license, load_workspace_manifest, run_decontam, validate_license,
-    workspace_manifest_path, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE,
+    load_workspace_manifest, run_decontam, workspace_manifest_path, DEFAULT_EXCLUSION_MANIFEST,
+    DEFAULT_NGRAM_SIZE,
 };
 use crate::commands::product::{enc, HttpStatusError, Seam};
+use crate::commands::provenance::{detect_spdx_license, validate_license};
 use crate::commands::science::{
     dispatch_gpu_queue, is_science_unavailable_error, GpuQueueDispatchOptions,
 };

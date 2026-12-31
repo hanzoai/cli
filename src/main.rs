@@ -528,6 +528,12 @@ fn report_outcome(res: Result<()>) -> std::process::ExitCode {
                 return std::process::ExitCode::from(byte);
             }
             use std::io::Write;
+            if let Some(exit) = err.downcast_ref::<commands::data::Exit>() {
+                if !exit.message.is_empty() {
+                    let _ = writeln!(std::io::stderr(), "Error: {exit}");
+                }
+                return std::process::ExitCode::from(exit.code);
+            }
             let _ = writeln!(std::io::stderr(), "Error: {err:#}");
             std::process::ExitCode::FAILURE
         }

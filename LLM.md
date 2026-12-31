@@ -1959,3 +1959,13 @@ only; `git` is source only. `dev` holds coding sessions, runs, turns and artifac
 
 `benchmarks` is one command: the `/v1/benchmarks` operations, `benchmarks run
 <model>` (engine) and `benchmarks mock`. `eval` stays evaluation.
+
+## dataset: a check against nothing is not a pass (2026-12-31)
+
+`hanzo dataset add` and `verify` without `--manifest <FILE>` say "not measured:
+no reference set" and exit 2; the built-in canary sentences can still fail a
+corpus but never pass one. An undetected licence is recorded `unknown`, which
+`verify` refuses. `--remote` registers and reads the record at
+`/v1/train/datasets`, and never sends a pass that was not measured.
+Still claiming a pass on the built-in sentences: `dataset filter`, `memory build`
+and `memory publish`; `memory build --from` still defaults a licence to apache-2.0.

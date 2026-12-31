@@ -830,11 +830,18 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     })
     .await;
 
+    // A decontamination pass needs something to compare against.
+    std::fs::write(
+        ws.path().join("reference.txt"),
+        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen\n",
+    )
+    .unwrap();
+
     // 1. `hanzo dataset add ./corpus --json` -> writes `.hanzo/data/manifest.json` with auto-detected MIT license
     let add = run_in(
         ws.path(),
         ws.path(),
-        &["dataset", "add", "corpus", "--json"],
+        &["dataset", "add", "corpus", "--manifest", "reference.txt", "--json"],
         None,
         None,
     );
@@ -867,7 +874,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let ver = run_in(
         ws.path(),
         ws.path(),
-        &["dataset", "verify", "--json"],
+        &["dataset", "verify", "--manifest", "reference.txt", "--json"],
         None,
         None,
     );
@@ -994,7 +1001,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let tampered = run_in(
         ws.path(),
         ws.path(),
-        &["dataset", "verify", "--json"],
+        &["dataset", "verify", "--manifest", "reference.txt", "--json"],
         None,
         None,
     );

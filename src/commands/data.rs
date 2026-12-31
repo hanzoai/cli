@@ -13,37 +13,56 @@ use hanzo_client::Method;
 use hanzo_gen::autopilot::decontam::{verify_decontamination, DecontamDocument};
 use hanzo_gen::learning::corpus::{self, CorpusSubcommand};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::commands::product::{enc, Seam};
+use crate::commands::provenance::{
+    collect_files, detect_spdx_license, hash_dataset_path, sha256_hex, validate_license,
+    FileHashEntry, UNKNOWN_LICENSE,
+};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
 pub const DEFAULT_EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
 pub const DEFAULT_NGRAM_SIZE: usize = 13;
+/// What a check says when it was given nothing to compare against.
+pub const NOT_MEASURED: &str = "not measured: no reference set";
 
-/// Allowed permissive SPDX licenses for trainable/publishable corpora (case-insensitive).
-pub const ALLOWED_LICENSES: &[&str] = &[
-    "apache-2.0",
-    "mit",
-    "bsd-2-clause",
-    "bsd-3-clause",
-    "cc-by-4.0",
-    "cc-by-sa-4.0",
-    "cc0-1.0",
-    "isc",
-    "mpl-2.0",
-    "unlicense",
-    "proprietary-internal",
-];
+/// An outcome that ends the process with its own code: 1 for a finding, 2 for
+/// something that could not be measured.
+#[derive(Debug)]
+pub struct Exit {
+    pub code: u8,
+    pub message: String,
+}
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Exit {}
+
+fn unmeasured(what: &str) -> anyhow::Error {
+    Exit {
+        code: 2,
+        message: format!("{what}: decontamination {NOT_MEASURED} (give --manifest <FILE>)"),
+    }
+    .into()
+}
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DataCommands {
     /// Scan local files/dir, detect SPDX license, and record SHA-256 hashes in `.hanzo/data/manifest.json`
+    ///
+    /// With `--remote` the record, not the files, is also registered at
+    /// `/v1/train/datasets`. A check that was not measured is sent as not
+    /// passed, and an undetected licence as `unknown`.
     Add(DataAddArgs),
     /// Inspect local workspace manifest, path, or remote `/v1/train/datasets/{name}` (counts, size, SHA-256, licenses, decontam)
     Inspect(DataInspectArgs),
@@ -198,15 +217,6 @@ pub struct DataCompileArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileHashEntry {
-    pub rel_path: String,
-    pub sha256: String,
-    pub size_bytes: u64,
-    pub record_count: usize,
-    pub license: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetRecord {
     pub name: String,
     pub path: String,
@@ -248,16 +258,11 @@ pub struct DecontamReport {
     pub exclusion_ngrams: usize,
     pub contaminated_records: usize,
     pub passed: bool,
+    /// False when no reference set was given: `passed` then only says that the
+    /// built-in canary sentences are absent.
+    pub measured: bool,
     pub proof_sha256: String,
     pub created_at: String,
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(bytes) {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 /// Canonical workspace manifest path: `.hanzo/data/manifest.json`
@@ -319,227 +324,6 @@ fn save_workspace_manifest(path: &Path, manifest: &mut DataManifest) -> Result<(
         .with_context(|| format!("writing dataset manifest {}", path.display()))
 }
 
-pub fn validate_license(license: &str) -> Result<String> {
-    let norm = license.trim().to_ascii_lowercase();
-    if norm.is_empty() || !ALLOWED_LICENSES.contains(&norm.as_str()) {
-        bail!(
-            "unsupported or non-permissive SPDX license {license:?}; allowed: {}",
-            ALLOWED_LICENSES.join(", ")
-        );
-    }
-    Ok(norm)
-}
-
-fn detect_license_in_text(text: &str) -> Option<String> {
-    for line in text.lines().take(64) {
-        if let Some(idx) = line.find("SPDX-License-Identifier:") {
-            let rest = line[idx + "SPDX-License-Identifier:".len()..].trim();
-            let token = rest
-                .split(|c: char| c.is_whitespace() || matches!(c, '*' | '/' | ';' | ','))
-                .find(|s| !s.is_empty());
-            if let Some(t) = token {
-                return Some(t.to_ascii_lowercase());
-            }
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with('{') && trimmed.contains("\"license\"") {
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(lic) = v
-                    .get("license")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(lic.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("apache license") && lower.contains("version 2.0") {
-        return Some("apache-2.0".to_string());
-    }
-    if lower.contains("mit license")
-        || lower.contains("permission is hereby granted, free of charge")
-    {
-        return Some("mit".to_string());
-    }
-    if lower.contains("creative commons attribution 4.0") || lower.contains("cc-by-4.0") {
-        return Some("cc-by-4.0".to_string());
-    }
-    if lower.contains("cc0 1.0 universal") || lower.contains("cc0-1.0") {
-        return Some("cc0-1.0".to_string());
-    }
-    if lower.contains("gnu general public license") {
-        return Some("gpl-3.0".to_string());
-    }
-    if lower.contains("gnu affero general public license") {
-        return Some("agpl-3.0".to_string());
-    }
-    if lower.contains("bsd 3-clause") {
-        return Some("bsd-3-clause".to_string());
-    }
-    if lower.contains("bsd 2-clause") {
-        return Some("bsd-2-clause".to_string());
-    }
-    None
-}
-
-/// Detect SPDX license from a file, its enclosing directory's LICENSE file, or JSON records.
-pub fn detect_spdx_license(path: &Path) -> Option<String> {
-    if path.is_dir() {
-        for cand in ["LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING"] {
-            let p = path.join(cand);
-            if p.is_file() {
-                if let Ok(txt) = std::fs::read_to_string(&p) {
-                    if let Some(lic) = detect_license_in_text(&txt) {
-                        return Some(lic);
-                    }
-                }
-            }
-        }
-        let mut files = Vec::new();
-        if collect_files(path, &mut files).is_ok() {
-            for f in files {
-                if let Ok(bytes) = std::fs::read(&f) {
-                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
-                    if let Some(lic) = detect_license_in_text(&head) {
-                        return Some(lic);
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    if path.is_file() {
-        if let Ok(bytes) = std::fs::read(path) {
-            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
-            if let Some(lic) = detect_license_in_text(&head) {
-                return Some(lic);
-            }
-        }
-        if let Some(parent) = path.parent() {
-            for cand in ["LICENSE", "LICENSE.txt", "LICENSE.md"] {
-                let p = parent.join(cand);
-                if p.is_file() {
-                    if let Ok(txt) = std::fs::read_to_string(&p) {
-                        if let Some(lic) = detect_license_in_text(&txt) {
-                            return Some(lic);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("cannot stat dataset path {}", path.display()))?;
-    if meta.is_file() {
-        out.push(path.to_path_buf());
-        return Ok(());
-    }
-    if meta.is_dir() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
-            .with_context(|| format!("reading directory {}", path.display()))?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .collect();
-        entries.sort();
-        for entry in entries {
-            let name = entry
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if name.starts_with('.') {
-                continue;
-            }
-            collect_files(&entry, out)?;
-        }
-        return Ok(());
-    }
-    bail!("{} is neither a file nor a directory", path.display());
-}
-
-pub struct PathStats {
-    pub sha256: String,
-    pub size_bytes: u64,
-    pub file_count: usize,
-    pub record_count: usize,
-    pub files: Vec<FileHashEntry>,
-    pub license_buckets: BTreeMap<String, usize>,
-}
-
-/// Deterministic content SHA-256, per-file hashes, record count, and license buckets across a file or directory.
-pub fn hash_dataset_path(path: &Path) -> Result<PathStats> {
-    let mut files = Vec::new();
-    collect_files(path, &mut files)?;
-    if files.is_empty() {
-        bail!("dataset path {} contains no files", path.display());
-    }
-    files.sort();
-    let dir_license = if path.is_dir() {
-        detect_spdx_license(path)
-    } else {
-        None
-    };
-    let mut hasher = Sha256::new();
-    let mut size_bytes = 0u64;
-    let mut record_count = 0usize;
-    let mut file_entries = Vec::with_capacity(files.len());
-    let mut license_buckets: BTreeMap<String, usize> = BTreeMap::new();
-
-    for file in &files {
-        let bytes = std::fs::read(file)
-            .with_context(|| format!("reading dataset file {}", file.display()))?;
-        let file_sha = sha256_hex(&bytes);
-        size_bytes += bytes.len() as u64;
-        let rel = if files.len() > 1 {
-            file.strip_prefix(path)
-                .unwrap_or(file)
-                .display()
-                .to_string()
-        } else {
-            file.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("data")
-                .to_string()
-        };
-        if files.len() > 1 {
-            hasher.update(rel.as_bytes());
-            hasher.update(b"\0");
-        }
-        hasher.update(&bytes);
-        let text = String::from_utf8_lossy(&bytes);
-        let rows = text.lines().filter(|l| !l.trim().is_empty()).count();
-        record_count += rows;
-        let file_lic = detect_license_in_text(&text[..text.len().min(8192)])
-            .or_else(|| dir_license.clone())
-            .unwrap_or_else(|| "apache-2.0".to_string());
-        *license_buckets.entry(file_lic.clone()).or_insert(0) += 1;
-        file_entries.push(FileHashEntry {
-            rel_path: rel,
-            sha256: file_sha,
-            size_bytes: bytes.len() as u64,
-            record_count: rows,
-            license: file_lic,
-        });
-    }
-    let mut sha = String::with_capacity(64);
-    for b in hasher.finalize() {
-        let _ = write!(sha, "{b:02x}");
-    }
-    Ok(PathStats {
-        sha256: sha,
-        size_bytes,
-        file_count: files.len(),
-        record_count,
-        files: file_entries,
-        license_buckets,
-    })
-}
-
 fn load_exclusion_documents(manifest: &str, n: usize) -> Result<(Vec<DecontamDocument>, usize)> {
     let p = Path::new(manifest);
     let mut docs = Vec::new();
@@ -593,6 +377,7 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
     }
     let stats = hash_dataset_path(input)?;
     let (reserved_docs, exclusion_ngrams) = load_exclusion_documents(manifest, ngram)?;
+    let measured = Path::new(manifest).is_file() && !reserved_docs.is_empty();
     let mut files = Vec::new();
     collect_files(input, &mut files)?;
     let mut dev_docs = Vec::new();
@@ -641,9 +426,25 @@ pub fn run_decontam(input: &Path, manifest: &str, ngram: usize) -> Result<Decont
         exclusion_ngrams,
         contaminated_records,
         passed,
+        measured,
         proof_sha256,
         created_at: Utc::now().to_rfc3339(),
     })
+}
+
+/// Whether a record's decontamination was a comparison with something. Records
+/// made against the built-in sentences alone were not.
+fn was_measured(rec: &DatasetRecord) -> bool {
+    rec.decontam_proof_sha256.is_some()
+        && !rec.decontam_policy.ends_with(DEFAULT_EXCLUSION_MANIFEST)
+}
+
+fn status(measured: bool, passed: bool) -> &'static str {
+    match (measured, passed) {
+        (false, _) => "NOT_MEASURED",
+        (true, true) => "PASS",
+        (true, false) => "FAIL",
+    }
 }
 
 fn find_manifest_entry<'a>(manifest: &'a DataManifest, target: &str) -> Option<&'a DatasetRecord> {
@@ -671,10 +472,15 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 Some(explicit) => (explicit.to_string(), false),
                 None => match detect_spdx_license(&args.path) {
                     Some(found) => (found, true),
-                    None => ("apache-2.0".to_string(), false),
+                    None => (UNKNOWN_LICENSE.to_string(), false),
                 },
             };
-            let license = validate_license(&raw_license)?;
+            // Unknown is recorded as such; `verify` refuses it.
+            let license = if raw_license.eq_ignore_ascii_case(UNKNOWN_LICENSE) {
+                UNKNOWN_LICENSE.to_string()
+            } else {
+                validate_license(&raw_license)?
+            };
             let stats = hash_dataset_path(&args.path)?;
             let name = args
                 .name
@@ -716,9 +522,13 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 license,
                 license_detected: detected,
                 files: stats.files,
-                decontam_policy: report.policy,
-                decontam_passed: report.passed,
-                decontam_proof_sha256: Some(report.proof_sha256),
+                decontam_policy: if report.measured {
+                    report.policy
+                } else {
+                    NOT_MEASURED.to_string()
+                },
+                decontam_passed: report.measured,
+                decontam_proof_sha256: report.measured.then_some(report.proof_sha256),
                 registered_at: Utc::now().to_rfc3339(),
             };
             let mpath = workspace_manifest_path();
@@ -752,6 +562,9 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     rec.record_count,
                     rec.license
                 );
+            }
+            if !report.measured {
+                return Err(unmeasured("added"));
             }
             Ok(())
         }
@@ -793,7 +606,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 let mut total_bytes = 0u64;
                 let mut license_buckets: BTreeMap<String, usize> = BTreeMap::new();
                 let mut hasher = Sha256::new();
-                let mut all_decontam_pass = true;
+                let mut all_measured = true;
                 for rec in manifest.entries.values() {
                     total_files += rec.file_count;
                     total_rows += rec.record_count;
@@ -804,9 +617,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     hasher.update(b":");
                     hasher.update(rec.sha256.as_bytes());
                     hasher.update(b"\n");
-                    if !rec.decontam_passed || rec.decontam_proof_sha256.is_none() {
-                        all_decontam_pass = false;
-                    }
+                    all_measured &= was_measured(rec);
                 }
                 let mut combined_sha = String::with_capacity(64);
                 for b in hasher.finalize() {
@@ -820,7 +631,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     "size_bytes": total_bytes,
                     "sha256": combined_sha,
                     "license_buckets": license_buckets,
-                    "decontam_status": if all_decontam_pass { "PASS" } else { "FAIL" },
+                    "decontam_status": status(all_measured, true),
                     "datasets": manifest.entries.values().collect::<Vec<_>>(),
                 });
                 if args.json {
@@ -851,8 +662,8 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     "file_count": stats.file_count,
                     "record_count": stats.record_count,
                     "license_buckets": stats.license_buckets,
-                    "decontam_status": if decontam.passed { "PASS" } else { "FAIL" },
-                    "decontam_proof_sha256": decontam.proof_sha256,
+                    "decontam_status": status(decontam.measured, decontam.passed),
+                    "decontam_proof_sha256": decontam.measured.then_some(decontam.proof_sha256),
                 });
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
@@ -887,7 +698,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 "record_count": rec.record_count,
                 "license": rec.license,
                 "license_buckets": license_buckets,
-                "decontam_status": if rec.decontam_passed { "PASS" } else { "FAIL" },
+                "decontam_status": status(was_measured(rec), rec.decontam_passed),
                 "decontam_proof_sha256": rec.decontam_proof_sha256,
             });
             if args.json {
@@ -929,6 +740,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     );
                 }
                 let mut results = Vec::new();
+                let mut measured = true;
                 for rec in manifest.entries.values() {
                     validate_license(&rec.license)?;
                     let p = Path::new(&rec.path);
@@ -950,30 +762,34 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                             decontam.contaminated_records
                         );
                     }
+                    measured &= decontam.measured;
                     results.push(json!({
                         "name": rec.name,
                         "path": rec.path,
                         "sha256": stats.sha256,
                         "records": stats.record_count,
                         "license": rec.license,
-                        "decontam_passed": true,
-                        "decontam_proof_sha256": decontam.proof_sha256,
+                        "decontam_passed": decontam.measured,
+                        "decontam_proof_sha256": decontam.measured.then_some(decontam.proof_sha256),
                     }));
                 }
                 let out = json!({
-                    "verified": true,
+                    "verified": measured,
                     "manifest": mpath.display().to_string(),
                     "datasets_verified": results.len(),
                     "results": results,
                 });
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
-                } else {
+                } else if measured {
                     println!(
                         "VERIFIED {} dataset(s) in {} (SHA-256=OK, SPDX=OK, decontam=PASS)",
                         results.len(),
                         mpath.display()
                     );
+                }
+                if !measured {
+                    return Err(unmeasured("SHA-256 and licence hold"));
                 }
                 return Ok(());
             };
@@ -993,7 +809,10 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     (
                         p,
                         args.expected_sha256.clone(),
-                        args.license.clone().or(detected),
+                        args.license
+                            .clone()
+                            .or(detected)
+                            .or_else(|| Some(UNKNOWN_LICENSE.to_string())),
                     )
                 };
             if let Some(lic) = license_to_check.as_deref() {
@@ -1023,7 +842,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             let out = json!({
-                "verified": true,
+                "verified": decontam.measured,
                 "path": target_path.display().to_string(),
                 "sha256": stats.sha256,
                 "records": stats.record_count,
@@ -1032,7 +851,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             });
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
+            } else if decontam.measured {
                 println!(
                     "VERIFIED {} (sha256={}…, {} records, decontam=PASS)",
                     target_path.display(),
@@ -1040,13 +859,22 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     stats.record_count
                 );
             }
+            if !decontam.measured {
+                return Err(unmeasured("SHA-256 and licence hold"));
+            }
             Ok(())
         }
         DataCommands::List(args) => {
             if args.remote {
                 let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
                 let val = seam
-                    .send_json(Method::GET, "/v1/train/datasets", &[], None, "list datasets")
+                    .send_json(
+                        Method::GET,
+                        "/v1/train/datasets",
+                        &[],
+                        None,
+                        "list datasets",
+                    )
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&val)?);
                 return Ok(());
@@ -1220,17 +1048,5 @@ mod tests {
         assert!(canary_res.exclusion_ngrams >= 3);
         assert!(!canary_res.passed);
         assert_eq!(canary_res.contaminated_records, 1);
-    }
-
-    #[test]
-    fn license_allowlist_and_spdx_detection() {
-        assert_eq!(validate_license("Apache-2.0").unwrap(), "apache-2.0");
-        assert!(validate_license("unknown-license").is_err());
-        assert!(validate_license("gpl-3.0").is_err());
-
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("doc.txt");
-        std::fs::write(&f, "// SPDX-License-Identifier: MIT\nhello world\n").unwrap();
-        assert_eq!(detect_spdx_license(&f).as_deref(), Some("mit"));
     }
 }
