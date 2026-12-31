@@ -1,4 +1,4 @@
-//! `hanzo data` — pure-Rust package-manager dataset & corpus management,
+//! `hanzo dataset` — pure-Rust package-manager dataset & corpus management,
 //! SPDX license detection/verification, SHA-256 provenance, 13-gram + TF-IDF
 //! decontamination (`hanzo-gen` inverted-index engine), and `.hmem` compilation.
 //!
@@ -775,7 +775,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             let mpath = workspace_manifest_path();
             let manifest = load_workspace_manifest(&mpath)?;
 
-            // Bare `hanzo data inspect` inspects the entire `.hanzo/data/manifest.json` workspace
+            // Bare `hanzo dataset inspect` inspects the entire `.hanzo/data/manifest.json` workspace
             let Some(target) = args
                 .target
                 .as_deref()
@@ -784,7 +784,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             else {
                 if manifest.entries.is_empty() {
                     bail!(
-                        "no datasets registered in {} — run `hanzo data add <path>` first",
+                        "no datasets registered in {} — run `hanzo dataset add <path>` first",
                         mpath.display()
                     );
                 }
@@ -915,7 +915,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| DEFAULT_EXCLUSION_MANIFEST.to_string());
 
-            // Bare `hanzo data verify` verifies EVERY entry in `.hanzo/data/manifest.json`
+            // Bare `hanzo dataset verify` verifies EVERY entry in `.hanzo/data/manifest.json`
             let Some(target) = args
                 .target
                 .as_deref()
@@ -924,7 +924,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             else {
                 if manifest.entries.is_empty() {
                     bail!(
-                        "no datasets registered in {} to verify — run `hanzo data add <path>` first",
+                        "no datasets registered in {} to verify — run `hanzo dataset add <path>` first",
                         mpath.display()
                     );
                 }
@@ -1056,7 +1056,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&items)?);
             } else if items.is_empty() {
-                println!("No local datasets registered. Use `hanzo data add <PATH>`.");
+                println!("No local datasets registered. Use `hanzo dataset add <PATH>`.");
             } else {
                 println!(
                     "{:<24} {:<16} {:<10} {:<14} PATH",

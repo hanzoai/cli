@@ -830,11 +830,11 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     })
     .await;
 
-    // 1. `hanzo data add ./corpus --json` -> writes `.hanzo/data/manifest.json` with auto-detected MIT license
+    // 1. `hanzo dataset add ./corpus --json` -> writes `.hanzo/data/manifest.json` with auto-detected MIT license
     let add = run_in(
         ws.path(),
         ws.path(),
-        &["data", "add", "corpus", "--json"],
+        &["dataset", "add", "corpus", "--json"],
         None,
         None,
     );
@@ -849,11 +849,11 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     assert_eq!(add_j["license_detected"], json!(true));
     assert!(ws.path().join(".hanzo/data/manifest.json").is_file());
 
-    // 2. `hanzo data inspect --json`
+    // 2. `hanzo dataset inspect --json`
     let insp = run_in(
         ws.path(),
         ws.path(),
-        &["data", "inspect", "--json"],
+        &["dataset", "inspect", "--json"],
         None,
         None,
     );
@@ -863,11 +863,11 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     assert_eq!(insp_j["decontam_status"], json!("PASS"));
     assert!(insp_j["license_buckets"]["mit"].as_u64().unwrap() >= 1);
 
-    // 3. `hanzo data verify --json` passes on clean workspace
+    // 3. `hanzo dataset verify --json` passes on clean workspace
     let ver = run_in(
         ws.path(),
         ws.path(),
-        &["data", "verify", "--json"],
+        &["dataset", "verify", "--json"],
         None,
         None,
     );
@@ -985,7 +985,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         assert_eq!(log[0].body["decontam_passed"], json!(true));
     }
 
-    // 8. Tamper check: modifying corpus on disk makes `hanzo data verify` FAIL CLOSED!
+    // 8. Tamper check: modifying corpus on disk makes `hanzo dataset verify` FAIL CLOSED!
     std::fs::write(
         &shard,
         "{\"text\":\"tampered payload after registration\"}\n",
@@ -994,7 +994,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let tampered = run_in(
         ws.path(),
         ws.path(),
-        &["data", "verify", "--json"],
+        &["dataset", "verify", "--json"],
         None,
         None,
     );
@@ -1008,7 +1008,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
         String::from_utf8_lossy(&tampered.stderr)
     );
 
-    // 9. Decontam leak check: adding GPQA canary sentinel makes `hanzo data add` FAIL CLOSED!
+    // 9. Decontam leak check: adding GPQA canary sentinel makes `hanzo dataset add` FAIL CLOSED!
     let leaked = ws.path().join("leaked.jsonl");
     std::fs::write(
         &leaked,
@@ -1018,7 +1018,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     let leak_res = run_in(
         ws.path(),
         ws.path(),
-        &["data", "add", "leaked.jsonl"],
+        &["dataset", "add", "leaked.jsonl"],
         None,
         None,
     );

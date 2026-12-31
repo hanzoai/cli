@@ -493,7 +493,7 @@ stop, start and verify the new engine against what it says about itself, and res
 one if it does not match; `--wait-memory` lets the start wait for unified memory instead of
 being refused. A swap waits as long as two engine boots, so it carries its own timeout, not
 the 10 s of the lifecycle calls. There is no top-level `engine` command (the grammar bans it);
-the fleet view is `hanzo compute status --infer`.
+the fleet view is `hanzo cloud status --infer`.
 
 **The fleet table** (`commands/monitor.rs`: `hanzo status --infer`,
 `hanzo sandbox models`, the `hanzo up` board's Models/Usage pages) is `GET /v1/devices` read
@@ -694,11 +694,11 @@ nodes, and `-n hanzo` workloads), `tunnel`/`connect`, `zt` (delegates to `hanzo
 link`), `helm [args...]`, `logs <workload> [args...]`, `restart <deploy>`, and full
 `kubectl` passthrough for every other invocation.
 
-**Fleet presence outlives the session** (`hanzo beat`, `gen:src/target.rs::present`).
+**Fleet presence outlives the session** (`hanzo compute beat`, `gen:src/target.rs::present`).
 A target is live only while something beats, and the beat was held ONLY inside
 `hanzo dev` and `hanzo link` — so a lab box at an idle prompt, or one whose last
 session ended an hour ago, read OFFLINE to the console and to whatever places the
-next session, while being the least loaded machine in the room. `hanzo beat` is
+next session, while being the least loaded machine in the room. `hanzo compute beat` is
 that guard standalone: same refreshed-credential loop, same `Sampler`, foreground,
 no shell. Residency is the service manager's job — `units/hanzo-beat.service`
 (systemd user, `loginctl enable-linger`) and `units/com.ai.hanzo.beat.plist`
@@ -1962,3 +1962,10 @@ until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud
 ## Eval receipts
 
 `feat/run-receipt` is superseded by `POST /v1/eval/runs` (the cloud picks the items, grades, and files the run) and must not merge. Clients here read the run; they never post a score.
+
+## Command tree: one top-level name per capability (2026-12-30)
+
+`hanzo <name>` is `/v1/<name>`. Generated operations of a name are absorbed into the
+local command of that name (the local verb wins a clash). `agent` and `compute` keep
+only what has no other home: `agent autopilot|desktop`, `compute monitor|beat`.
+

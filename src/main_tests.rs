@@ -13,33 +13,42 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
+fn strict_top_level_grammar_is_exactly_29_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 20 canonical nouns
+        // 29 canonical nouns
         "dev",
         "console",
         "factory",
         "git",
-        "pr",
-        "issue",
         "ci",
         "cd",
         "science",
         "zoo",
         "model",
-        "data",
+        "dataset",
         "memory",
         "agent",
+        "mcp",
+        "bot",
+        "inbox",
+        "prompt",
+        "rsi",
         "compute",
-        "gpu",
+        "devices",
+        "gpus",
+        "vm",
+        "runner",
+        "sandbox",
+        "k8s",
+        "shell",
         "cloud",
         "universe",
         "auth",
         "config",
-        // 13 universal lifecycle verbs (including symmetric `up`/`down` and native `build`/`test`/`serve`)
+        // 13 universal lifecycle verbs
         "up",
         "down",
         "build",
@@ -53,16 +62,15 @@ fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_
         "resume",
         "retry",
         "inspect",
-        // 5 onboarding & connection verbs
+        // 6 onboarding, connection and upgrade verbs
         "login",
         "init",
         "link",
         "contribute",
-        // keeping the tools current
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 39);
+    assert_eq!(expected.len(), 48);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -75,13 +83,13 @@ fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 39"
+        "hand-written top-level commands must match exact 48"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 39 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 48 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 39);
+    assert_eq!(merged.get_subcommands().count(), 48);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -116,12 +124,7 @@ fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_
             "top-level command `{}` must not be hidden",
             sub.get_name()
         );
-        // `gpus` is the one plural a top-level noun answers to, and `deploy` is
-        // what people call `cd`.
-        if sub.get_name() == "gpu" {
-            continue;
-        }
-        let allowed = usize::from(sub.get_name() == "cd");
+        let allowed = 0;
         assert_eq!(
             sub.get_all_aliases().count(),
             allowed,
@@ -141,11 +144,9 @@ fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_
         "gen",
         "daemon",
         "research",
-        "devices",
         "eval",
         "learn",
         "weights",
-        "mcp",
         "engine",
         "pull",
         "start",
@@ -153,16 +154,8 @@ fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_
         "reset",
         "status",
         "version",
-        "sandbox",
-        "vm",
-        "k8s",
-        "runner",
         "service",
         "app",
-        "bot",
-        "inbox",
-        "prompt",
-        "rsi",
         "wsp",
         "autopilot",
         "desktop",
@@ -172,6 +165,12 @@ fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_
         "chain",
         "kms",
         "release",
+        "pr",
+        "issue",
+        "data",
+        "gpu",
+        "deploy",
+        "machines",
     ] {
         assert!(
             merged.find_subcommand(gone).is_none(),
@@ -400,22 +399,22 @@ fn agent_desktop_and_canonical_nouns_parse() {
 
     // `data` noun subcommands parse cleanly (canonical `filter`, zero `decontam` duplicate).
     for argv in [
-        ["hanzo", "data", "list"].as_slice(),
+        ["hanzo", "dataset", "list"].as_slice(),
         [
             "hanzo",
-            "data",
+            "dataset",
             "add",
             "corpus.jsonl",
             "--license",
             "apache-2.0",
         ]
         .as_slice(),
-        ["hanzo", "data", "inspect", "corpus.jsonl"].as_slice(),
-        ["hanzo", "data", "verify", "corpus.jsonl"].as_slice(),
-        ["hanzo", "data", "filter", "--input", "corpus.jsonl"].as_slice(),
+        ["hanzo", "dataset", "inspect", "corpus.jsonl"].as_slice(),
+        ["hanzo", "dataset", "verify", "corpus.jsonl"].as_slice(),
+        ["hanzo", "dataset", "filter", "--input", "corpus.jsonl"].as_slice(),
         [
             "hanzo",
-            "data",
+            "dataset",
             "filter",
             "corpus.jsonl",
             "--out",
@@ -424,7 +423,7 @@ fn agent_desktop_and_canonical_nouns_parse() {
         .as_slice(),
         [
             "hanzo",
-            "data",
+            "dataset",
             "compile",
             "corpus.jsonl",
             "--out",
@@ -436,8 +435,8 @@ fn agent_desktop_and_canonical_nouns_parse() {
         assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");
     }
     assert!(
-        Cli::try_parse_from(["hanzo", "data", "decontam", "--input", "corpus.jsonl"]).is_err(),
-        "legacy `hanzo data decontam` duplicate must not exist"
+        Cli::try_parse_from(["hanzo", "dataset", "decontam", "--input", "corpus.jsonl"]).is_err(),
+        "legacy `hanzo dataset decontam` duplicate must not exist"
     );
 }
 
@@ -530,9 +529,9 @@ fn every_entry_spelling_resolves_to_one_session() {
     assert_eq!(
         backend_flags(
             &merged,
-            keep(&["hanzo", "compute", "vm", "run", "--gemini"])
+            keep(&["hanzo", "vm", "run", "--gemini"])
         ),
-        keep(&["hanzo", "compute", "vm", "run", "--gemini"])
+        keep(&["hanzo", "vm", "run", "--gemini"])
     );
 
     let cli = Cli::try_parse_from(["hanzo", "dev", "--claude", "--metered"]).expect("parses");
@@ -681,7 +680,7 @@ fn core_top_level_commands_parse_and_never_fall_through() {
 
     for argv in [
         ["hanzo", "doctor"].as_slice(),
-        ["hanzo", "gpu"].as_slice(),
+        ["hanzo", "gpus"].as_slice(),
         ["hanzo", "auth", "ssh-cert"].as_slice(),
         ["hanzo", "link", "git"].as_slice(),
     ] {
@@ -844,13 +843,11 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     let m = parse("--as admin claude status");
     assert!(path(&m).is_empty());
 
-    let cli = Cli::try_parse_from(["hanzo", "compute", "vm", "run", "--cpus", "2", "echo", "hi"])
-        .expect("compute vm parses");
-    let Some(Commands::Compute {
-        command: ComputeCommands::Vm { args },
-    }) = cli.command
+    let cli = Cli::try_parse_from(["hanzo", "vm", "run", "--cpus", "2", "echo", "hi"])
+        .expect("vm parses");
+    let Some(Commands::Vm { args }) = cli.command
     else {
-        panic!("expected compute vm")
+        panic!("expected vm")
     };
     assert_eq!(args, ["run", "--cpus", "2", "echo", "hi"]);
 
@@ -881,7 +878,7 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "compute", "link"].as_slice(),
         ["hanzo", "compute", "link", "status"].as_slice(),
         ["hanzo", "compute", "devices"].as_slice(),
-        ["hanzo", "compute", "devices", "link"].as_slice(),
+        ["hanzo", "devices", "link"].as_slice(),
         ["hanzo", "link", "ssh", "--port", "2222", "--install"].as_slice(),
         ["hanzo", "link", "git", "--port", "2222", "--install"].as_slice(),
         ["hanzo", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
@@ -1082,32 +1079,33 @@ fn upgrade_is_a_top_level_command() {
 }
 
 #[test]
-fn pr_and_issue_commands_parse_cleanly() {
+fn git_pulls_and_issues_parse_cleanly() {
     for argv in [
-        ["hanzo", "pr", "list", "--state", "open", "--json"].as_slice(),
-        ["hanzo", "pr", "get", "4", "--repo", "cli"].as_slice(),
+        ["hanzo", "git", "pulls", "list", "--state", "open", "--json"].as_slice(),
+        ["hanzo", "git", "pulls", "get", "4", "--repo", "cli"].as_slice(),
         [
-            "hanzo", "pr", "open", "--title", "Add PR CLI", "--head", "feat/pr", "--base", "main",
+            "hanzo", "git", "pulls", "open", "--title", "Add PR CLI", "--head", "feat/pr", "--base", "main",
         ]
         .as_slice(),
         [
-            "hanzo", "pr", "update", "4", "--title", "Updated", "--state", "closed",
+            "hanzo", "git", "pulls", "update", "4", "--title", "Updated", "--state", "closed",
         ]
         .as_slice(),
-        ["hanzo", "pr", "close", "4"].as_slice(),
-        ["hanzo", "pr", "reopen", "4"].as_slice(),
-        ["hanzo", "pr", "merge", "4"].as_slice(),
-        ["hanzo", "pr", "diff", "4"].as_slice(),
-        ["hanzo", "pr", "comment", "4", "--body", "LGTM"].as_slice(),
-        ["hanzo", "pr", "comments", "4"].as_slice(),
+        ["hanzo", "git", "pulls", "close", "4"].as_slice(),
+        ["hanzo", "git", "pulls", "reopen", "4"].as_slice(),
+        ["hanzo", "git", "pulls", "merge", "4"].as_slice(),
+        ["hanzo", "git", "pulls", "diff", "4"].as_slice(),
+        ["hanzo", "git", "pulls", "comment", "4", "--body", "LGTM"].as_slice(),
+        ["hanzo", "git", "pulls", "comments", "4"].as_slice(),
         [
-            "hanzo", "pr", "review", "4", "--state", "approved", "--body", "Ship it",
+            "hanzo", "git", "pulls", "review", "4", "--state", "approved", "--body", "Ship it",
         ]
         .as_slice(),
-        ["hanzo", "pr", "reviews", "4"].as_slice(),
+        ["hanzo", "git", "pulls", "reviews", "4"].as_slice(),
         [
             "hanzo",
-            "pr",
+            "git",
+            "pulls",
             "ref",
             "delete",
             "refs/heads/feat/old",
@@ -1115,21 +1113,21 @@ fn pr_and_issue_commands_parse_cleanly() {
             "cli",
         ]
         .as_slice(),
-        ["hanzo", "issue", "list", "--state", "open", "--label", "bug"].as_slice(),
-        ["hanzo", "issue", "get", "1"].as_slice(),
+        ["hanzo", "git", "issues", "list", "--state", "open", "--label", "bug"].as_slice(),
+        ["hanzo", "git", "issues", "get", "1"].as_slice(),
         [
-            "hanzo", "issue", "open", "--title", "Bug", "--body", "Repro", "--label", "bug",
+            "hanzo", "git", "issues", "open", "--title", "Bug", "--body", "Repro", "--label", "bug",
             "--label", "cli",
         ]
         .as_slice(),
         [
-            "hanzo", "issue", "update", "1", "--state", "closed", "--label", "resolved",
+            "hanzo", "git", "issues", "update", "1", "--state", "closed", "--label", "resolved",
         ]
         .as_slice(),
-        ["hanzo", "issue", "close", "1"].as_slice(),
-        ["hanzo", "issue", "reopen", "1"].as_slice(),
-        ["hanzo", "issue", "comment", "1", "--body", "Fixed"].as_slice(),
-        ["hanzo", "issue", "comments", "1"].as_slice(),
+        ["hanzo", "git", "issues", "close", "1"].as_slice(),
+        ["hanzo", "git", "issues", "reopen", "1"].as_slice(),
+        ["hanzo", "git", "issues", "comment", "1", "--body", "Fixed"].as_slice(),
+        ["hanzo", "git", "issues", "comments", "1"].as_slice(),
     ] {
         let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
         let cmd = cli.command.expect("subcommand");

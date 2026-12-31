@@ -6,7 +6,8 @@ use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, iam, runtime};
 use crate::{
     AgentCommands, AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
-    CloudCommands, Commands, ComputeCommands, ConfigCommands, HostCommands, LinkCommands,
+    CloudCommands, Commands, ComputeCommands, ConfigCommands, GitCommands, HostCommands,
+    LinkCommands,
     MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
     UpCommands, ValidateCommands, WalletCommands,
 };
@@ -34,19 +35,38 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         }
         Commands::Console(args) => commands::console::run(args).await?,
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
-        Commands::Git => print_subcommand_help("git")?,
-        Commands::Pr(args) => commands::git::run_pr(args.command, &mut config).await?,
-        Commands::Issue(args) => commands::git::run_issue(args.command, &mut config).await?,
+        Commands::Git { command } => match command {
+            Some(GitCommands::Pulls(args)) => {
+                commands::git::run_pr(args.command, &mut config).await?
+            }
+            Some(GitCommands::Issues(args)) => {
+                commands::git::run_issue(args.command, &mut config).await?
+            }
+            None => print_subcommand_help("git")?,
+        },
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
         Commands::Zoo(args) => commands::zoo::run(&mut config, *args).await?,
         Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
-        Commands::Data { command } => commands::data::run(&mut config, command).await?,
+        Commands::Dataset { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
         Commands::Agent { command } => dispatch_agent(command, &mut config).await?,
+        Commands::Mcp { command, args } => commands::mcp::run(command, args)?,
+        Commands::Bot { command } => dispatch_bot(command, &config).await?,
+        Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
+        Commands::Prompt(args) => commands::prompt::run(args).await?,
+        Commands::Rsi(args) => commands::forward::rsi(args).await?,
         Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
-        Commands::Gpu(args) => commands::gpu::run(&mut config, args).await?,
+        Commands::Devices(args) => commands::machines::run(&mut config, args).await?,
+        Commands::Gpus(args) => commands::gpu::run(&mut config, args).await?,
+        Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
+        Commands::Runner { command } => match command {
+            RunnerCommands::Start => commands::runner::start(&config).await?,
+        },
+        Commands::Sandbox { command } => dispatch_sandbox(command, &mut config).await?,
+        Commands::K8s { args } => commands::k8s::run(args).await?,
+        Commands::Shell { command } => commands::shell::run(&config, command).await?,
         Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
         Commands::Universe(args) => commands::universe::run(&mut config, *args).await?,
         Commands::Auth { command } => {
@@ -407,101 +427,82 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
 
 async fn dispatch_agent(command: AgentCommands, config: &mut config::Config) -> Result<()> {
     match command {
-        AgentCommands::Mcp { command, args } => commands::mcp::run(command, args),
         AgentCommands::Autopilot(args) => commands::forward::autopilot(args).await,
-        AgentCommands::Rsi(args) => commands::forward::rsi(args).await,
-        AgentCommands::Bot { command } => match command {
-            BotCommands::Gateway {
-                port,
-                model,
-                engine_url,
-                force,
-            } => commands::bot::gateway(config, port, model, engine_url, force).await,
-            BotCommands::Ask {
-                message,
-                model,
-                engine_url,
-                json,
-            } => commands::bot::ask(message, model, engine_url, json).await,
-            BotCommands::Browser { args } => commands::bot::browser(args),
-            BotCommands::Status { engine_url, port } => {
-                commands::bot::status(engine_url, port).await
-            }
-        },
-        AgentCommands::Inbox(args) => commands::inbox::run(config, args).await,
-        AgentCommands::Prompt(args) => commands::prompt::run(args).await,
         AgentCommands::Desktop(args) => {
             commands::dev::session(config, *args, Target::Desktop).await
         }
     }
 }
 
+async fn dispatch_bot(command: BotCommands, config: &config::Config) -> Result<()> {
+    match command {
+        BotCommands::Gateway {
+            port,
+            model,
+            engine_url,
+            force,
+        } => commands::bot::gateway(config, port, model, engine_url, force).await,
+        BotCommands::Ask {
+            message,
+            model,
+            engine_url,
+            json,
+        } => commands::bot::ask(message, model, engine_url, json).await,
+        BotCommands::Browser { args } => commands::bot::browser(args),
+        BotCommands::Status { engine_url, port } => commands::bot::status(engine_url, port).await,
+    }
+}
+
 async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config) -> Result<()> {
     match command {
-        ComputeCommands::Machines(args) => commands::machines::run(config, args).await,
-        ComputeCommands::Gpus(args) => commands::machines::run_gpus(config, args).await,
-        ComputeCommands::Fleet(args) => {
-            commands::science::run(
-                config,
-                commands::science::ScienceArgs {
-                    command: Some(commands::science::ScienceCommand::Machines(args.clone())),
-                    json: args.json,
-                },
-            )
-            .await
-        }
-        ComputeCommands::Vm { args } => resources::dispatch_vm(config, args).await,
-        ComputeCommands::Runner { command } => match command {
-            RunnerCommands::Start => commands::runner::start(config).await,
-        },
-        ComputeCommands::Status { infer, local } => {
-            commands::status::run(config, infer, local).await
-        }
-        ComputeCommands::K8s { args } => commands::k8s::run(args).await,
-        ComputeCommands::Sandbox { command } => match command {
-            Some(SandboxCommands::Run(args)) => {
-                commands::dev::session(config, *args, Target::Repo).await
-            }
-            Some(SandboxCommands::Exec {
-                vm,
-                allow_net,
-                cd,
-                command,
-            }) => commands::bot::sandbox_exec(config, vm, allow_net, cd, command).await,
-            Some(SandboxCommands::Computer {
-                url,
-                out,
-                engine_url,
-            }) => commands::bot::sandbox_computer(url, out, engine_url).await,
-            Some(SandboxCommands::List) => commands::status::list_sandboxes(config).await,
-            Some(SandboxCommands::Explore) => {
-                explore_sandboxes();
-                Ok(())
-            }
-            Some(SandboxCommands::Launch { template, node }) => {
-                resources::sandbox_start(config, Some(template.clone()), Some(template), node).await
-            }
-            Some(SandboxCommands::Start { name, image, node }) => {
-                resources::sandbox_start(config, name, image, node).await
-            }
-            Some(SandboxCommands::Stop { name }) => resources::sandbox_stop(config, name).await,
-            Some(SandboxCommands::Models) => list_models(config).await,
-            Some(SandboxCommands::Pull { model, node }) => {
-                commands::engine::pull(&model, &node).await
-            }
-            Some(SandboxCommands::Load { node, model }) => {
-                load_cluster_fleet(&node, model.as_deref()).await
-            }
-            Some(SandboxCommands::Ui) | None => commands::up::dashboard(),
-        },
         ComputeCommands::Monitor(args) => commands::monitor::run(&args).await,
         ComputeCommands::Beat => {
             let host = commands::dev::Store::host(config.clone());
             hanzo_gen::target::present(host, &hanzo_gen::Root::need()?, iam::paths::DEFAULT_BRAND)
                 .await
         }
-        ComputeCommands::Shell { command } => commands::shell::run(config, command).await,
-        ComputeCommands::Load { node, model } => load_cluster_fleet(&node, model.as_deref()).await,
+    }
+}
+
+async fn dispatch_sandbox(
+    command: Option<SandboxCommands>,
+    config: &mut config::Config,
+) -> Result<()> {
+    match command {
+        Some(SandboxCommands::Run(args)) => {
+            commands::dev::session(config, *args, Target::Repo).await
+        }
+        Some(SandboxCommands::Exec {
+            vm,
+            allow_net,
+            cd,
+            command,
+        }) => commands::bot::sandbox_exec(config, vm, allow_net, cd, command).await,
+        Some(SandboxCommands::Computer {
+            url,
+            out,
+            engine_url,
+        }) => commands::bot::sandbox_computer(url, out, engine_url).await,
+        Some(SandboxCommands::List) => commands::status::list_sandboxes(config).await,
+        Some(SandboxCommands::Explore) => {
+            explore_sandboxes();
+            Ok(())
+        }
+        Some(SandboxCommands::Launch { template, node }) => {
+            resources::sandbox_start(config, Some(template.clone()), Some(template), node).await
+        }
+        Some(SandboxCommands::Start { name, image, node }) => {
+            resources::sandbox_start(config, name, image, node).await
+        }
+        Some(SandboxCommands::Stop { name }) => resources::sandbox_stop(config, name).await,
+        Some(SandboxCommands::Models) => list_models(config).await,
+        Some(SandboxCommands::Pull { model, node }) => {
+            commands::engine::pull(&model, &node).await
+        }
+        Some(SandboxCommands::Load { node, model }) => {
+            load_cluster_fleet(&node, model.as_deref()).await
+        }
+        Some(SandboxCommands::Ui) | None => commands::up::dashboard(),
     }
 }
 
@@ -1009,7 +1010,7 @@ fn explore_sandboxes() {
         "  {:<18} {:<18} {:<30} Bare-Metal / ROCm / CUDA",
         "runc-native", "bare-metal/gpu", "High-Perf Agentic LLMs"
     );
-    println!("\nLaunch with: `hanzo compute sandbox launch <TEMPLATE> [--node <NODE>]`");
+    println!("\nLaunch with: `hanzo sandbox launch <TEMPLATE> [--node <NODE>]`");
     println!("Or run agent directly: `hanzo dev --claude` / `hanzo dev`");
     println!("High-perf bare-metal/runc: `hanzo dev --runc` (GPU pass-through)\n");
 }

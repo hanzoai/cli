@@ -9,7 +9,7 @@
 //! |----------------|------------------------------------|------------|-------------------|
 //! | clusters       | `GET /v1/compute/k8s/clusters`     | `clusters` | `hanzo compute k8s clusters list` |
 //! | applications   | `GET /v1/cd/applications`          | `items` (argocd) | `hanzo cd applications list`     |
-//! | compute nodes  | `GET /v1/fleet/workers`            | `workers`  | `hanzo compute fleet` |
+//! | compute nodes  | `GET /v1/fleet/workers`            | `workers`  | `hanzo devices` |
 //!
 //! There is no fourth wire and no CLI-only side channel: everything here is a
 //! route the API, the SDKs and the console already read. The last column is why

@@ -63,11 +63,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 20 canonical nouns + 13 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (39 total).
+/// 29 canonical nouns + 13 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (48 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 20 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 29 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -80,14 +80,11 @@ enum Commands {
         command: commands::factory::FactoryCommands,
     },
 
-    /// Repositories, commits, branches, pull requests, keys, and PQ `.zt` Git operations
-    Git,
-
-    /// Pull requests, diffs, comments, reviews, and remote ref deletion on Hanzo Factory (`/v1/git`)
-    Pr(Box<commands::git::PrArgs>),
-
-    /// Repository issues, labels, state transitions, and comments on Hanzo Factory (`/v1/git`)
-    Issue(Box<commands::git::IssueArgs>),
+    /// Repositories, commits, branches, pull requests, issues, keys, and PQ `.zt` Git operations
+    Git {
+        #[command(subcommand)]
+        command: Option<GitCommands>,
+    },
 
     /// Pipelines, builds, runners, pools, workflows, and CI test gates
     Ci {
@@ -96,7 +93,6 @@ enum Commands {
     },
 
     /// Deployments, releases, rollouts, immutable pins, and delivery environments
-    #[command(visible_alias = "deploy")]
     Cd {
         #[command(subcommand)]
         command: Option<CdCommands>,
@@ -115,7 +111,7 @@ enum Commands {
     },
 
     /// Datasets, corpus provenance, licensing, and decontamination
-    Data {
+    Dataset {
         #[command(subcommand)]
         command: commands::data::DataCommands,
     },
@@ -126,21 +122,80 @@ enum Commands {
         command: MemoryCommands,
     },
 
-    /// Agent lifecycle, MCP server, autopilot, orchestration, and inbox
+    /// Desktop coding sessions and the autopilot runner, beside `/v1/agent`
     Agent {
         #[command(subcommand)]
         command: AgentCommands,
     },
 
-    /// Devices, GPUs, fleet workers, microVMs, linking, and execution environments
+    /// Run or configure the Hanzo MCP server (bare `hanzo mcp` serves stdio)
+    #[command(args_conflicts_with_subcommands = true)]
+    Mcp {
+        #[command(subcommand)]
+        command: Option<McpCommands>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Run a local Hanzo Bot gateway or embedded agent wired to local LLMs
+    Bot {
+        #[command(subcommand)]
+        command: BotCommands,
+    },
+
+    /// Hanzo inbox, execution requests, and approval workflows
+    Inbox(commands::inbox::InboxArgs),
+
+    /// Canonical unified Hanzo system prompt and progressive `hanzoskills.com` discovery
+    Prompt(commands::prompt::PromptArgs),
+
+    /// RecursiveSI v1 runner (`matrix`, `run`, `verify-seal`)
+    #[command(disable_help_flag = true)]
+    Rsi(commands::forward::Forward),
+
+    /// Compute clusters, the live cluster monitor, and fleet presence
     Compute {
         #[command(subcommand)]
         command: ComputeCommands,
     },
 
+    /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/devices`)
+    Devices(commands::machines::MachinesArgs),
+
     /// Manage org GPUs, inspect availability, view the GPU queue, and run GPU workloads (`/v1/gpus`)
-    #[command(visible_alias = "gpus")]
-    Gpu(commands::gpu::GpuArgs),
+    Gpus(commands::gpu::GpuArgs),
+
+    /// Manage the local microVM (`start|stop|resize|status`) or pass args through to `hanzo-vm`
+    #[command(disable_help_flag = true)]
+    Vm {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Provide this machine as a CI runner
+    Runner {
+        #[command(subcommand)]
+        command: RunnerCommands,
+    },
+
+    /// Agent sandboxes and isolated execution environments
+    Sandbox {
+        #[command(subcommand)]
+        command: Option<SandboxCommands>,
+    },
+
+    /// Manage the local or Zero-Trust Hanzo Kubernetes cluster (`kubectl` passthrough)
+    #[command(disable_help_flag = true)]
+    K8s {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Opt-in shell startup hook and quiet background fleet presence + runner
+    Shell {
+        #[command(subcommand)]
+        command: commands::shell::Action,
+    },
 
     /// Cloud infrastructure, local runtime, deployments, services, and generated cloud products
     Cloud {

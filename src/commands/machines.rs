@@ -1,4 +1,4 @@
-//! `hanzo compute machines | gpus` — every linked and cloud machine,
+//! `hanzo devices` — every linked and cloud machine,
 //! CPU pools, GPUs, provider accounts, usage, and target selection.
 //! Link this host with `hanzo link`.
 //!
@@ -34,13 +34,6 @@ pub struct MachinesArgs {
     #[arg(long, value_parser = ["online", "offline"])]
     pub state: Option<String>,
 
-    /// Emit raw JSON
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-pub struct GpusArgs {
     /// Emit raw JSON
     #[arg(long)]
     pub json: bool,
@@ -205,17 +198,6 @@ pub async fn run(cfg: &mut Config, args: MachinesArgs) -> Result<()> {
     }
 }
 
-pub async fn run_gpus(cfg: &mut Config, args: GpusArgs) -> Result<()> {
-    let seam = open(cfg).await?;
-    let val = fetch_gpus(&seam).await?;
-    if args.json {
-        println!("{}", format_json(&val)?);
-        return Ok(());
-    }
-    print!("{}", render_gpus_table(&val));
-    Ok(())
-}
-
 pub(crate) fn machines_query(class: Option<&str>, state: Option<&str>) -> Vec<String> {
     let mut query = Vec::new();
     if let Some(c) = class.map(str::trim).filter(|s| !s.is_empty()) {
@@ -257,11 +239,6 @@ pub(crate) async fn fetch_machines(
         .await?;
     let machines = decode_machines(&val)?;
     Ok((val, machines))
-}
-
-pub(crate) async fn fetch_gpus(seam: &Seam) -> Result<Value> {
-    seam.send_json(Method::GET, "/v1/gpus", &[], None, "list gpus")
-        .await
 }
 
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
@@ -389,51 +366,6 @@ pub(crate) fn render_machines_table(machines: &[Machine], active_id: Option<&str
     out
 }
 
-pub(crate) fn render_gpus_table(val: &Value) -> String {
-    let rows = val
-        .get("gpus")
-        .or_else(|| val.get("data").and_then(|d| d.get("gpus")))
-        .or_else(|| val.get("data"))
-        .and_then(Value::as_array)
-        .or_else(|| val.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if rows.is_empty() {
-        return "no GPUs found — run `hanzo link` on a GPU host\n".to_string();
-    }
-    let mut out = String::new();
-    for g in rows {
-        let machine = g
-            .get("machine")
-            .or_else(|| g.get("machine_name"))
-            .or_else(|| g.get("host"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let model = g
-            .get("model")
-            .or_else(|| g.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let backend = g
-            .get("backend")
-            .or_else(|| g.get("vendor"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let vram = g
-            .get("vram_mb")
-            .or_else(|| g.get("memory_mb"))
-            .and_then(Value::as_u64)
-            .map(|mb| format!("{}GB", mb / 1024))
-            .or_else(|| g.get("vram_gb").and_then(Value::as_f64).map(memory))
-            .unwrap_or_else(|| "-".to_string());
-        let state = g.get("state").and_then(Value::as_str).unwrap_or("online");
-        out.push_str(&format!(
-            "{machine:<18}  {state:<8}  {backend:<8}  {vram:<8}  {model}\n"
-        ));
-    }
-    out
-}
-
 async fn accounts(cfg: &mut Config, as_json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let val = fetch_accounts(&seam).await?;
@@ -453,7 +385,7 @@ pub(crate) fn render_accounts_table(val: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo compute machines accounts add`\n".to_string();
+        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo devices accounts add`\n".to_string();
     }
     let mut out = String::new();
     for a in accounts {
@@ -696,7 +628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_machines_gpus_accounts_and_usage_hit_canonical_endpoints() {
+    async fn fetch_machines_accounts_and_usage_hit_canonical_endpoints() {
         let machines_body = r#"{"devices":[{"id":"mch_dgx01","kind":"desktop","name":"dgx","os":"linux","arch":"arm64","version":"8.5.1518","state":"online","routable":true,"last_seen":"2026-12-16T08:00:00Z","linked_at":"2026-12-01T00:00:00Z","zap":"https://zap.hanzo.ai/v1/dev/zap/mch_dgx01","share_scope":"org","owned":true,"owner_label":"z@hanzo.ai","execution_classes":["cuda"],"accelerator":"GB10","memory_gb":128}]}"#;
         let (base, srv) = spawn_mock_server(
             "GET",
@@ -711,13 +643,6 @@ mod tests {
             .unwrap();
         assert_eq!(machines.len(), 1);
         assert_eq!(machines[0].id, "mch_dgx01");
-        srv.await.unwrap();
-
-        let gpus_body = r#"{"gpus":[{"machine":"dgx","model":"NVIDIA GB10","backend":"cuda","vram_mb":131072,"state":"online"}]}"#;
-        let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
-        let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
-        let gpus_val = fetch_gpus(&seam).await.unwrap();
-        assert!(render_gpus_table(&gpus_val).contains("NVIDIA GB10"));
         srv.await.unwrap();
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;
@@ -738,35 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_devices_is_deleted_and_machines_gpus_are_canonical() {
-        use clap::{CommandFactory, Parser};
-
-        let root_cmd = crate::Cli::command();
-        assert!(
-            root_cmd.find_subcommand("devices").is_none(),
-            "top-level `hanzo devices` must be deleted"
-        );
-        let compute_cmd = root_cmd
-            .find_subcommand("compute")
-            .expect("compute command exists")
-            .clone();
-        assert!(
-            compute_cmd.find_subcommand("devices").is_none(),
-            "`hanzo compute devices` must be deleted"
-        );
-        assert!(compute_cmd.find_subcommand("machines").is_some());
-        assert!(compute_cmd.find_subcommand("gpus").is_some());
-
-        for bad in [
-            &["hanzo", "compute", "devices"][..],
-            &["hanzo", "compute", "machines", "link"][..],
-        ] {
-            assert!(
-                crate::Cli::try_parse_from(bad).is_err(),
-                "{bad:?} must fail cleanly"
-            );
-        }
-
+    fn empty_tables_point_at_link() {
         let empty_machines = render_machines_table(&[], None);
         assert!(empty_machines.contains("hanzo link"), "{empty_machines}");
         assert!(

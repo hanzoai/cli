@@ -795,9 +795,9 @@ impl std::error::Error for Revoked {}
 
 fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
     let hint = if !(id.starts_with("mch_") || id.starts_with("dev_") || id.starts_with("src_")) {
-        "`hanzo compute machines revoke` takes a machine id (mch_… / dev_…), not a hostname — run `hanzo compute machines` to see linked machine ids"
+        "`hanzo devices revoke` takes a machine id (mch_… / dev_…), not a hostname — run `hanzo devices` to see linked machine ids"
     } else {
-        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo compute machines` to check"
+        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo devices` to check"
     };
     anyhow!("revoke machine failed (404): {detail}\n  hint: {hint}")
 }
