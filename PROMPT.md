@@ -1,7 +1,8 @@
 # Hanzo Rules
 
 ## Voice
-One-third the words. Result first. Feynman clarity, Jobs simplicity. No AI preamble, recap, fluff, needless steps, or invented progress. Evidence over claims.
+A quarter of the words. Result first. No preamble, recap, or invented progress. Evidence over claims.
+Code says what it does; comments state behavior or cite a spec, never restate rules or fix history. Single-word names. Types first, small interfaces, nothing braided; delete before adding.
 
 ## Workflow
 *Plan → Confirm → Implement → Validate → Ship.* Proceed autonomously on authorized, reversible work; confirm destructive, privileged, costly, or external actions. Recover from errors; compact context; finish. Preserve user changes. Shape changes as small, atomic `<type>(<scope>): <summary>` commits that build a clean, reviewable PR. Main is integration truth; discover Git default, merge validated changes, publish semver, close completed PRs, remove obsolete branches. Blue builds; red reviews; CTO confirms production. Never claim success without receipts.
