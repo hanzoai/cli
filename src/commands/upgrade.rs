@@ -22,10 +22,16 @@
 //! anywhere, a uv one where uv installed it. Naming an agent installs it when
 //! it ships on npm.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
+use hanzo_client::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::config::Config;
 use hanzo_gen::agents::{self, Agent, Upgrade};
 use hanzo_gen::backend::BackendKind;
 use hanzo_gen::Root;
@@ -201,7 +207,8 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
             "hanzo-dev" => Some("dev"),
             "hanzo-mcp" => Some("mcp"),
             "hanzo-zt" | "hanzozt" | "hanzo-zet" => Some("zt"),
-            "hanzod" | "hanzo-node" => Some("node"),
+            "hanzod" | "hanzo-node" | "host" => Some("node"),
+            "vm" | "hanzo-vm" => Some("vm"),
             "hanzo-cloud" => Some("cloud"),
             "hanzo-cli" | "cli" => Some("hanzo"),
             other => NATIVE.iter().copied().find(|t| *t == other),
@@ -431,6 +438,10 @@ const MAX_RUST_V_TAG_PROBES: usize = 5;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     pub check: bool,
+    pub status: bool,
+    pub cancel: bool,
+    pub dry_run: bool,
+    pub version: Option<String>,
     pub release_url: Option<String>,
     pub force: bool,
     pub allow_downgrade: bool,
@@ -554,8 +565,8 @@ pub fn resolve_release_url(raw: Option<&str>) -> Result<Option<String>> {
     {
         bail!("HANZO_RELEASE_BASE_URL / --release-url must start with https:// or be 'none', got '{value}'");
     }
-    let parsed = reqwest::Url::parse(value)
-        .with_context(|| format!("invalid --release-url '{value}'"))?;
+    let parsed =
+        reqwest::Url::parse(value).with_context(|| format!("invalid --release-url '{value}'"))?;
     if parsed.scheme() != "https"
         || !parsed.has_host()
         || parsed.query().is_some()
@@ -599,7 +610,6 @@ fn is_safe_repo(repo: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn is_safe_ident(s: &str) -> bool {
     !s.is_empty()
         && !s.contains("..")
@@ -608,9 +618,7 @@ fn is_safe_ident(s: &str) -> bool {
 }
 
 fn is_strict_num_part(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s == "0" || !s.starts_with('0'))
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
 }
 
 /// Strictly validate release tags of the form `vX.Y.Z` or `rust-vX.Y.Z` (no prerelease, no traversal).
@@ -679,7 +687,6 @@ fn parse_binary_version_output(output: &str) -> Option<(String, Semver)> {
     line.split_whitespace().find_map(parse_semver_version)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_sha256sums(body: &str, asset: &str) -> Option<String> {
     for line in body.lines() {
         let mut parts = line.split_whitespace();
@@ -902,7 +909,10 @@ async fn factory_git_latest_tag(
         req.send()
     };
     let mut active_token = token;
-    let resp = match send_refs(active_token).await.and_then(|r| r.error_for_status()) {
+    let resp = match send_refs(active_token)
+        .await
+        .and_then(|r| r.error_for_status())
+    {
         Ok(r) => r,
         Err(_) if active_token.is_some() && base == RELEASES => {
             active_token = None;
@@ -974,7 +984,10 @@ fn audit_targets(names: &[String]) -> Result<Vec<AuditTarget>> {
             _ => {
                 let mut list: Vec<&str> = AUDIT_TOOLS.iter().map(|(_, _, b)| *b).collect();
                 list.push("dev");
-                bail!("no native tool named `{key}` (checkable: {})", list.join(", "));
+                bail!(
+                    "no native tool named `{key}` (checkable: {})",
+                    list.join(", ")
+                );
             }
         };
         if !selected.iter().any(|t: &AuditTarget| t.binary == bin) {
@@ -1220,7 +1233,8 @@ fn may_replace(
     release: Option<String>,
     allow: bool,
 ) -> Result<()> {
-    const OVERRIDE: &str = "pass --allow-downgrade or set HANZO_ALLOW_DOWNGRADE=1 to install it anyway";
+    const OVERRIDE: &str =
+        "pass --allow-downgrade or set HANZO_ALLOW_DOWNGRADE=1 to install it anyway";
     let Some(have) = installed.filter(|_| !allow) else {
         return Ok(());
     };
@@ -1294,7 +1308,11 @@ async fn download_verify_and_install(
         hasher.update(&chunk);
         tarball.extend_from_slice(&chunk);
     }
-    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let got: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if got != want {
         bail!("{asset} does not match its checksum (want {want}, got {got})");
     }
@@ -1320,7 +1338,9 @@ async fn download_verify_and_install(
             .is_some_and(|p| is_root_tar_entry(&p, &exe));
         if is_root {
             if entry.size() > MAX_EXTRACTED_BYTES {
-                bail!("{exe} in {asset} exceeds maximum allowed size ({MAX_EXTRACTED_BYTES} bytes)");
+                bail!(
+                    "{exe} in {asset} exceeds maximum allowed size ({MAX_EXTRACTED_BYTES} bytes)"
+                );
             }
             let write_res = (|| -> Result<()> {
                 let mut out = std::fs::File::create(&staged)
@@ -1378,8 +1398,8 @@ async fn download_verify_and_install(
             return Err(e);
         }
     }
-    if let Err(e) =
-        std::fs::rename(&staged, &target).with_context(|| format!("installing {}", target.display()))
+    if let Err(e) = std::fs::rename(&staged, &target)
+        .with_context(|| format!("installing {}", target.display()))
     {
         if had_target {
             let _ = std::fs::rename(&aside, &target);
@@ -1491,7 +1511,10 @@ async fn fetch_release(
                 factory_git_latest_tag(client, factory_git_base, &tool.repo, Some(&asset), token)
                     .await
                     .with_context(|| {
-                        format!("no stable release of {} has a build for {platform}", tool.repo)
+                        format!(
+                            "no stable release of {} has a build for {platform}",
+                            tool.repo
+                        )
                     })?;
             let url = format!(
                 "{}/{}/releases/download/{tag}/{asset}",
@@ -1631,13 +1654,1433 @@ async fn fetch(
     download_verify_and_install(client, tool, platform, dir, &latest_url, &want, allow).await
 }
 
-pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
+// ── Quasar-coordinated rolling upgrade (`/v1/ha/upgrade`) ────────────────────
+
+const HA_UPGRADE_PATH: &str = "/v1/ha/upgrade";
+const HANZOD_HEALTH_PATH: &str = "/health";
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const HA_API_TIMEOUT: Duration = Duration::from_secs(15);
+const ROLLOUT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const ROLLOUT_MAX_WAIT: Duration = Duration::from_secs(900);
+const ROLLOUT_RELOAD_GRACE: Duration = Duration::from_secs(90);
+
+#[cfg(any(unix, test))]
+const UDS_SOCKET_NAMES: &[&str] = &["hanzod.zap.sock", "hanzod.sock"];
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn now_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Validates a canonical `<os>-<arch>` platform key (e.g. `linux-amd64`, `linux-arm64`).
+pub(crate) fn is_valid_target_key(target: &str) -> bool {
+    let Some((os, arch)) = target.split_once('-') else {
+        return false;
+    };
+    !os.is_empty()
+        && !arch.is_empty()
+        && !arch.contains('-')
+        && os
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Validates a 64-character hexadecimal SHA-256 digest.
+pub(crate) fn is_valid_sha256(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse the leading 64-hex SHA-256 digest from a `.sha256` sidecar file.
+pub(crate) fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?;
+    is_valid_sha256(token).then(|| token.to_ascii_lowercase())
+}
+
+/// Normalize and strictly validate an explicit `--version` argument (`0.6.25` -> `v0.6.25`).
+pub(crate) fn normalize_version_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--version must not be empty");
+    }
+    let tag = if trimmed.starts_with("rust-v") || trimmed.starts_with('v') {
+        trimmed.to_string()
+    } else {
+        format!("v{trimmed}")
+    };
+    if !is_strict_stable_tag(&tag) {
+        bail!("invalid --version `{raw}` (expected semver like `0.6.25` or `v0.6.25`)");
+    }
+    Ok(tag)
+}
+
+fn version_display(tag: &str) -> String {
+    tag.strip_prefix("rust-v")
+        .or_else(|| tag.strip_prefix('v'))
+        .unwrap_or(tag)
+        .to_string()
+}
+
+/// Per-target downloadable artifact in a [`ClusterUpgradePlan`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct UpgradeArtifact {
+    pub url: String,
+    pub sha256: String,
+}
+
+impl UpgradeArtifact {
+    fn validate(&self, label: &str, target: &str) -> Result<()> {
+        let url = self.url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            bail!("{label} artifact for `{target}` must have an https:// or http:// URL");
+        }
+        if !is_valid_sha256(&self.sha256) {
+            bail!("{label} artifact for `{target}` is missing a valid 64-hex SHA-256 checksum");
+        }
+        Ok(())
+    }
+
+    fn normalized(&self) -> Self {
+        Self {
+            url: self.url.trim().to_string(),
+            sha256: self.sha256.trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Cluster-wide rolling upgrade plan matching `hanzod`'s `/v1/ha/upgrade` schema.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ClusterUpgradePlan {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub version: String,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, UpgradeArtifact>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_artifacts: BTreeMap<String, UpgradeArtifact>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by: String,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Distributed single-flight rolling lock reported by `GET /v1/ha/upgrade`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct UpgradeLock {
+    pub node_id: String,
+    pub plan_id: String,
+    #[serde(default)]
+    pub acquired_at_ms: u64,
+    #[serde(default)]
+    pub lease_id: i64,
+}
+
+/// Per-node rolling upgrade state reported by `GET /v1/ha/upgrade`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct NodeUpgradeStatus {
+    pub node_id: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub binary_sha256: String,
+    #[serde(default)]
+    pub is_leader: bool,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+}
+
+/// Cluster snapshot returned by `GET /v1/ha/upgrade`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct UpgradeStatusSnapshot {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub local_version: String,
+    #[serde(default)]
+    pub local_binary_sha256: String,
+    #[serde(default)]
+    pub has_quorum: bool,
+    #[serde(default)]
+    pub writer_id: String,
+    #[serde(default)]
+    pub alive_peers: Vec<String>,
+    #[serde(default)]
+    pub required_quorum: usize,
+    #[serde(default)]
+    pub roll_order: Vec<String>,
+    #[serde(default)]
+    pub plan: Option<ClusterUpgradePlan>,
+    #[serde(default)]
+    pub lock: Option<UpgradeLock>,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, NodeUpgradeStatus>,
+    #[serde(default)]
+    pub local_decision: Value,
+}
+
+/// Terminal / in-progress classification of a rolling upgrade snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RolloutState {
+    InProgress { completed: usize, total: usize },
+    Completed { total: usize },
+    Failed { reason: String },
+}
+
+/// Result of splitting native tools when `hanzod` or `hanzo-vm` is live on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostUpgradeSplit {
+    pub local_native: Vec<String>,
+    pub roll_hanzod: bool,
+    pub roll_vm: bool,
+}
+
+/// Partition native tools so `node` (`hanzod` / `host`) and `vm` (`hanzo-vm`)
+/// are never passed to raw `hanzo.sh/install.sh` when `hanzod` or `hanzo-vm` is active.
+pub(crate) fn split_host_managed_tools(
+    native: &[String],
+    hanzod_active: bool,
+    vm_active: bool,
+) -> HostUpgradeSplit {
+    let mut local_native = Vec::with_capacity(native.len());
+    let mut roll_hanzod = false;
+    let mut roll_vm = false;
+    for name in native {
+        match name.as_str() {
+            "node" | "hanzod" | "hanzo-node" | "host" if hanzod_active => {
+                roll_hanzod = true;
+            }
+            "vm" | "hanzo-vm" if hanzod_active || vm_active => {
+                roll_vm = true;
+                if hanzod_active {
+                    roll_hanzod = true;
+                }
+            }
+            _ => local_native.push(name.clone()),
+        }
+    }
+    HostUpgradeSplit {
+        local_native,
+        roll_hanzod,
+        roll_vm,
+    }
+}
+
+/// Construct and strictly validate a [`ClusterUpgradePlan`] (fail-closed on
+/// empty artifacts, invalid `<os>-<arch>` keys, bad URLs, or missing/malformed SHA-256).
+pub(crate) fn build_cluster_upgrade_plan(
+    version: &str,
+    artifacts: BTreeMap<String, UpgradeArtifact>,
+    vm_artifacts: BTreeMap<String, UpgradeArtifact>,
+) -> Result<ClusterUpgradePlan> {
+    let version = version.trim().to_string();
+    if version.is_empty() {
+        bail!("rolling upgrade plan version must not be empty");
+    }
+    if artifacts.is_empty() {
+        bail!("rolling upgrade plan must contain at least one verified <os>-<arch> artifact");
+    }
+    let normalize_map = |label: &str,
+                         raw: BTreeMap<String, UpgradeArtifact>|
+     -> Result<BTreeMap<String, UpgradeArtifact>> {
+        let mut out = BTreeMap::new();
+        for (raw_target, art) in raw {
+            let target = raw_target.trim().to_ascii_lowercase();
+            if !is_valid_target_key(&target) {
+                bail!(
+                        "invalid {label} target key `{raw_target}`; expected <os>-<arch> (e.g. linux-amd64)"
+                    );
+            }
+            art.validate(label, &target)?;
+            out.insert(target, art.normalized());
+        }
+        Ok(out)
+    };
+    let artifacts = normalize_map("hanzod", artifacts)?;
+    let vm_artifacts = normalize_map("hanzo-vm", vm_artifacts)?;
+    let now_ms = now_timestamp_ms();
+    let ver_slug: String = version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let id = format!("cli-{ver_slug}-{now_ms}");
+    Ok(ClusterUpgradePlan {
+        id,
+        version,
+        artifacts,
+        vm_artifacts,
+        created_at_ms: now_ms,
+        created_by: "hanzo-cli".to_string(),
+        paused: false,
+        cancelled: false,
+    })
+}
+
+/// Determine the `<os>-<arch>` targets required by a cluster snapshot.
+/// Heterogeneous HA clusters always include both `linux-amd64` and `linux-arm64`
+/// in addition to every reported node target.
+pub(crate) fn plan_targets_for_snapshot(snap: &UpgradeStatusSnapshot) -> Vec<String> {
+    let mut targets = BTreeSet::new();
+    let local = snap.target.trim().to_ascii_lowercase();
+    if is_valid_target_key(&local) {
+        targets.insert(local);
+    }
+    for st in snap.nodes.values() {
+        if let Some(t) = st.target.as_deref() {
+            let t = t.trim().to_ascii_lowercase();
+            if is_valid_target_key(&t) {
+                targets.insert(t);
+            }
+        }
+    }
+    let ha_cluster =
+        snap.required_quorum > 1 || snap.roll_order.len() > 1 || snap.alive_peers.len() > 1;
+    if ha_cluster {
+        targets.insert("linux-amd64".to_string());
+        targets.insert("linux-arm64".to_string());
+    }
+    if targets.is_empty() {
+        if let Some(p) = current_platform() {
+            targets.insert(p.to_string());
+        } else {
+            targets.insert("linux-amd64".to_string());
+            targets.insert("linux-arm64".to_string());
+        }
+    }
+    targets.into_iter().collect()
+}
+
+/// Refuse to start a rolling upgrade when HA quorum is degraded or another
+/// node currently holds the cluster rolling-upgrade lock.
+pub(crate) fn check_cluster_preflight(snap: &UpgradeStatusSnapshot) -> Result<()> {
+    let mut alive_unique = BTreeSet::new();
+    for p in &snap.alive_peers {
+        let t = p.trim();
+        if !t.is_empty() {
+            alive_unique.insert(t);
+        }
+    }
+    let mut member_unique = alive_unique.clone();
+    for m in &snap.roll_order {
+        let t = m.trim();
+        if !t.is_empty() {
+            member_unique.insert(t);
+        }
+    }
+    if !snap.node_id.trim().is_empty() {
+        member_unique.insert(snap.node_id.trim());
+    }
+    let total_members = member_unique.len();
+    let alive_count = alive_unique.len();
+    let ha_mode = snap.required_quorum > 1 || total_members > 1;
+
+    if ha_mode {
+        if !snap.has_quorum {
+            bail!(
+                "refusing rolling upgrade: cluster quorum is degraded (has_quorum=false, alive={alive_count}/{total_members}, required={})",
+                snap.required_quorum
+            );
+        }
+        if alive_count < snap.required_quorum {
+            bail!(
+                "refusing rolling upgrade: alive peers ({alive_count}) below required quorum ({})",
+                snap.required_quorum
+            );
+        }
+        if total_members >= 3 && alive_count.saturating_sub(1) < snap.required_quorum {
+            bail!(
+                "refusing rolling upgrade: cluster is degraded ({alive_count}/{total_members} alive); taking one node offline would risk quorum ({})",
+                snap.required_quorum
+            );
+        }
+        if total_members > 1 && snap.writer_id.trim().is_empty() {
+            bail!("refusing rolling upgrade: no active Quasar leader elected");
+        }
+    }
+
+    if let Some(lock) = &snap.lock {
+        bail!(
+            "refusing rolling upgrade: upgrade lock is held by node '{}' for plan '{}' (run `hanzo upgrade --status` or `hanzo upgrade --cancel`)",
+            lock.node_id,
+            lock.plan_id
+        );
+    }
+
+    if let Some(action) = snap.local_decision.get("action").and_then(Value::as_str) {
+        match action {
+            "quorum_degraded" => {
+                let reason = snap
+                    .local_decision
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cluster quorum is degraded");
+                bail!("refusing rolling upgrade: {reason}");
+            }
+            "lock_held_by_other" => {
+                let holder = snap
+                    .local_decision
+                    .get("holder")
+                    .and_then(Value::as_str)
+                    .unwrap_or("another node");
+                bail!("refusing rolling upgrade: upgrade lock is held by '{holder}'");
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn short_sha(sha: &str) -> &str {
+    let trimmed = sha.trim();
+    if trimmed.is_empty() {
+        "-"
+    } else if trimmed.len() >= 12 {
+        &trimmed[..12]
+    } else {
+        trimmed
+    }
+}
+
+fn ordered_snapshot_nodes(snap: &UpgradeStatusSnapshot) -> Vec<String> {
+    let mut order = Vec::new();
+    for id in &snap.roll_order {
+        let id = id.trim();
+        if !id.is_empty() && !order.iter().any(|x| x == id) {
+            order.push(id.to_string());
+        }
+    }
+    for id in snap.nodes.keys() {
+        if !order.iter().any(|x| x == id) {
+            order.push(id.clone());
+        }
+    }
+    if order.is_empty() && !snap.node_id.trim().is_empty() {
+        order.push(snap.node_id.trim().to_string());
+    }
+    order
+}
+
+fn target_sha_for_node<'a>(
+    snap: &'a UpgradeStatusSnapshot,
+    plan: &'a ClusterUpgradePlan,
+    node_id: &str,
+) -> Option<&'a str> {
+    let node_target = snap
+        .nodes
+        .get(node_id)
+        .and_then(|st| st.target.as_deref())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| (node_id == snap.node_id).then_some(snap.target.as_str()))
+        .map(|t| t.trim().to_ascii_lowercase());
+    if let Some(art) = node_target.as_deref().and_then(|t| plan.artifacts.get(t)) {
+        return Some(art.sha256.as_str());
+    }
+    if plan.artifacts.len() == 1 {
+        return plan.artifacts.values().next().map(|a| a.sha256.as_str());
+    }
+    None
+}
+
+fn node_row_details(
+    snap: &UpgradeStatusSnapshot,
+    node_id: &str,
+) -> (String, String, String, String) {
+    let st = snap.nodes.get(node_id);
+    let is_leader = (!snap.writer_id.is_empty() && snap.writer_id == node_id)
+        || st.is_some_and(|s| s.is_leader);
+    let role = if is_leader { "leader" } else { "follower" }.to_string();
+    let current = st
+        .map(|s| s.binary_sha256.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (node_id == snap.node_id).then_some(snap.local_binary_sha256.as_str()))
+        .unwrap_or("");
+    let target = snap
+        .plan
+        .as_ref()
+        .and_then(|p| target_sha_for_node(snap, p, node_id))
+        .unwrap_or("");
+    let phase = match st {
+        Some(s) => match s.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+            Some(err) => format!("{}: {err}", s.phase),
+            None if !s.phase.trim().is_empty() => s.phase.clone(),
+            None => "unknown".to_string(),
+        },
+        None if node_id == snap.node_id => snap
+            .local_decision
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|a| match a {
+                "no_plan" => "idle",
+                "already_up_to_date" => "complete",
+                other => other,
+            })
+            .unwrap_or("idle")
+            .to_string(),
+        None => "pending".to_string(),
+    };
+    (
+        role,
+        short_sha(current).to_string(),
+        short_sha(target).to_string(),
+        phase,
+    )
+}
+
+/// Format a concise cluster rolling-upgrade status table for `hanzo upgrade --status`.
+pub(crate) fn format_upgrade_status_snapshot(snap: &UpgradeStatusSnapshot) -> String {
+    let mut out = String::new();
+    let members = ordered_snapshot_nodes(snap);
+    let total = members.len().max(snap.alive_peers.len()).max(1);
+    let alive = snap.alive_peers.len();
+    let quorum_label = if snap.has_quorum { "ok" } else { "DEGRADED" };
+    let leader = if snap.writer_id.trim().is_empty() {
+        "none"
+    } else {
+        snap.writer_id.trim()
+    };
+    out.push_str(&format!(
+        "quorum: {quorum_label} ({alive}/{total} alive, required {}, leader: {leader})\n",
+        snap.required_quorum
+    ));
+    match &snap.plan {
+        Some(p) => {
+            let targets: Vec<&str> = p.artifacts.keys().map(String::as_str).collect();
+            let mut flags = Vec::new();
+            if p.paused {
+                flags.push("paused");
+            }
+            if p.cancelled {
+                flags.push("cancelled");
+            }
+            let suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(","))
+            };
+            let vm_suffix = if p.vm_artifacts.is_empty() {
+                String::new()
+            } else {
+                format!(" +vm({})", p.vm_artifacts.len())
+            };
+            out.push_str(&format!(
+                "plan:   {}  version {}  targets: {}{vm_suffix}{suffix}\n",
+                p.id,
+                p.version,
+                targets.join(", ")
+            ));
+        }
+        None => out.push_str("plan:   none\n"),
+    }
+    match &snap.lock {
+        Some(l) => out.push_str(&format!("lock:   {} (plan {})\n", l.node_id, l.plan_id)),
+        None => out.push_str("lock:   free\n"),
+    }
+    if !snap.roll_order.is_empty() {
+        out.push_str(&format!("order:  {}\n", snap.roll_order.join(" -> ")));
+    }
+
+    let rows: Vec<(String, String, String, String, String)> = members
+        .into_iter()
+        .map(|id| {
+            let (role, cur, tgt, phase) = node_row_details(snap, &id);
+            (id, role, cur, tgt, phase)
+        })
+        .collect();
+    let w_node = rows
+        .iter()
+        .map(|r| r.0.len())
+        .max()
+        .unwrap_or(0)
+        .max("NODE".len());
+    let w_role = rows
+        .iter()
+        .map(|r| r.1.len())
+        .max()
+        .unwrap_or(0)
+        .max("ROLE".len());
+    let w_cur = rows
+        .iter()
+        .map(|r| r.2.len())
+        .max()
+        .unwrap_or(0)
+        .max("CURRENT".len());
+    let w_tgt = rows
+        .iter()
+        .map(|r| r.3.len())
+        .max()
+        .unwrap_or(0)
+        .max("TARGET".len());
+
+    out.push_str(&format!(
+        "{:<w_node$}  {:<w_role$}  {:<w_cur$}  {:<w_tgt$}  PHASE\n",
+        "NODE", "ROLE", "CURRENT", "TARGET"
+    ));
+    for (node, role, cur, tgt, phase) in rows {
+        out.push_str(&format!(
+            "{node:<w_node$}  {role:<w_role$}  {cur:<w_cur$}  {tgt:<w_tgt$}  {phase}\n"
+        ));
+    }
+    out
+}
+
+/// Evaluate whether an active rolling upgrade has completed, failed/blocked, or
+/// is still in progress across all cluster nodes.
+pub(crate) fn evaluate_rollout_state(
+    snap: &UpgradeStatusSnapshot,
+    expected_plan_id: &str,
+) -> RolloutState {
+    let Some(plan) = &snap.plan else {
+        return RolloutState::Failed {
+            reason: "rolling upgrade plan is no longer active".to_string(),
+        };
+    };
+    if plan.cancelled {
+        return RolloutState::Failed {
+            reason: format!("rolling upgrade plan '{}' was cancelled", plan.id),
+        };
+    }
+    if !expected_plan_id.is_empty() && plan.id != expected_plan_id {
+        return RolloutState::Failed {
+            reason: format!(
+                "rolling upgrade plan '{expected_plan_id}' was superseded by '{}'",
+                plan.id
+            ),
+        };
+    }
+    if plan.paused {
+        return RolloutState::Failed {
+            reason: format!("rolling upgrade plan '{}' is paused/blocked", plan.id),
+        };
+    }
+
+    if let Some(action) = snap.local_decision.get("action").and_then(Value::as_str) {
+        match action {
+            "cancelled" => {
+                return RolloutState::Failed {
+                    reason: format!("rolling upgrade plan '{}' was cancelled", plan.id),
+                };
+            }
+            "no_artifact_for_target" => {
+                let target = snap
+                    .local_decision
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&snap.target);
+                return RolloutState::Failed {
+                    reason: format!(
+                        "node '{}' blocked: no artifact for target '{target}' in plan '{}'",
+                        snap.node_id, plan.id
+                    ),
+                };
+            }
+            "quorum_degraded" => {
+                let reason = snap
+                    .local_decision
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cluster quorum degraded");
+                return RolloutState::Failed {
+                    reason: format!("rolling upgrade blocked: {reason}"),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let members = ordered_snapshot_nodes(snap);
+    if members.is_empty() {
+        return RolloutState::InProgress {
+            completed: 0,
+            total: 0,
+        };
+    }
+    let alive_set: BTreeSet<&str> = snap
+        .alive_peers
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut completed = 0usize;
+    for node_id in &members {
+        let target_sha = target_sha_for_node(snap, plan, node_id);
+        if let Some(st) = snap.nodes.get(node_id) {
+            let belongs_to_plan = expected_plan_id.is_empty()
+                || st
+                    .plan_id
+                    .as_deref()
+                    .is_none_or(|pid| pid.trim().is_empty() || pid == expected_plan_id);
+            let phase_lc = st.phase.trim().to_ascii_lowercase();
+            let err_text = st.last_error.as_deref().filter(|e| !e.trim().is_empty());
+            if belongs_to_plan
+                && (err_text.is_some()
+                    || matches!(
+                        phase_lc.as_str(),
+                        "error" | "failed" | "blocked" | "cancelled"
+                    ))
+            {
+                let detail = err_text.unwrap_or("node entered terminal failure phase");
+                return RolloutState::Failed {
+                    reason: format!("node '{node_id}' {}: {detail}", st.phase),
+                };
+            }
+            let alive_ok = alive_set.is_empty() || alive_set.contains(node_id.as_str());
+            let sha_ok = match target_sha {
+                Some(want) => st.binary_sha256.trim().eq_ignore_ascii_case(want),
+                None => is_valid_sha256(&st.binary_sha256),
+            };
+            if alive_ok && phase_lc == "complete" && sha_ok && err_text.is_none() {
+                completed += 1;
+            }
+        } else if node_id == &snap.node_id {
+            let local_up_to_date = snap
+                .local_decision
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a == "already_up_to_date");
+            let sha_ok = target_sha
+                .is_some_and(|want| snap.local_binary_sha256.trim().eq_ignore_ascii_case(want));
+            if local_up_to_date && sha_ok {
+                completed += 1;
+            }
+        }
+    }
+
+    if completed == members.len() {
+        RolloutState::Completed {
+            total: members.len(),
+        }
+    } else {
+        RolloutState::InProgress {
+            completed,
+            total: members.len(),
+        }
+    }
+}
+
+fn format_dry_run_plan(
+    plan: &ClusterUpgradePlan,
+    roll_order: &[String],
+    local_native: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "dry-run: would submit Quasar rolling upgrade plan `{}` (hanzod {})\n",
+        plan.id, plan.version
+    ));
+    if !roll_order.is_empty() {
+        out.push_str(&format!("  roll order: {}\n", roll_order.join(" -> ")));
+    }
+    for (target, art) in &plan.artifacts {
+        out.push_str(&format!(
+            "  hanzod [{target}]: {}  sha256:{}\n",
+            art.url,
+            short_sha(&art.sha256)
+        ));
+    }
+    for (target, art) in &plan.vm_artifacts {
+        out.push_str(&format!(
+            "  hanzo-vm [{target}]: {}  sha256:{}\n",
+            art.url,
+            short_sha(&art.sha256)
+        ));
+    }
+    if !local_native.is_empty() {
+        out.push_str(&format!(
+            "  other local tools (not modified in --dry-run): {}\n",
+            local_native.join(", ")
+        ));
+    }
+    out
+}
+
+// ── Local `hanzod` UDS-first client (ZAP over UDS, loopback fallback) ────────
+
+#[cfg(any(unix, test))]
+fn candidate_uds_sockets_in(
+    node_dir: &Path,
+    hanzo_home: &Path,
+    legacy_dirs: &[PathBuf],
+    system_dirs: &[&Path],
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for name in UDS_SOCKET_NAMES {
+        push(node_dir.join(name));
+    }
+    for name in UDS_SOCKET_NAMES {
+        push(hanzo_home.join(name));
+    }
+    for dir in legacy_dirs {
+        for name in UDS_SOCKET_NAMES {
+            push(dir.join(name));
+        }
+    }
+    for dir in system_dirs {
+        for name in UDS_SOCKET_NAMES {
+            push(dir.join(name));
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn active_local_uds_sockets() -> Vec<PathBuf> {
+    let node_dir = crate::paths::node_dir_path();
+    let home = crate::paths::hanzo_home();
+    let custom = crate::paths::is_custom_home() || crate::paths::is_custom_data_dir();
+    let legacy = if custom {
+        Vec::new()
+    } else {
+        crate::paths::legacy_data_dirs()
+    };
+    let system_dirs: &[&Path] = if custom {
+        &[]
+    } else {
+        &[Path::new("/run/hanzo"), Path::new("/var/lib/hanzo")]
+    };
+    candidate_uds_sockets_in(&node_dir, &home, &legacy, system_dirs)
+        .into_iter()
+        .filter(|cand| {
+            std::fs::symlink_metadata(cand).is_ok()
+                && std::os::unix::net::UnixStream::connect(cand).is_ok()
+        })
+        .collect()
+}
+
+fn parse_loopback_host_port(addr: &str) -> Option<(String, u16)> {
+    let trimmed = addr.trim();
+    let (raw_host, raw_port) = trimmed.rsplit_once(':')?;
+    let port: u16 = raw_port.parse().ok()?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    (!host.is_empty() && port > 0).then(|| (host.to_string(), port))
+}
+
+#[derive(Debug, Clone)]
+enum LocalHanzodTransport {
+    #[cfg(unix)]
+    Uds(PathBuf),
+    LoopbackZap {
+        host: String,
+        port: u16,
+    },
+    LoopbackHttp(String),
+}
+
+#[derive(Debug, Clone)]
+struct LocalHanzod {
+    transport: LocalHanzodTransport,
+    token: String,
+}
+
+impl LocalHanzod {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<(u16, Value)> {
+        match &self.transport {
+            #[cfg(unix)]
+            LocalHanzodTransport::Uds(sock) => {
+                let sent = crate::zap::send(sock, &method, path, &self.token, body);
+                let reply = tokio::time::timeout(limit, sent)
+                    .await
+                    .map_err(|_| anyhow!("hanzod UDS timed out on {path}"))??;
+                Ok((reply.status, reply.body))
+            }
+            LocalHanzodTransport::LoopbackZap { host, port } => {
+                let ep = crate::zap::ZapEndpoint::TcpLoopback {
+                    host: host.clone(),
+                    port: *port,
+                };
+                let sent =
+                    crate::zap::send_endpoint_with_org(&ep, &method, path, &self.token, None, body);
+                let reply = tokio::time::timeout(limit, sent)
+                    .await
+                    .map_err(|_| anyhow!("hanzod loopback ZAP timed out on {path}"))??;
+                Ok((reply.status, reply.body))
+            }
+            LocalHanzodTransport::LoopbackHttp(base_url) => {
+                crate::commands::engine::hanzod_http_call(
+                    base_url,
+                    &method,
+                    path,
+                    &self.token,
+                    body,
+                    limit,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn get_upgrade_snapshot(&self, limit: Duration) -> Result<(u16, Value)> {
+        self.call(Method::GET, HA_UPGRADE_PATH, None, limit).await
+    }
+}
+
+fn daemon_refusal(path: &str, status: u16, body: &Value) -> anyhow::Error {
+    let why = body
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| body.to_string());
+    anyhow!("hanzod {path} refused ({status}): {why}")
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) sends no signal and only checks process existence.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_comm_state(stat: &str) -> Option<(&str, char)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = &stat[open + 1..close];
+    let state = stat[close + 1..].trim_start().chars().next()?;
+    Some((comm, state))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_has_live_comm(predicate: impl Fn(&str) -> bool) -> bool {
+    let self_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if parse_proc_stat_comm_state(&stat)
+            .is_some_and(|(comm, state)| !matches!(state, 'Z' | 'X') && predicate(comm))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_live_hanzod_process() -> bool {
+    if crate::commands::host::hermetic_isolated() {
+        return false;
+    }
+    #[cfg(unix)]
+    if crate::commands::host::pid_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
+        .is_some_and(pid_alive)
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if proc_has_live_comm(|comm| comm == "hanzod") {
+        return true;
+    }
+    false
+}
+
+fn detect_live_vm_process() -> bool {
+    if crate::commands::host::hermetic_isolated() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if proc_has_live_comm(|comm| comm == "hanzo-vm" || comm.starts_with("hanzo-vm.")) {
+        return true;
+    }
+    #[cfg(unix)]
+    if std::os::unix::net::UnixStream::connect("/run/hanzo/vm.sock").is_ok() {
+        return true;
+    }
+    false
+}
+
+enum LiveHostState {
+    HaActive {
+        client: LocalHanzod,
+        snapshot: UpgradeStatusSnapshot,
+    },
+    DaemonAliveNoHa {
+        reason: String,
+    },
+    Inactive,
+}
+
+async fn probe_transport(client: LocalHanzod) -> Option<LiveHostState> {
+    let health_ok = matches!(
+        client
+            .call(Method::GET, HANZOD_HEALTH_PATH, None, LOCAL_PROBE_TIMEOUT)
+            .await,
+        Ok((200..=299, _))
+    );
+    match client.get_upgrade_snapshot(LOCAL_PROBE_TIMEOUT).await {
+        Ok((200, body)) => match serde_json::from_value::<UpgradeStatusSnapshot>(body) {
+            Ok(snapshot) => Some(LiveHostState::HaActive { client, snapshot }),
+            Err(err) if health_ok => Some(LiveHostState::DaemonAliveNoHa {
+                reason: format!("hanzod returned unexpected /v1/ha/upgrade JSON: {err}"),
+            }),
+            Err(_) => None,
+        },
+        Ok((status, body)) if health_ok || matches!(status, 401 | 403 | 404 | 501 | 503) => {
+            let msg = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("rolling upgrade endpoint unavailable");
+            Some(LiveHostState::DaemonAliveNoHa {
+                reason: format!(
+                    "hanzod is active, but /v1/ha/upgrade answered HTTP {status}: {msg}"
+                ),
+            })
+        }
+        Err(_) if health_ok => Some(LiveHostState::DaemonAliveNoHa {
+            reason: "hanzod answered /health, but /v1/ha/upgrade timed out or failed".to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// Probe local `hanzod`: ZAP over UDS FIRST (`hanzod.zap.sock` / `hanzod.sock`),
+/// falling back to loopback (`127.0.0.1:3690`) only when no UDS socket is present.
+async fn detect_live_host(cfg: &mut Config) -> LiveHostState {
+    if crate::commands::host::hermetic_isolated() {
+        return LiveHostState::Inactive;
+    }
+    let token = crate::commands::daemon::bearer(cfg)
+        .await
+        .unwrap_or_default();
+
+    // 1. Local ZAP over UDS FIRST (grants Standing::Socket natively on Unix).
+    #[cfg(unix)]
+    for sock in active_local_uds_sockets() {
+        let client = LocalHanzod {
+            transport: LocalHanzodTransport::Uds(sock),
+            token: token.clone(),
+        };
+        if let Some(state) = probe_transport(client).await {
+            return state;
+        }
+    }
+
+    // 2. Fallback to loopback (`127.0.0.1:3690`) when no UDS socket is present
+    //    (e.g. Windows, or a system daemon whose UDS is owned by another user).
+    let addr = crate::commands::host::http_addr();
+    if let Some((host, port)) = parse_loopback_host_port(&addr) {
+        let zap_client = LocalHanzod {
+            transport: LocalHanzodTransport::LoopbackZap { host, port },
+            token: token.clone(),
+        };
+        if let Some(state) = probe_transport(zap_client).await {
+            return state;
+        }
+    }
+    let http_client = LocalHanzod {
+        transport: LocalHanzodTransport::LoopbackHttp(format!("http://{addr}")),
+        token,
+    };
+    if let Some(state) = probe_transport(http_client).await {
+        return state;
+    }
+
+    // 3. Process-level guard: never clobber a running `hanzod` even if its API is unreachable.
+    if detect_live_hanzod_process() {
+        return LiveHostState::DaemonAliveNoHa {
+            reason: "a local hanzod process is running, but /v1/ha/upgrade is unreachable"
+                .to_string(),
+        };
+    }
+
+    LiveHostState::Inactive
+}
+
+// ── Multi-arch release resolution for ClusterUpgradePlan ─────────────────────
+
+struct ReleaseResolveParams<'a> {
+    factory_base: Option<&'a str>,
+    factory_git_base: &'a str,
+    repo: &'a str,
+    binary: &'a str,
+    requested_version: Option<&'a str>,
+    token: Option<&'a str>,
+}
+
+fn candidate_release_assets(binary: &str, tag: &str, target: &str) -> Vec<String> {
+    if binary == "hanzo-vm" {
+        vec![
+            format!("hanzo-vm-{tag}-{target}.tar.gz"),
+            format!("hanzo-vm-{target}.tar.gz"),
+            format!("hanzo-vm-{target}"),
+        ]
+    } else {
+        vec![
+            format!("{binary}-{target}"),
+            format!("{binary}-{target}.tar.gz"),
+        ]
+    }
+}
+
+async fn fetch_sha256_sidecar(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    send_bearer: bool,
+) -> Result<Option<String>> {
+    let mut req = client.get(url).timeout(METADATA_TIMEOUT);
+    if let Some(tok) = token.filter(|t| send_bearer && !t.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let body = resp
+        .text()
+        .await
+        .with_context(|| format!("reading checksum from {url}"))?;
+    match parse_sha256_digest(&body) {
+        Some(sum) => Ok(Some(sum)),
+        None => bail!("malformed SHA-256 checksum at {url}"),
+    }
+}
+
+async fn fetch_factory_sha256sums_body(
+    client: &reqwest::Client,
+    factory_base: &str,
+    repo: &str,
+    tag: &str,
+) -> Option<String> {
+    if !is_safe_repo(repo) || !is_strict_stable_tag(tag) {
+        return None;
+    }
+    let url = format!(
+        "{}/{repo}/{tag}/SHA256SUMS",
+        factory_base.trim_end_matches('/')
+    );
+    client
+        .get(&url)
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()
+}
+
+/// Resolve release tag + per-platform `<os>-<arch>` artifact URLs + mandatory
+/// 64-hex SHA-256 checksums. Fails closed if any requested target lacks a valid SHA-256.
+async fn resolve_component_artifacts(
+    client: &reqwest::Client,
+    params: &ReleaseResolveParams<'_>,
+    targets: &[String],
+) -> Result<(String, BTreeMap<String, UpgradeArtifact>)> {
+    if !is_safe_repo(params.repo) {
+        bail!("invalid release repository `{}`", params.repo);
+    }
+    if !is_safe_ident(params.binary) {
+        bail!("invalid binary name `{}`", params.binary);
+    }
+    if targets.is_empty() {
+        bail!("at least one <os>-<arch> target is required");
+    }
+
+    let tag = match params.requested_version {
+        Some(raw) => normalize_version_tag(raw)?,
+        None => {
+            let probe_target = targets.first().map(String::as_str).unwrap_or("linux-amd64");
+            let probe_asset = format!("{}-{probe_target}.tar.gz", params.binary);
+            let rel = resolve_latest_release(
+                client,
+                params.factory_base,
+                params.factory_git_base,
+                params.repo,
+                Some(&probe_asset),
+                params.token,
+            )
+            .await;
+            match rel {
+                Some(r) => r.tag,
+                None => {
+                    // Also probe raw binary name on Factory git if tarball probe returned None.
+                    let raw_asset = format!("{}-{probe_target}", params.binary);
+                    resolve_latest_release(
+                        client,
+                        params.factory_base,
+                        params.factory_git_base,
+                        params.repo,
+                        Some(&raw_asset),
+                        params.token,
+                    )
+                    .await
+                    .map(|r| r.tag)
+                    .with_context(|| {
+                        format!(
+                            "could not resolve latest release for {} ({probe_target})",
+                            params.repo
+                        )
+                    })?
+                }
+            }
+        }
+    };
+
+    let factory_sums = match params.factory_base {
+        Some(base) => fetch_factory_sha256sums_body(client, base, params.repo, &tag).await,
+        None => None,
+    };
+    let git_base = params.factory_git_base.trim_end_matches('/');
+    let send_git_bearer = git_base == RELEASES;
+
+    let mut artifacts = BTreeMap::new();
+    for target in targets {
+        let target_key = target.trim().to_ascii_lowercase();
+        if !is_valid_target_key(&target_key) {
+            bail!("invalid target `{target}` (expected <os>-<arch>)");
+        }
+        let candidates = candidate_release_assets(params.binary, &tag, &target_key);
+        let mut resolved: Option<UpgradeArtifact> = None;
+
+        if let Some(base) = params.factory_base.map(|b| b.trim_end_matches('/')) {
+            for asset in &candidates {
+                let url = format!("{base}/{}/{tag}/{asset}", params.repo);
+                if let Some(sum) = factory_sums
+                    .as_deref()
+                    .and_then(|body| parse_sha256sums(body, asset))
+                {
+                    resolved = Some(UpgradeArtifact { url, sha256: sum });
+                    break;
+                }
+                if let Some(sum) =
+                    fetch_sha256_sidecar(client, &format!("{url}.sha256"), None, false).await?
+                {
+                    resolved = Some(UpgradeArtifact { url, sha256: sum });
+                    break;
+                }
+            }
+        }
+
+        if resolved.is_none() {
+            for asset in &candidates {
+                let url = format!("{git_base}/{}/releases/download/{tag}/{asset}", params.repo);
+                if let Some(sum) = fetch_sha256_sidecar(
+                    client,
+                    &format!("{url}.sha256"),
+                    params.token,
+                    send_git_bearer,
+                )
+                .await?
+                {
+                    resolved = Some(UpgradeArtifact { url, sha256: sum });
+                    break;
+                }
+            }
+        }
+
+        let art = resolved.with_context(|| {
+            format!(
+                "refusing rolling upgrade: missing verified SHA-256 checksum for {} {tag} ({target_key})",
+                params.binary
+            )
+        })?;
+        art.validate(params.binary, &target_key)?;
+        artifacts.insert(target_key, art.normalized());
+    }
+
+    Ok((tag, artifacts))
+}
+
+async fn watch_rolling_upgrade(
+    client: &LocalHanzod,
+    plan_id: &str,
+    plan: &ClusterUpgradePlan,
+) -> Result<()> {
+    let deadline = Instant::now() + ROLLOUT_MAX_WAIT;
+    let mut last_seen: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    let mut unreachable_since: Option<Instant> = None;
+    let mut noted_reload = false;
+
+    loop {
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for rolling upgrade plan `{plan_id}` (hanzod {}) to complete",
+                plan.version
+            );
+        }
+
+        match client.get_upgrade_snapshot(HA_API_TIMEOUT).await {
+            Ok((200, body)) => {
+                unreachable_since = None;
+                noted_reload = false;
+                let snap: UpgradeStatusSnapshot = serde_json::from_value(body)
+                    .context("decoding GET /v1/ha/upgrade status snapshot")?;
+
+                for node_id in ordered_snapshot_nodes(&snap) {
+                    let (role, cur, tgt, phase) = node_row_details(&snap, &node_id);
+                    let sig = (role.clone(), cur.clone(), phase.clone());
+                    if last_seen.get(&node_id) != Some(&sig) {
+                        println!("  {node_id:<12} {role:<8} {cur} -> {tgt}  {phase}");
+                        last_seen.insert(node_id, sig);
+                    }
+                }
+
+                match evaluate_rollout_state(&snap, plan_id) {
+                    RolloutState::Completed { total } => {
+                        println!(
+                            "{} rolling upgrade `{plan_id}` (hanzod {}) completed across {total} node(s)",
+                            "✓".green(),
+                            plan.version
+                        );
+                        print!("{}", format_upgrade_status_snapshot(&snap));
+                        return Ok(());
+                    }
+                    RolloutState::Failed { reason } => {
+                        print!("{}", format_upgrade_status_snapshot(&snap));
+                        bail!("rolling upgrade `{plan_id}` failed: {reason}");
+                    }
+                    RolloutState::InProgress { .. } => {}
+                }
+            }
+            Ok((status, body)) if status == 503 => {
+                let since = *unreachable_since.get_or_insert_with(Instant::now);
+                if !noted_reload {
+                    println!("  waiting for local hanzod to finish reload…");
+                    noted_reload = true;
+                }
+                if since.elapsed() > ROLLOUT_RELOAD_GRACE {
+                    return Err(daemon_refusal(HA_UPGRADE_PATH, status, &body));
+                }
+            }
+            Ok((status, body)) => {
+                return Err(daemon_refusal(HA_UPGRADE_PATH, status, &body));
+            }
+            Err(err) => {
+                let since = *unreachable_since.get_or_insert_with(Instant::now);
+                if !noted_reload {
+                    println!("  waiting for local hanzod to reconnect after reload…");
+                    noted_reload = true;
+                }
+                if since.elapsed() > ROLLOUT_RELOAD_GRACE {
+                    return Err(err).context(
+                        "local hanzod did not reconnect after reload during rolling upgrade",
+                    );
+                }
+            }
+        }
+
+        tokio::time::sleep(ROLLOUT_POLL_INTERVAL).await;
+    }
+}
+
+pub async fn run(cfg: &mut Config, names: Vec<String>, options: Options) -> Result<()> {
     let factory_base = resolve_release_url(options.release_url.as_deref())?;
     let release_flag = factory_base.as_deref().unwrap_or("none");
-    let force =
-        options.force || std::env::var("HANZO_FORCE_REINSTALL").is_ok_and(|v| v == "1");
+    let force = options.force || std::env::var("HANZO_FORCE_REINSTALL").is_ok_and(|v| v == "1");
     let allow_downgrade =
         options.allow_downgrade || std::env::var("HANZO_ALLOW_DOWNGRADE").is_ok_and(|v| v == "1");
+
+    if options.status {
+        match detect_live_host(cfg).await {
+            LiveHostState::HaActive { snapshot, .. } => {
+                print!("{}", format_upgrade_status_snapshot(&snapshot));
+                return Ok(());
+            }
+            LiveHostState::DaemonAliveNoHa { reason } => bail!("{reason}"),
+            LiveHostState::Inactive => {
+                bail!("local hanzod is not running (no active /v1/ha/upgrade endpoint)")
+            }
+        }
+    }
+
+    if options.cancel {
+        match detect_live_host(cfg).await {
+            LiveHostState::HaActive { client, .. } => {
+                let (status, body) = client
+                    .call(Method::DELETE, HA_UPGRADE_PATH, None, HA_API_TIMEOUT)
+                    .await?;
+                if status != 200 {
+                    return Err(daemon_refusal(HA_UPGRADE_PATH, status, &body));
+                }
+                let id = body
+                    .pointer("/plan/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                let ver = body
+                    .pointer("/plan/version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "{} cancelled rolling upgrade plan `{id}` (version {ver})",
+                    "✓".green()
+                );
+                return Ok(());
+            }
+            LiveHostState::DaemonAliveNoHa { reason } => bail!("{reason}"),
+            LiveHostState::Inactive => {
+                bail!("local hanzod is not running (cannot cancel rolling upgrade)")
+            }
+        }
+    }
 
     if options.check {
         let targets = audit_targets(&names)?;
@@ -1667,11 +3110,153 @@ pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
         return Ok(());
     }
 
+    let requested_version_tag = options
+        .version
+        .as_deref()
+        .map(normalize_version_tag)
+        .transpose()?;
+
     let root = Root::need()?;
     let plan = plan(&names, |t| installed(&root, t))?;
+    let host_state = detect_live_host(cfg).await;
+    let vm_running = detect_live_vm_process();
+    let hanzod_active = !matches!(host_state, LiveHostState::Inactive);
+    let split = split_host_managed_tools(&plan.native, hanzod_active, vm_running);
     let mut failed = Vec::new();
 
-    if !plan.native.is_empty() {
+    if split.roll_hanzod || split.roll_vm {
+        match &host_state {
+            LiveHostState::HaActive { client, snapshot } => {
+                check_cluster_preflight(snapshot)?;
+                let targets = plan_targets_for_snapshot(snapshot);
+                let http_client = release_http_client()?;
+                let token = factory_install_token();
+                let node_params = ReleaseResolveParams {
+                    factory_base: factory_base.as_deref(),
+                    factory_git_base: RELEASES,
+                    repo: "hanzoai/node",
+                    binary: "hanzod",
+                    requested_version: requested_version_tag.as_deref(),
+                    token: token.as_deref(),
+                };
+                let (node_tag, node_artifacts) =
+                    resolve_component_artifacts(&http_client, &node_params, &targets).await?;
+
+                let vm_artifacts = if split.roll_vm {
+                    let vm_params = ReleaseResolveParams {
+                        factory_base: factory_base.as_deref(),
+                        factory_git_base: RELEASES,
+                        repo: "hanzoai/vm",
+                        binary: "hanzo-vm",
+                        requested_version: None,
+                        token: token.as_deref(),
+                    };
+                    let (_, arts) =
+                        resolve_component_artifacts(&http_client, &vm_params, &targets).await?;
+                    arts
+                } else if names.is_empty() && vm_running {
+                    let vm_params = ReleaseResolveParams {
+                        factory_base: factory_base.as_deref(),
+                        factory_git_base: RELEASES,
+                        repo: "hanzoai/vm",
+                        binary: "hanzo-vm",
+                        requested_version: None,
+                        token: token.as_deref(),
+                    };
+                    match resolve_component_artifacts(&http_client, &vm_params, &targets).await {
+                        Ok((_, arts)) => arts,
+                        Err(err) => {
+                            crate::warn(&format!(
+                                "skipping hanzo-vm in rolling plan (live VM kept untouched): {err:#}"
+                            ));
+                            BTreeMap::new()
+                        }
+                    }
+                } else {
+                    BTreeMap::new()
+                };
+
+                let cluster_plan = build_cluster_upgrade_plan(
+                    &version_display(&node_tag),
+                    node_artifacts,
+                    vm_artifacts,
+                )?;
+
+                if options.dry_run {
+                    print!("{}", format_upgrade_status_snapshot(snapshot));
+                    print!(
+                        "{}",
+                        format_dry_run_plan(
+                            &cluster_plan,
+                            &snapshot.roll_order,
+                            &split.local_native
+                        )
+                    );
+                    return Ok(());
+                }
+
+                println!(
+                    "{} hanzod {} via Quasar rolling upgrade ({})",
+                    "upgrading".bold(),
+                    cluster_plan.version,
+                    if snapshot.roll_order.is_empty() {
+                        snapshot.node_id.clone()
+                    } else {
+                        snapshot.roll_order.join(" -> ")
+                    }
+                );
+                let payload = serde_json::to_value(&cluster_plan)
+                    .context("serializing ClusterUpgradePlan")?;
+                let (status, body) = client
+                    .call(
+                        Method::POST,
+                        HA_UPGRADE_PATH,
+                        Some(&payload),
+                        HA_API_TIMEOUT,
+                    )
+                    .await?;
+                if status != 200 {
+                    return Err(daemon_refusal(HA_UPGRADE_PATH, status, &body));
+                }
+                let plan_id = body
+                    .pointer("/plan/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&cluster_plan.id)
+                    .to_string();
+                watch_rolling_upgrade(client, &plan_id, &cluster_plan).await?;
+            }
+            LiveHostState::DaemonAliveNoHa { reason } => {
+                bail!(
+                    "refusing to overwrite running hanzod via install.sh ({reason}); enable /v1/ha/upgrade or stop hanzod first"
+                );
+            }
+            LiveHostState::Inactive => {
+                bail!(
+                    "refusing to overwrite running hanzo-vm via install.sh; stop active microVMs first or upgrade through hanzod"
+                );
+            }
+        }
+    } else if options.dry_run {
+        if let LiveHostState::HaActive { snapshot, .. } = &host_state {
+            print!("{}", format_upgrade_status_snapshot(snapshot));
+        }
+        if !split.local_native.is_empty() {
+            println!(
+                "dry-run: would upgrade local native tools: {}",
+                split.local_native.join(", ")
+            );
+        }
+        if !plan.tools.is_empty() {
+            let tool_names: Vec<&str> = plan.tools.iter().map(|t| t.name).collect();
+            println!(
+                "dry-run: would upgrade local agents: {}",
+                tool_names.join(", ")
+            );
+        }
+        return Ok(());
+    }
+
+    if !split.local_native.is_empty() {
         let dir = here()?;
         let client = release_http_client()?;
         let script = fetch_installer(&client, &[INSTALLER_SCRIPT, INSTALLER]).await?;
@@ -1680,7 +3265,7 @@ pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
         // handed to the installer, so one stale name cannot abort the rest of a
         // bare `hanzo upgrade`. `shipped` below still guards an unreadable table.
         let unavail = unavailable(&script);
-        let (installable, skipped) = partition_native(&plan.native, &tools, &unavail);
+        let (installable, skipped) = partition_native(&split.local_native, &tools, &unavail);
         for (name, reason) in &skipped {
             crate::warn(&format!("skipping {name}: {reason}"));
         }
@@ -1751,15 +3336,11 @@ pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
                 }
             }
         } else if !native.is_empty() {
-            let args = installer_args(
-                &script,
-                &dir,
-                &native,
-                release_flag,
-                force,
-                allow_downgrade,
-            );
-            let envs = installer_env(release_flag, force, allow_downgrade);
+            let args = installer_args(&script, &dir, &native, release_flag, force, allow_downgrade);
+            let mut envs = installer_env(release_flag, force, allow_downgrade);
+            if let Some(ref ver) = requested_version_tag {
+                envs.push(("HANZO_VERSION", ver.clone()));
+            }
             let mut cmd = tokio::process::Command::new("sh");
             cmd.arg("-c").arg(&script).arg("hanzo.sh").args(&args);
             for (k, v) in envs {
@@ -2167,10 +3748,16 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("hanzo.exe"), b"not a program").unwrap();
-        let e = fetch(&reqwest::Client::new(), &base, &tool, "windows-amd64", dir.path())
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = fetch(
+            &reqwest::Client::new(),
+            &base,
+            &tool,
+            "windows-amd64",
+            dir.path(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("cannot be read"), "{e}");
         assert_eq!(
             std::fs::read(dir.path().join("hanzo.exe")).unwrap(),
@@ -2357,18 +3944,33 @@ ROWS
             "file:///etc/passwd",
             "NONE",
         ] {
-            assert!(resolve_release_url(Some(bad)).is_err(), "expected err for {bad:?}");
+            assert!(
+                resolve_release_url(Some(bad)).is_err(),
+                "expected err for {bad:?}"
+            );
         }
     }
 
     #[test]
     fn semver_and_sha256sums_and_refs_parsing_are_strict() {
         assert_eq!(
-            parse_binary_version_output("hanzo 8.6.6\n").map(|(s, v)| (s, v.major, v.minor, v.patch, v.prerelease)),
+            parse_binary_version_output("hanzo 8.6.6\n").map(|(s, v)| (
+                s,
+                v.major,
+                v.minor,
+                v.patch,
+                v.prerelease
+            )),
             Some(("8.6.6".into(), 8, 6, 6, false))
         );
         assert_eq!(
-            parse_binary_version_output("hanzo-mcp rust-v1.1.24-rc.1 (abc)\n").map(|(s, v)| (s, v.major, v.minor, v.patch, v.prerelease)),
+            parse_binary_version_output("hanzo-mcp rust-v1.1.24-rc.1 (abc)\n").map(|(s, v)| (
+                s,
+                v.major,
+                v.minor,
+                v.patch,
+                v.prerelease
+            )),
             Some(("1.1.24-rc.1".into(), 1, 1, 24, true))
         );
         let rc = parse_semver_version("1.2.3-rc.1").unwrap().1;
@@ -2388,10 +3990,7 @@ ROWS
             parse_sha256sums(&sums, "hanzo-windows-amd64.tar.gz"),
             Some(sha.clone())
         );
-        assert_eq!(
-            parse_sha256sums(&sums, "hanzoXwindows-amd64.tar.gz"),
-            None
-        );
+        assert_eq!(parse_sha256sums(&sums, "hanzoXwindows-amd64.tar.gz"), None);
 
         let refs = b"001e# service=git-upload-pack\n0000003faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v1.0.0\0multi_ack\n003fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/v1.2.0\n003fcccccccccccccccccccccccccccccccccccccccc refs/tags/v1.2.0^{}\n003fdddddddddddddddddddddddddddddddddddddddd refs/tags/rust-v0.9.0\n003feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee refs/tags/v1.2.0-rc.1\n";
         assert_eq!(
@@ -2435,23 +4034,19 @@ ROWS
         assert_eq!(
             installer_env("https://mirror.example/releases", true, true),
             vec![
-                ("HANZO_RELEASE_BASE_URL", "https://mirror.example/releases".into()),
+                (
+                    "HANZO_RELEASE_BASE_URL",
+                    "https://mirror.example/releases".into()
+                ),
                 ("HANZO_FORCE_REINSTALL", "1".into()),
                 ("HANZO_ALLOW_DOWNGRADE", "1".into()),
             ]
         );
         assert_eq!(
-            installer_args(
-                modern_script,
-                dir,
-                &names(&["hanzo"]),
-                "none",
-                false,
-                false
-            )
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect::<Vec<_>>(),
+            installer_args(modern_script, dir, &names(&["hanzo"]), "none", false, false)
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             vec!["--dir", "/tmp/bin", "--release-url", "none", "hanzo"]
         );
         // Legacy/cached scripts only receive --dir + tool names; flags still pass via env.
@@ -2534,8 +4129,8 @@ ROWS
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        let targets = audit_targets(&names(&["hanzo", "hanzod", "zt", "gen", "hanzo-mcp"]))
-            .unwrap();
+        let targets =
+            audit_targets(&names(&["hanzo", "hanzod", "zt", "gen", "hanzo-mcp"])).unwrap();
         let client = reqwest::Client::new();
         let rows = audit_dir(
             &client,
@@ -2799,5 +4394,555 @@ ROWS
                 source: ReleaseSource::FactoryGit,
             }
         );
+    }
+
+    #[test]
+    fn cli_upgrade_flags_and_tool_selection_parse_cleanly() {
+        use clap::Parser;
+
+        match crate::Cli::try_parse_from(["hanzo", "upgrade", "--status"])
+            .unwrap()
+            .command
+        {
+            Some(crate::Commands::Upgrade {
+                status,
+                cancel,
+                dry_run,
+                version,
+                tools,
+                ..
+            }) => {
+                assert!(status);
+                assert!(!cancel);
+                assert!(!dry_run);
+                assert_eq!(version, None);
+                assert!(tools.is_empty());
+            }
+            _ => panic!("expected Commands::Upgrade --status"),
+        }
+
+        match crate::Cli::try_parse_from(["hanzo", "upgrade", "--cancel"])
+            .unwrap()
+            .command
+        {
+            Some(crate::Commands::Upgrade { status, cancel, .. }) => {
+                assert!(!status);
+                assert!(cancel);
+            }
+            _ => panic!("expected Commands::Upgrade --cancel"),
+        }
+
+        match crate::Cli::try_parse_from([
+            "hanzo",
+            "upgrade",
+            "--dry-run",
+            "--version",
+            "0.6.25",
+            "hanzod",
+            "vm",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(crate::Commands::Upgrade {
+                tools,
+                dry_run,
+                version,
+                status,
+                cancel,
+                ..
+            }) => {
+                assert_eq!(tools, vec!["hanzod", "vm"]);
+                assert!(dry_run);
+                assert_eq!(version.as_deref(), Some("0.6.25"));
+                assert!(!status);
+                assert!(!cancel);
+            }
+            _ => panic!("expected Commands::Upgrade --dry-run --version"),
+        }
+
+        assert!(crate::Cli::try_parse_from(["hanzo", "upgrade", "--status", "--cancel"]).is_err());
+        assert!(crate::Cli::try_parse_from(["hanzo", "upgrade", "--cancel", "--dry-run"]).is_err());
+
+        let selected = plan(
+            &names(&["hanzod", "host", "vm", "hanzo-vm", "hanzo"]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            selected.native,
+            names(&["node", "node", "vm", "vm", "hanzo"])
+        );
+
+        assert_eq!(normalize_version_tag("0.6.25").unwrap(), "v0.6.25");
+        assert_eq!(normalize_version_tag("v0.6.25").unwrap(), "v0.6.25");
+        assert_eq!(
+            normalize_version_tag("rust-v1.1.24").unwrap(),
+            "rust-v1.1.24"
+        );
+        for bad in ["", "  ", "01.2.3", "v1.2.3-rc.1", "../../evil"] {
+            assert!(
+                normalize_version_tag(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_plan_construction_and_fail_closed_sha256_validation() {
+        let amd64_sha = "A".repeat(64);
+        let arm64_sha = "b".repeat(64);
+        let vm_amd64_sha = "c".repeat(64);
+        let vm_arm64_sha = "d".repeat(64);
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "LINUX-AMD64".to_string(),
+            UpgradeArtifact {
+                url: "https://hanzo.sh/releases/hanzoai/node/v0.6.25/hanzod-linux-amd64"
+                    .to_string(),
+                sha256: amd64_sha.clone(),
+            },
+        );
+        artifacts.insert(
+            "linux-arm64".to_string(),
+            UpgradeArtifact {
+                url: "https://hanzo.sh/releases/hanzoai/node/v0.6.25/hanzod-linux-arm64"
+                    .to_string(),
+                sha256: arm64_sha.clone(),
+            },
+        );
+
+        let plan_no_vm =
+            build_cluster_upgrade_plan("0.6.25", artifacts.clone(), BTreeMap::new()).unwrap();
+        assert_eq!(plan_no_vm.version, "0.6.25");
+        assert!(!plan_no_vm.paused);
+        assert!(!plan_no_vm.cancelled);
+        assert_eq!(
+            plan_no_vm.artifacts["linux-amd64"].sha256,
+            amd64_sha.to_ascii_lowercase()
+        );
+        assert_eq!(plan_no_vm.artifacts["linux-arm64"].sha256, arm64_sha);
+        let raw_json = serde_json::to_value(&plan_no_vm).unwrap();
+        assert!(
+            raw_json.get("vm_artifacts").is_none(),
+            "empty vm_artifacts should be omitted from JSON"
+        );
+
+        let mut vm_artifacts = BTreeMap::new();
+        vm_artifacts.insert(
+            "linux-amd64".to_string(),
+            UpgradeArtifact {
+                url:
+                    "https://hanzo.sh/releases/hanzoai/vm/v2.2.0/hanzo-vm-v2.2.0-linux-amd64.tar.gz"
+                        .to_string(),
+                sha256: vm_amd64_sha,
+            },
+        );
+        vm_artifacts.insert(
+            "linux-arm64".to_string(),
+            UpgradeArtifact {
+                url:
+                    "https://hanzo.sh/releases/hanzoai/vm/v2.2.0/hanzo-vm-v2.2.0-linux-arm64.tar.gz"
+                        .to_string(),
+                sha256: vm_arm64_sha,
+            },
+        );
+        let plan_with_vm =
+            build_cluster_upgrade_plan("0.6.25", artifacts.clone(), vm_artifacts).unwrap();
+        assert_eq!(plan_with_vm.vm_artifacts.len(), 2);
+
+        // Fail-closed: empty artifacts map.
+        assert!(build_cluster_upgrade_plan("0.6.25", BTreeMap::new(), BTreeMap::new()).is_err());
+
+        // Fail-closed: malformed SHA-256 (too short / non-hex).
+        let mut bad_sha = BTreeMap::new();
+        bad_sha.insert(
+            "linux-amd64".to_string(),
+            UpgradeArtifact {
+                url: "https://hanzo.sh/releases/hanzoai/node/v0.6.25/hanzod-linux-amd64"
+                    .to_string(),
+                sha256: "deadbeef".to_string(),
+            },
+        );
+        assert!(build_cluster_upgrade_plan("0.6.25", bad_sha, BTreeMap::new()).is_err());
+
+        // Fail-closed: malformed SHA-256 in vm_artifacts.
+        let mut bad_vm_sha = BTreeMap::new();
+        bad_vm_sha.insert(
+            "linux-arm64".to_string(),
+            UpgradeArtifact {
+                url:
+                    "https://hanzo.sh/releases/hanzoai/vm/v2.2.0/hanzo-vm-v2.2.0-linux-arm64.tar.gz"
+                        .to_string(),
+                sha256: "g".repeat(64),
+            },
+        );
+        assert!(build_cluster_upgrade_plan("0.6.25", artifacts.clone(), bad_vm_sha).is_err());
+
+        // Fail-closed: invalid target key.
+        let mut bad_target = BTreeMap::new();
+        bad_target.insert(
+            "linux".to_string(),
+            UpgradeArtifact {
+                url: "https://hanzo.sh/releases/hanzoai/node/v0.6.25/hanzod-linux".to_string(),
+                sha256: arm64_sha.clone(),
+            },
+        );
+        assert!(build_cluster_upgrade_plan("0.6.25", bad_target, BTreeMap::new()).is_err());
+
+        // Fail-closed: non-http(s) URL.
+        let mut bad_url = BTreeMap::new();
+        bad_url.insert(
+            "linux-arm64".to_string(),
+            UpgradeArtifact {
+                url: "file:///tmp/hanzod".to_string(),
+                sha256: arm64_sha,
+            },
+        );
+        assert!(build_cluster_upgrade_plan("0.6.25", bad_url, BTreeMap::new()).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_component_artifacts_multi_arch_and_fail_closed() {
+        let amd64_sha = "1".repeat(64);
+        let arm64_sha = "2".repeat(64);
+        let sums =
+            format!("{amd64_sha}  hanzod-linux-amd64\n{arm64_sha} *hanzod-linux-arm64.tar.gz\n");
+        let factory = serve(vec![
+            ("/hanzoai/node/latest.txt".into(), b"v0.6.25\n".to_vec()),
+            ("/hanzoai/node/v0.6.25/SHA256SUMS".into(), sums.into_bytes()),
+        ])
+        .await;
+        let dead_git = serve(Vec::new()).await;
+        let client = reqwest::Client::new();
+        let params = ReleaseResolveParams {
+            factory_base: Some(&factory),
+            factory_git_base: &dead_git,
+            repo: "hanzoai/node",
+            binary: "hanzod",
+            requested_version: None,
+            token: None,
+        };
+        let (tag, resolved) =
+            resolve_component_artifacts(&client, &params, &names(&["linux-amd64", "linux-arm64"]))
+                .await
+                .unwrap();
+        assert_eq!(tag, "v0.6.25");
+        assert_eq!(resolved["linux-amd64"].sha256, amd64_sha);
+        assert!(resolved["linux-amd64"].url.ends_with("/hanzod-linux-amd64"));
+        assert_eq!(resolved["linux-arm64"].sha256, arm64_sha);
+        assert!(resolved["linux-arm64"]
+            .url
+            .ends_with("/hanzod-linux-arm64.tar.gz"));
+
+        // Fail-closed when a target checksum is missing.
+        let err =
+            resolve_component_artifacts(&client, &params, &names(&["linux-amd64", "darwin-arm64"]))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("missing verified SHA-256"), "{err}");
+
+        // Fail-closed when a .sha256 sidecar is malformed.
+        let bad_factory = serve(vec![(
+            "/hanzoai/node/v0.6.25/hanzod-linux-amd64.sha256".into(),
+            b"not-a-sha256  hanzod-linux-amd64\n".to_vec(),
+        )])
+        .await;
+        let bad_params = ReleaseResolveParams {
+            factory_base: Some(&bad_factory),
+            factory_git_base: &dead_git,
+            repo: "hanzoai/node",
+            binary: "hanzod",
+            requested_version: Some("0.6.25"),
+            token: None,
+        };
+        let bad_err = resolve_component_artifacts(&client, &bad_params, &names(&["linux-amd64"]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(bad_err.contains("malformed SHA-256"), "{bad_err}");
+    }
+
+    #[test]
+    fn live_host_guard_never_passes_node_or_vm_to_install_sh() {
+        let all = plan(&[], |_| false).unwrap().native;
+
+        // Live hanzod host: default `hanzo upgrade` strips `node` from local_native.
+        let split_default = split_host_managed_tools(&all, true, false);
+        assert!(split_default.roll_hanzod);
+        assert!(!split_default.roll_vm);
+        assert!(!split_default.local_native.iter().any(|n| n == "node"));
+        assert!(!split_default.local_native.iter().any(|n| n == "vm"));
+        assert!(split_default.local_native.iter().any(|n| n == "hanzo"));
+        assert!(split_default.local_native.iter().any(|n| n == "mcp"));
+
+        // Explicit `node` / `hanzod` / `host` / `vm` on active host: zero tools go to install.sh.
+        let explicit = plan(
+            &names(&["node", "hanzod", "host", "vm", "hanzo-vm"]),
+            |_| false,
+        )
+        .unwrap()
+        .native;
+        let split_explicit = split_host_managed_tools(&explicit, true, false);
+        assert!(split_explicit.local_native.is_empty());
+        assert!(split_explicit.roll_hanzod);
+        assert!(split_explicit.roll_vm);
+
+        // Non-daemon tools only on active host: untouched by rolling upgrade.
+        let cli_only = plan(&names(&["hanzo", "mcp"]), |_| false).unwrap().native;
+        let split_cli = split_host_managed_tools(&cli_only, true, false);
+        assert_eq!(split_cli.local_native, names(&["hanzo", "mcp"]));
+        assert!(!split_cli.roll_hanzod);
+        assert!(!split_cli.roll_vm);
+
+        // Active hanzo-vm without hanzod: `vm` is never sent to install.sh.
+        let vm_only = plan(&names(&["vm", "hanzo"]), |_| false).unwrap().native;
+        let split_vm = split_host_managed_tools(&vm_only, false, true);
+        assert_eq!(split_vm.local_native, names(&["hanzo"]));
+        assert!(!split_vm.roll_hanzod);
+        assert!(split_vm.roll_vm);
+
+        // Dev laptop (neither hanzod nor hanzo-vm running): preserves existing local flow.
+        let split_laptop = split_host_managed_tools(&all, false, false);
+        assert_eq!(split_laptop.local_native, all);
+        assert!(!split_laptop.roll_hanzod);
+        assert!(!split_laptop.roll_vm);
+
+        // UDS socket discovery checks local ZAP sockets before system/fallback paths.
+        let uds = candidate_uds_sockets_in(
+            Path::new("/home/u/.hanzo/node"),
+            Path::new("/home/u/.hanzo"),
+            &[PathBuf::from("/home/u/.local/share/hanzo")],
+            &[Path::new("/run/hanzo")],
+        );
+        assert_eq!(
+            uds[0],
+            Path::new("/home/u/.hanzo/node").join("hanzod.zap.sock")
+        );
+        assert_eq!(uds[1], Path::new("/home/u/.hanzo/node").join("hanzod.sock"));
+        assert_eq!(uds[2], Path::new("/home/u/.hanzo").join("hanzod.zap.sock"));
+
+        // `/proc/<pid>/stat` parser distinguishes live hanzod / hanzo-vm from defunct zombies.
+        assert_eq!(
+            parse_proc_stat_comm_state("686029 (hanzod) S 1 686029 686029"),
+            Some(("hanzod", 'S'))
+        );
+        assert_eq!(
+            parse_proc_stat_comm_state("9688 (hanzod) Z 1 9688 9688"),
+            Some(("hanzod", 'Z'))
+        );
+        assert_eq!(
+            parse_proc_stat_comm_state("686418 (hanzo-vm.dgx-no) S 686029"),
+            Some(("hanzo-vm.dgx-no", 'S'))
+        );
+    }
+
+    fn make_cluster_snapshot(
+        plan: Option<ClusterUpgradePlan>,
+        lock: Option<UpgradeLock>,
+        nodes: BTreeMap<String, NodeUpgradeStatus>,
+    ) -> UpgradeStatusSnapshot {
+        UpgradeStatusSnapshot {
+            ok: true,
+            node_id: "dgx".to_string(),
+            target: "linux-arm64".to_string(),
+            local_version: "0.6.24".to_string(),
+            local_binary_sha256: "0".repeat(64),
+            has_quorum: true,
+            writer_id: "dgx".to_string(),
+            alive_peers: names(&["dgx", "evo", "van"]),
+            required_quorum: 2,
+            roll_order: names(&["evo", "van", "dgx"]),
+            plan,
+            lock,
+            nodes,
+            local_decision: serde_json::json!({"action": "no_plan"}),
+        }
+    }
+
+    #[test]
+    fn preflight_quorum_and_lock_gate_enforces_ha_safety() {
+        let healthy = make_cluster_snapshot(None, None, BTreeMap::new());
+        assert!(check_cluster_preflight(&healthy).is_ok());
+        assert_eq!(
+            plan_targets_for_snapshot(&healthy),
+            names(&["linux-amd64", "linux-arm64"])
+        );
+
+        // Degraded 3-node cluster (2/3 alive, quorum=2): taking 1 node offline risks quorum.
+        let mut degraded_two = healthy.clone();
+        degraded_two.alive_peers = names(&["dgx", "evo"]);
+        let err = check_cluster_preflight(&degraded_two)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("risk quorum"), "{err}");
+
+        // Lost quorum (has_quorum=false).
+        let mut no_quorum = healthy.clone();
+        no_quorum.has_quorum = false;
+        assert!(check_cluster_preflight(&no_quorum).is_err());
+
+        // Active upgrade lock held by another node.
+        let locked = make_cluster_snapshot(
+            None,
+            Some(UpgradeLock {
+                node_id: "evo".to_string(),
+                plan_id: "upg-1".to_string(),
+                acquired_at_ms: 1_700_000_000_000,
+                lease_id: 42,
+            }),
+            BTreeMap::new(),
+        );
+        let lock_err = check_cluster_preflight(&locked).unwrap_err().to_string();
+        assert!(lock_err.contains("held by node 'evo'"), "{lock_err}");
+
+        // Single-node hanzod (required_quorum=1, 1 member) passes preflight.
+        let single = UpgradeStatusSnapshot {
+            ok: true,
+            node_id: "laptop".to_string(),
+            target: "darwin-arm64".to_string(),
+            local_version: "0.6.24".to_string(),
+            local_binary_sha256: "0".repeat(64),
+            has_quorum: true,
+            writer_id: "laptop".to_string(),
+            alive_peers: names(&["laptop"]),
+            required_quorum: 1,
+            roll_order: names(&["laptop"]),
+            plan: None,
+            lock: None,
+            nodes: BTreeMap::new(),
+            local_decision: serde_json::json!({"action": "no_plan"}),
+        };
+        assert!(check_cluster_preflight(&single).is_ok());
+        assert_eq!(plan_targets_for_snapshot(&single), names(&["darwin-arm64"]));
+    }
+
+    #[test]
+    fn status_snapshot_formatting_and_terminal_rollout_states() {
+        let old_sha = "0".repeat(64);
+        let amd64_sha = "a".repeat(64);
+        let arm64_sha = "b".repeat(64);
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "linux-amd64".to_string(),
+            UpgradeArtifact {
+                url: "https://hanzo.sh/releases/hanzoai/node/v0.6.25/hanzod-linux-amd64"
+                    .to_string(),
+                sha256: amd64_sha.clone(),
+            },
+        );
+        artifacts.insert(
+            "linux-arm64".to_string(),
+            UpgradeArtifact {
+                url: "https://hanzo.sh/releases/hanzoai/node/v0.6.25/hanzod-linux-arm64"
+                    .to_string(),
+                sha256: arm64_sha.clone(),
+            },
+        );
+        let mut plan = build_cluster_upgrade_plan("0.6.25", artifacts, BTreeMap::new()).unwrap();
+        plan.id = "cli-0.6.25-1".to_string();
+
+        let mk_node =
+            |id: &str, target: &str, sha: &str, is_leader: bool, phase: &str, err: Option<&str>| {
+                (
+                    id.to_string(),
+                    NodeUpgradeStatus {
+                        node_id: id.to_string(),
+                        version: "0.6.25".to_string(),
+                        binary_sha256: sha.to_string(),
+                        is_leader,
+                        phase: phase.to_string(),
+                        updated_at_ms: 1_700_000_000_000,
+                        last_error: err.map(str::to_string),
+                        target: Some(target.to_string()),
+                        plan_id: Some("cli-0.6.25-1".to_string()),
+                    },
+                )
+            };
+
+        // 1. In-progress: evo done, van downloading (holds lock), dgx leader waiting.
+        let nodes_progress = BTreeMap::from([
+            mk_node("evo", "linux-amd64", &amd64_sha, false, "complete", None),
+            mk_node("van", "linux-amd64", &old_sha, false, "downloading", None),
+            mk_node("dgx", "linux-arm64", &old_sha, true, "waiting", None),
+        ]);
+        let snap_progress = make_cluster_snapshot(
+            Some(plan.clone()),
+            Some(UpgradeLock {
+                node_id: "van".to_string(),
+                plan_id: "cli-0.6.25-1".to_string(),
+                acquired_at_ms: 1_700_000_000_000,
+                lease_id: 7,
+            }),
+            nodes_progress,
+        );
+        assert_eq!(
+            evaluate_rollout_state(&snap_progress, "cli-0.6.25-1"),
+            RolloutState::InProgress {
+                completed: 1,
+                total: 3,
+            }
+        );
+        let rendered = format_upgrade_status_snapshot(&snap_progress);
+        assert!(
+            rendered.contains("quorum: ok (3/3 alive, required 2, leader: dgx)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("lock:   van (plan cli-0.6.25-1)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("order:  evo -> van -> dgx"), "{rendered}");
+        assert!(rendered.contains("NODE"), "{rendered}");
+        assert!(rendered.contains("downloading"), "{rendered}");
+        assert!(rendered.contains("leader"), "{rendered}");
+        assert!(rendered.contains(&amd64_sha[..12]), "{rendered}");
+        assert!(rendered.contains(&arm64_sha[..12]), "{rendered}");
+
+        // 2. Completed: all 3 nodes healthy at their per-arch target SHA.
+        let nodes_done = BTreeMap::from([
+            mk_node("evo", "linux-amd64", &amd64_sha, false, "complete", None),
+            mk_node("van", "linux-amd64", &amd64_sha, false, "complete", None),
+            mk_node("dgx", "linux-arm64", &arm64_sha, true, "complete", None),
+        ]);
+        let snap_done = make_cluster_snapshot(Some(plan.clone()), None, nodes_done);
+        assert_eq!(
+            evaluate_rollout_state(&snap_done, "cli-0.6.25-1"),
+            RolloutState::Completed { total: 3 }
+        );
+
+        // 3. Failed: a node enters `error` with last_error -> immediate terminal failure.
+        let nodes_failed = BTreeMap::from([
+            mk_node("evo", "linux-amd64", &amd64_sha, false, "complete", None),
+            mk_node(
+                "van",
+                "linux-amd64",
+                &old_sha,
+                false,
+                "error",
+                Some("sha256 mismatch"),
+            ),
+            mk_node("dgx", "linux-arm64", &old_sha, true, "waiting", None),
+        ]);
+        let snap_failed = make_cluster_snapshot(Some(plan.clone()), None, nodes_failed);
+        match evaluate_rollout_state(&snap_failed, "cli-0.6.25-1") {
+            RolloutState::Failed { reason } => {
+                assert!(reason.contains("van"), "{reason}");
+                assert!(reason.contains("sha256 mismatch"), "{reason}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        // 4. Cancelled plan -> immediate terminal failure.
+        let mut cancelled_plan = plan;
+        cancelled_plan.cancelled = true;
+        let snap_cancelled = make_cluster_snapshot(Some(cancelled_plan), None, BTreeMap::new());
+        match evaluate_rollout_state(&snap_cancelled, "cli-0.6.25-1") {
+            RolloutState::Failed { reason } => assert!(reason.contains("cancelled"), "{reason}"),
+            other => panic!("expected Failed on cancelled plan, got {other:?}"),
+        }
     }
 }

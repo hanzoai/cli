@@ -1067,18 +1067,77 @@ fn upgrade_is_a_top_level_command() {
         Some(Commands::Upgrade {
             tools,
             check,
+            status,
+            cancel,
+            dry_run,
+            version,
             release_url,
             force,
             allow_downgrade,
         }) => {
             assert_eq!(tools, vec!["hanzo"]);
             assert!(check);
+            assert!(!status);
+            assert!(!cancel);
+            assert!(!dry_run);
+            assert_eq!(version, None);
             assert_eq!(release_url.as_deref(), Some("https://hanzo.sh/releases"));
             assert!(force);
             assert!(allow_downgrade);
         }
         _ => panic!("not the upgrade command with flags"),
     }
+    match Cli::try_parse_from(["hanzo", "upgrade", "--status"])
+        .unwrap()
+        .command
+    {
+        Some(Commands::Upgrade {
+            status,
+            cancel,
+            dry_run,
+            ..
+        }) => {
+            assert!(status);
+            assert!(!cancel);
+            assert!(!dry_run);
+        }
+        _ => panic!("expected upgrade --status"),
+    }
+    match Cli::try_parse_from(["hanzo", "upgrade", "--cancel"])
+        .unwrap()
+        .command
+    {
+        Some(Commands::Upgrade { status, cancel, .. }) => {
+            assert!(!status);
+            assert!(cancel);
+        }
+        _ => panic!("expected upgrade --cancel"),
+    }
+    match Cli::try_parse_from([
+        "hanzo",
+        "upgrade",
+        "--dry-run",
+        "--version",
+        "0.6.25",
+        "node",
+        "vm",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Commands::Upgrade {
+            tools,
+            dry_run,
+            version,
+            ..
+        }) => {
+            assert_eq!(tools, vec!["node", "vm"]);
+            assert!(dry_run);
+            assert_eq!(version.as_deref(), Some("0.6.25"));
+        }
+        _ => panic!("expected upgrade --dry-run --version"),
+    }
+    assert!(Cli::try_parse_from(["hanzo", "upgrade", "--status", "--cancel"]).is_err());
     let command = Cli::try_parse_from(["hanzo", "upgrade"])
         .unwrap()
         .command

@@ -413,12 +413,24 @@ enum Commands {
         command: Option<ContributeCommands>,
     },
 
-    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`, `node`, `cloud`) to its current release, or audit versions with `--check`
+    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`, `node`, `cloud`) to its current release, or run a Quasar-coordinated rolling upgrade when `hanzod` is active
     Upgrade {
         tools: Vec<String>,
         /// Read-only audit: compare installed Hanzo binaries against latest published versions with zero mutations
         #[arg(long)]
         check: bool,
+        /// Inspect active Quasar rolling upgrade state across all cluster nodes (`GET /v1/ha/upgrade`)
+        #[arg(long, conflicts_with_all = ["cancel", "check"])]
+        status: bool,
+        /// Cancel an active Quasar rolling upgrade plan (`DELETE /v1/ha/upgrade`)
+        #[arg(long, conflicts_with_all = ["status", "check", "dry_run"])]
+        cancel: bool,
+        /// Resolve release artifacts and check cluster quorum without posting a plan or modifying binaries
+        #[arg(long)]
+        dry_run: bool,
+        /// Target an explicit semver release (e.g. `0.6.25` or `v0.6.25`; defaults to latest published)
+        #[arg(long, value_name = "VER")]
+        version: Option<String>,
         /// Override the Factory-native release base URL (`https://...`, defaults to `https://hanzo.sh/releases`)
         #[arg(long, env = "HANZO_RELEASE_BASE_URL", value_name = "URL")]
         release_url: Option<String>,

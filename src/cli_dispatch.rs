@@ -347,14 +347,23 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Upgrade {
             tools,
             check,
+            status,
+            cancel,
+            dry_run,
+            version,
             release_url,
             force,
             allow_downgrade,
         } => {
             commands::upgrade::run(
+                &mut config,
                 tools,
                 commands::upgrade::Options {
                     check,
+                    status,
+                    cancel,
+                    dry_run,
+                    version,
                     release_url,
                     force,
                     allow_downgrade,
