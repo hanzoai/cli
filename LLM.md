@@ -556,7 +556,7 @@ carries a `requestId`, which a cloud session start and every operation that decl
 
 **`hanzo link` is the one way to link a computer** (`commands/link.rs`, `link/`).
 **Git to the Factory** is `zap://git.zt/<org>/<repo>` (`commands/remote.rs`, the
-`git-remote-zap` helper; also `hanzo git-remote-zap`). `hanzo link git` links the helper
+`git-remote-zap` helper; also `hanzo git-remote-zap`). `hanzo link` links the helper
 beside `hanzo` and, given the mesh mTLS bundle, adds `url."zap://git.zt/".insteadOf` for `git@git.zt:`,
 `git@git.hanzo.ai:`, `https://git.hanzo.ai/` and `https://factory.hanzo.ai/`, unsets a
 `core.sshCommand` naming `git-ssh`, and keeps Hanzo ZT's SOCKS5 up on `127.0.0.1:1085`.

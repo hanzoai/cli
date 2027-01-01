@@ -101,7 +101,7 @@ fn unlinked(why: &str) -> String {
         "registering it failed"
     };
     format!(
-        "you are signed in. This machine was not added to your devices: {cause} ({why}). `hanzo link git` and git push do not need it."
+        "you are signed in. This machine was not added to your devices: {cause} ({why}). `hanzo link` and git push do not need it."
     )
 }
 

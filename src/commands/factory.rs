@@ -475,7 +475,7 @@ fn standing(body: &Value) -> Result<Standing> {
 /// URL never go further than this function.
 fn clone_url(remote: &str) -> Result<String> {
     let remote = remote.trim();
-    // `link git` rewrites Factory remotes to the ZAP URL.
+    // `hanzo link` rewrites Factory remotes to the ZAP URL.
     let remote = match remote.strip_prefix("zap://git.zt/") {
         Some(path) => format!("https://git.hanzo.ai/{path}"),
         None => remote.to_string(),

@@ -74,55 +74,6 @@ pub async fn connect_ssh(
     tunnel(cfg, &signer, zt::Mode::Host).await
 }
 
-/// `hanzo link git` — point git's Factory URLs at `zap://git.zt/` and keep Hanzo
-/// ZT's SOCKS5 listener up for `git-remote-zap`.
-pub async fn connect_git(cfg: &mut Config, signer: Signer) -> Result<()> {
-    let home = dirs::home_dir().context("cannot determine home directory")?;
-    crate::commands::remote::configure(&home)?;
-    println!("{} git reaches the Factory at zap://git.zt/", "✓".green());
-    let port = zt::DEFAULT_SOCKS_PORT;
-    if loopback_port_ready(port) {
-        println!("{} Hanzo ZT is up on 127.0.0.1:{port}", "✓".green());
-        return Ok(());
-    }
-    let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
-    let who = format!("{}/{}", caller.who.owner, caller.who.name);
-    let bin = zt::resolve_or_install().await?;
-    let caps = zt::proxy_caps(&bin)?;
-    if !caps.socks {
-        bail!(
-            "{} has no `tunnel proxy --socks`: upgrade zt",
-            bin.display()
-        );
-    }
-    let mut session = zt::Session::open(&caller.token).await?;
-    if session.is_none() {
-        // A first link: put this identity on the fabric, as `hanzo link` does.
-        join(&caller, None).await?;
-        session = zt::Session::open(&caller.token).await?;
-    }
-    let session = session.ok_or_else(|| {
-        anyhow!("{who} has no identity on Hanzo ZT: run `hanzo link` to join the fabric")
-    })?;
-    let checked = if caps.dial_only {
-        Ok(())
-    } else {
-        session.dial_only(&who).await
-    };
-    session.close().await;
-    checked?;
-    tunnel(
-        cfg,
-        &signer,
-        zt::Mode::Unified {
-            proxies: Vec::new(),
-            socks_port: Some(port),
-            dial_only: true,
-        },
-    )
-    .await
-}
-
 const MANAGED_LINK_HEADER: &str = "# Managed by hanzo link";
 const MANAGED_LINK_END: &str = "# End managed by hanzo link";
 const LEGACY_MANAGED_GIT_HEADER: &str = "# Managed by `hanzo link git`";

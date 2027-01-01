@@ -317,7 +317,7 @@ pub(crate) fn parse_link_target(raw: &str) -> Result<String, String> {
     } else {
         Err(format!(
             "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo link 3000`), \
-             or one of: status, ssh, git, browser, ls, rm"
+             or one of: status, ssh, browser, ls, rm"
         ))
     }
 }
@@ -339,11 +339,6 @@ pub(crate) enum LinkCommands {
         /// Additional arguments forwarded to `ssh` when connecting to a machine
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
-    },
-    /// Point git's Factory URLs at `zap://git.zt/` and connect Hanzo ZT
-    Git {
-        #[command(flatten)]
-        signer: commands::link::Signer,
     },
     /// Run a loopback-only `.zt` HTTP CONNECT proxy for browsers and the Hanzo extension
     Browser {

@@ -311,6 +311,9 @@ async fn join_zt(caller: &Caller, quiet: bool) {
 
 /// `hanzo link [OPTIONS]`.
 pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
+    // git reaches the Factory at zap://git.zt/ through this link.
+    let home = dirs::home_dir().context("cannot determine home directory")?;
+    crate::commands::remote::configure(&home)?;
     if opts.once {
         // Best-effort ZT join when an OAuth session is active (cron/CI using
         // `HANZO_API_KEY` still links `/v1/devices` cleanly without OAuth).
@@ -932,7 +935,7 @@ pub(super) async fn stopped() {
 pub(crate) mod fabric;
 use fabric::join;
 pub(crate) use fabric::socks;
-pub use fabric::{connect_git, connect_ssh, dial_stdio, publish, rm, status, Signer};
+pub use fabric::{connect_ssh, dial_stdio, publish, rm, status, Signer};
 
 #[cfg(test)]
 mod tests;

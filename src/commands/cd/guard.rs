@@ -2102,7 +2102,7 @@ pub fn validate_pre_push_url(url: &str) -> Result<String> {
         return Ok("git.zt".to_string());
     }
     bail!(
-        "refusing git push to `{}`: the Factory (zap://git.zt/<org>/<repo>) is the only destination; `hanzo link git` sets it up",
+        "refusing git push to `{}`: the Factory (zap://git.zt/<org>/<repo>) is the only destination; `hanzo link` sets it up",
         url.trim()
     )
 }
