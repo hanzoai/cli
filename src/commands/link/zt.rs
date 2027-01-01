@@ -53,6 +53,8 @@ pub enum Mode {
     /// Single unified tunnel: fixed `service:port` proxies (e.g. `ssh.hanzo:2225`),
     /// optional loopback SOCKS5 listener for `*.zt` dialing, and bound service
     /// hosting (unless `dial_only`).
+    // Nothing builds this since `link git` was removed; `link` still handles it.
+    #[allow(dead_code)]
     Unified {
         proxies: Vec<(String, u16)>,
         socks_port: Option<u16>,

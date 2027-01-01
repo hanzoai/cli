@@ -18,8 +18,9 @@ mod hanzod;
 #[path = "engine_tests.rs"]
 mod tests;
 
+pub(crate) use hanzod::hanzod_http_call;
 #[cfg(test)]
-pub(crate) use hanzod::{hanzod_http_call, render_status, resolve_hanzod_socket_in};
+pub(crate) use hanzod::{render_status, resolve_hanzod_socket_in};
 pub use hanzod::{load, status, swap, unload, Swap};
 
 /// Resolve the engine binary. NOT `hanzo` on PATH — that is THIS CLI; the engine
