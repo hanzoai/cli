@@ -1518,7 +1518,7 @@ pub async fn earnings(
     let mut source = "local";
     if !local_only {
         if let Ok(Some((_id, tok))) = store::active_token(cfg, paths::DEFAULT_BRAND).await {
-            let route = format!("/v1/mesh/cohort/{node_id}/earnings");
+            let route = format!("/v1/mesh/nodes/{node_id}/earnings");
             if let Ok(Some(zap_ep)) = crate::zap::configured_endpoint_for_network(&net) {
                 if let Ok(reply) = crate::zap::send_endpoint_with_org(
                     &zap_ep,

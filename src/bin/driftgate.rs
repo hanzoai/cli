@@ -222,7 +222,7 @@ const EXCUSED: usize = 0;
 /// 0 -> 5 on re-pinning @323dbe6310 (v8.5.1501): five routes claimed by cloud's
 /// live OpenAPI table return 404 against discriminating 404 controls:
 /// `GET /v1/finance/contribution`, `GET /v1/iam/stats`,
-/// `GET /v1/mesh/capacity`, `GET /v1/mesh/cohort`, and
+/// `GET /v1/mesh/capacity`, `GET /v1/mesh/nodes`, and
 /// `GET /v1/provider/github/pulls`.
 const CONTRADICTED: usize = 5;
 
