@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn a_product_catch_all_is_a_door_and_a_deeper_one_is_a_parameter() {
         let doc = json!({"openapi": "3.1.0", "paths": {
-            "/v1/dns/{wildcard1}":              {"get": {"summary": "Relay", "tags": ["dns"]}},
+            "/v1/edge/dns/{wildcard1}":              {"get": {"summary": "Relay", "tags": ["dns"]}},
             "/v1/kms/secrets/{wildcard1}":      {"get": {"summary": "Read one secret", "tags": ["kms"]}},
         }});
         let reg = Registry::read(&doc);
@@ -669,7 +669,7 @@ mod tests {
             reg.doors.iter().cloned().collect::<Vec<_>>(),
             vec!["dns".to_string()]
         );
-        assert_eq!(catch_all(&segs("/v1/dns/{wildcard1}")), None);
+        assert_eq!(catch_all(&segs("/v1/edge/dns/{wildcard1}")), None);
         assert_eq!(
             catch_all(&segs("/v1/kms/secrets/{wildcard1}")),
             Some("wildcard1".into())

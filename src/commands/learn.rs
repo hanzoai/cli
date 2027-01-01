@@ -2,7 +2,7 @@
 //!
 //! Zero Python or shell bridges. Talks directly to local `hanzo-engine`
 //! (`/v1/learning/identity`), project-local `.hanzo/weights/` via `hanzo_gen::learning`,
-//! and Hanzo Cloud `/v1/learning/*`, `/v1/flow/*`, and `/v1/research/*` over `Seam`.
+//! and Hanzo Cloud `/v1/learning/*`, `/v1/flow/*`, and `/v1/science/*` over `Seam`.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -20,7 +20,7 @@ use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::{self, ExecFlags, ExecTarget, PlacementMode};
 
 pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:36900";
-pub const LEARNING_BASE_PATH: &str = "/v1/learning";
+pub const LEARNING_BASE_PATH: &str = "/v1/train/learning";
 
 #[derive(Args, Debug, Clone)]
 pub struct LearnArgs {

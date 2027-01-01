@@ -169,7 +169,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             }),
         ),
         ("GET", "/v1/agent/targets") => Resp::Json(200, json!({"targets": []})),
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => Resp::Json(
+        ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") => Resp::Json(
             200,
             json!({
                 "activities": [
@@ -191,7 +191,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 ]
             }),
         ),
-        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+        ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities") => {
             let id = req.body["activityId"]
                 .as_str()
                 .unwrap_or("run-live-1")
@@ -207,7 +207,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
                 }),
             )
         }
-        ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+        ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities/") => {
             let seg = p.rsplit('/').next().unwrap_or("run-live-1");
             Resp::Json(
                 200,
@@ -245,7 +245,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
             );
             Resp::Sse(sse)
         }
-        ("GET", p) if p.starts_with("/v1/science/runs") || p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/studies") || p.starts_with("/v1/research/studies") => {
+        ("GET", p) if p.starts_with("/v1/science/runs") || p.starts_with("/v1/science/runs") || p.starts_with("/v1/science/studies") || p.starts_with("/v1/science/studies") => {
             Resp::Json(200, json!({"data": []}))
         }
         _ => Resp::Json(404, json!({"error": "not found"})),
@@ -413,7 +413,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                 "discordant_b_only": 11
             }),
         ),
-        ("GET", "/v1/research/runs/run-pinned-1") => Resp::Json(
+        ("GET", "/v1/science/runs/run-pinned-1") => Resp::Json(
             200,
             json!({
                 "id": "run-pinned-1",
@@ -426,7 +426,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                 "config": {"temperature": 0.0, "seed": 42}
             }),
         ),
-        ("GET", "/v1/research/runs/run-unpinned-1") => Resp::Json(
+        ("GET", "/v1/science/runs/run-unpinned-1") => Resp::Json(
             200,
             json!({
                 "id": "run-unpinned-1",
@@ -434,7 +434,7 @@ async fn high_level_science_verbs_and_fail_closed_gates() {
                 "candidate": "zen7"
             }),
         ),
-        ("GET", p) if p.starts_with("/v1/research/runs") || p.starts_with("/v1/science/runs") => {
+        ("GET", p) if p.starts_with("/v1/science/runs") || p.starts_with("/v1/science/runs") => {
             Resp::Json(
                 200,
                 json!({
@@ -823,7 +823,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     .unwrap();
 
     let (api_url, reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v1/research/artifacts") => {
+        ("POST", "/v1/science/artifacts") => {
             Resp::Json(200, json!({"id": "art_chem_kb_1", "status": "published"}))
         }
         _ => Resp::Json(404, json!({"error": "not found"})),
@@ -961,7 +961,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     assert_eq!(chem_pkg["quant"], json!("int4"));
     assert_eq!(chem_pkg["mounted_models"], json!(["zen7"]));
 
-    // 7. `hanzo memory publish chem-kb --json` publishes to `/v1/research/artifacts`
+    // 7. `hanzo memory publish chem-kb --json` publishes to `/v1/science/artifacts`
     let pub_res = run_in(
         ws.path(),
         ws.path(),
@@ -980,7 +980,7 @@ async fn package_manager_data_and_memory_e2e_flow_in_tempdir() {
     {
         let log = reqs.lock().unwrap();
         assert_eq!(log.len(), 1);
-        assert_eq!(log[0].path, "/v1/research/artifacts");
+        assert_eq!(log[0].path, "/v1/science/artifacts");
         assert_eq!(log[0].body["license"], json!("mit"));
         assert_eq!(log[0].body["decontam_passed"], json!(true));
     }

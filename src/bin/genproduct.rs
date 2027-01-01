@@ -29,7 +29,7 @@ use serde_json::Value;
 /// there can never be two different lists, and a reason cannot quietly stop being
 /// true. It was three tables — `DENY`, `REMAP`, and an `EXCLUDE` that was a strict
 /// subset of `DENY` — with the reasons in comments; two of `EXCLUDE`'s three names
-/// reserved local commands that had been DELETED, and 21 served `/v1/deploy`
+/// reserved local commands that had been DELETED, and 21 served `/v1/cd`
 /// operations reached nobody while the list still called it a decision.
 #[path = "../curation.rs"]
 mod curation;
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn a_value_elsewhere_is_not_a_secret() {
         assert!(!on(
-            "/v1/esign/o/{org}/sign/{token}/fields/{fieldId}",
+            "/v1/legal/esign/o/{org}/sign/{token}/fields/{fieldId}",
             "value"
         ));
     }

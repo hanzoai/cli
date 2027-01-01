@@ -120,7 +120,7 @@
 //! quietly stopped relocating, is invisible to any re-derivation and obvious to
 //! one exec. A served product with no command is drift unless `src/curation.rs`
 //! says otherwise, every excuse naming a spelling is RUN, and the applied count is
-//! pinned — an exception nobody counts is how 21 served `/v1/deploy` operations
+//! pinned — an exception nobody counts is how 21 served `/v1/cd` operations
 //! came to be reachable by nothing.
 //!
 //! Usage: `driftgate [--refresh [--check]] [--registry <url|path>] [--host <url>]
@@ -222,7 +222,7 @@ const EXCUSED: usize = 0;
 /// 0 -> 5 on re-pinning @323dbe6310 (v8.5.1501): five routes claimed by cloud's
 /// live OpenAPI table return 404 against discriminating 404 controls:
 /// `GET /v1/finance/contribution`, `GET /v1/iam/stats`,
-/// `GET /v1/network/mesh/capacity`, `GET /v1/network/mesh/nodes`, and
+/// `GET /v1/mesh/capacity`, `GET /v1/mesh/cohort`, and
 /// `GET /v1/provider/github/pulls`.
 const CONTRADICTED: usize = 5;
 
@@ -242,8 +242,8 @@ const CONTRADICTED: usize = 5;
 /// — a repo's deploy targets (`GET`, `POST /v1/git/repos/{name}/targets` and
 /// `DELETE /v1/git/repos/{name}/targets/{id}`), joining a Slack workspace
 /// (`POST /v1/integrations/slack/join`), the identities and services a network
-/// is made of (`POST`, `DELETE /v1/network/identities[/{id}]`,
-/// `POST /v1/network/services`), and a team's public face
+/// is made of (`POST`, `DELETE /v1/mesh/identities[/{id}]`,
+/// `POST /v1/mesh/services`), and a team's public face
 /// (`GET /v1/team/public`). Landing is the only way an entry here is ever meant
 /// to leave, and the ceiling moves to whatever is measured after it does — held
 /// on the count and not on slack, since a ceiling left high is room a later
@@ -311,8 +311,8 @@ const AHEAD: usize = 0;
 ///
 /// 64 -> 67 on @f9c56af2b (v8.5.1267): three NEW literal GETs, nothing that was
 /// decidable went blind. `GET /v1/agent/groups` sits under `/v1/agent`, whose
-/// control already answered 401; `GET /v1/channel/groups` and
-/// `GET /v1/channel/providers` sit under `/v1/channel`, a prefix new to the
+/// control already answered 401; `GET /v1/social/channel/groups` and
+/// `GET /v1/social/channel/providers` sit under `/v1/social/channel`, a prefix new to the
 /// document whose control answers 401 too (an auth wall before routing). Cloud's
 /// live table claims all three. They fall when those prefixes 404 an unwritten
 /// route for an anonymous caller.
@@ -324,8 +324,8 @@ const AHEAD: usize = 0;
 /// 0 absent, 161 products served). No previously decidable route went blind.
 /// 72 -> 76 on @323dbe6310 (v8.5.1501): four new literal GETs added under
 /// non-404 prefixes — `GET /v1/devices/usage` (`/v1/devices` 401),
-/// `GET /v1/network/publish` (`/v1/network` 401), and `GET /v1/review/reviews`,
-/// `GET /v1/review/sites` (`/v1/review` 503). No previously decidable route
+/// `GET /v1/mesh/publish` (`/v1/mesh` 401), and `GET /v1/commerce/review`,
+/// `GET /v1/commerce/review/sites` (`/v1/commerce/review` 503). No previously decidable route
 /// went blind (2960 total, 2879 present, 5 absent, 164 products served).
 const UNFALSIFIABLE: usize = 76;
 
@@ -1555,7 +1555,7 @@ fn gate(a: &Args, spec: &Value, spec_sha: &str, spec_ref: &str) {
         println!(
             "   Set EXCUSED = {} in src/bin/driftgate.rs. It is pinned so the number cannot move\n   \
              without somebody deciding it should: an exception nobody counts is how 21 served\n   \
-             /v1/deploy operations came to be reachable by nothing.",
+             /v1/cd operations came to be reachable by nothing.",
             excused.len()
         );
     } else if !excused.is_empty() {
@@ -1787,7 +1787,7 @@ mod tests {
     fn the_sweep_reads_the_routes_the_local_commands_send() {
         let local = sent(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"));
         for p in [
-            "/v1/compute/k8s/clusters",
+            "/v1/devices/k8s/clusters",
             "/v1/cd/applications",
             "/v1/devices",
         ] {

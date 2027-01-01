@@ -1,6 +1,6 @@
 //! Unified social & messaging channel and post management (`hanzo channels`, `hanzo connect`, `hanzo post`).
 //!
-//! Speaks natively to `/v1/channel`, `/v1/post`, and `/v1/autopost` on `api.hanzo.ai`
+//! Speaks natively to `/v1/social/channel`, `/v1/social/post`, and `/v1/autopost` on `api.hanzo.ai`
 //! through [`Seam`], sharing the active Hanzo IAM identity (`--as <org>` or `HANZO_API_KEY`)
 //! with every other cloud capability, with transparent fallback to `HANZO_POST_URL`
 //! (`https://post.hanzo.ai`) if the cloud gateway has not yet rolled a route.
@@ -210,7 +210,7 @@ pub enum PostCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Partially update a post's content, channel, schedule, status, or media (`PATCH /v1/post/{id}`)
+    /// Partially update a post's content, channel, schedule, status, or media (`PATCH /v1/social/post/{id}`)
     Update {
         /// Post ID
         id: String,
@@ -233,7 +233,7 @@ pub enum PostCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List connected publishing channels for `/v1/post` (`GET /v1/post/channels`)
+    /// List connected publishing channels for `/v1/social/post` (`GET /v1/social/post/channels`)
     Channels {
         /// Output raw JSON
         #[arg(long)]
@@ -361,7 +361,7 @@ pub async fn run_connect(cfg: &mut Config, args: ConnectArgs) -> Result<()> {
         body["returnUrl"] = Value::String(r.to_string());
     }
 
-    let data = request(cfg, Method::POST, "/v1/channel/connect", &[], Some(body)).await?;
+    let data = request(cfg, Method::POST, "/v1/social/channel/connect", &[], Some(body)).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -513,7 +513,7 @@ async fn list_channels(
     if let Some(p) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         query.push(format!("provider={p}"));
     }
-    let data = request(cfg, Method::GET, "/v1/channel", &query, None).await?;
+    let data = request(cfg, Method::GET, "/v1/social/channel", &query, None).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -589,7 +589,7 @@ async fn list_channels(
 }
 
 async fn list_groups(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let data = request(cfg, Method::GET, "/v1/channel/groups", &[], None).await?;
+    let data = request(cfg, Method::GET, "/v1/social/channel/groups", &[], None).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -633,7 +633,7 @@ async fn list_groups(cfg: &mut Config, as_json: bool) -> Result<()> {
 }
 
 async fn list_providers(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let data = request(cfg, Method::GET, "/v1/channel/providers", &[], None).await?;
+    let data = request(cfg, Method::GET, "/v1/social/channel/providers", &[], None).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -677,7 +677,7 @@ async fn list_providers(cfg: &mut Config, as_json: bool) -> Result<()> {
 }
 
 async fn set_group(cfg: &mut Config, id: &str, group: &str, as_json: bool) -> Result<()> {
-    let path = format!("/v1/channel/{}/group", id.trim());
+    let path = format!("/v1/social/channel/{}/group", id.trim());
     let data = request(
         cfg,
         Method::PUT,
@@ -700,7 +700,7 @@ async fn set_group(cfg: &mut Config, id: &str, group: &str, as_json: bool) -> Re
 }
 
 async fn channel_analytics(cfg: &mut Config, id: &str, days: u32, as_json: bool) -> Result<()> {
-    let path = format!("/v1/channel/{}/analytics", id.trim());
+    let path = format!("/v1/social/channel/{}/analytics", id.trim());
     let query = vec![format!("days={days}")];
     let data = request(cfg, Method::GET, &path, &query, None).await?;
     if as_json {
@@ -744,7 +744,7 @@ async fn channel_analytics(cfg: &mut Config, id: &str, days: u32, as_json: bool)
 }
 
 async fn disconnect_channel(cfg: &mut Config, id: &str) -> Result<()> {
-    let path = format!("/v1/channel/{}", id.trim());
+    let path = format!("/v1/social/channel/{}", id.trim());
     let _ = request(cfg, Method::DELETE, &path, &[], None).await?;
     println!("{} Disconnected channel `{}`.", "✓".green(), id.trim());
     Ok(())
@@ -773,7 +773,7 @@ async fn list_posts(
     if let Some(g) = group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         query.push(format!("group={g}"));
     }
-    let data = request(cfg, Method::GET, "/v1/post", &query, None).await?;
+    let data = request(cfg, Method::GET, "/v1/social/post", &query, None).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -875,7 +875,7 @@ async fn create_post(
     }) || (channels.is_empty() && accounts.is_empty() && group.is_some());
 
     if needs_lookup {
-        if let Ok(list_val) = request(cfg, Method::GET, "/v1/channel", &[], None).await {
+        if let Ok(list_val) = request(cfg, Method::GET, "/v1/social/channel", &[], None).await {
             let rows = list_val
                 .as_array()
                 .or_else(|| list_val.get("channels").and_then(Value::as_array))
@@ -978,7 +978,7 @@ async fn create_post(
         body["media"] = json!(media);
     }
 
-    let data = request(cfg, Method::POST, "/v1/post", &[], Some(body)).await?;
+    let data = request(cfg, Method::POST, "/v1/social/post", &[], Some(body)).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -1005,7 +1005,7 @@ async fn create_post(
 }
 
 async fn get_post(cfg: &mut Config, id: &str, as_json: bool) -> Result<()> {
-    let path = format!("/v1/post/{}", id.trim());
+    let path = format!("/v1/social/post/{}", id.trim());
     let data = request(cfg, Method::GET, &path, &[], None).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
@@ -1045,7 +1045,7 @@ async fn update_post(
     if body.is_empty() {
         bail!("pass at least one field to update (`--content`, `--channel`, `--status`, `--at`, or `--media`)");
     }
-    let path = format!("/v1/post/{}", id.trim());
+    let path = format!("/v1/social/post/{}", id.trim());
     let data = request(cfg, Method::PATCH, &path, &[], Some(Value::Object(body))).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
@@ -1056,7 +1056,7 @@ async fn update_post(
 }
 
 async fn list_post_channels(cfg: &mut Config, as_json: bool) -> Result<()> {
-    let data = request(cfg, Method::GET, "/v1/post/channels", &[], None).await?;
+    let data = request(cfg, Method::GET, "/v1/social/post/channels", &[], None).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -1081,7 +1081,7 @@ async fn list_post_channels(cfg: &mut Config, as_json: bool) -> Result<()> {
 }
 
 async fn publish_post(cfg: &mut Config, id: &str, as_json: bool) -> Result<()> {
-    let path = format!("/v1/post/{}/publish", id.trim());
+    let path = format!("/v1/social/post/{}/publish", id.trim());
     let data = request(cfg, Method::POST, &path, &[], Some(json!({}))).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&data)?);
@@ -1092,7 +1092,7 @@ async fn publish_post(cfg: &mut Config, id: &str, as_json: bool) -> Result<()> {
 }
 
 async fn post_analytics(cfg: &mut Config, id: &str, days: u32, as_json: bool) -> Result<()> {
-    let path = format!("/v1/post/{}/analytics", id.trim());
+    let path = format!("/v1/social/post/{}/analytics", id.trim());
     let query = vec![format!("days={days}")];
     let data = request(cfg, Method::GET, &path, &query, None).await?;
     println!("{}", serde_json::to_string_pretty(&data)?);
@@ -1101,7 +1101,7 @@ async fn post_analytics(cfg: &mut Config, id: &str, days: u32, as_json: bool) ->
 }
 
 async fn delete_post(cfg: &mut Config, id: &str) -> Result<()> {
-    let path = format!("/v1/post/{}", id.trim());
+    let path = format!("/v1/social/post/{}", id.trim());
     let _ = request(cfg, Method::DELETE, &path, &[], None).await?;
     println!("{} Deleted post `{}`.", "✓".green(), id.trim());
     Ok(())

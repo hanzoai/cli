@@ -45,11 +45,11 @@ pub const ALLOWED_LICENSES: &[&str] = &[
 pub enum DataCommands {
     /// Scan local files/dir, detect SPDX license, and record SHA-256 hashes in `.hanzo/data/manifest.json`
     Add(DataAddArgs),
-    /// Inspect local workspace manifest, path, or remote `/v1/dataset/{name}` (counts, size, SHA-256, licenses, decontam)
+    /// Inspect local workspace manifest, path, or remote `/v1/train/datasets/{name}` (counts, size, SHA-256, licenses, decontam)
     Inspect(DataInspectArgs),
     /// Verify SHA-256 integrity, SPDX license compliance, and 13-gram decontamination (fails closed on tamper or leak)
     Verify(DataVerifyArgs),
-    /// List locally registered datasets (or remote `/v1/dataset` with `--remote`)
+    /// List locally registered datasets (or remote `/v1/train/datasets` with `--remote`)
     List(DataListArgs),
     /// Filter a corpus against sealed benchmarks (inverted-index 13-gram + TF-IDF gate) and emit clean JSONL or proof report
     Filter(DataFilterArgs),
@@ -70,7 +70,7 @@ pub struct DataAddArgs {
     /// Optional exclusion manifest path for immediate decontam check
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Also register metadata remotely via `POST /v1/dataset`
+    /// Also register metadata remotely via `POST /v1/train/datasets`
     #[arg(long)]
     pub remote: bool,
     /// Emit raw JSON output
@@ -82,7 +82,7 @@ pub struct DataAddArgs {
 pub struct DataInspectArgs {
     /// Optional local path or dataset name (omitted inspects `.hanzo/data/manifest.json`)
     pub target: Option<String>,
-    /// Query remote `/v1/dataset/{name}` instead of local files/manifest
+    /// Query remote `/v1/train/datasets/{name}` instead of local files/manifest
     #[arg(long)]
     pub remote: bool,
     /// Emit raw JSON output
@@ -110,7 +110,7 @@ pub struct DataVerifyArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DataListArgs {
-    /// Query remote `GET /v1/dataset` instead of the local manifest
+    /// Query remote `GET /v1/train/datasets` instead of the local manifest
     #[arg(long)]
     pub remote: bool,
     /// Emit raw JSON output
@@ -732,7 +732,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 let _ = seam
                     .send_json(
                         Method::POST,
-                        "/v1/dataset",
+                        "/v1/train/datasets",
                         &[],
                         Some(body),
                         "register dataset",
@@ -764,7 +764,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow::anyhow!("dataset name is required with --remote"))?;
                 let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-                let path = format!("/v1/dataset/{}", enc(target));
+                let path = format!("/v1/train/datasets/{}", enc(target));
                 let val = seam
                     .send_json(Method::GET, &path, &[], None, "inspect dataset")
                     .await?;
@@ -1046,7 +1046,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             if args.remote {
                 let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
                 let val = seam
-                    .send_json(Method::GET, "/v1/dataset", &[], None, "list datasets")
+                    .send_json(Method::GET, "/v1/train/datasets", &[], None, "list datasets")
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&val)?);
                 return Ok(());

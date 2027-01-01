@@ -12,7 +12,7 @@ This exercises token login through stdin, identity, authenticated usage JSON, a 
 
 The steering check also starts a bounded read-only task, sends an instruction
 while it runs, follows the replacement session, and verifies its repository
-answer. It requires an API release serving `/v1/agent/coding/{session}/steer`.
+answer. It requires an API release serving `/v1/dev/runs/{session}/steer`.
 Both sessions have a 120-second execution budget. The test fails if the
 instruction is refused or the handoff never completes.
 

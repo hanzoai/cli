@@ -318,7 +318,7 @@ async fn send_endpoint_roundtrips_over_loopback_tcp() {
     let reply = send_endpoint_with_org(
         &ep,
         &Method::GET,
-        "/v1/dns/health",
+        "/v1/edge/dns/health",
         "tok-tcp",
         Some("hanzo"),
         None,
@@ -333,7 +333,7 @@ async fn send_endpoint_roundtrips_over_loopback_tcp() {
         "pure binary ZAP v2 must carry zero HTTP/1.1 strings"
     );
     let target = read_var(&req_frame, req_frame.len(), HEADER + REQ_TARGET).unwrap();
-    assert_eq!(target, b"/v1/dns/health");
+    assert_eq!(target, b"/v1/edge/dns/health");
 }
 
 #[test]

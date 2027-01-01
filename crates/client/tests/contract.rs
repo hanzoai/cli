@@ -400,7 +400,7 @@ async fn an_accepted_answer_is_not_a_hold() {
     let cloud = Client::over(stub, "hk-operator");
 
     let out = cloud
-        .call::<Value>(Method::POST, "/v1/deploy", None)
+        .call::<Value>(Method::POST, "/v1/cd", None)
         .await
         .unwrap();
     assert!(

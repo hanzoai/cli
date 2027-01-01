@@ -339,7 +339,7 @@ async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_p
 
     let (api_url, api_reqs) = spawn_mock_server(|_req| (200, None, json!({"ok": true}))).await;
 
-    // 1. Partial run (1 of 2 items) with --public MUST NOT call /v1/research/grants
+    // 1. Partial run (1 of 2 items) with --public MUST NOT call /v1/science/grants
     let mut partial_args = base_args();
     partial_args.manifest = Some(manifest_path.clone());
     partial_args.samples = Some(1);
@@ -363,7 +363,7 @@ async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_p
     {
         let reqs = api_reqs.lock().unwrap();
         let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["/v1/research/runs", "/v1/research/experiments"]);
+        assert_eq!(paths, vec!["/v1/science/runs", "/v1/science/experiments"]);
         assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(0));
     }
 
@@ -390,9 +390,9 @@ async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_p
         assert_eq!(
             paths,
             vec![
-                "/v1/research/runs",
-                "/v1/research/experiments",
-                "/v1/research/grants",
+                "/v1/science/runs",
+                "/v1/science/experiments",
+                "/v1/science/grants",
             ]
         );
         assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(0));
@@ -423,9 +423,9 @@ async fn submit_blocks_partial_and_unverified_publish_and_enforces_independent_p
         assert_eq!(
             paths,
             vec![
-                "/v1/research/runs",
-                "/v1/research/experiments",
-                "/v1/research/artifacts"
+                "/v1/science/runs",
+                "/v1/science/experiments",
+                "/v1/science/artifacts"
             ]
         );
         assert_eq!(reqs[1].body["attempts"].as_array().map(Vec::len), Some(2));
@@ -504,7 +504,7 @@ async fn outputs_are_opt_in_a_failed_write_keeps_the_run_and_a_failed_upload_kee
     })
     .await;
     let (api_url, api_reqs) = spawn_mock_server(|req| {
-        if req.path == "/v1/research/artifacts" {
+        if req.path == "/v1/science/artifacts" {
             (503, None, json!({"error": "down"}))
         } else {
             (200, None, json!({"ok": true}))
@@ -552,7 +552,7 @@ async fn outputs_are_opt_in_a_failed_write_keeps_the_run_and_a_failed_upload_kee
     assert_eq!(sub.raw_artifact_status, None);
     assert!(sub.raw_artifact_error.as_deref().unwrap().contains("503"));
     let reqs = api_reqs.lock().unwrap();
-    assert_eq!(reqs[0].path, "/v1/research/runs");
+    assert_eq!(reqs[0].path, "/v1/science/runs");
     assert_eq!(reqs[0].body["runs"][0]["seed"], 42);
 }
 

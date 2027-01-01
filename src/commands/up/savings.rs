@@ -3,7 +3,7 @@
 //!
 //! Two sources, read in the background and never added together:
 //!
-//! - **The cloud**: `GET /v1/usage/summary` for the org, over the selected range,
+//! - **The cloud**: `GET /v1/billing/usage/summary` for the org, over the selected range,
 //!   through the one authenticated seam. Read every ten seconds; it shows the fields
 //!   the cloud answers (`hanzo_gen::savings::Llm`) and says so when it answers none of
 //!   the cache fields. The linked provider accounts sit beside the org's
@@ -350,7 +350,7 @@ fn render_cloud(f: &mut Frame, area: Rect, b: &Board) {
     let block = panel(format!(" hanzo cloud · {range} "));
     let mut lines: Vec<Line> = Vec::new();
     match &b.cloud {
-        None => lines.push(Line::from(dim("  reading /v1/usage/summary…"))),
+        None => lines.push(Line::from(dim("  reading /v1/billing/usage/summary…"))),
         Some(Err(why)) if why == crate::commands::status::SIGNED_OUT => {
             lines.push(Line::from(bold(format!("  {why}"), Color::Yellow)));
             lines.push(Line::from(dim("  hanzo login")));
@@ -656,7 +656,7 @@ mod tests {
     fn what_did_not_answer_is_unavailable_never_zero() {
         let mut b = Board::default();
         let text = screen(&b);
-        assert!(text.contains("reading /v1/usage/summary"), "{text}");
+        assert!(text.contains("reading /v1/billing/usage/summary"), "{text}");
         assert!(text.contains("scanning 127.0.0.1:8787-8793"), "{text}");
 
         b.apply(Update::Cloud(Err("403 not authorized".into())));

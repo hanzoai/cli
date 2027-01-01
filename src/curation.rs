@@ -21,7 +21,7 @@
 //! A REASON THAT CANNOT BE FALSIFIED IS NOT A REASON — this table's second law,
 //! and the one that made the reasons DATA instead of comments. Half of it used to
 //! justify itself with "a local command owns this name", and two of those local
-//! commands had been deleted, so 21 served `/v1/deploy` operations and 4
+//! commands had been deleted, so 21 served `/v1/cd` operations and 4
 //! `/v1/agent` ones reached nobody while the list still called it a decision. Now
 //! [`Instead::Claimed`] and [`Instead::Under`] name a spelling `driftgate` RUNS,
 //! and an entry whose spelling stops resolving turns CI red. What is left over —
@@ -57,7 +57,7 @@ pub enum Instead {
     /// operations unreached, `why` says which and how many.
     Claimed(&'static str),
     /// Its operations mount in this command with their own nodes:
-    /// `/v1/benchmark/catalog` is `hanzo benchmarks catalog`.
+    /// `/v1/benchmarks/catalog` is `hanzo benchmarks catalog`.
     Moved(&'static str),
     /// Nothing reaches this surface. `why` says so plainly, in one sentence a
     /// person can act on.
@@ -78,13 +78,13 @@ pub const CURATED: &[Curated] = &[
     Curated {
         product: "benchmark",
         instead: Instead::Moved("benchmarks"),
-        why: "Benchmarks are one command, `hanzo benchmarks`, which holds the /v1/benchmark \
+        why: "Benchmarks are one command, `hanzo benchmarks`, which holds the /v1/benchmarks \
               operations beside the benchmarks that run on this machine.",
     },
     Curated {
         product: "link",
         instead: Instead::Under("auth"),
-        why: "/v1/link is the AI login manager's registry of the provider accounts signed in on each machine, \
+        why: "/v1/devices/link is the AI login manager's registry of the provider accounts signed in on each machine, \
               which are credentials, so they sit beside the others under `hanzo auth`; `hanzo link` is the \
               command that links the machine itself to Hanzo ZT.",
     },
@@ -97,8 +97,8 @@ pub const OMITTED: &[(&str, &str)] = &[
     // `hanzo ci runs list` is the one list of runs, and `hanzo build --cloud` and
     // `hanzo test --cloud` are how one starts.
     ("GET", "/v1/ci/runs"),
-    ("GET", "/v1/git/runs"),
-    ("POST", "/v1/git/runs"),
+    ("GET", "/v1/ci/runs"),
+    ("POST", "/v1/ci/runs"),
     // One run's record and log are read from /v1/git.
     ("GET", "/v1/ci/runs/{id}"),
     ("GET", "/v1/ci/runs/{id}/logs"),

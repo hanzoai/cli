@@ -51,7 +51,7 @@ pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
             let async_body = async_body(r, body)?;
             let seam = Seam::open(cfg, paths::DEFAULT_BRAND).await?;
             let reply = seam
-                .send(Method::POST, "/v1/agent/coding", &[], Some(async_body))
+                .send(Method::POST, "/v1/dev/runs", &[], Some(async_body))
                 .await?;
             let id = accepted_session(reply)?;
             println!("Agent run started: {id}");
@@ -72,7 +72,7 @@ pub async fn dispatch(cfg: &mut Config, resolved: Resolved) -> Result<()> {
 pub(super) fn async_body(r: &str, body: Option<Value>) -> Result<Value> {
     let mut obj = match body {
         Some(Value::Object(m)) => m,
-        Some(_) => bail!("--async needs a JSON object in --data (the /v1/agent/coding body)"),
+        Some(_) => bail!("--async needs a JSON object in --data (the /v1/dev/runs body)"),
         None => Map::new(),
     };
     if r.trim().is_empty() {
@@ -107,7 +107,7 @@ pub(super) fn accepted_session(Reply { status, body }: Reply) -> Result<String> 
         };
         let hint = auth_hint(status, &shown);
         return Err(HttpStatusError {
-            path: "/v1/agent/coding".to_string(),
+            path: "/v1/dev/runs".to_string(),
             status,
             detail: shown,
             hint,
@@ -115,7 +115,7 @@ pub(super) fn accepted_session(Reply { status, body }: Reply) -> Result<String> 
         .into());
     }
     if let Some(msg) = envelope_error(&body) {
-        bail!("/v1/agent/coding: {msg}");
+        bail!("/v1/dev/runs: {msg}");
     }
     let value = body.get("data").cloned().unwrap_or(body);
     let id = value.get("sessionId").and_then(Value::as_str).unwrap_or("");
@@ -871,7 +871,7 @@ impl Seam {
     }
 
     /// Send one request to an explicit HTTP origin (e.g. `https://post.hanzo.ai`
-    /// fallback while `/v1/channel` & `/v1/post` finish rolling onto `api.hanzo.ai`)
+    /// fallback while `/v1/social/channel` & `/v1/social/post` finish rolling onto `api.hanzo.ai`)
     /// carrying the exact same IAM bearer and `X-Org-Id` selection.
     pub(crate) async fn send_at(
         &self,
@@ -1389,7 +1389,7 @@ mod auth_hint_tests {
         );
         assert!(auth_hint(
             403,
-            "this token was delegated for model calls only; it may not reach POST /v1/agent/coding"
+            "this token was delegated for model calls only; it may not reach POST /v1/dev/runs"
         )
         .unwrap()
         .contains("HANZO_API_KEY"));
@@ -1449,7 +1449,7 @@ mod auth_hint_tests {
         // Request 1 uses tok-v1 from file (ignoring stale snapshot)
         seam.send_json(
             hanzo_client::Method::GET,
-            "/v1/research/runs",
+            "/v1/science/runs",
             &[],
             None,
             "first",
@@ -1464,7 +1464,7 @@ mod auth_hint_tests {
 
         seam.send_json(
             hanzo_client::Method::GET,
-            "/v1/research/runs",
+            "/v1/science/runs",
             &[],
             None,
             "second",
@@ -1477,7 +1477,7 @@ mod auth_hint_tests {
         assert!(seam
             .send_json(
                 hanzo_client::Method::GET,
-                "/v1/research/runs",
+                "/v1/science/runs",
                 &[],
                 None,
                 "third"
@@ -1548,7 +1548,7 @@ mod auth_hint_tests {
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let _ = stream.read(&mut buf).await;
-                    let body = r#"{"detail":"science: upstream /v1/research/runs returned HTTP 401"}"#;
+                    let body = r#"{"detail":"science: upstream /v1/science/runs returned HTTP 401"}"#;
                     let resp = format!(
                         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -1579,6 +1579,6 @@ mod auth_hint_tests {
             .expect("must preserve typed HttpStatusError in chain on 401");
         assert_eq!(http.status, 401);
         assert_eq!(http.path, "/v1/science/runs");
-        assert!(http.detail.contains("upstream /v1/research/runs"));
+        assert!(http.detail.contains("upstream /v1/science/runs"));
     }
 }

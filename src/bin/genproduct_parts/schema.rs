@@ -129,7 +129,7 @@ pub(super) struct Folded {
 }
 
 /// `multi` is the set of paths carrying MORE THAN ONE verb. A terminal noun
-/// normally becomes the command's verb (`GET /v1/websearch/search` →
+/// normally becomes the command's verb (`GET /v1/search/web/search` →
 /// `websearch search`), which is right for an address with one method and lossy
 /// for an address with several: every method folds to the same coordinate and all
 /// but one reach nobody. Those addresses take the `has_child` shape instead.

@@ -463,7 +463,7 @@ fn leaf_named_skipping(
     if is_agent_run(op) {
         // POST /v1/agent/{ref}/run is SYNCHRONOUS. A one-shot bot can hold that
         // request open past the gateway's timeout while the routed run keeps
-        // going. The async route is POST /v1/agent/coding, which answers 202 with
+        // going. The async route is POST /v1/dev/runs, which answers 202 with
         // a session id the existing `agent sessions` commands can poll. These
         // controls are mounted ONLY here: every other generated leaf keeps the
         // contract cloud's document declares.
@@ -710,7 +710,7 @@ fn data_arg() -> Arg {
 pub enum Submit {
     #[default]
     Sync,
-    /// Submit through `POST /v1/agent/coding`, print the session id, return.
+    /// Submit through `POST /v1/dev/runs`, print the session id, return.
     Async,
     /// Submit async, then poll the session until it ends or SECONDS elapse.
     Wait(u64),

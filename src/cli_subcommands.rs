@@ -83,7 +83,7 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Deploy a workload via `/v1/cd/deploy` or trigger rapid GitOps publish + sync + health wait + auto-rollback
+    /// Deploy a workload via `/v1/cd/apply` or trigger rapid GitOps publish + sync + health wait + auto-rollback
     Deploy(Box<commands::cd::DeployArgs>),
     /// Releases linked to CI builds, or one application's release history
     Releases {
@@ -760,7 +760,7 @@ pub(crate) enum ContributeCommands {
         /// Preferred pinned Zen model ID (e.g. `zenlm/zen8`)
         #[arg(long, value_name = "ID")]
         model_id: Option<String>,
-        /// Pinned 64-hex SHA-256 of the locally loaded Zen checkpoint (auto-resolved from `/v1/rlvr/status` if omitted)
+        /// Pinned 64-hex SHA-256 of the locally loaded Zen checkpoint (auto-resolved from `/v1/train/rlvr/status` if omitted)
         #[arg(long, value_name = "SHA256")]
         model_sha: Option<String>,
         /// Local loopback hanzo-engine URL (strictly `127.0.0.1` or `[::1]`)

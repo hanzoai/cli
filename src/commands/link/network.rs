@@ -1,8 +1,8 @@
-//! The org's Hanzo ZT network as cloud serves it (`/v1/network`): who is on it,
+//! The org's Hanzo ZT network as cloud serves it (`/v1/mesh`): who is on it,
 //! and what it publishes.
 //!
 //! Cloud owns the controller; this is the thin client. A caller is ON the network
-//! as its IAM subject — `POST /v1/network/identities` makes sure the identity
+//! as its IAM subject — `POST /v1/mesh/identities` makes sure the identity
 //! whose externalId is the token's `sub` exists, carrying the org's role — and the
 //! tunnel then signs in with that same token. A service is `<name>.<org>` on the
 //! fabric, answering at `<name>.<org>.zt`; hosting it takes the `<name>-host`
@@ -100,7 +100,7 @@ impl Caller {
 
     /// The org's published services.
     pub async fn services(&self) -> Result<Vec<Service>> {
-        let v = self.send(Method::GET, "/v1/network/services", None).await?;
+        let v = self.send(Method::GET, "/v1/mesh/services", None).await?;
         let list: ServiceList = serde_json::from_value(v).context("decode network services")?;
         Ok(list.services)
     }
@@ -109,7 +109,7 @@ impl Caller {
     /// caller's own for a member.
     pub async fn identities(&self) -> Result<Vec<NetIdentity>> {
         let v = self
-            .send(Method::GET, "/v1/network/identities", None)
+            .send(Method::GET, "/v1/mesh/identities", None)
             .await?;
         let list: IdentityList = serde_json::from_value(v).context("decode network identities")?;
         Ok(list.identities)
@@ -131,7 +131,7 @@ impl Caller {
             json!({ "roles": roles })
         };
         let v = self
-            .send(Method::POST, "/v1/network/identities", Some(body))
+            .send(Method::POST, "/v1/mesh/identities", Some(body))
             .await
             .map_err(|e| steward(e, "taking a role on the network", &self.org))?;
         serde_json::from_value(v).context("decode network identity")
@@ -142,7 +142,7 @@ impl Caller {
     pub async fn publish(&self, name: &str, host: &str, port: u16) -> Result<Published> {
         let body = json!({ "name": name, "host": host, "port": port });
         let v = self
-            .send(Method::POST, "/v1/network/services", Some(body))
+            .send(Method::POST, "/v1/mesh/services", Some(body))
             .await
             .map_err(|e| steward(e, "publishing a service", &self.org))?;
         serde_json::from_value(v).context("decode published service")
@@ -150,7 +150,7 @@ impl Caller {
 
     /// Take a published service off the org's network, by id.
     ///
-    /// `DELETE /v1/network/services/{id}` is served (cloud f4a951db74) and not yet
+    /// `DELETE /v1/mesh/services/{id}` is served (cloud f4a951db74) and not yet
     /// in the document `spec/cloud.json` pins, so the url is built from the origin
     /// rather than read by driftgate as a route that document declares.
     pub async fn unpublish(&self, id: &str) -> Result<()> {
@@ -159,7 +159,7 @@ impl Caller {
         }
         let request = self.request(
             Method::DELETE,
-            format!("{}/v1/network/services/{id}", self.api),
+            format!("{}/v1/mesh/services/{id}", self.api),
         );
         self.http
             .send(request)
@@ -338,7 +338,7 @@ pub(crate) mod tests {
 
     /// A canned control plane — one status and body for every request —
     /// hand-rolled over TCP, so no test-only HTTP dependency is pulled in. The
-    /// `/v1/network` tests here and `link`'s session tests both ask it.
+    /// `/v1/mesh` tests here and `link`'s session tests both ask it.
     pub(crate) struct Fake {
         pub(crate) base: String,
         seen: Arc<Mutex<Vec<Seen>>>,
@@ -437,7 +437,7 @@ pub(crate) mod tests {
         assert_eq!(caller("http://x", Some("zoo")).org, "zoo");
     }
 
-    /// The identity's wire shape: POST /v1/network/identities, the roles only
+    /// The identity's wire shape: POST /v1/mesh/identities, the roles only
     /// when there are some, the bearer, and `--as` as X-Org-Id.
     #[tokio::test]
     async fn ensure_sends_the_roles_and_decodes_the_identity() {
@@ -458,7 +458,7 @@ pub(crate) mod tests {
         let (method, path, auth, org, body) = fake.one();
         assert_eq!(
             (method.as_str(), path.as_str()),
-            ("POST", "/v1/network/identities")
+            ("POST", "/v1/mesh/identities")
         );
         assert_eq!(auth, format!("Bearer {}", token()));
         assert_eq!(org, "acme");
@@ -488,7 +488,7 @@ pub(crate) mod tests {
         let (method, path, _, _, body) = fake.one();
         assert_eq!(
             (method.as_str(), path.as_str()),
-            ("POST", "/v1/network/services")
+            ("POST", "/v1/mesh/services")
         );
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
@@ -523,7 +523,7 @@ pub(crate) mod tests {
             (s[0].id.as_str(), s[0].service.as_str()),
             ("s1", "web.acme")
         );
-        assert_eq!(fake.one().1, "/v1/network/services");
+        assert_eq!(fake.one().1, "/v1/mesh/services");
 
         let fake = Fake::serve(200, r#"{"identities":[]}"#).await;
         assert!(caller(&fake.base, None)
@@ -531,7 +531,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(fake.one().1, "/v1/network/identities");
+        assert_eq!(fake.one().1, "/v1/mesh/identities");
     }
 
     #[tokio::test]
@@ -544,7 +544,7 @@ pub(crate) mod tests {
         let (method, path, ..) = fake.one();
         assert_eq!(
             (method.as_str(), path.as_str()),
-            ("DELETE", "/v1/network/services/7OLM0dO4Y5VMsPoIuf2kST")
+            ("DELETE", "/v1/mesh/services/7OLM0dO4Y5VMsPoIuf2kST")
         );
 
         let fake = Fake::serve(403, r#"{"error":"not yours"}"#).await;

@@ -1,8 +1,8 @@
 //! `hanzo graph` — local Apple Personal Knowledge Graph (`~/Library/IntelligencePlatform`)
 //! reader, entity/kinship decoder, conversational state extractor, and cloud sync
-//! into `/v1/graph/{ontology,entity,apple,convo}`.
+//! into `/v1/knowledge/facts/{ontology,entity,apple,convo}`.
 //!
-//! Coexists with the generated `/v1/graph` cloud subcommands (`search`, `resolve`,
+//! Coexists with the generated `/v1/knowledge/facts` cloud subcommands (`search`, `resolve`,
 //! `neighbors`, `path`, `communities`, `answer`, `diff`, `derive`, `extract`,
 //! `ingest`, `erase`, `vocabulary`, `graphql`, `create`, `get`) via the collision
 //! law in `commands::product::augment`.
@@ -59,11 +59,11 @@ pub enum GraphCommands {
         /// Maximum number of triples to read from stable_graph (0 = all)
         #[arg(long, default_value_t = 5000)]
         limit: usize,
-        /// Emit the full decoded snapshot + `/v1/graph/apple` payload as JSON
+        /// Emit the full decoded snapshot + `/v1/knowledge/facts/apple` payload as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Read the local Apple Personal Knowledge Graph and sync it to `/v1/graph/apple`
+    /// Read the local Apple Personal Knowledge Graph and sync it to `/v1/knowledge/facts/apple`
     Sync {
         /// Path to the IntelligencePlatform directory (defaults to ~/Library/IntelligencePlatform)
         #[arg(long)]
@@ -77,7 +77,7 @@ pub enum GraphCommands {
         /// Maximum number of triples to sync per batch
         #[arg(long, default_value_t = 5000)]
         limit: usize,
-        /// Build and validate the `/v1/graph/apple` payload without sending it
+        /// Build and validate the `/v1/knowledge/facts/apple` payload without sending it
         #[arg(long)]
         dry_run: bool,
     },
@@ -111,7 +111,7 @@ pub enum GraphCommands {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Ingest an Apple Personal Knowledge Graph snapshot into `/v1/graph/apple`
+    /// Ingest an Apple Personal Knowledge Graph snapshot into `/v1/knowledge/facts/apple`
     Apple {
         /// Path to the IntelligencePlatform directory (defaults to ~/Library/IntelligencePlatform)
         #[arg(long)]
@@ -132,12 +132,12 @@ pub enum GraphCommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Extract entity state and relationship assertions from conversation turns (`/v1/graph/convo`)
+    /// Extract entity state and relationship assertions from conversation turns (`/v1/knowledge/facts/convo`)
     Convo {
         /// Utterance or dialogue text to extract entity state from
         #[arg(long, required_unless_present = "turns")]
         text: Option<String>,
-        /// Structured JSON turn objects (repeatable, or a JSON array) for `/v1/graph/convo`
+        /// Structured JSON turn objects (repeatable, or a JSON array) for `/v1/knowledge/facts/convo`
         #[arg(long)]
         turns: Vec<String>,
         /// Speaker entity identifier (defaults to "me")

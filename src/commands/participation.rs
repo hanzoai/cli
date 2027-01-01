@@ -4,7 +4,7 @@
 //! persistent ML-DSA-65 machine key (`commands::machines::host::machine_mldsa65_key_path`):
 //! - `hanzo network discover` — local hardware/accelerator/runtime capability probe
 //! - `hanzo network join` / `hanzo network leave` — signed ML-DSA-65 admission & revocation
-//!   against `/v1/network/mesh/nodes/{nodeId}` (defaulting to the `hanzo` org OSS/free-tier
+//!   against `/v1/mesh/cohort/{nodeId}` (defaulting to the `hanzo` org OSS/free-tier
 //!   community mesh: `trustTier=community`, `workloadTier=oss-free`)
 //! - `hanzo mine <start|stop|status>` — AI workload mining via `hanzod` `/v1/node/mine`
 //! - `hanzo proof <generate|verify|receipts>` — ML-DSA-65-signed metered compute
@@ -441,7 +441,7 @@ pub fn verify_admission(env: &AdmissionEnvelope) -> Result<()> {
 }
 
 /// Normalize hardware/user-supplied classes to canonical HIP-1473 execution classes
-/// (`desktop`, `server`, `gpu`, etc.) accepted by `PUT /v1/network/mesh/nodes/:nodeId`.
+/// (`desktop`, `server`, `gpu`, etc.) accepted by `PUT /v1/mesh/cohort/:nodeId`.
 pub fn normalize_mesh_execution_classes(raw_classes: &[String], os: &str) -> Vec<String> {
     let default_host_class = if matches!(os, "macos" | "windows") {
         "desktop"
@@ -493,7 +493,7 @@ fn sanitize_domain_segment(raw: &str) -> String {
 }
 
 /// Derive a non-empty HIP-1473 `failureDomain` (1..=128 chars) from an optional
-/// explicit domain, region, and hostname so `PUT /v1/network/mesh/nodes/:nodeId`
+/// explicit domain, region, and hostname so `PUT /v1/mesh/cohort/:nodeId`
 /// succeeds out of the box.
 pub fn derive_failure_domain(
     hostname: &str,
@@ -570,7 +570,7 @@ fn read_recorded_join_org(path: &Path) -> Option<String> {
     (!org.is_empty()).then(|| org.to_string())
 }
 
-/// Build the `PUT /v1/network/mesh/nodes/:nodeId` payload with normalized HIP-1473
+/// Build the `PUT /v1/mesh/cohort/:nodeId` payload with normalized HIP-1473
 /// execution classes, derived `failureDomain`, OSS/free-tier community defaults,
 /// and the signed ML-DSA-65 admission envelope.
 pub fn build_join_payload(
@@ -679,7 +679,7 @@ pub async fn join(
             anyhow!("not signed in — run `hanzo login` first (or pass `--dry-run`)")
         })?;
 
-    let route = format!("/v1/network/mesh/nodes/{}", envelope.node_id);
+    let route = format!("/v1/mesh/cohort/{}", envelope.node_id);
 
     if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {
         let reply = crate::zap::send_endpoint_with_org(
@@ -787,7 +787,7 @@ pub async fn leave(
     let target_org = resolve_leave_org(cfg.org.as_deref(), recorded_org.as_deref());
 
     let mut remote_revoked = false;
-    let route = format!("/v1/network/mesh/nodes/{node_id}");
+    let route = format!("/v1/mesh/cohort/{node_id}");
     if let Some((_id, tok)) = store::active_token(cfg, paths::DEFAULT_BRAND).await? {
         if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {
             let reply = crate::zap::send_endpoint_with_org(

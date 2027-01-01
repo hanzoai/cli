@@ -359,7 +359,7 @@ pub fn build_remote_bench_command(
 async fn try_record_cloud_receipt(cfg: &mut Config, receipt: &ModelBenchReceipt) -> Option<String> {
     let study_id = receipt.study_id.as_deref()?;
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await.ok()?;
-    let path = format!("/v1/research/studies/{study_id}/artifacts");
+    let path = format!("/v1/science/studies/{study_id}/artifacts");
     let body = json!({
         "kind": "benchmark_receipt",
         "schema": BENCH_RECEIPT_SCHEMA,

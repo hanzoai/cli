@@ -222,16 +222,16 @@ pub(super) async fn submit_report(
 
     let current = crate::iam::run_credential::current()?;
     let runs_resp = client
-        .post(format!("{api_base}/v1/research/runs"))
+        .post(format!("{api_base}/v1/science/runs"))
         .bearer_auth(current.as_deref().unwrap_or(token))
         .json(&runs_body)
         .send()
         .await
-        .context("POST /v1/research/runs failed")?;
+        .context("POST /v1/science/runs failed")?;
     let runs_status = runs_resp.status().as_u16();
     if !runs_resp.status().is_success() {
         let detail = runs_resp.text().await.unwrap_or_default();
-        bail!("POST /v1/research/runs returned HTTP {runs_status}: {detail}");
+        bail!("POST /v1/science/runs returned HTTP {runs_status}: {detail}");
     }
 
     // STRICT CONSENT SCOPE (b): raw sample outputs transmitted ONLY when `--share-raw` is set.
@@ -295,23 +295,23 @@ pub(super) async fn submit_report(
 
     let current = crate::iam::run_credential::current()?;
     let exp_resp = client
-        .post(format!("{api_base}/v1/research/experiments"))
+        .post(format!("{api_base}/v1/science/experiments"))
         .bearer_auth(current.as_deref().unwrap_or(token))
         .json(&exp_body)
         .send()
         .await
-        .context("POST /v1/research/experiments failed")?;
+        .context("POST /v1/science/experiments failed")?;
     let experiments_status = exp_resp.status().as_u16();
     if !exp_resp.status().is_success() {
         let detail = exp_resp.text().await.unwrap_or_default();
-        bail!("POST /v1/research/experiments returned HTTP {experiments_status}: {detail}");
+        bail!("POST /v1/science/experiments returned HTTP {experiments_status}: {detail}");
     }
 
     // STRICT CONSENT SCOPES (a) & (d): publish and trainable are independently gated on `/grants`.
     let grant_status = if can_publish || can_train {
         let current = crate::iam::run_credential::current()?;
         let grant_resp = client
-            .post(format!("{api_base}/v1/research/grants"))
+            .post(format!("{api_base}/v1/science/grants"))
             .bearer_auth(current.as_deref().unwrap_or(token))
             .json(&json!({
                 "id": report.run_id,
@@ -322,11 +322,11 @@ pub(super) async fn submit_report(
             }))
             .send()
             .await
-            .context("POST /v1/research/grants failed")?;
+            .context("POST /v1/science/grants failed")?;
         let code = grant_resp.status().as_u16();
         if !grant_resp.status().is_success() {
             let detail = grant_resp.text().await.unwrap_or_default();
-            bail!("POST /v1/research/grants returned HTTP {code}: {detail}");
+            bail!("POST /v1/science/grants returned HTTP {code}: {detail}");
         }
         Some(code)
     } else {
@@ -424,7 +424,7 @@ async fn upload_raw_outputs(
     use base64::Engine as _;
     let bytes = raw_jsonl(&report.raw_samples)?;
     let resp = client
-        .post(format!("{api_base}/v1/research/artifacts"))
+        .post(format!("{api_base}/v1/science/artifacts"))
         .bearer_auth(token)
         .json(&json!({
             "kind": "result",
@@ -434,11 +434,11 @@ async fn upload_raw_outputs(
         }))
         .send()
         .await
-        .context("POST /v1/research/artifacts failed")?;
+        .context("POST /v1/science/artifacts failed")?;
     let code = resp.status().as_u16();
     if !resp.status().is_success() {
         let detail = resp.text().await.unwrap_or_default();
-        bail!("POST /v1/research/artifacts returned HTTP {code}: {detail}");
+        bail!("POST /v1/science/artifacts returned HTTP {code}: {detail}");
     }
     Ok(code)
 }

@@ -1,5 +1,5 @@
 //! `hanzo science` — unified Hanzo Science CLI backed by `/v1/science`
-//! with graceful fallback to `/v1/research` and `/v1/benchmark`.
+//! with graceful fallback to `/v1/science` and `/v1/benchmarks`.
 //!
 //! Enforces epistemic discipline client-side and server-side:
 //! - Distinct `study_id` and `benchmark_id` (never conflating both from study)
@@ -260,17 +260,17 @@ pub enum ScienceCommand {
     },
     /// List recorded benchmark runs (`GET /v1/science/runs`)
     Runs(RunListArgs),
-    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/workflow/namespaces/<ns>/activities`)
+    /// List queued or running Science jobs, or cancel one with `jobs cancel ID` (`/v1/flows/engine/namespaces/<ns>/activities`)
     Jobs(JobsArgs),
     /// What an ID is: a run, a study or a job, and its record (resolves run -> study -> job)
     Status(StatusArgs),
-    /// The evidence ledger (`GET /v1/research/evidence`)
+    /// The evidence ledger (`GET /v1/science/evidence`)
     Ledger(LedgerArgs),
     /// Start, pre-register, or dispatch a science run (`hanzo science run <target>`)
     Run(Box<RunCreateArgs>),
-    /// Dispatch a managed Science job (`/v1/workflow/namespaces/<ns>/activities` or `/v1/research/dispatch`)
+    /// Dispatch a managed Science job (`/v1/flows/engine/namespaces/<ns>/activities` or `/v1/science/dispatch`)
     Dispatch(Box<DispatchJobArgs>),
-    /// Cancel a dispatched Science job (`POST /v1/research/dispatch/{id}/cancel`)
+    /// Cancel a dispatched Science job (`POST /v1/science/dispatch/{id}/cancel`)
     Cancel(CancelArgs),
     /// Compare two models/runs with paired McNemar & Wilson 95% CI (`/v1/science/compare`)
     Compare {
@@ -293,17 +293,17 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Render frontier gap vs SOTA across canonical benchmarks from `/v1/research/runs`
+    /// Render frontier gap vs SOTA across canonical benchmarks from `/v1/science/runs`
     Frontier(crate::commands::science_highlevel::FrontierArgs),
-    /// Render N-dimensional capability radar breakdown and dataset coverage from `/v1/research/runs`
+    /// Render N-dimensional capability radar breakdown and dataset coverage from `/v1/science/runs`
     Radar(crate::commands::science_highlevel::RadarArgs),
     /// Generate provenance-pinned scientific report with qualification tier, Wilson CI, and retracted exclusion
     Report(crate::commands::science_highlevel::ReportArgs),
-    /// Fetch pinned provenance from `/v1/research/runs/{id}` and replay with exact verification
+    /// Fetch pinned provenance from `/v1/science/runs/{id}` and replay with exact verification
     Reproduce(Box<crate::commands::science_highlevel::ReproduceArgs>),
     /// Fail-closed candidate promotion gate (`qualified_verified`, provenance verified, zero protected regression)
     Promote(crate::commands::science_highlevel::PromoteArgs),
-    /// Correlate and rank agent models & harnesses head-to-head (`GET /v1/science/correlate`, fallback `/v1/research/correlate`)
+    /// Correlate and rank agent models & harnesses head-to-head (`GET /v1/science/correlate`, fallback `/v1/science/correlate`)
     Correlate {
         #[arg(long = "experiment-group")]
         experiment_group: Option<String>,
@@ -328,7 +328,7 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Record an independent replication against a ResearchClaim (`POST /v1/research/claims/{id}/replicate`)
+    /// Record an independent replication against a ResearchClaim (`POST /v1/science/claims/{id}/replicate`)
     Replicate {
         /// Claim ID (`sha256:...`) to replicate
         #[arg(long = "claim")]
@@ -362,7 +362,7 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Publish a verified complete run via `/v1/science/publish` (fallback `/v1/research/grants`)
+    /// Publish a verified complete run via `/v1/science/publish` (fallback `/v1/science/grants`)
     Publish {
         #[arg(long)]
         study: Option<String>,
@@ -415,7 +415,7 @@ pub enum ScienceCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ArtifactsCommand {
-    /// Write one recorded artifact's bytes, exactly, to stdout or a file (`GET /v1/research/artifacts/{sha256}`)
+    /// Write one recorded artifact's bytes, exactly, to stdout or a file (`GET /v1/science/artifacts/{sha256}`)
     Get {
         /// Content hash, `sha256:<hex>` or bare hex
         sha256: String,
@@ -529,7 +529,7 @@ pub struct RunCreateArgs {
     /// Retry a previously dispatched run with a fresh idempotency key
     #[arg(long)]
     pub retry: bool,
-    /// Queue execution on Factory (/v1/task) or confined /v1/research/dispatch
+    /// Queue execution on Factory (/v1/task) or confined /v1/science/dispatch
     #[arg(long)]
     pub dispatch: bool,
     /// Managed dispatch job kind when dispatching under a confined credential (`build|test|train|bench`)
@@ -714,7 +714,7 @@ async fn record_science_operation_best_effort(seam: &Seam, rec: ScienceOperation
     body.insert("surface".into(), json!(rec.surface));
     body.insert(
         "upstreamRef".into(),
-        json!(format!("/v1/research/runs?id={rid}")),
+        json!(format!("/v1/science/runs?id={rid}")),
     );
     body.insert("runRef".into(), Value::Object(run_ref));
     body.insert("status".into(), json!(rec.status));
@@ -734,13 +734,13 @@ async fn record_science_operation_best_effort(seam: &Seam, rec: ScienceOperation
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DispatchJobArgs {
-    /// Workload kind (`build`, `test`, `train`, or `bench`) for `/v1/research/dispatch`
+    /// Workload kind (`build`, `test`, `train`, or `bench`) for `/v1/science/dispatch`
     #[arg(long, value_parser = ["build", "test", "train", "bench"])]
     pub kind: Option<String>,
-    /// Target repository (e.g. `hanzoai/cli`) for `/v1/research/dispatch`
+    /// Target repository (e.g. `hanzoai/cli`) for `/v1/science/dispatch`
     #[arg(long)]
     pub repo: Option<String>,
-    /// Git ref, branch, or commit SHA for `/v1/research/dispatch`
+    /// Git ref, branch, or commit SHA for `/v1/science/dispatch`
     #[arg(long = "ref")]
     pub git_ref: Option<String>,
     /// Command to execute inside the managed job
@@ -920,7 +920,7 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
 
 impl DispatchJobArgs {
     /// Returns true when this invocation targets the shared cloud GPU queue
-    /// (`/v1/workflow/namespaces/<ns>/activities`) instead of `/v1/research/dispatch`.
+    /// (`/v1/flows/engine/namespaces/<ns>/activities`) instead of `/v1/science/dispatch`.
     pub fn uses_gpu_queue(&self) -> bool {
         let has_queue_flags = self.target.is_some()
             || self.backend.is_some()
@@ -1104,7 +1104,7 @@ pub fn validate_dispatch_id(id: &str) -> Result<&str> {
 pub fn parse_dispatch_receipt(val: &Value) -> Result<ResearchDispatchReceipt> {
     let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(val);
     let receipt: ResearchDispatchReceipt = serde_json::from_value(payload.clone())
-        .context("invalid /v1/research/dispatch response")?;
+        .context("invalid /v1/science/dispatch response")?;
     if receipt.id.trim().is_empty() {
         bail!("research dispatch failed closed: response missing dispatch id");
     }
@@ -1117,7 +1117,7 @@ pub fn parse_dispatch_receipt(val: &Value) -> Result<ResearchDispatchReceipt> {
     Ok(receipt)
 }
 
-/// Dispatch a narrowly authorized managed Science job through `POST /v1/research/dispatch`.
+/// Dispatch a narrowly authorized managed Science job through `POST /v1/science/dispatch`.
 /// Always re-reads `HANZO_API_KEY_FILE` via `Seam::current_token()` (failing closed if
 /// missing/empty) and never claims success without both `scheduler_id` and `ledger_receipt_id`.
 pub(crate) async fn dispatch_research_job(
@@ -1129,7 +1129,7 @@ pub(crate) async fn dispatch_research_job(
     let val = seam
         .send_json(
             Method::POST,
-            "/v1/research/dispatch",
+            "/v1/science/dispatch",
             &[],
             Some(body),
             "dispatch managed science job",
@@ -1138,10 +1138,10 @@ pub(crate) async fn dispatch_research_job(
     parse_dispatch_receipt(&val)
 }
 
-/// Cancel a dispatched Science job via `POST /v1/research/dispatch/{id}/cancel`.
+/// Cancel a dispatched Science job via `POST /v1/science/dispatch/{id}/cancel`.
 pub(crate) async fn cancel_research_dispatch(seam: &Seam, id: &str) -> Result<Value> {
     let id = validate_dispatch_id(id)?;
-    let path = format!("/v1/research/dispatch/{}/cancel", enc(id));
+    let path = format!("/v1/science/dispatch/{}/cancel", enc(id));
     seam.send_json(
         Method::POST,
         &path,
@@ -1208,11 +1208,11 @@ pub fn is_science_unavailable_error(err: &anyhow::Error) -> bool {
 }
 
 /// True when the `/v1/science/*` composition endpoint failed with HTTP 401
-/// specifically because its server-side proxy to upstream `/v1/research/*`
-/// dropped caller credentials (e.g. `"science: upstream /v1/research/...
+/// specifically because its server-side proxy to upstream `/v1/science/*`
+/// dropped caller credentials (e.g. `"science: upstream /v1/science/...
 /// returned HTTP 401: ..."`).
 ///
-/// Falling back to direct `/v1/research/*` with the exact same bearer token
+/// Falling back to direct `/v1/science/*` with the exact same bearer token
 /// (never switching identities) succeeds for authenticated callers and still
 /// fails closed with 401 when the credential itself is invalid.
 pub(crate) fn is_science_upstream_proxy_auth_error(err: &anyhow::Error) -> bool {
@@ -1221,7 +1221,7 @@ pub(crate) fn is_science_upstream_proxy_auth_error(err: &anyhow::Error) -> bool 
             return false;
         }
         let lower = e.detail.to_ascii_lowercase();
-        lower.contains("upstream /v1/research") && lower.contains("401")
+        lower.contains("upstream /v1/science") && lower.contains("401")
     })
 }
 
@@ -1231,7 +1231,7 @@ pub(crate) fn should_fallback_science_error(token: &str, err: &anyhow::Error) ->
 }
 
 /// Fail-closed local reconciliation used when falling back from `/v1/science/review`
-/// to raw `GET /v1/research/runs`.
+/// to raw `GET /v1/science/runs`.
 pub fn reconcile_runs_locally(
     study_id: &str,
     candidate_id: &str,
@@ -1364,7 +1364,7 @@ fn encode_query(pairs: &[(String, String)]) -> Vec<String> {
 // The claim is an unverified routing hint only. Cloud verifies the actual bearer
 // and enforces the canonical route. Never retry a 401/403 with another identity.
 fn confined_science_route(token: &str, path: &str) -> bool {
-    if path != "/v1/research" && !path.starts_with("/v1/research/") {
+    if path != "/v1/science" && !path.starts_with("/v1/science/") {
         return false;
     }
     token
@@ -3624,7 +3624,7 @@ async fn wait_gpu_job(
     }
 }
 
-/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/workflow/namespaces/<ns>/activities`.
+/// Orchestrate busy-aware shared cloud GPU queue dispatch through `/v1/flows/engine/namespaces/<ns>/activities`.
 pub(crate) async fn dispatch_gpu_queue(
     seam: &Seam,
     opts: &GpuQueueDispatchOptions,
@@ -3889,7 +3889,7 @@ async fn lookup_item_with_research_fallback(
             }
             // `/v1/science/*` may return HTTP 200 for a separate store (e.g.
             // science studies vs research studies) or omit query filtering;
-            // query `/v1/research/*` directly when not already confined to it.
+            // query `/v1/science/*` directly when not already confined to it.
             if !confined {
                 let fq = encode_query(&q);
                 match seam
@@ -3933,7 +3933,7 @@ pub(crate) async fn lookup_status(
     if let Some(found) = lookup_item_with_research_fallback(
         seam,
         "/v1/science/runs",
-        "/v1/research/runs",
+        "/v1/science/runs",
         id,
         &["data", "runs"],
         "lookup science run status",
@@ -3946,7 +3946,7 @@ pub(crate) async fn lookup_status(
     if let Some(found) = lookup_item_with_research_fallback(
         seam,
         "/v1/science/studies",
-        "/v1/research/studies",
+        "/v1/science/studies",
         id,
         &["data", "studies"],
         "lookup science study status",
@@ -4031,7 +4031,7 @@ fn write_artifact_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 pub async fn fetch_artifact(seam: &Seam, sha256: &str) -> Result<Vec<u8>> {
     let want = artifact_digest_of(sha256)?;
     let (status, bytes) = seam
-        .fetch_bytes(&format!("/v1/research/artifacts/{}", enc(&want)))
+        .fetch_bytes(&format!("/v1/science/artifacts/{}", enc(&want)))
         .await?;
     if status == 401 {
         bail!(
@@ -4212,7 +4212,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science",
                 &[],
                 None,
-                "/v1/research",
+                "/v1/science",
                 &[],
                 None,
                 "fetch Hanzo Science manifest",
@@ -4258,7 +4258,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science/studies",
                 &q,
                 None,
-                "/v1/research/studies",
+                "/v1/science/studies",
                 &q,
                 None,
                 "list science studies",
@@ -4277,7 +4277,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science/hypotheses",
                 &q,
                 None,
-                "/v1/research/hypotheses",
+                "/v1/science/hypotheses",
                 &q,
                 None,
                 "list science hypotheses",
@@ -4292,7 +4292,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     let val = seam
                         .send_json(
                             Method::GET,
-                            "/v1/research/standard",
+                            "/v1/science/standard",
                             &[],
                             None,
                             "fetch HIP-1400 science protocol conformance manifest",
@@ -4350,7 +4350,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science/runs",
                 &q,
                 None,
-                "/v1/research/runs",
+                "/v1/science/runs",
                 &q,
                 None,
                 "list science runs",
@@ -4588,14 +4588,14 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             let candidate_opt = non_empty_opt(candidate);
             if dispatch {
                 let live_token = seam.current_token()?;
-                if confined_science_route(&live_token, "/v1/research/dispatch") {
+                if confined_science_route(&live_token, "/v1/science/dispatch") {
                     let cmd = command
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
                             anyhow::anyhow!(
-                                "--command is required when dispatching a confined science run via /v1/research/dispatch"
+                                "--command is required when dispatching a confined science run via /v1/science/dispatch"
                             )
                         })?
                         .to_string();
@@ -4682,7 +4682,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science/runs",
                 &[],
                 Some(science_body),
-                "/v1/research/runs",
+                "/v1/science/runs",
                 &[],
                 Some(fallback_body),
                 "record or dispatch science run",
@@ -4743,7 +4743,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             let val = seam
                 .send_json(
                     Method::GET,
-                    "/v1/research/evidence",
+                    "/v1/science/evidence",
                     &[],
                     None,
                     "read the evidence ledger",
@@ -4865,7 +4865,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science/correlate",
                 &q,
                 None,
-                "/v1/research/correlate",
+                "/v1/science/correlate",
                 &q,
                 None,
                 "correlate cross-agent science runs",
@@ -4880,7 +4880,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             agreed,
             json,
         }) => {
-            let path = format!("/v1/research/claims/{}/replicate", enc(claim_id.trim()));
+            let path = format!("/v1/science/claims/{}/replicate", enc(claim_id.trim()));
             let body = json!({
                 "run_id": run_id,
                 "value": value,
@@ -4919,11 +4919,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "action": action,
             });
             let live_token = seam.current_token()?;
-            let val = if confined_science_route(&live_token, "/v1/research/runs") {
+            let val = if confined_science_route(&live_token, "/v1/science/runs") {
                 let raw = seam
                     .send_json(
                         Method::GET,
-                        "/v1/research/runs",
+                        "/v1/science/runs",
                         &[format!("study={}", enc(&study))],
                         None,
                         "fetch study runs for local fail-closed reconciliation",
@@ -4953,7 +4953,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         let raw = seam
                             .send_json(
                                 Method::GET,
-                                "/v1/research/runs",
+                                "/v1/science/runs",
                                 &[format!("study={}", enc(&study))],
                                 None,
                                 "fetch study runs for local fail-closed reconciliation",
@@ -4997,7 +4997,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "/v1/science/publish",
                 &[],
                 Some(science_body),
-                "/v1/research/grants",
+                "/v1/science/grants",
                 &[],
                 Some(fallback_body),
                 "publish science run",
@@ -5276,11 +5276,11 @@ mod tests {
             "header.{}.sig",
             URL_SAFE_NO_PAD.encode(br#"{"scope":"ai:inference research workflow:gpu"}"#)
         );
-        assert!(confined_science_route(&bearer, "/v1/research"));
-        assert!(confined_science_route(&bearer, "/v1/research/runs"));
-        assert!(confined_science_route(&bearer, "/v1/research/dispatch"));
-        assert!(!confined_science_route(&bearer, "/v1/benchmark/compare"));
-        assert!(!confined_science_route("sk-key", "/v1/research/runs"));
+        assert!(confined_science_route(&bearer, "/v1/science"));
+        assert!(confined_science_route(&bearer, "/v1/science/runs"));
+        assert!(confined_science_route(&bearer, "/v1/science/dispatch"));
+        assert!(!confined_science_route(&bearer, "/v1/benchmarks/compare"));
+        assert!(!confined_science_route("sk-key", "/v1/science/runs"));
     }
 
     #[derive(Debug, Clone)]
@@ -5417,7 +5417,7 @@ mod tests {
         let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count_bg = std::sync::Arc::clone(&call_count);
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
-            if req.method == "POST" && req.path == "/v1/research/dispatch" {
+            if req.method == "POST" && req.path == "/v1/science/dispatch" {
                 let n = count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if req.body.get("idempotency_key").and_then(Value::as_str)
                     == Some("idem-missing-sched")
@@ -5465,7 +5465,7 @@ mod tests {
                     }),
                 );
             }
-            if req.method == "POST" && req.path == "/v1/research/dispatch/disp-001/cancel" {
+            if req.method == "POST" && req.path == "/v1/science/dispatch/disp-001/cancel" {
                 return (
                     200,
                     json!({
@@ -5507,7 +5507,7 @@ mod tests {
             let log = reqs.lock().unwrap();
             assert_eq!(log.len(), 1);
             assert_eq!(log[0].method, "POST");
-            assert_eq!(log[0].path, "/v1/research/dispatch");
+            assert_eq!(log[0].path, "/v1/science/dispatch");
             assert_eq!(
                 log[0].authorization.as_deref(),
                 Some(format!("Bearer {confined_jwt_v1}").as_str())
@@ -5555,14 +5555,14 @@ mod tests {
         let err = dispatch_research_job(&seam, &bad_rcpt).await.unwrap_err();
         assert!(err.to_string().contains("ledger_receipt_id"), "{err}");
 
-        // 4. Cancel command posts to /v1/research/dispatch/{id}/cancel with fresh rotated token
+        // 4. Cancel command posts to /v1/science/dispatch/{id}/cancel with fresh rotated token
         let cancelled = cancel_research_dispatch(&seam, "disp-001").await.unwrap();
         assert_eq!(cancelled["status"], json!("cancelled"));
         {
             let log = reqs.lock().unwrap();
             let last = log.last().unwrap();
             assert_eq!(last.method, "POST");
-            assert_eq!(last.path, "/v1/research/dispatch/disp-001/cancel");
+            assert_eq!(last.path, "/v1/science/dispatch/disp-001/cancel");
             assert_eq!(
                 last.authorization.as_deref(),
                 Some(format!("Bearer {confined_jwt_v2}").as_str())
@@ -5588,13 +5588,13 @@ mod tests {
         std::fs::write(&cred_file, &confined_jwt).unwrap();
 
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| match req.path.as_str() {
-            "/v1/research/runs" => (200, json!({"data": [{"id": "r1"}]})),
+            "/v1/science/runs" => (200, json!({"data": [{"id": "r1"}]})),
             "/v1/science/runs" => (403, json!({"error": "forbidden: not a 404"})),
             _ => (404, json!({"error": "not found"})),
         })
         .await;
 
-        // Confined token skips /v1/science/runs and goes straight to /v1/research/runs
+        // Confined token skips /v1/science/runs and goes straight to /v1/science/runs
         let confined_seam =
             Seam::for_http_test(&base_url, "unused", None).with_credential_file(&cred_file);
         let val = send_with_fallback(
@@ -5603,7 +5603,7 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/research/runs",
+            "/v1/science/runs",
             &[],
             None,
             "list runs",
@@ -5612,9 +5612,9 @@ mod tests {
         .unwrap();
         assert_eq!(val["data"][0]["id"], json!("r1"));
         assert_eq!(reqs.lock().unwrap().len(), 1);
-        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/research/runs");
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/runs");
 
-        // Non-confined token hitting 403 on /v1/science/runs MUST NOT fall back to /v1/research/runs
+        // Non-confined token hitting 403 on /v1/science/runs MUST NOT fall back to /v1/science/runs
         reqs.lock().unwrap().clear();
         let normal_seam = Seam::for_http_test(&base_url, "normal-personal-token", None);
         let err = send_with_fallback(
@@ -5623,7 +5623,7 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/research/runs",
+            "/v1/science/runs",
             &[],
             None,
             "list runs",
@@ -5644,13 +5644,13 @@ mod tests {
             "/v1/science/runs" => (
                 401,
                 json!({
-                    "detail": "science: upstream /v1/research/runs?limit=3&project=default returned HTTP 401: {\"detail\":\"a validated principal is required: send Authorization: Bearer <API key>\",\"status\":401,\"title\":\"Unauthorized\",\"type\":\"about:blank\"}",
+                    "detail": "science: upstream /v1/science/runs?limit=3&project=default returned HTTP 401: {\"detail\":\"a validated principal is required: send Authorization: Bearer <API key>\",\"status\":401,\"title\":\"Unauthorized\",\"type\":\"about:blank\"}",
                     "status": 401,
                     "title": "Unauthorized",
                     "type": "about:blank"
                 }),
             ),
-            "/v1/research/runs" => (200, json!({"data": [{"id": "run-live-1"}]})),
+            "/v1/science/runs" => (200, json!({"data": [{"id": "run-live-1"}]})),
             _ => (404, json!({"error": "not found"})),
         })
         .await;
@@ -5662,19 +5662,19 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/research/runs",
+            "/v1/science/runs",
             &[],
             None,
             "list science runs",
         )
         .await
-        .expect("should fall back to /v1/research/runs on upstream proxy 401");
+        .expect("should fall back to /v1/science/runs on upstream proxy 401");
         assert_eq!(val["data"][0]["id"], json!("run-live-1"));
 
         let log = reqs.lock().unwrap();
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].path, "/v1/science/runs");
-        assert_eq!(log[1].path, "/v1/research/runs");
+        assert_eq!(log[1].path, "/v1/science/runs");
         assert_eq!(log[0].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
         assert_eq!(log[1].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
         assert_eq!(log[0].org.as_deref(), Some("hanzo"));
@@ -5695,12 +5695,12 @@ mod tests {
             "/v1/science/correlate" => (
                 401,
                 json!({
-                    "detail": "science: upstream /v1/research/correlate returned HTTP 401: {\"detail\":\"a validated principal is required\"}",
+                    "detail": "science: upstream /v1/science/correlate returned HTTP 401: {\"detail\":\"a validated principal is required\"}",
                     "status": 401,
                     "title": "Unauthorized"
                 }),
             ),
-            "/v1/research/runs" | "/v1/research/correlate" => {
+            "/v1/science/runs" | "/v1/science/correlate" => {
                 (200, json!({"data": [{"id": "should-not-hit"}]}))
             }
             _ => (404, json!({"error": "not found"})),
@@ -5715,7 +5715,7 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/research/runs",
+            "/v1/science/runs",
             &[],
             None,
             "list science runs",
@@ -5741,7 +5741,7 @@ mod tests {
             "/v1/science/correlate",
             &[],
             None,
-            "/v1/research/correlate",
+            "/v1/science/correlate",
             &[],
             None,
             "correlate scientist attribution",
@@ -5940,7 +5940,7 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => (
+                ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") => (
                     200,
                     json!({
                         "activities": [
@@ -5950,7 +5950,7 @@ mod tests {
                         ]
                     }),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
+                ("GET", "/v1/flows/engine/namespaces/gpu-jobs/activities/job-1/run-sched-1") => (
                     200,
                     json!({
                         "activityId": "job-1",
@@ -5959,29 +5959,29 @@ mod tests {
                         "taskQueue": "gpu:evo"
                     }),
                 ),
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
+                ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities/job-1/run-sched-1/cancel") => (
                     200,
                     json!({"activityId": "job-1", "runId": "run-sched-1", "canceled": true}),
                 ),
                 ("GET", "/v1/science/runs?id=run-hit") => (
                     200,
-                    json!({"source": "/v1/research/runs", "upstream": {"data": [{"id": "run-hit", "status": "complete"}]}}),
+                    json!({"source": "/v1/science/runs", "upstream": {"data": [{"id": "run-hit", "status": "complete"}]}}),
                 ),
                 ("GET", "/v1/science/runs?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/research/runs?id=study-hit") => (200, json!({"data": []})),
+                ("GET", "/v1/science/runs?id=study-hit") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/research/studies?id=study-hit") => (
+                ("GET", "/v1/science/studies?id=study-hit") => (
                     200,
                     json!({"data": [{"id": "study-hit", "title": "Study Hit"}]}),
                 ),
                 ("GET", "/v1/science/runs?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/research/runs?id=job-1") => (200, json!({"data": []})),
+                ("GET", "/v1/science/runs?id=job-1") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/research/studies?id=job-1") => (200, json!({"data": []})),
+                ("GET", "/v1/science/studies?id=job-1") => (200, json!({"data": []})),
                 ("GET", "/v1/science/runs?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/research/runs?id=missing-id") => (200, json!({"data": []})),
+                ("GET", "/v1/science/runs?id=missing-id") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/research/studies?id=missing-id") => (200, json!({"data": []})),
+                ("GET", "/v1/science/studies?id=missing-id") => (200, json!({"data": []})),
                 _ => (404, json!({"error": "not found"})),
             }
         })
@@ -6063,7 +6063,7 @@ mod tests {
 
     #[test]
     fn parses_gpu_queue_dispatch_flags_and_routing() {
-        // 1. Existing /v1/research/dispatch path stays selected when --kind/--repo given without queue flags
+        // 1. Existing /v1/science/dispatch path stays selected when --kind/--repo given without queue flags
         let legacy = TestCli::try_parse_from([
             "hanzo",
             "dispatch",
@@ -6281,10 +6281,10 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") => {
                     (200, json!({"activities": []}))
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
                         "activityId": req.body["activityId"],
@@ -6324,7 +6324,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].path, "/v1/workflow/namespaces/gpu-jobs/activities");
+        assert_eq!(posts[0].path, "/v1/flows/engine/namespaces/gpu-jobs/activities");
         assert_eq!(posts[0].body["taskQueue"], json!("gpu:dgx"));
         assert_eq!(posts[0].body["type"], json!("research.bench"));
         assert_eq!(
@@ -6384,13 +6384,13 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") => {
                     let vals: Vec<Value> = store_bg.lock().unwrap().values().cloned().collect();
                     (200, json!({"activities": vals}))
                 }
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") => {
+                ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities/") => {
                     let tail = p
-                        .strip_prefix("/v1/workflow/namespaces/gpu-jobs/activities/")
+                        .strip_prefix("/v1/flows/engine/namespaces/gpu-jobs/activities/")
                         .unwrap_or("");
                     let aid = tail.split('/').next().unwrap_or("");
                     if let Some(existing) = store_bg.lock().unwrap().get(aid).cloned() {
@@ -6399,7 +6399,7 @@ mod tests {
                         (404, json!({"error": "not found"}))
                     }
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities") => {
                     let aid = req.body["activityId"].as_str().unwrap_or("").to_string();
                     let rid = req.body["runId"].as_str().unwrap_or(&aid).to_string();
                     let saved = json!({
@@ -6609,11 +6609,11 @@ mod tests {
                         ),
                         ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
                         ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
+                            if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") =>
                         {
                             (200, json!({"activities": []}))
                         }
-                        ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => {
+                        ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities") => {
                             let jid = body["activityId"].as_str().unwrap_or("").to_string();
                             *saved_id.lock().unwrap() = jid.clone();
                             (
@@ -6628,7 +6628,7 @@ mod tests {
                             )
                         }
                         ("GET", p)
-                            if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities/") =>
+                            if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities/") =>
                         {
                             let jid = saved_id.lock().unwrap().clone();
                             if jid.is_empty() {
@@ -6750,10 +6750,10 @@ mod tests {
                     }),
                 ),
                 ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
-                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                ("GET", p) if p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") => {
                     (200, json!({"activities": []}))
                 }
-                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities") => (
                     200,
                     json!({
                         "activityId": req.body["activityId"],
@@ -6786,7 +6786,7 @@ mod tests {
         let log = reqs.lock().unwrap();
         let wf_post = log
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
+            .find(|r| r.method == "POST" && r.path == "/v1/flows/engine/namespaces/gpu-jobs/activities")
             .expect("workflow post");
         assert_eq!(wf_post.body["input"]["agent_model"], json!("claude-opus-4-6"));
         assert_eq!(wf_post.body["input"]["agent_harness"], json!("antigravity"));

@@ -180,9 +180,9 @@ is an AI coding session (Hanzo MCP attached, routed + streamed to cloud when sig
 Creative media & Hyperframe composite graphics sit under `hanzo frame generations` (`POST /v1/frame/generations`, `aiFrameGenerate`) and `hanzo frame edits` (`POST /v1/frame/edits`, `aiFrameEdit`), alongside `hanzo images generations` (`iro`, `qwen-image`, `qwen-image-edit`, `z-image-turbo`, `flux-3`) and `hanzo videos generations` (`koma`).
 
 **The fleet job queue is `hanzo science jobs|machines|dispatch`** (and `science cancel`): the engine's
-`/v1/workflow/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
+`/v1/flows/engine/namespaces/gpu-jobs` routes, one way, the same verbs as the MCP `research` tool. `hanzo research
 artifacts get <sha256>` (`commands/research.rs`) writes a recorded artifact's bytes exactly, checked against the
-hash that named them; the collision law mounts every generated `/v1/research` operation beside it.
+hash that named them; the collision law mounts every generated `/v1/science` operation beside it.
 
 **THE ROOT PAGE IS A PROJECTION OF THE PARSER, and it may not keep a list.**
 `commands/man.rs` held two hand-written tables of commands beside the generated
@@ -463,7 +463,7 @@ every 2s by `gen:src/sample.rs` `Sampler`, siblings from `GET /v1/agent/targets`
 same heartbeat platform.hanzo.ai `/platform/computers` draws), the names from
 `GET /v1/devices` (a record carries no reading, so a record nothing reported is
 os/arch, accelerator + last seen and `—` elsewhere; one row per record),
-networks from `GET /v1/network`, accounts from the identities that are signed in
+networks from `GET /v1/mesh`, accounts from the identities that are signed in
 (`store::live`: a credential held that can still speak, never one the index merely
 remembers; a read the cloud answers 401 is `signed out — sign in`, `status::SIGNED_OUT`,
 and the refused identity leaves the list); k3s nodes fill in the
@@ -533,7 +533,7 @@ run is the tool's own screen and reports nothing. *Listed price* is those tokens
 `prices.ts`): an estimate, `$0.00` for a model the list marks `free`, no dollars for a
 model it does not name. Claude counts cache tokens
 apart from input and dev/codex inside it (`Tally`, `Ended.apart`). *Metered* is
-`GET /v1/usage/summary?range=custom&start&end` for the session window, asked only
+`GET /v1/billing/usage/summary?range=custom&start&end` for the session window, asked only
 for a routed run that reported nothing, and labelled org-wide (it includes other
 sessions) and possibly lagging. A run on the backend's own account (the default, no `--metered`;
 Cursor, Antigravity: `resolve_routing` always `Inherit` for those two, and
@@ -587,14 +587,14 @@ hanzo link folders                           this machine's granted folders
 --token-command CMD                          any of the network verbs as a machine's own IAM client
 ```
 
-- **A caller is on the fabric AS ITS IAM SUBJECT.** Cloud (`/v1/network`) ensures the
+- **A caller is on the fabric AS ITS IAM SUBJECT.** Cloud (`/v1/mesh`) ensures the
   identity whose externalId is the token's `sub`; the tunnel signs in with the same
   token via `zt tunnel … --token-command CMD`. zt runs CMD WITHOUT a shell and splits
   it on whitespace, so `network::run_token_command` does exactly that. Default CMD is
   this binary's `auth token` (`--as ORG` carried). A person's identity is one per
   subject, shared by all their machines; only a machine client is per machine.
-- **Publish, then role.** `POST /v1/network/services {name,host,port}` → `<name>.<org>`,
-  `<name>.<org>.zt`; then `POST /v1/network/identities {roles:["<name>-host"]}` with
+- **Publish, then role.** `POST /v1/mesh/services {name,host,port}` → `<name>.<org>`,
+  `<name>.<org>.zt`; then `POST /v1/mesh/identities {roles:["<name>-host"]}` with
   the HOST's token. Cloud refuses a `-host` role for a service the org lacks, so the
   order is fixed (`hanzo up --link` had it backwards through `net`). Publishing,
   unpublishing and roles are a STEWARD's (org admin, platform, or the org's machine
@@ -602,7 +602,7 @@ hanzo link folders                           this machine's granted folders
 - **The platform's objects are invisible here, by design.** `engine.hanzo` and
   `k8s.hanzo` and their identities (`grid.hanzo`, `link.hanzo`, `dgx.hanzo`) carry
   role `platform`, are pinned by universe `infra/aws/k8s/link-fabric.sh`, and never
-  appear in `/v1/network` lists. A link reads its identity off the controller's
+  appear in `/v1/mesh` lists. A link reads its identity off the controller's
   client API (`/edge/client/v1/current-identity`, signed in by ext-jwt) and never
   gives one carrying `platform` an org role: an `org-*` role would put it in reach
   of a tenant steward's `DELETE`, which removes an identity left with no org role.
@@ -617,7 +617,7 @@ hanzo link folders                           this machine's granted folders
   signs in to the controller's client API as the dial identity
   (`/edge/client/v1/authenticate?method=ext-jwt`, then `/services`) and REFUSES an
   identity granted `Bind` on anything — that reading sees platform bind policies
-  too, which `/v1/network` never shows. On a machine that hosts, the dial runs as a
+  too, which `/v1/mesh` never shows. On a machine that hosts, the dial runs as a
   separate identity via `--token-command`. A unit does not re-check after install:
   giving an installed dialer a host role later breaks it.
 - **`hanzo link host|dial` SUPERVISES zt; it never trusts zt to recover.** After a
@@ -658,7 +658,7 @@ hanzo link folders                           this machine's granted folders
   (hanzo-inc/cloud f5831678ae) and not in the pinned document yet, so the urls are
   built off the origin, as `unpublish` does; the next re-pin makes `hanzo agent
   targets folders` too.
-- `DELETE /v1/network/services/{id}` is served (cloud f4a951db74) but not in the
+- `DELETE /v1/mesh/services/{id}` is served (cloud f4a951db74) but not in the
   pinned document yet, so `unpublish` builds its url off the origin; the next spec
   re-pin makes `hanzo network services rm` too.
 - **Globals move behind the whole command path** (`main::hoist`), and `absorb` sets
@@ -683,13 +683,13 @@ link`), `helm [args...]`, `logs <workload> [args...]`, `restart <deploy>`, and f
 (`commands/status.rs`). It reads three routes cloud already serves, concurrently,
 through the ONE authenticated seam (`product::Seam` — origin from `network`,
 bearer from the active identity, no org header): `GET /v1/k8s/clusters`
-(`clusters`), `GET /v1/deploy/applications` (argocd `items`), `GET
+(`clusters`), `GET /v1/cd/applications` (argocd `items`), `GET
 /v1/fleet/workers` (`workers`). There is no fourth wire and no CLI-only side
 channel. Two laws it exists to enforce:
 - **Most important first.** Anything unhealthy leads the page — an application
   that is not `Healthy`+`Synced`, a cluster not running, a node not online. The
   rest is grouped and COUNTED, so 336 healthy applications are three lines.
-- **A surface that did not answer is UNAVAILABLE, never zero.** `/v1/deploy/gitops`
+- **A surface that did not answer is UNAVAILABLE, never zero.** `/v1/cd/gitops`
   answers `403 not authorized for this deploy console` to a non-console identity,
   and `/v1/k8s/clusters` legitimately answers `{"clusters":[]}` — those are
   DIFFERENT facts. A refusal prints its status and the server's own words
@@ -751,7 +751,7 @@ a capture taken from it could never be re-derived and never be checked.
 - What still needs a HAND decision: `METHOD_PRIORITY`, `VERBS` and the path→verb
   fold in `genproduct.rs`. `src/curation.rs` — ONE table naming every product the
   tree does not surface at its own bare name — holds **ONE** entry: `link` →
-  `Under("auth")`. `/v1/link` is the AI login manager's registry of provider
+  `Under("auth")`. `/v1/devices/link` is the AI login manager's registry of provider
   accounts per machine — credentials — so it is `hanzo auth link …`, and the bare
   word `link` belongs to the command that links a machine to Hanzo ZT. An `Under`
   entry keeps every route and moves only the coordinate, so the capability test
@@ -776,7 +776,7 @@ a capture taken from it could never be re-derived and never be checked.
   bare names" — a third statement of one fact (every entry was already in `DENY`,
   and `product::augment` reads the real answer off the parser), and two thirds
   false: `agent` and `deploy` had been DELETED as top-level commands, so the
-  reservation was held for nobody and the 21 documented `/v1/deploy/*` routes
+  reservation was held for nobody and the 21 documented `/v1/cd/*` routes
   reached no one. `EXCLUDE` is gone; `product::mounted(&Cli::command())` is the ONE
   filter, shared by `augment` (which mounts) and `catalog` (which advertises), and
   `a_reservation_must_name_a_command_that_exists` is the gate.
@@ -801,7 +801,7 @@ a capture taken from it could never be re-derived and never be checked.
   spelling of one act.
 
   Three operations are still SHADOWED, and it is the one thing the law cannot
-  settle: `GET /v1/network`, `GET /v1/wallet` and `POST /v1/wallet` want `list` and
+  settle: `GET /v1/mesh`, `GET /v1/wallet` and `POST /v1/wallet` want `list` and
   `create` inside local commands that already terminate at those words with a
   different act (the local keychain, the chain selector). One word, two acts, and no
   rule can name the second without inventing a name — so the local command keeps it,
@@ -865,7 +865,7 @@ a capture taken from it could never be re-derived and never be checked.
   is the worked example: it answers 200 with `<title>Hanzo CD</title>` and
   contributes ZERO keys to the route table, because it is the Hanzo CD **console**,
   not an API — its own noscript line says "Hanzo CD can be used with the Hanzo CD
-  CLI". Its API is `/v1/deploy/*`, and `hanzo deploy` is that CLI. `cd` is not a
+  CLI". Its API is `/v1/cd/*`, and `hanzo deploy` is that CLI. `cd` is not a
   product and must not become a command name — it is the shell's own builtin.
 
 **The lineage contract — ONE authority (1.9.34).** There is no longer a "which
@@ -1161,7 +1161,7 @@ and why.
     excuse that stopped being true turns CI red. The applied count is pinned
     EXACTLY (`EXCUSED`, today **0** — the table is empty and every capability the
     document carries is a command): an exception nobody counts is how 21 served
-    `/v1/deploy` operations came to be reachable by nothing while the table
+    `/v1/cd` operations came to be reachable by nothing while the table
     dropping them still called it a decision.
   - **BLIND fails.** No answer at all is not "no drift" — it is "I could not look".
 
@@ -1440,8 +1440,8 @@ no aliases and no second spelling. `auth` has `login logout whoami list switch t
 `auth use` and `auth list -o json` are gone). `science` has `programs studies hypotheses runs status
 ledger machines jobs start dispatch cancel compare correlate protocol replicate review publish`:
 plural nouns list, `start program|study|hypothesis|run` creates, `jobs cancel ID` and `cancel ID`
-are the only actions. `dispatch` is the managed Science job (`POST /v1/research/dispatch`) on every
-surface; `ledger` is the cloud evidence (`/v1/research/evidence`) on every surface; the local
+are the only actions. `dispatch` is the managed Science job (`POST /v1/science/dispatch`) on every
+surface; `ledger` is the cloud evidence (`/v1/science/evidence`) on every surface; the local
 write-ahead log is `hanzo-research sync`. A word that is no verb of its group is refused in one
 line by `commands::verb::refuse`
 (``hanzo auth: no verb `show`; use `whoami`. Verbs: login, logout, whoami, list, switch, token, link``),
@@ -1693,7 +1693,7 @@ a projection that repairs its source hides the defect at the one place it can be
   only an untyped wildcard is a relay), so `kms secrets get|rm <wildcard1>`,
   `s3 buckets objects get|rm`, `space drives files get|set|rm` and `sbom get` show
   one; `kms secrets get` reads one value and `list` lists. genspec counts
-  `/v1/sbom/{wildcard1}` as a door because it sits at product depth. The name is
+  `/v1/security/sbom/{wildcard1}` as a door because it sits at product depth. The name is
   honest where it appears (the router really has a nameless catch-all there) and the
   fix is upstream in zip's translate, which should give the artifact a conventional
   name. The CLI must not rename it locally: a projection that improves its source's
@@ -1752,7 +1752,7 @@ re-pin `hanzo.yml` describes (`.hanzo/workflows/drift.yml`) exists since Nov 21,
 on its own: live-check nightly and on a click, and the re-pin runs even when live-check failed.
 
 Two things surfaced, both now fixed:
-- **`absorb` compared names only.** Cloud now publishes `DELETE /v1/post/{id}`, which folds to the verb `rm`.
+- **`absorb` compared names only.** Cloud now publishes `DELETE /v1/social/post/{id}`, which folds to the verb `rm`.
   The hand-written `hanzo post delete` has the alias `rm`, so a second `rm` was mounted and clap panicked on
   every `hanzo post`. The drift gate then called `post` an orphan. `absorb` now counts every alias as owned.
   `resolve` already did, through `find_subcommand`. Pinned by
@@ -1760,7 +1760,7 @@ Two things surfaced, both now fixed:
   for a shadow before parsing: a hand-written command can require its own operand (`post create <CONTENT>`),
   so the generated spelling need not parse.
 - **The `UNFALSIFIABLE` ceiling went from 64 to 67.** The three new literal GETs are `/v1/agent/groups`,
-  `/v1/channel/groups` and `/v1/channel/providers`. Each sits under a prefix whose made-up control route gets 401.
+  `/v1/social/channel/groups` and `/v1/social/channel/providers`. Each sits under a prefix whose made-up control route gets 401.
 
 ## `hanzo up --local`, the runtime's budget, and doctor's runtime section (2026-11-27, hanzo-inc/cloud INTENT "local cloud")
 
@@ -1888,7 +1888,7 @@ PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `u
 
 ## Engine evidence receipt
 
-`src/commands/receipt.rs` reads the Engine's `hanzo.verification-receipt/1` (integer us, null when unmeasured, canonical-JSON digest) and migrates the legacy `hanzo.open_science.receipt.v1` as unverified. It is a mirror of hanzoai/engine `hanzo-receipt`; `tests/fixtures/receipt/` is that crate's fixture set, pinned by the manifest sha256 in the test. `eval` qualifies only on a verified receipt. A harness manifest may set `timeout_secs` (per item, default 60), `temperature` (default 0) and `seed`; the grader `choice_last` takes the last line that starts with `ANSWER:` and an uppercase A-J (markdown `*`/`#`/`( )` allowed) and compares it to `expected_answer`; a last answer line with no letter means no answer (graded wrong, `unparsed`). With `--out` a run writes `<run_id>.raw.jsonl` (one line per item) and then `<run_id>.report.json`; without it nothing is written, and a failed write is reported without losing the run. `--submit --share-raw` uploads the JSONL to `/v1/research/artifacts` with `run_id` set; a failed upload after the run was posted is recorded in the receipt (`raw_artifact_error`), not raised. The run payload carries `seed`. `EvalReport.schema_version` still labels the CLI's own run report with the legacy id; renaming it touches what `--submit` publishes, so it is a separate decision.
+`src/commands/receipt.rs` reads the Engine's `hanzo.verification-receipt/1` (integer us, null when unmeasured, canonical-JSON digest) and migrates the legacy `hanzo.open_science.receipt.v1` as unverified. It is a mirror of hanzoai/engine `hanzo-receipt`; `tests/fixtures/receipt/` is that crate's fixture set, pinned by the manifest sha256 in the test. `eval` qualifies only on a verified receipt. A harness manifest may set `timeout_secs` (per item, default 60), `temperature` (default 0) and `seed`; the grader `choice_last` takes the last line that starts with `ANSWER:` and an uppercase A-J (markdown `*`/`#`/`( )` allowed) and compares it to `expected_answer`; a last answer line with no letter means no answer (graded wrong, `unparsed`). With `--out` a run writes `<run_id>.raw.jsonl` (one line per item) and then `<run_id>.report.json`; without it nothing is written, and a failed write is reported without losing the run. `--submit --share-raw` uploads the JSONL to `/v1/science/artifacts` with `run_id` set; a failed upload after the run was posted is recorded in the receipt (`raw_artifact_error`), not raised. The run payload carries `seed`. `EvalReport.schema_version` still labels the CLI's own run report with the legacy id; renaming it touches what `--submit` publishes, so it is a separate decision.
 
 ## preview: `crates/lens` (hanzo-lens), one terminal-preview crate for every CLI
 
@@ -1931,7 +1931,7 @@ fails if the door succeeded without one. Every verb takes `--json` and nothing e
 `/v1/git` and `/v1/ci` are curated under it (`src/curation.rs`): their generated operations are
 `hanzo factory git …` and `hanzo factory ci …`, with their paths unchanged. `hanzo build --cloud` is gone;
 `hanzo build` is the local BuildKit build alone, and the build door's own operations (`hanzo build get ID`)
-stay where they were. `cancel` and `rerun` call `POST /v1/git/runs/{id}/cancel|rerun`, so they answer 404
+stay where they were. `cancel` and `rerun` call `POST /v1/ci/runs/{id}/cancel|rerun`, so they answer 404
 until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud.json` to it.
 
 ## Eval receipts
@@ -1943,7 +1943,7 @@ until the cloud that serves them is deployed and `make spec` re-pins `spec/cloud
 `hanzo <name>` is `/v1/<name>`. Generated operations of a name are absorbed into the
 local command of that name (the local verb wins a clash).
 `agent` and `compute` are gone as groups; `autopilot` and `monitor` are top
-level, and the generated `/v1/agent` and `/v1/compute` operations sit under `cloud`.
+level, and the generated `/v1/agent` and `/v1/devices` operations sit under `cloud`.
 
 
 `universe` is gone: its tools are `cd` verbs (`cd guard|health|models|publish|pin|
@@ -1954,8 +1954,8 @@ CI is split by server capability. `ci` holds runs (`list|get|logs|jobs|artifacts
 watch|cancel|rerun`), workflows, attestations, dependencies and events; `runners`
 is `list|create|start`; `cd releases [name]` lists releases; `factory` is status
 only; `git` is source only. `dev` holds coding sessions, runs, turns and artifacts
-(`/v1/dev`, `/v1/agent/coding`, `/v1/agent/sessions`). Placement is
+(`/v1/dev`, `/v1/dev/runs`, `/v1/agent/sessions`). Placement is
 `curation::place`; the operations left out are `curation::OMITTED`.
 
-`benchmarks` is one command: the `/v1/benchmark` operations, `benchmarks run
+`benchmarks` is one command: the `/v1/benchmarks` operations, `benchmarks run
 <model>` (engine) and `benchmarks mock`. `eval` stays evaluation.

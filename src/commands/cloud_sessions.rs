@@ -231,7 +231,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs) -> Result<()> {
             call(
                 &seam,
                 Method::POST,
-                &format!("/v1/agent/coding/{id}/steer"),
+                &format!("/v1/dev/runs/{id}/steer"),
                 Some(json!({
                     "text": task,
                     "requestId": super::product::request_id(),
@@ -306,7 +306,7 @@ pub(crate) async fn run(cfg: &mut Config, input: SessionArgs) -> Result<()> {
         })
         .map(|e| e.cloud_wire().to_string());
     apply_cloud_create_controls(&mut body, &remote, normalized_model, effective_effort)?;
-    let accepted = call(&seam, Method::POST, "/v1/agent/coding", Some(body)).await?;
+    let accepted = call(&seam, Method::POST, "/v1/dev/runs", Some(body)).await?;
     let id = field(&accepted, "sessionId");
     session_id(id)?;
     println!(

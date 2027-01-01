@@ -35,7 +35,7 @@ pub const HMEM_VERSION: u32 = 1;
 pub const MAX_HMEM_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:36900";
 pub const MEMORY_BANKS_PATH: &str = "/v1/memory/banks";
-pub const RESEARCH_ARTIFACTS_PATH: &str = "/v1/research/artifacts";
+pub const RESEARCH_ARTIFACTS_PATH: &str = "/v1/science/artifacts";
 pub const HANZO_CHAIN_RPC_PATH: &str = "/v1/chain/hanzo/rpc";
 pub const DEFAULT_RUNS_NAMESPACE: &str = "runs";
 const DECONTAM_POLICY: &str = "dual-13gram-embedding:gpqa-exclusion-manifest-v1";
@@ -1388,8 +1388,8 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
     }
 
     // Package-manager mode without explicit marketplace `--base-model` publishes to
-    // `/v1/research/artifacts` (falling back to `/v1/memory/banks`); marketplace
-    // publish with `--base-model` posts to `/v1/memory/banks` (falling back to `/v1/research/artifacts`).
+    // `/v1/science/artifacts` (falling back to `/v1/memory/banks`); marketplace
+    // publish with `--base-model` posts to `/v1/memory/banks` (falling back to `/v1/science/artifacts`).
     let (primary, fallback) = if base_model_sha256.is_some() {
         (MEMORY_BANKS_PATH, RESEARCH_ARTIFACTS_PATH)
     } else {
@@ -2335,12 +2335,12 @@ mod tests {
             ),
             ("GET", "/v1/agent/targets") => MockResp::Json(200, json!({"targets": []})),
             ("GET", p)
-                if p == "/v1/workflow/namespaces/gpu-jobs/activities"
-                    || p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") =>
+                if p == "/v1/flows/engine/namespaces/gpu-jobs/activities"
+                    || p.starts_with("/v1/flows/engine/namespaces/gpu-jobs/activities?") =>
             {
                 MockResp::Json(200, json!({"activities": []}))
             }
-            ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => MockResp::Json(
+            ("POST", "/v1/flows/engine/namespaces/gpu-jobs/activities") => MockResp::Json(
                 200,
                 json!({"activityId": "job-hmem-1", "runId": "job-hmem-1", "taskQueue": "gpu:dgx"}),
             ),
@@ -2381,7 +2381,7 @@ mod tests {
         let log = reqs.lock().unwrap();
         let post = log
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
+            .find(|r| r.method == "POST" && r.path == "/v1/flows/engine/namespaces/gpu-jobs/activities")
             .unwrap();
         let cmd = post.body["input"]["command"].as_str().unwrap();
         assert!(

@@ -1,5 +1,5 @@
 //! `hanzo cloud network-reconcile [--file <path>] [--json]` — trigger
-//! Zero-Trust network registry reconciliation (`POST /v1/admin/network/registry/reconcile`).
+//! Zero-Trust network registry reconciliation (`POST /v1/admin/mesh/registry/reconcile`).
 
 use std::path::PathBuf;
 
@@ -172,7 +172,7 @@ mod tests {
         .await
         .unwrap();
         let (head, body) = srv.await.unwrap();
-        assert!(head.starts_with("POST /v1/admin/network/registry/reconcile "));
+        assert!(head.starts_with("POST /v1/admin/mesh/registry/reconcile "));
         assert!(head.to_ascii_lowercase().contains("authorization: bearer tok-super"));
         assert!(head.to_ascii_lowercase().contains("x-org-id: hanzo"));
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({}));

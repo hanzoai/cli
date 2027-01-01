@@ -1130,7 +1130,7 @@ async fn check_endpoints(cfg: &Config, offline: bool) -> Vec<DiagnosticCheck> {
     let probes = [
         ("endpoints.flow", "Flow", "/v1/flow/status"),
         ("endpoints.machines", "Machines", "/v1/devices"),
-        ("endpoints.research", "Research", "/v1/research/runs"),
+        ("endpoints.research", "Research", "/v1/science/runs"),
     ];
 
     if offline {

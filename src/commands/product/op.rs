@@ -1291,7 +1291,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["cd", "deploy"],
-            "Deploy an image, function, Compose file, Helm v3 chart, or K8s YAML via /v1/cd/deploy",
+            "Deploy an image, function, Compose file, Helm v3 chart, or K8s YAML via /v1/cd/apply",
             obj_schema(
                 json!({
                     "name": { "type": "string" },

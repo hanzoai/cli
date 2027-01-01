@@ -65,13 +65,13 @@ pub enum EvalSubcommand {
 /// Enabling any one scope NEVER implies or enables any other scope.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvalConsent {
-    /// (a) Grant public visibility to verified complete runs (`POST /v1/research/grants`).
+    /// (a) Grant public visibility to verified complete runs (`POST /v1/science/grants`).
     pub publish_verified_results: bool,
     /// (b) Share raw per-item sample outputs (`attempts[]` + raw artifact upload).
     pub share_raw_samples: bool,
     /// (c) Opt into local `hanzod` idle compute contribution (requires verified worker receipt).
     pub contribute_idle_compute: bool,
-    /// (d) Participate in distributed training (`POST /v1/research/grants`, `trainable=true`).
+    /// (d) Participate in distributed training (`POST /v1/science/grants`, `trainable=true`).
     pub participate_distributed_training: bool,
 }
 
@@ -127,15 +127,15 @@ pub struct EvalArgs {
     #[arg(long = "adapter-path", value_name = "FILE")]
     pub adapter_path: Option<PathBuf>,
 
-    /// Submit verified run privately to `/v1/research/runs` & `/v1/research/experiments`
+    /// Submit verified run privately to `/v1/science/runs` & `/v1/science/experiments`
     #[arg(long)]
     pub submit: bool,
 
-    /// Consent scope (a): grant public visibility via `POST /v1/research/grants` (requires `--submit`)
+    /// Consent scope (a): grant public visibility via `POST /v1/science/grants` (requires `--submit`)
     #[arg(long, requires = "submit")]
     pub public: bool,
 
-    /// Consent scope (b): share raw sample outputs in `POST /v1/research/experiments` (requires `--submit`)
+    /// Consent scope (b): share raw sample outputs in `POST /v1/science/experiments` (requires `--submit`)
     #[arg(long = "share-raw", requires = "submit")]
     pub share_raw: bool,
 

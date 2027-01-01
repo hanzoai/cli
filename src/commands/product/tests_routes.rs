@@ -222,7 +222,7 @@ fn every_operation_of_an_absorbed_product_resolves_to_its_own_route() {
 
 /// A local command owns EVERY spelling it answers to, its aliases included. The
 /// hand-written `hanzo post delete` answers to `rm`; once cloud's public document
-/// carried `DELETE /v1/post/{id}` (genproduct's verb: `rm`), `absorb` compared
+/// carried `DELETE /v1/social/post/{id}` (genproduct's verb: `rm`), `absorb` compared
 /// names only, mounted the generated `rm` beside the local alias, and clap
 /// panicked on every `hanzo post` ("command name `rm` is duplicated") — the
 /// drift gate then saw no `Usage: hanzo post` and called a served product an

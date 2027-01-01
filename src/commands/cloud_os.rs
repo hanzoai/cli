@@ -1,5 +1,5 @@
 //! Canonical Hanzo Cloud Business OS commands (HIP-1505):
-//! - `hanzo cloud plugins` (`/v1/plugins`: list, create, get, tools, discover, call, delete)
+//! - `hanzo cloud plugins` (`/v1/tool/mcp/servers`: list, create, get, tools, discover, call, delete)
 //! - `hanzo cloud sync` (`/v1/sync`: list --refresh, get --refresh, create, update, run, webhook, delete)
 //! - `hanzo autopilot` (`/v1/autopilot`: rules, compile, compile-flow, flows, runs)
 
@@ -38,7 +38,7 @@ fn load_json_input(data: Option<&str>, file: Option<&PathBuf>) -> Result<Value> 
     }
 }
 
-// ── `hanzo cloud plugins` (`/v1/plugins`) ────────────────────────────────────
+// ── `hanzo cloud plugins` (`/v1/tool/mcp/servers`) ────────────────────────────────────
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginKind {
@@ -82,7 +82,7 @@ pub struct PluginsArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum PluginsCommand {
-    /// List org-scoped plugins (`GET /v1/plugins`)
+    /// List org-scoped plugins (`GET /v1/tool/mcp/servers`)
     #[command(visible_alias = "ls")]
     List {
         /// Filter by canonical plugin kind (`native`, `oauth`, `key`, `channel`, `mcp`)
@@ -95,7 +95,7 @@ pub enum PluginsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Register or update an org-scoped plugin (`POST /v1/plugins`)
+    /// Register or update an org-scoped plugin (`POST /v1/tool/mcp/servers`)
     Create {
         /// Human-readable display name
         #[arg(long)]
@@ -131,7 +131,7 @@ pub enum PluginsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Fetch one plugin by ID (`GET /v1/plugins/{id}`)
+    /// Fetch one plugin by ID (`GET /v1/tool/mcp/servers/{id}`)
     Get {
         id: String,
         /// Trigger on-demand MCP discovery before returning
@@ -141,7 +141,7 @@ pub enum PluginsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List projected MCP tools across enabled `mcp` plugins (`GET /v1/plugins/tools`)
+    /// List projected MCP tools across enabled `mcp` plugins (`GET /v1/tool/mcp/servers/tools`)
     Tools {
         /// Re-discover tools via singleflight coalescing before listing
         #[arg(long)]
@@ -150,14 +150,14 @@ pub enum PluginsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Trigger on-demand MCP tools/list discovery for one plugin (`POST /v1/plugins/{id}/discover`)
+    /// Trigger on-demand MCP tools/list discovery for one plugin (`POST /v1/tool/mcp/servers/{id}/discover`)
     Discover {
         id: String,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
     },
-    /// Invoke a remote MCP plugin tool (`POST /v1/plugins/{id}/call`)
+    /// Invoke a remote MCP plugin tool (`POST /v1/tool/mcp/servers/{id}/call`)
     Call {
         id: String,
         /// Remote MCP tool name (unqualified or `<id>_<toolName>`)
@@ -170,7 +170,7 @@ pub enum PluginsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a plugin by ID (`DELETE /v1/plugins/{id}`)
+    /// Delete a plugin by ID (`DELETE /v1/tool/mcp/servers/{id}`)
     #[command(visible_alias = "rm")]
     Delete {
         id: String,
@@ -232,12 +232,12 @@ pub(crate) async fn run_plugins_with_seam(seam: &Seam, args: PluginsArgs) -> Res
     match args.command {
         None => {
             let q = plugins_list_query(args.kind, args.refresh);
-            seam.send_json(Method::GET, "/v1/plugins", &q, None, "list plugins")
+            seam.send_json(Method::GET, "/v1/tool/mcp/servers", &q, None, "list plugins")
                 .await
         }
         Some(PluginsCommand::List { kind, refresh, .. }) => {
             let q = plugins_list_query(kind, refresh);
-            seam.send_json(Method::GET, "/v1/plugins", &q, None, "list plugins")
+            seam.send_json(Method::GET, "/v1/tool/mcp/servers", &q, None, "list plugins")
                 .await
         }
         Some(PluginsCommand::Create {
@@ -265,11 +265,11 @@ pub(crate) async fn run_plugins_with_seam(seam: &Seam, args: PluginsArgs) -> Res
                 discover,
                 enabled,
             );
-            seam.send_json(Method::POST, "/v1/plugins", &[], Some(body), "create plugin")
+            seam.send_json(Method::POST, "/v1/tool/mcp/servers", &[], Some(body), "create plugin")
                 .await
         }
         Some(PluginsCommand::Get { id, refresh, .. }) => {
-            let path = format!("/v1/plugins/{}", enc(id.trim()));
+            let path = format!("/v1/tool/mcp/servers/{}", enc(id.trim()));
             let q = if refresh {
                 vec!["refresh=true".to_string()]
             } else {
@@ -284,23 +284,23 @@ pub(crate) async fn run_plugins_with_seam(seam: &Seam, args: PluginsArgs) -> Res
             } else {
                 Vec::new()
             };
-            seam.send_json(Method::GET, "/v1/plugins/tools", &q, None, "list plugin tools")
+            seam.send_json(Method::GET, "/v1/tool/mcp/servers/tools", &q, None, "list plugin tools")
                 .await
         }
         Some(PluginsCommand::Discover { id, .. }) => {
-            let path = format!("/v1/plugins/{}/discover", enc(id.trim()));
+            let path = format!("/v1/tool/mcp/servers/{}/discover", enc(id.trim()));
             seam.send_json(Method::POST, &path, &[], Some(json!({})), "discover plugin tools")
                 .await
         }
         Some(PluginsCommand::Call { id, tool, args, .. }) => {
             let parsed: Value = serde_json::from_str(&args).context("parsing --args JSON")?;
-            let path = format!("/v1/plugins/{}/call", enc(id.trim()));
+            let path = format!("/v1/tool/mcp/servers/{}/call", enc(id.trim()));
             let body = json!({ "tool": tool.trim(), "arguments": parsed });
             seam.send_json(Method::POST, &path, &[], Some(body), "call plugin tool")
                 .await
         }
         Some(PluginsCommand::Delete { id, .. }) => {
-            let path = format!("/v1/plugins/{}", enc(id.trim()));
+            let path = format!("/v1/tool/mcp/servers/{}", enc(id.trim()));
             seam.send_json(Method::DELETE, &path, &[], None, "delete plugin")
                 .await
         }
@@ -897,10 +897,10 @@ mod tests {
 
     #[tokio::test]
     async fn plugins_sync_and_autopilot_hit_canonical_endpoints() {
-        // 1. GET /v1/plugins?kind=mcp&refresh=true
+        // 1. GET /v1/tool/mcp/servers?kind=mcp&refresh=true
         let (base, srv) = spawn_mock(
             "GET",
-            "/v1/plugins?kind=mcp&refresh=true",
+            "/v1/tool/mcp/servers?kind=mcp&refresh=true",
             r#"{"data":[{"id":"plg_1","kind":"mcp","name":"Docs"}],"total":1}"#,
         )
         .await;
@@ -923,10 +923,10 @@ mod tests {
         assert_eq!(res["total"], 1);
         srv.await.unwrap();
 
-        // 2. POST /v1/plugins/{id}/call
+        // 2. POST /v1/tool/mcp/servers/{id}/call
         let (base, srv) = spawn_mock(
             "POST",
-            "/v1/plugins/plg_1/call",
+            "/v1/tool/mcp/servers/plg_1/call",
             r#"{"pluginId":"plg_1","tool":"search","result":{"ok":true}}"#,
         )
         .await;

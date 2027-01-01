@@ -6,7 +6,7 @@
 //! heartbeat sent — the rows platform.hanzo.ai draws — and every other machine
 //! the person has linked (`GET /v1/devices`), which has no reading but is on
 //! the page, online or not. Networks are the org's zero-trust overlay
-//! (`GET /v1/network`); accounts are the identities this CLI holds. While the
+//! (`GET /v1/mesh`); accounts are the identities this CLI holds. While the
 //! console is open the machine beats, so it is on the platform too.
 //!
 //! Graphs follow sparkDash: the last 30 samples, GPU util and temperature, CPU
@@ -75,7 +75,7 @@ pub struct Target {
     pub device_id: Option<String>,
 }
 
-/// One zero-trust network as `GET /v1/network` answers it.
+/// One zero-trust network as `GET /v1/mesh` answers it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Network {
@@ -1587,7 +1587,7 @@ async fn fleet(cfg: &mut Config) -> Result<Vec<Target>, String> {
 }
 
 async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
-    let rows = read(cfg, "/v1/network", "networks").await?;
+    let rows = read(cfg, "/v1/mesh", "networks").await?;
     Ok(rows
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())

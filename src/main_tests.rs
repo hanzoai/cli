@@ -233,7 +233,7 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
         let prod_text = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
         assert!(
             !prod_text.contains("/v1/flow/namespaces"),
-            "dead 404 /v1/flow/namespaces route found in {} (use /v1/workflow/namespaces/{{ns}}/activities)",
+            "dead 404 /v1/flow/namespaces route found in {} (use /v1/flows/engine/namespaces/{{ns}}/activities)",
             file.display()
         );
         assert!(

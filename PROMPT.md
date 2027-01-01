@@ -56,8 +56,8 @@ One tool per domain. Discover actions and schemas at runtime. Use these canonica
 | 13 | `memory` | Persistent memory/recall |
 | 14 | `tasks` | Private local session todos: `~/.hanzo/todos.json` |
 | 15 | `tracker` | Cloud Tracker: `boards/issues/create/update`; absorbs `tracker_boards`, `tracker_issues`, `tracker_create`, `tracker_update` |
-| 16 | `coding` | Cloud autonomous coding: `/v1/agent/coding` |
-| 17 | `research` | Hanzo Science/Research: `/v1/research` |
+| 16 | `coding` | Cloud autonomous coding: `/v1/dev/runs` |
+| 17 | `research` | Hanzo Science/Research: `/v1/science` |
 | 18 | `skills` | `hanzoskills.com` + org skills: `search/detect/get/install/list` |
 | 19 | `hanzo` | Cloud router: `service` + `action` across auth, IAM, KMS/vault, connectors, platform, compute, billing, S3, social, 100+ catalog services; absorbs `vault`, `connectors` |
 
@@ -102,7 +102,7 @@ Kubernetes-first, Dockerless UDE: `hanzo up` for developers; approved operator/C
 LAN mesh: `dgx` (GB10) and `evo` (Strix Halo); discover live status. Production traffic may run there. Keep root disk below 85%; no builds or tests on them. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
 
 ## Science
-One ledger: `/v1/research`, composed by `/v1/science`. Every build, test, eval and benchmark runs as a managed job and files there, from any agent on any machine, through the same tools: MCP `research`, `hanzo-research dispatch|jobs|ledger|post|sync`, `hanzo science`, `hanzo research`.
+One ledger: `/v1/science`, composed by `/v1/science`. Every build, test, eval and benchmark runs as a managed job and files there, from any agent on any machine, through the same tools: MCP `research`, `hanzo-research dispatch|jobs|ledger|post|sync`, `hanzo science`, `hanzo research`.
 - Attribution is automatic: agent, model, client and machine stamp every write (`HANZO_AGENT_HARNESS`, `HANZO_AGENT_MODEL`, `HANZO_MCP_CLIENT`, `HANZO_MACHINE` override). Never send a proposer; IAM sets the person.
 - Address a machine by device id (`hanzo-research machines`); the tools resolve names. Never queue by hostname.
 - GPU work goes to `/v1/gpus/runs` and workflows to `/v1/flows`, both on the durable hanzoai/tasks queue. A run that compiles or tests against a GPU names `repo`, `ref`, `command` and `sandbox: "hanzo-vm"`; hanzod runs it in a VM and shares its loaded hanzo-engine.

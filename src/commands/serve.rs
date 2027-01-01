@@ -2818,7 +2818,7 @@ mod tests {
     #[test]
     fn routes_proxy_paths_without_matching_spa_routes() {
         assert!(is_proxy_path("/v1"));
-        assert!(is_proxy_path("/v1/social/posts"));
+        assert!(is_proxy_path("/v1/social/post"));
         assert!(is_proxy_path("/mcp"));
         assert!(is_proxy_path("/api/health"));
 
@@ -3043,7 +3043,7 @@ mod tests {
         // `/v1/*` proxies to upstream preserving Authorization and query string.
         let api_res = client
             .get(format!(
-                "http://{app_addr}/v1/social/posts?status=published"
+                "http://{app_addr}/v1/social/post?status=published"
             ))
             .header("Authorization", "Bearer tok_123")
             .send()
@@ -3051,7 +3051,7 @@ mod tests {
             .unwrap();
         assert_eq!(api_res.status(), 200);
         let json: serde_json::Value = api_res.json().await.unwrap();
-        assert_eq!(json["target"], "/v1/social/posts?status=published");
+        assert_eq!(json["target"], "/v1/social/post?status=published");
         assert_eq!(json["auth"], "Bearer tok_123");
     }
 

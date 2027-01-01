@@ -35,12 +35,12 @@ use crate::iam::paths::DEFAULT_BRAND;
 
 const HEALTH_ROUTE: &str = "/v1/cd/health";
 const PLANE_ROUTE: &str = "/v1/cd";
-const DEPLOY_ROUTE: &str = "/v1/cd/deploy";
+const DEPLOY_ROUTE: &str = "/v1/cd/apply";
 const CI_RELEASES_ROUTE: &str = "/v1/ci/releases";
 
 /// Arguments for `hanzo cd deploy`.
 ///
-/// Supports both front-door workload releases (`--kind image|fn|compose|chart|k8s` -> `POST /v1/cd/deploy`)
+/// Supports both front-door workload releases (`--kind image|fn|compose|chart|k8s` -> `POST /v1/cd/apply`)
 /// and rapid GitOps publish/sync with health wait and optional `--auto-rollback`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct DeployArgs {
@@ -758,7 +758,7 @@ pub async fn gitops(cfg: &mut Config, json_out: bool) -> Result<()> {
 }
 
 /// `hanzo cd deploy <name> ...` — front-door workload deploy
-/// (`POST /v1/cd/deploy`) or rapid GitOps publish + sync + health wait + optional auto-rollback.
+/// (`POST /v1/cd/apply`) or rapid GitOps publish + sync + health wait + optional auto-rollback.
 pub async fn deploy(cfg: &mut Config, args: DeployArgs) -> Result<()> {
     if args.is_workload_release() {
         let body = build_deploy_payload(&args)?;
@@ -1741,7 +1741,7 @@ mod tests {
             max_scale: Some(5),
             runtime: Some("go".into()),
             handler: Some("Handle".into()),
-            route: Some("/v1/functions/hello/invoke".into()),
+            route: Some("/v1/platform/functions/hello/invoke".into()),
             ..Default::default()
         })
         .unwrap();

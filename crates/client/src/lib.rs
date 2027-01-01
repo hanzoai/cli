@@ -68,7 +68,7 @@ pub use crate::zoo_zap::{ZooZapReplay, ZooZapStream};
 pub const API: &str = "https://api.hanzo.ai";
 
 /// Canonical admin Zero-Trust network registry reconcile endpoint.
-pub const NETWORK_REGISTRY_RECONCILE_PATH: &str = "/v1/admin/network/registry/reconcile";
+pub const NETWORK_REGISTRY_RECONCILE_PATH: &str = "/v1/admin/mesh/registry/reconcile";
 
 /// A credential, an address, and — once scoped — a subject to act as.
 /// Defaults to pure native binary [`Zap`] over [`::zap::transport::Conn`].
@@ -194,7 +194,7 @@ impl<T: Transport> Client<T> {
     }
 
     /// Trigger Zero-Trust network registry reconciliation
-    /// (`POST /v1/admin/network/registry/reconcile`).
+    /// (`POST /v1/admin/mesh/registry/reconcile`).
     pub async fn reconcile_zt_registry(
         &self,
         manifest: Option<Value>,
@@ -242,7 +242,7 @@ fn join(base: &str, path: &str) -> String {
     }
 }
 
-/// Trigger Zero-Trust network registry reconciliation (`POST /v1/admin/network/registry/reconcile`)
+/// Trigger Zero-Trust network registry reconciliation (`POST /v1/admin/mesh/registry/reconcile`)
 /// against `base`, forwarding optional Bearer token and `X-Org-Id` header.
 /// Automatically disables ambient HTTP proxies for loopback origins.
 pub async fn reconcile_zt_registry(
@@ -334,7 +334,7 @@ mod reconcile_tests {
         .unwrap();
         let (head, body) = srv.await.unwrap();
 
-        assert!(head.starts_with("POST /v1/admin/network/registry/reconcile "));
+        assert!(head.starts_with("POST /v1/admin/mesh/registry/reconcile "));
         assert!(head
             .to_ascii_lowercase()
             .contains("authorization: bearer tok-admin"));

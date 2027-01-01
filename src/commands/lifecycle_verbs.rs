@@ -1,5 +1,5 @@
 //! Universal top-level lifecycle verbs (`ps`, `logs`, `stop`, `resume`, `retry`, `inspect`)
-//! unifying local runtime workloads, `/v1/workflow` runs over native binary ZAP v2
+//! unifying local runtime workloads, `/v1/flows/engine` runs over native binary ZAP v2
 //! (`/v1/ws` + `POST /v1/zap`), and `/v1/science` runs.
 
 use anyhow::{bail, Result};

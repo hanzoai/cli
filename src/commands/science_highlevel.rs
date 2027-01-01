@@ -1,6 +1,6 @@
 //! High-level ergonomic Science verbs (`compare`, `evolve`, `frontier`, `radar`,
 //! `report`, `run`, `reproduce`, `promote`) backed strictly by live `/v1/science`,
-//! `/v1/research`, and `/v1/flow` endpoints.
+//! `/v1/science`, and `/v1/flow` endpoints.
 //!
 //! Zero hardcoded fake scores, zero Python bridges, strict fail-closed epistemic,
 //! provenance, confinement, and non-regression gates.
@@ -316,7 +316,7 @@ pub async fn fetch_research_runs(seam: &Seam, study: Option<&str>) -> Result<Vec
     let val = send_with_fallback(
         seam,
         Method::GET,
-        "/v1/research/runs",
+        "/v1/science/runs",
         &q,
         None,
         "/v1/science/runs",
@@ -433,7 +433,7 @@ pub async fn run_compare(
     let (fb_path, fb_q) =
         if let (Some(bm), Some(ma), Some(mb)) = (&benchmark, &eff_model_a, &eff_model_b) {
             (
-                "/v1/benchmark/compare",
+                "/v1/benchmarks/compare",
                 vec![
                     ("benchmark".to_string(), bm.clone()),
                     ("a".to_string(), ma.clone()),
@@ -441,7 +441,7 @@ pub async fn run_compare(
                 ],
             )
         } else {
-            ("/v1/research/compare", q.clone())
+            ("/v1/science/compare", q.clone())
         };
 
     let server_val = send_with_fallback(
@@ -682,7 +682,7 @@ pub fn build_frontier_report(model: &str, runs: &[Value]) -> Value {
 
     json!({
         "model": model,
-        "source": "/v1/research/runs",
+        "source": "/v1/science/runs",
         "retracted_excluded": retracted_excluded,
         "benchmarks": rows,
     })
@@ -698,7 +698,7 @@ pub async fn run_frontier(seam: &Seam, args: FrontierArgs, default_json: bool) -
     let rows = report["benchmarks"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
         println!(
-            "No non-retracted benchmark runs found for `{}` in /v1/research/runs.",
+            "No non-retracted benchmark runs found for `{}` in /v1/science/runs.",
             args.model.trim()
         );
         return Ok(());
@@ -781,7 +781,7 @@ pub fn build_radar_report(model: &str, runs: &[Value]) -> Value {
 
     json!({
         "model": model,
-        "source": "/v1/research/runs",
+        "source": "/v1/science/runs",
         "covered_dimensions": covered,
         "total_dimensions": total,
         "coverage": coverage,
@@ -800,7 +800,7 @@ pub async fn run_radar(seam: &Seam, args: RadarArgs, default_json: bool) -> Resu
     let dims = radar["dimensions"].as_array().cloned().unwrap_or_default();
     if dims.is_empty() {
         println!(
-            "No benchmark dimensions recorded for `{}` in /v1/research/runs.",
+            "No benchmark dimensions recorded for `{}` in /v1/science/runs.",
             args.model.trim()
         );
         return Ok(());
@@ -928,7 +928,7 @@ pub fn build_scientific_report(model: &str, runs: &[Value]) -> Value {
     json!({
         "model": model,
         "generated_at": Utc::now().to_rfc3339(),
-        "source": "/v1/research/runs",
+        "source": "/v1/science/runs",
         "qualification_tier": qualification_tier,
         "provenance_verified": all_provenance && !matched.is_empty(),
         "retracted_excluded": retracted_ids.len(),
@@ -1036,7 +1036,7 @@ pub fn extract_pinned_provenance(run_id: &str, run: &Value) -> Result<PinnedProv
 }
 
 async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
-    let direct_path = format!("/v1/research/runs/{}", enc(run_id));
+    let direct_path = format!("/v1/science/runs/{}", enc(run_id));
     if let Ok(v) = seam
         .send_json(Method::GET, &direct_path, &[], None, "fetch pinned run")
         .await
@@ -1052,7 +1052,7 @@ async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
     let list = send_with_fallback(
         seam,
         Method::GET,
-        "/v1/research/runs",
+        "/v1/science/runs",
         &q,
         None,
         "/v1/science/runs",
@@ -1064,7 +1064,7 @@ async fn fetch_single_run(seam: &Seam, run_id: &str) -> Result<Value> {
     extract_runs_array(&list)
         .into_iter()
         .find(|r| str_path(r, &["id", "run_id"]) == Some(run_id))
-        .ok_or_else(|| anyhow!("run {run_id:?} not found in /v1/research/runs"))
+        .ok_or_else(|| anyhow!("run {run_id:?} not found in /v1/science/runs"))
 }
 
 pub async fn run_reproduce(
@@ -1272,7 +1272,7 @@ pub async fn run_promote(seam: &Seam, args: PromoteArgs, default_json: bool) -> 
     {
         Ok(v) => v,
         Err(e) if should_fallback_science_error(&live_token, &e) => {
-            // Fail-closed local reconciliation over `/v1/research/runs`
+            // Fail-closed local reconciliation over `/v1/science/runs`
             let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
             let report = build_scientific_report(candidate, &runs);
             let mut protected_deltas = serde_json::Map::new();

@@ -383,14 +383,14 @@ async fn p0_5_enforces_all_four_independent_consent_scopes() {
         let reqs = api_reqs.lock().unwrap();
         let grant = reqs
             .iter()
-            .find(|r| r.path == "/v1/research/grants")
+            .find(|r| r.path == "/v1/science/grants")
             .expect("grant posted for trainable scope");
         assert_eq!(grant.body["visibility"], Value::Null);
         assert_eq!(grant.body["publishable"], Value::Null);
         assert_eq!(grant.body["trainable"], json!(true));
         let exp = reqs
             .iter()
-            .find(|r| r.path == "/v1/research/experiments")
+            .find(|r| r.path == "/v1/science/experiments")
             .unwrap();
         assert_eq!(exp.body["attempts"].as_array().map(Vec::len), Some(0));
     }

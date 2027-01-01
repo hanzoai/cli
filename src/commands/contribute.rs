@@ -4,12 +4,12 @@
 //! Public RLVR mining & PoAI credit/proof CLI commands (`hanzo contribute credits`,
 //! `hanzo contribute mine`).
 //!
-//! Connects any community contributor to the isolated `/v1/rlvr/*` control plane
+//! Connects any community contributor to the isolated `/v1/train/rlvr/*` control plane
 //! and the sandboxed `hanzod public-rlvr` community worker:
 //!
 //! - `hanzo contribute credits [--epoch <N>] [--recipient <0x...>] [--proof] [--json]`
-//!   Fetches `/v1/rlvr/status`, `/v1/rlvr/credits` (verifying its FIPS 204 ML-DSA-65
-//!   ledger attestation), and optionally `/v1/rlvr/epochs/{N}/proof` with exact
+//!   Fetches `/v1/train/rlvr/status`, `/v1/train/rlvr/credits` (verifying its FIPS 204 ML-DSA-65
+//!   ledger attestation), and optionally `/v1/train/rlvr/epochs/{N}/proof` with exact
 //!   `PoAIMerkleDistributorV1.claim(epochId, recipient, amountWei, proof[])`
 //!   calldata parameters.
 //! - `hanzo contribute mine [--model-id <ID>] [--model-sha <SHA>] [--engine-url <URL>] [--wallet <0x...>] [--domain <D>] [--once]`
@@ -41,7 +41,7 @@ pub const DEFAULT_RLVR_MODEL_ID: &str = "zenlm/zen8";
 /// Canonical production RLVR control-plane origin.
 pub const DEFAULT_RLVR_API_BASE: &str = "https://api.hanzo.ai";
 
-/// Exact FIPS 204 ML-DSA-65 context & binary domain separator for `GET /v1/rlvr/credits`.
+/// Exact FIPS 204 ML-DSA-65 context & binary domain separator for `GET /v1/train/rlvr/credits`.
 pub const CREDIT_ATTESTATION_DOMAIN: &str = "hanzo:rlvr:credit-balance:v1";
 
 /// Sole accepted post-quantum signature algorithm for RLVR credit attestations.
@@ -57,7 +57,7 @@ pub const ALLOWED_RLVR_DOMAINS: &[&str] = &["math", "code", "tool", "reasoning"]
 pub const HANZO_RLVR_TOKEN_ENV: &str = "HANZO_RLVR_TOKEN";
 
 /// Environment variable carrying the trusted base64-encoded FIPS 204 ML-DSA-65
-/// verifying key that anchors `GET /v1/rlvr/credits` attestations.
+/// verifying key that anchors `GET /v1/train/rlvr/credits` attestations.
 pub const HANZO_RLVR_LEDGER_PUBKEY_ENV: &str = "HANZO_RLVR_LEDGER_PUBKEY";
 
 /// Optional compiled-in canonical Hanzo production RLVR ledger verifying key (base64).
@@ -87,10 +87,10 @@ pub fn resolve_trusted_ledger_pubkey(explicit: Option<&str>) -> Option<String> {
 /// Hard upper bound on local `~/.hanzo/contribute/policy.json` file size.
 const MAX_POLICY_BYTES: usize = 256 * 1024;
 
-/// Hard upper bound on HTTP JSON responses from `/v1/rlvr/*`.
+/// Hard upper bound on HTTP JSON responses from `/v1/train/rlvr/*`.
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
-/// HTTP client timeout for `/v1/rlvr/*` control-plane queries.
+/// HTTP client timeout for `/v1/train/rlvr/*` control-plane queries.
 const RLVR_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Clear onboarding command shown when local contribution policy is missing or disabled.
@@ -1210,8 +1210,8 @@ pub fn enforce_credits_attestation(report: &CreditsReport) -> Result<()> {
     Ok(())
 }
 
-/// Fetches `/v1/rlvr/status`, `/v1/rlvr/credits`, and (when `--proof` is set and
-/// ML-DSA-65 ledger attestation succeeds) `/v1/rlvr/epochs/{N}/proof` against
+/// Fetches `/v1/train/rlvr/status`, `/v1/train/rlvr/credits`, and (when `--proof` is set and
+/// ML-DSA-65 ledger attestation succeeds) `/v1/train/rlvr/epochs/{N}/proof` against
 /// `api_base`, verifying the ML-DSA-65 ledger attestation and constructing
 /// `PoAIMerkleDistributorV1.claim` calldata.
 pub async fn fetch_credits_report(
@@ -1228,12 +1228,12 @@ pub async fn fetch_credits_report(
     let base = validate_rlvr_api_base(api_base)?;
     let client = build_rlvr_http_client()?;
 
-    let status_url = format!("{base}/v1/rlvr/status");
+    let status_url = format!("{base}/v1/train/rlvr/status");
     let status = get_rlvr_json::<RlvrStatusResponse>(&client, &status_url, None, None)
         .await
         .ok();
 
-    let credits_url = format!("{base}/v1/rlvr/credits");
+    let credits_url = format!("{base}/v1/train/rlvr/credits");
     let credits = get_rlvr_json::<RlvrCreditsResponse>(
         &client,
         &credits_url,
@@ -1278,8 +1278,8 @@ pub async fn fetch_credits_report(
             })?;
 
         let proof_url = match validated_recipient.as_deref() {
-            Some(addr) => format!("{base}/v1/rlvr/epochs/{target_epoch}/proof?recipient={addr}"),
-            None => format!("{base}/v1/rlvr/epochs/{target_epoch}/proof"),
+            Some(addr) => format!("{base}/v1/train/rlvr/epochs/{target_epoch}/proof?recipient={addr}"),
+            None => format!("{base}/v1/train/rlvr/epochs/{target_epoch}/proof"),
         };
         let proof_resp = get_rlvr_json::<RlvrEpochProofResponse>(
             &client,
@@ -1456,7 +1456,7 @@ pub async fn credits(cfg: &mut Config, mut opts: CreditsOptions) -> Result<()> {
 // `hanzo contribute mine`
 // ---------------------------------------------------------------------------
 
-/// Selects the pinned `model_sha` for `model_id` from a `GET /v1/rlvr/status` payload.
+/// Selects the pinned `model_sha` for `model_id` from a `GET /v1/train/rlvr/status` payload.
 pub fn select_pinned_model_sha(
     status: &RlvrStatusResponse,
     preferred_model_id: Option<&str>,
@@ -1478,7 +1478,7 @@ pub fn select_pinned_model_sha(
             .map(|c| c.model_id.as_str())
             .collect();
         bail!(
-            "model_id {pref:?} is not in /v1/rlvr/status pinned_checkpoints (available: {}); pass `--model-sha <64-hex>` explicitly",
+            "model_id {pref:?} is not in /v1/train/rlvr/status pinned_checkpoints (available: {}); pass `--model-sha <64-hex>` explicitly",
             available.join(", ")
         );
     }
@@ -1494,7 +1494,7 @@ pub fn select_pinned_model_sha(
         return Ok((mid, sha));
     }
 
-    bail!("no pinned checkpoints advertised by /v1/rlvr/status; pass `--model-sha <64-hex>` explicitly")
+    bail!("no pinned checkpoints advertised by /v1/train/rlvr/status; pass `--model-sha <64-hex>` explicitly")
 }
 
 /// Validates all `hanzo contribute mine` options and builds a clean `hanzod public-rlvr`
@@ -1674,7 +1674,7 @@ pub async fn mine(cfg: &mut Config, opts: MineOptions) -> Result<()> {
     // 4. Resolve contributor bearer token from active session / env (never argv).
     let token = resolve_contributor_token(cfg).await?;
 
-    // 5. Resolve model_id + model_sha (explicit flag -> HANZO_RLVR_MODEL_SHA -> /v1/rlvr/status).
+    // 5. Resolve model_id + model_sha (explicit flag -> HANZO_RLVR_MODEL_SHA -> /v1/train/rlvr/status).
     let (model_id, model_sha) = if let Some(ref sha) = opts.model_sha {
         let mid = opts
             .model_id
@@ -1691,7 +1691,7 @@ pub async fn mine(cfg: &mut Config, opts: MineOptions) -> Result<()> {
             (mid, validate_model_sha(trimmed)?)
         } else {
             let client = build_rlvr_http_client()?;
-            let status_url = format!("{api_base}/v1/rlvr/status");
+            let status_url = format!("{api_base}/v1/train/rlvr/status");
             let status = get_rlvr_json::<RlvrStatusResponse>(&client, &status_url, None, None)
                 .await
                 .with_context(|| {
@@ -1703,7 +1703,7 @@ pub async fn mine(cfg: &mut Config, opts: MineOptions) -> Result<()> {
         }
     } else {
         let client = build_rlvr_http_client()?;
-        let status_url = format!("{api_base}/v1/rlvr/status");
+        let status_url = format!("{api_base}/v1/train/rlvr/status");
         let status = get_rlvr_json::<RlvrStatusResponse>(&client, &status_url, None, None)
             .await
             .with_context(|| {
@@ -1836,11 +1836,11 @@ mod tests {
                         org_header,
                     });
 
-                    let (code, body) = if path_and_query == "/v1/rlvr/status" {
+                    let (code, body) = if path_and_query == "/v1/train/rlvr/status" {
                         ("200 OK", status_body)
-                    } else if path_and_query == "/v1/rlvr/credits" {
+                    } else if path_and_query == "/v1/train/rlvr/credits" {
                         ("200 OK", credits_body)
-                    } else if path_and_query.starts_with("/v1/rlvr/epochs/1/proof") {
+                    } else if path_and_query.starts_with("/v1/train/rlvr/epochs/1/proof") {
                         ("200 OK", proof_body)
                     } else {
                         ("404 Not Found", r#"{"error":"not found"}"#.to_string())
@@ -2283,9 +2283,9 @@ mod tests {
         // Verify exact HTTP calls & auth boundaries (status unauthenticated, credits & proof authenticated)
         let reqs = captured.lock().unwrap().clone();
         assert_eq!(reqs.len(), 3);
-        assert_eq!(reqs[0].path_and_query, "/v1/rlvr/status");
+        assert_eq!(reqs[0].path_and_query, "/v1/train/rlvr/status");
         assert!(reqs[0].auth_header.is_none());
-        assert_eq!(reqs[1].path_and_query, "/v1/rlvr/credits");
+        assert_eq!(reqs[1].path_and_query, "/v1/train/rlvr/credits");
         assert_eq!(
             reqs[1].auth_header.as_deref(),
             Some("Bearer test-bearer-123")
@@ -2293,7 +2293,7 @@ mod tests {
         assert_eq!(reqs[1].org_header.as_deref(), Some("hanzo"));
         assert_eq!(
             reqs[2].path_and_query,
-            format!("/v1/rlvr/epochs/1/proof?recipient={VALID_WALLET_LOWER}")
+            format!("/v1/train/rlvr/epochs/1/proof?recipient={VALID_WALLET_LOWER}")
         );
         assert_eq!(
             reqs[2].auth_header.as_deref(),
@@ -2438,7 +2438,7 @@ mod tests {
         });
 
         let client = build_rlvr_http_client().expect("client");
-        let url = format!("http://127.0.0.1:{}/v1/rlvr/credits", addr.port());
+        let url = format!("http://127.0.0.1:{}/v1/train/rlvr/credits", addr.port());
         let err = get_rlvr_json::<RlvrCreditsResponse>(&client, &url, Some("tok"), None)
             .await
             .unwrap_err()
@@ -2477,7 +2477,7 @@ mod tests {
         });
 
         let client = build_rlvr_http_client().expect("client");
-        let url = format!("http://127.0.0.1:{}/v1/rlvr/credits", addr.port());
+        let url = format!("http://127.0.0.1:{}/v1/train/rlvr/credits", addr.port());
         let err = get_rlvr_json::<RlvrCreditsResponse>(&client, &url, Some("tok"), None)
             .await
             .unwrap_err()
