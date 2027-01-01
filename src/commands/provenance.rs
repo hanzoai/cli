@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub const UNKNOWN_LICENSE: &str = "unknown";
 /// An `apache-2.0` recorded by an earlier version, which wrote the same for a
 /// file that declared none. No gate accepts it either.
-pub const UNVERIFIED_LICENSE: &str = "unverified";
+pub const UNVERIFIED_LICENSE: &str = "unverified (declared or assumed)";
 
 /// Allowed permissive SPDX licenses for trainable/publishable corpora (case-insensitive).
 pub const ALLOWED_LICENSES: &[&str] = &[
@@ -50,7 +50,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn validate_license(license: &str) -> Result<String> {
     let norm = license.trim().to_ascii_lowercase();
-    if norm == UNVERIFIED_LICENSE {
+    if norm.starts_with("unverified") {
         bail!(
             "licence unverified: an earlier version recorded apache-2.0 without saying whether \
              it was detected; register it again with --license <SPDX>"

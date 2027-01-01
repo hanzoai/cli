@@ -1,10 +1,11 @@
 //! The local package registry under `.hanzo/memory/` and the `.hmem` container.
 
 use super::*;
+use serde_json::value::RawValue;
 
 // ── Local HMEM Package Registry (`.hanzo/memory/`) ───────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LocalMemoryPackage {
     pub name: String,
     pub path: String,
@@ -45,7 +46,10 @@ impl LocalMemoryPackage {
             self.decontam_passed = false;
             self.decontam_proof_sha256.clear();
         }
-        self.decontam_status = status(measured).to_string();
+        self.decontam_status = match self.comparison {
+            Some(c) if c.is_exploratory() => "EXPLORATORY".to_string(),
+            _ => status(measured).to_string(),
+        };
         if self.license_source.is_none() && self.license == "apache-2.0" {
             self.license = UNVERIFIED_LICENSE.to_string();
         }
@@ -65,6 +69,9 @@ pub struct LocalMemoryRegistry {
     pub version: u32,
     pub updated_at: String,
     pub packages: BTreeMap<String, LocalMemoryPackage>,
+    /// Packages as they stand on disk.
+    #[serde(skip)]
+    originals: BTreeMap<String, Box<RawValue>>,
 }
 
 pub fn local_memory_store_dir() -> PathBuf {
@@ -88,31 +95,85 @@ pub fn local_memory_mounts_path() -> PathBuf {
     local_memory_store_dir().join("mounts.json")
 }
 
+/// A registry as read: each package's own bytes.
+#[derive(Deserialize)]
+struct Stored {
+    version: u32,
+    updated_at: String,
+    packages: BTreeMap<String, Box<RawValue>>,
+}
+
+#[derive(Serialize)]
+struct Written<'a> {
+    version: u32,
+    updated_at: &'a str,
+    packages: BTreeMap<&'a str, Box<RawValue>>,
+}
+
 pub fn load_local_registry() -> Result<LocalMemoryRegistry> {
     let path = local_memory_registry_path();
+    let empty = LocalMemoryRegistry {
+        version: 1,
+        ..LocalMemoryRegistry::default()
+    };
     if !path.is_file() {
-        return Ok(LocalMemoryRegistry {
-            version: 1,
-            updated_at: String::new(),
-            packages: BTreeMap::new(),
-        });
+        return Ok(empty);
     }
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("reading local memory registry {}", path.display()))?;
     if raw.trim().is_empty() {
-        return Ok(LocalMemoryRegistry {
-            version: 1,
-            updated_at: String::new(),
-            packages: BTreeMap::new(),
-        });
+        return Ok(empty);
     }
-    let mut registry: LocalMemoryRegistry = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing local memory registry {}", path.display()))?;
-    registry
-        .packages
-        .values_mut()
-        .for_each(LocalMemoryPackage::settle);
+    let parsing = || format!("parsing local memory registry {}", path.display());
+    let stored: Stored = serde_json::from_str(&raw).with_context(parsing)?;
+    let mut registry = LocalMemoryRegistry {
+        version: stored.version,
+        updated_at: stored.updated_at,
+        ..LocalMemoryRegistry::default()
+    };
+    for (name, raw) in stored.packages {
+        let mut package: LocalMemoryPackage =
+            serde_json::from_str(raw.get()).with_context(parsing)?;
+        package.settle();
+        registry.packages.insert(name.clone(), package);
+        registry.originals.insert(name, raw);
+    }
     Ok(registry)
+}
+
+/// A package's bytes for disk. One this run did not make keeps what it says
+/// about its certificate and licence; only where it is mounted may change.
+fn stored(package: &LocalMemoryPackage, original: Option<&RawValue>) -> Result<Box<RawValue>> {
+    if let Some(original) = original {
+        let mut before: LocalMemoryPackage = serde_json::from_str(original.get())?;
+        before.settle();
+        if before == *package {
+            return Ok(original.to_owned());
+        }
+        let mounts_only = LocalMemoryPackage {
+            mounted_models: package.mounted_models.clone(),
+            mount_engine_url: package.mount_engine_url.clone(),
+            ..before
+        } == *package;
+        if mounts_only {
+            let mut value: Value = serde_json::from_str(original.get())?;
+            value["mounted_models"] = json!(package.mounted_models);
+            match &package.mount_engine_url {
+                Some(url) => value["mount_engine_url"] = json!(url),
+                None => {
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("mount_engine_url");
+                    }
+                }
+            }
+            return Ok(RawValue::from_string(serde_json::to_string_pretty(
+                &value,
+            )?)?);
+        }
+    }
+    Ok(RawValue::from_string(serde_json::to_string_pretty(
+        package,
+    )?)?)
 }
 
 pub(super) fn save_local_registry(reg: &mut LocalMemoryRegistry) -> Result<()> {
@@ -122,7 +183,17 @@ pub(super) fn save_local_registry(reg: &mut LocalMemoryRegistry) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(reg)?)
+    let mut packages = BTreeMap::new();
+    for (name, package) in &reg.packages {
+        let original = reg.originals.get(name).map(|raw| &**raw);
+        packages.insert(name.as_str(), stored(package, original)?);
+    }
+    let body = serde_json::to_string_pretty(&Written {
+        version: reg.version,
+        updated_at: &reg.updated_at,
+        packages,
+    })?;
+    std::fs::write(&path, body)
         .with_context(|| format!("writing local memory registry {}", path.display()))
 }
 

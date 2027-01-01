@@ -1,57 +1,13 @@
 //! `hanzo dataset`: no pass without a reference, no invented licence, no file
 //! registration on the event-snapshot plane.
 
+#[path = "support/dataset.rs"]
+mod support;
+
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
-
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hanzo"))
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir.join(".config"))
-        .env("XDG_DATA_HOME", dir.join(".local/share"))
-        .env("HANZO_TELEMETRY", "0")
-        .env_remove("HANZO_DATA_MANIFEST")
-        .env_remove("HANZO_DATA_REGISTRY")
-        .output()
-        .expect("execute hanzo binary")
-}
-
-fn text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-}
-
-fn parsed(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(out)))
-}
-
-const ROW: &str = "{\"text\":\"a plain synthetic row about rivers that runs on long enough to be compared at thirteen words\"}\n";
-
-/// A directory holding a licensed corpus and a reference unlike it.
-fn workspace(licence: bool) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("corpus")).unwrap();
-    std::fs::write(dir.path().join("corpus/rows.jsonl"), ROW).unwrap();
-    if licence {
-        std::fs::write(
-            dir.path().join("corpus/LICENSE"),
-            "SPDX-License-Identifier: MIT\n",
-        )
-        .unwrap();
-    }
-    std::fs::write(
-        dir.path().join("reference.txt"),
-        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen\n",
-    )
-    .unwrap();
-    dir
-}
+use support::*;
 
 #[test]
 fn without_a_reference_nothing_passes() {
@@ -745,7 +701,11 @@ fn old_entries_do_not_keep_their_pass() {
         json!("NOT_MEASURED"),
         "{package}"
     );
-    assert_eq!(package["license"], json!("unverified"), "{package}");
+    assert_eq!(
+        package["license"],
+        json!("unverified (declared or assumed)"),
+        "{package}"
+    );
     let table = text(&run(dir.path(), &["memory", "list"]));
     assert!(
         table.contains("NOT_MEASURED") && table.contains("unverified"),
@@ -762,7 +722,10 @@ fn an_assumed_licence_does_not_verify() {
         let entries = listed.as_array().unwrap();
         entries.iter().find(|e| e["name"] == name).unwrap()["license"].clone()
     };
-    assert_eq!(license("assumed"), json!("unverified"));
+    assert_eq!(
+        license("assumed"),
+        json!("unverified (declared or assumed)")
+    );
     assert_eq!(license("detected"), json!("apache-2.0"));
     let with = ["--manifest", "reference.txt"];
     let verify = |name: &str| {
@@ -796,212 +759,4 @@ fn a_dry_run_says_what_would_be_refused() {
         "{said}"
     );
     parsed(&plan);
-}
-
-const LONG: &str =
-    "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
-
-fn rows(dir: &Path, name: &str, texts: &[&str]) {
-    let body: String = texts
-        .iter()
-        .map(|t| format!("{}\n", json!({"text": t})))
-        .collect();
-    std::fs::write(dir.join(name), body).unwrap();
-}
-
-/// One row in ten compared is not a check of the set.
-#[test]
-fn a_pass_needs_most_rows_compared() {
-    let dir = workspace(true);
-    let marks = ["!!!"; 9];
-    let one = "a plain synthetic row about rivers that runs on long enough to be compared at thirteen words";
-    rows(dir.path(), "thin.jsonl", &[&[one][..], &marks].concat());
-    let base = [
-        "dataset",
-        "filter",
-        "thin.jsonl",
-        "--manifest",
-        "reference.txt",
-        "--json",
-    ];
-    let out = run(dir.path(), &base);
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    assert!(
-        text(&out).contains("only 1 of 10 rows could be compared at n = 13"),
-        "{}",
-        text(&out)
-    );
-    assert!(text(&out).contains("--ngram") && text(&out).contains("dataset audit contamination"));
-    assert_eq!(parsed(&out)["proof_sha256"], json!(null));
-    let low = run(
-        dir.path(),
-        &[&base[..], &["--min-coverage", "0.1"]].concat(),
-    );
-    assert!(low.status.success(), "{}", text(&low));
-    let report = parsed(&low);
-    assert_eq!(report["min_coverage"], json!(0.1), "{report}");
-    assert_eq!(report["coverage"], json!(0.1), "{report}");
-    for args in [
-        [
-            "dataset",
-            "verify",
-            "thin.jsonl",
-            "--manifest",
-            "reference.txt",
-            "--license",
-            "mit",
-        ]
-        .as_slice(),
-        [
-            "dataset",
-            "add",
-            "thin.jsonl",
-            "--manifest",
-            "reference.txt",
-            "--license",
-            "mit",
-        ]
-        .as_slice(),
-        [
-            "memory",
-            "build",
-            "kb",
-            "--from",
-            "thin.jsonl",
-            "--manifest",
-            "reference.txt",
-            "--license",
-            "mit",
-        ]
-        .as_slice(),
-    ] {
-        let out = run(dir.path(), args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-        assert!(
-            text(&out).contains("only 1 of 10"),
-            "{args:?}: {}",
-            text(&out)
-        );
-    }
-    let bad = run(
-        dir.path(),
-        &[&base[..], &["--min-coverage", "1.5"]].concat(),
-    );
-    assert!(!bad.status.success() && !text(&bad).contains("PASS"));
-}
-
-/// The harness's matcher skips short rows, so they do not count there.
-#[test]
-fn the_certifying_paths_need_coverage_too() {
-    let dir = workspace(true);
-    std::fs::create_dir(dir.path().join("bench")).unwrap();
-    std::fs::write(
-        dir.path().join("bench/a.jsonl"),
-        format!("{}\n", json!({"question": LONG})),
-    )
-    .unwrap();
-    let row = |q: String| {
-        format!(
-            "{}\n",
-            json!({"question": q, "license": "mit", "repo_id": "o/r"})
-        )
-    };
-    let mut body = row(
-        "a plain synthetic row about rivers that runs on long enough to be compared here".into(),
-    );
-    for i in 0..9 {
-        body += &row(format!("short row {i}"));
-    }
-    std::fs::write(dir.path().join("rows.jsonl"), body).unwrap();
-    for base in [
-        [
-            "dataset",
-            "filter",
-            "rows.jsonl",
-            "--out",
-            "c.jsonl",
-            "--decontam-dir",
-            "bench",
-        ],
-        [
-            "dataset",
-            "compile",
-            "rows.jsonl",
-            "--out",
-            "c.hmem",
-            "--decontam-dir",
-            "bench",
-        ],
-    ] {
-        let out = run(dir.path(), &base);
-        assert_eq!(out.status.code(), Some(2), "{base:?}: {}", text(&out));
-        assert!(text(&out).contains("only 1 of 10"), "{}", text(&out));
-        let low = run(
-            dir.path(),
-            &[&base[..], &["--min-coverage", "0.1"]].concat(),
-        );
-        assert!(low.status.success(), "{base:?}: {}", text(&low));
-        assert!(text(&low).contains("record fields"), "{}", text(&low));
-    }
-}
-
-#[test]
-fn short_rows_are_compared_as_runs_of_words() {
-    let dir = workspace(true);
-    rows(dir.path(), "inside.jsonl", &["three four five"]);
-    rows(dir.path(), "apart.jsonl", &["five four three"]);
-    let verify = |corpus: &str| {
-        run(
-            dir.path(),
-            &[
-                "dataset",
-                "verify",
-                corpus,
-                "--manifest",
-                "reference.txt",
-                "--license",
-                "mit",
-            ],
-        )
-    };
-    let inside = verify("inside.jsonl");
-    assert_eq!(inside.status.code(), Some(1), "{}", text(&inside));
-    assert!(text(&inside).contains("contaminated"), "{}", text(&inside));
-    let apart = verify("apart.jsonl");
-    assert!(apart.status.success(), "{}", text(&apart));
-}
-
-#[test]
-fn a_json_row_is_matched_by_its_text_field() {
-    let dir = workspace(true);
-    let broken = LONG.replace(' ', "\n");
-    rows(dir.path(), "lines.jsonl", &[&broken]);
-    let filter = |args: &[&str]| {
-        run(
-            dir.path(),
-            &[
-                &["dataset", "filter", "--manifest", "reference.txt"][..],
-                args,
-            ]
-            .concat(),
-        )
-    };
-    let found = filter(&["lines.jsonl", "--json"]);
-    assert_eq!(found.status.code(), Some(1), "{}", text(&found));
-    assert_eq!(parsed(&found)["matched"], json!("field \"text\""));
-    let body = format!("{}\n", json!({"body": broken, "note": "x"}));
-    std::fs::write(dir.path().join("body.jsonl"), body).unwrap();
-    assert_eq!(
-        filter(&["body.jsonl", "--text", "body"]).status.code(),
-        Some(1)
-    );
-    let raw = filter(&["body.jsonl"]);
-    assert!(text(&raw).contains("matched raw lines"), "{}", text(&raw));
-    let typo = filter(&["body.jsonl", "--text", "bdoy"]);
-    assert_eq!(typo.status.code(), Some(2), "{}", text(&typo));
-    assert!(
-        text(&typo).contains("bdoy") && !text(&typo).contains("PASS"),
-        "{}",
-        text(&typo)
-    );
 }

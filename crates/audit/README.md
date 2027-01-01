@@ -175,10 +175,24 @@ Tested on macOS (Apple silicon). Linux and Windows: not yet run.
 
 ## `compared`
 
-For a caller that says PASS on an n-gram check: `Comparison` holds rows scanned,
-rows compared and reference n-grams, and is measured only with a reference n-gram
-and at least `min_coverage` (0.95) of the rows compared. `Matcher` streams a
-corpus past a reference and compares rows shorter than `n` as one run of words.
+For a caller that says PASS on an n-gram check.
+
+- `Comparison` holds rows scanned, compared and too short, and reference n-grams.
+  It is measured only with a reference n-gram and at least `min_coverage` (0.95)
+  of the rows compared. A minimum below 0.5 is exploratory and publishes nothing.
+- `Matcher` streams a corpus past a reference. Every string field of a JSON row
+  is a text of its own. A text shorter than `n` words is looked for inside
+  reference text from 8 words; below that it must be a whole reference text of at
+  least 4 words or 24 characters; shorter ones are too short to compare. Canary
+  text is matched only at full length.
+- In the CLI, LICENSE, COPYING and NOTICE files in a corpus directory are
+  searched but are not rows: they do not count towards coverage.
+- Not covered: a copied run shorter than 8 words, or a short text under 4 words
+  and 24 characters.
+- Memory: the reference is held, up to 20,000,000 words (2.9 GB measured at 10
+  million, so about 6 GB at the limit); beyond that the check is refused and the
+  reference must be split. Compressed files (gzip, zstd, xz, zip, parquet) are
+  reported as not measured, not opened.
 
 ## Tests
 

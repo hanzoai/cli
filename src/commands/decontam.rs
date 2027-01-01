@@ -2,12 +2,15 @@
 //! corpus compared with nothing is not measured, and passes nowhere.
 
 use anyhow::{bail, Context, Result};
-use audit::compared::{Comparison, Matcher, MIN_COVERAGE};
+use audit::compared::{self, Comparison, Found, Matcher, MIN_COVERAGE, RUN_WORDS};
+use audit::items::MAX_LINE;
 use chrono::Utc;
 use hanzo_gen::learning::corpus;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::commands::exit::Exit;
@@ -40,8 +43,17 @@ pub struct DecontamReport {
     /// The share of rows that had to be compared, and the share that was.
     pub min_coverage: f64,
     pub coverage: f64,
-    /// What of each row was matched: a named field, or the raw line.
+    /// What of each row was matched: fields, or raw lines.
     pub matched: String,
+    /// Rows too short to compare; they are neither findings nor compared.
+    pub rows_too_short: usize,
+    /// A shorter text is looked for inside reference text from this length.
+    pub run_words: usize,
+    /// Below it, only a whole reference text of this many words or characters.
+    pub distinct_words: usize,
+    pub distinct_chars: usize,
+    /// `--min-coverage` below the floor: nothing is certified.
+    pub exploratory: bool,
     /// Present only for a measured report.
     pub proof_sha256: Option<String>,
     pub created_at: String,
@@ -55,36 +67,89 @@ pub struct Check {
     pub min_coverage: Option<f64>,
 }
 
-/// The field read when none is named, as the audit reads it.
-const TEXT_FIELD: &str = "text";
-
-/// The rows of one file: of a JSON Lines row its text field, of any other the
-/// line as it stands. The flag says which it was.
-fn rows(path: &Path, field: &str) -> Result<Vec<(String, bool)>> {
-    let jsonl = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("ndjson"));
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let found = jsonl
-                .then(|| serde_json::from_str::<Value>(line).ok())
-                .flatten()
-                .and_then(|row| row.get(field)?.as_str().map(str::to_string));
-            match found {
-                Some(text) => (text, true),
-                None => (line.to_string(), false),
-            }
-        })
-        .collect())
+/// The first bytes of a file, which say whether it is compressed.
+fn head(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(8).read_to_end(&mut bytes))
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(bytes)
 }
 
-fn files(path: &Path) -> Result<Vec<std::path::PathBuf>> {
+/// Each non-blank line of a file, one at a time.
+fn lines(path: &Path, mut each: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if read > MAX_LINE {
+            return Err(Exit {
+                code: 2,
+                message: format!(
+                    "{}: a line is longer than {} MiB",
+                    path.display(),
+                    MAX_LINE >> 20
+                ),
+            }
+            .into());
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches(['\n', '\r']);
+        if !text.trim().is_empty() {
+            each(text)?;
+        }
+    }
+}
+
+fn json_lines(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("ndjson"))
+}
+
+fn licence_file(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| matches!(&*s.to_ascii_uppercase(), "LICENSE" | "COPYING" | "NOTICE"))
+}
+
+fn files(path: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     collect_files(path, &mut found)?;
     Ok(found)
+}
+
+/// Why a compressed file leaves a check unmade.
+fn compression(path: &Path) -> Result<Option<String>> {
+    Ok(compared::compressed(&head(path)?)
+        .map(|kind| format!("a compressed file ({kind}): decompress it first")))
+}
+
+fn within(matcher: &mut Matcher, text: &str, counts: bool) -> Result<()> {
+    matcher
+        .reference(text, counts)
+        .map_err(|message| Exit { code: 2, message }.into())
+}
+
+/// Which fields were matched, as the result says it.
+fn described(named: Option<&str>, fields: &BTreeSet<String>, raw: usize) -> String {
+    let listed: Vec<&str> = fields.iter().take(16).map(String::as_str).collect();
+    let fields = match (named, listed.is_empty()) {
+        (_, true) => return "raw lines".to_string(),
+        (Some(name), false) => format!("field: {name}"),
+        (None, false) => format!("every string field: {}", listed.join(", ")),
+    };
+    if raw > 0 {
+        format!("{fields} and raw lines")
+    } else {
+        fields
+    }
 }
 
 /// The built-in canary sentences: they can fail a corpus and never pass one.
@@ -108,33 +173,62 @@ pub fn run_decontam(
     if !(0.0..=1.0).contains(&min_coverage) {
         bail!("--min-coverage must lie in 0..1");
     }
-    let field = check.field.as_deref().unwrap_or(TEXT_FIELD);
+    let field = check.field.as_deref();
     let stats = hash_dataset_path(input)?;
     let real = Path::new(manifest).is_file();
     let mut matcher = Matcher::new(ngram, min_coverage);
+    let mut skipped = None;
     if real {
-        for (text, _) in rows(Path::new(manifest), field)? {
-            matcher.reference(&text, true);
+        let reference = Path::new(manifest);
+        skipped = compression(reference)?;
+        if skipped.is_none() {
+            // Every string of a reference row is reference text.
+            lines(reference, |line| {
+                for (_, text) in compared::row(line, json_lines(reference), None).texts {
+                    within(&mut matcher, &text, true)?;
+                }
+                Ok(())
+            })?;
         }
     } else if manifest == DEFAULT_EXCLUSION_MANIFEST {
         for sentinel in SENTINELS {
-            matcher.reference(sentinel, false);
+            within(&mut matcher, sentinel, false)?;
         }
     } else {
         bail!(
             "exclusion manifest {manifest:?} not found (pass a file path or {DEFAULT_EXCLUSION_MANIFEST:?})"
         );
     }
-    let (mut contaminated_records, mut by_field, mut raw) = (0usize, 0usize, 0usize);
+    let (mut contaminated_records, mut raw, mut fields) = (0usize, 0usize, BTreeSet::new());
     for file in files(input)? {
-        for (text, named) in rows(&file, field)? {
-            by_field += usize::from(named);
-            raw += usize::from(!named);
-            contaminated_records += usize::from(matcher.row(&text));
+        if let Some(why) = compression(&file)? {
+            skipped = Some(why);
+            continue;
         }
+        let json = json_lines(&file);
+        // A licence beside the rows is searched, and is no row of the set.
+        let licence = input.is_dir() && licence_file(&file);
+        lines(&file, |line| {
+            let row = compared::row(line, json, field);
+            for (name, _) in &row.texts {
+                match name {
+                    Some(name) => {
+                        fields.insert(audit::items::short(name, 64));
+                    }
+                    None => raw += 1,
+                }
+            }
+            let found = if licence {
+                matcher.find(&row)
+            } else {
+                matcher.row(&row)
+            };
+            contaminated_records += usize::from(found != Found::Not);
+            Ok(())
+        })?;
     }
-    if let Some(named) = check.field.as_deref() {
-        if by_field == 0 && raw > 0 {
+    if let Some(named) = field {
+        if fields.is_empty() && raw > 0 {
             return Err(Exit {
                 code: 2,
                 message: format!("no JSON Lines row has the field {named:?} named by --text"),
@@ -142,20 +236,16 @@ pub fn run_decontam(
             .into());
         }
     }
-    let matched = match (by_field > 0, raw > 0) {
-        (true, false) => format!("field {field:?}"),
-        (true, true) => format!("field {field:?} and raw lines"),
-        _ => "raw lines".to_string(),
-    };
+    let matched = described(field, &fields, raw);
     let comparison = matcher.comparison;
-    // Beyond the longest run the matcher keeps, short rows are not compared.
     let reason = if !real {
         Some("no reference set".to_string())
     } else {
-        comparison.unmeasured()
+        skipped.or_else(|| comparison.unmeasured())
     };
     let measured = reason.is_none();
-    let passed = measured && contaminated_records == 0;
+    let exploratory = comparison.is_exploratory();
+    let passed = measured && !exploratory && contaminated_records == 0;
     let policy = format!("pure-rust-{ngram}gram:{manifest}");
     let proof_material = json!({
         "policy": policy,
@@ -187,7 +277,12 @@ pub fn run_decontam(
         min_coverage,
         coverage: comparison.coverage,
         matched,
-        proof_sha256: measured.then_some(proof_sha256),
+        rows_too_short: comparison.rows_too_short as usize,
+        run_words: RUN_WORDS,
+        distinct_words: matcher.distinct.words,
+        distinct_chars: matcher.distinct.chars,
+        exploratory,
+        proof_sha256: (measured && !exploratory).then_some(proof_sha256),
         created_at: Utc::now().to_rfc3339(),
     })
 }
@@ -202,19 +297,14 @@ impl DecontamReport {
             reference_ngrams: self.exclusion_ngrams as u64,
             min_coverage: self.min_coverage,
             coverage: self.coverage,
+            rows_too_short: self.rows_too_short as u64,
+            exploratory: self.exploratory,
         }
     }
 
     pub fn why(&self) -> &str {
         self.reason.as_deref().unwrap_or("no reference set")
     }
-}
-
-/// The words of a text as the matcher splits them.
-pub fn words(text: &str) -> usize {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .count()
 }
 
 /// The refusal of anything that would claim a comparison that did not happen.
@@ -233,9 +323,13 @@ pub fn unmeasured(what: &str, why: &str, give: &str) -> anyhow::Error {
     .into()
 }
 
+/// Largest reference the harness is given to load.
+const REFERENCE_BYTES: u64 = 256 << 20;
+
 /// The harness certifies what it filters as free of contamination, even against
-/// nothing: it is started only for a comparison that can show something. Its
-/// matcher reads the record's own fields and skips rows shorter than an n-gram.
+/// nothing: it is started only for a comparison that can show something. It
+/// removes rows that share a run of `n` words and never looks at shorter ones,
+/// so those are matched here first and any copy refuses the run.
 pub async fn certifiable(
     what: &str,
     input: &str,
@@ -249,48 +343,104 @@ pub async fn certifiable(
     if !(0.0..=1.0).contains(&min_coverage) {
         bail!("--min-coverage must lie in 0..1");
     }
-    let mut comparison = Comparison {
-        min_coverage,
-        ..Comparison::new(DEFAULT_NGRAM_SIZE)
-    };
-    for doc in &corpus::load_decontam_references(dir, manifest)?.docs {
-        comparison.reference(words(&doc.text));
+    let mut bytes = 0;
+    for source in [dir, manifest].into_iter().flatten().filter(|p| p.exists()) {
+        for file in files(source)? {
+            if let Some(why) = compression(&file)? {
+                return Err(unmeasured(what, &why, GIVE));
+            }
+            bytes += std::fs::metadata(&file)?.len();
+        }
     }
-    if comparison.reference_ngrams == 0 {
+    if bytes > REFERENCE_BYTES {
+        return Err(unmeasured(
+            what,
+            "the reference is over 256 MiB: split it",
+            GIVE,
+        ));
+    }
+    let mut matcher = Matcher::new(DEFAULT_NGRAM_SIZE, min_coverage);
+    for doc in &corpus::load_decontam_references(dir, manifest)?.docs {
+        within(&mut matcher, &doc.text, true)?;
+    }
+    if matcher.comparison.reference_ngrams == 0 {
         return Err(unmeasured(what, "no reference set", GIVE));
     }
     let partition = corpus::LicensePartition::from_str(partition)?;
-    for row in corpus::read_corpus_rows(input, partition, limit).await? {
-        comparison.row(words(&row.decontam_text()));
+    let mut copied = 0;
+    for record in corpus::read_corpus_rows(input, partition, limit).await? {
+        let fields = [&record.question, &record.expected_answer, &record.solution];
+        let mut texts: Vec<(Option<String>, String)> = fields
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .map(|t| (None, t.clone()))
+            .collect();
+        texts.push((None, record.decontam_text()));
+        let primary = texts.len() - 1;
+        let row = compared::Row { texts, primary };
+        copied += usize::from(matcher.row(&row) == Found::Short);
     }
-    match comparison.unmeasured() {
+    if copied > 0 {
+        return Err(Exit {
+            code: 1,
+            message: format!(
+                "{what}: {copied} rows shorter than {DEFAULT_NGRAM_SIZE} words copy reference \
+                 text, which the harness's filter would keep: take them out"
+            ),
+        }
+        .into());
+    }
+    match matcher.comparison.unmeasured() {
         Some(why) => Err(unmeasured(what, &why, GIVE)),
-        None => Ok(comparison),
+        None => Ok(matcher.comparison),
     }
 }
 
 /// What the certifying paths match, as their output says it.
 const CERTIFIED_MATCH: &str = "record fields";
 
-/// Put the counts that justify it into the certificate and the output.
+/// Put the counts that justify it, and what was not looked at, into the
+/// certificate and the output.
 pub fn counted(rendered: String, cert: Option<&Path>, comparison: Comparison) -> Result<String> {
-    let add = |mut value: Value| -> Result<String> {
+    let uncovered = format!("{} rows too short to compare", comparison.rows_too_short);
+    let add = |mut value: Value, certificate: &str| -> Result<String> {
         if let Some(object) = value.as_object_mut() {
             object.insert("comparison".into(), serde_json::to_value(comparison)?);
             object.insert("matched".into(), json!(CERTIFIED_MATCH));
+            object.insert("uncovered".into(), json!(uncovered));
+        }
+        if comparison.is_exploratory() {
+            let pointer = if certificate.is_empty() {
+                Some(&mut value)
+            } else {
+                value.pointer_mut(certificate)
+            };
+            if let Some(object) = pointer.and_then(Value::as_object_mut) {
+                object.insert("status".into(), json!("EXPLORATORY"));
+                object.insert("passed".into(), json!(false));
+            }
         }
         Ok(serde_json::to_string_pretty(&value)?)
     };
     if let Some(path) = cert {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading certificate {}", path.display()))?;
-        std::fs::write(path, add(serde_json::from_str(&text)?)?)?;
+        std::fs::write(path, add(serde_json::from_str(&text)?, "")?)?;
     }
     match serde_json::from_str::<Value>(&rendered) {
-        Ok(value) => add(value),
+        Ok(value) => add(value, "/certificate"),
         Err(_) => Ok(format!(
-            "{rendered}\ncompared {} of {} rows, matched {CERTIFIED_MATCH}",
-            comparison.rows_comparable, comparison.rows_scanned
+            "{rendered}\ncompared {} of {} rows (coverage {:.3}, minimum {}{}), {uncovered}, \
+             matched {CERTIFIED_MATCH}",
+            comparison.rows_comparable,
+            comparison.rows_scanned,
+            comparison.coverage,
+            comparison.min_coverage,
+            if comparison.is_exploratory() {
+                ", exploratory"
+            } else {
+                ""
+            }
         )),
     }
 }

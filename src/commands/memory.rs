@@ -19,10 +19,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::cli_subcommands::MemoryCommands;
-use crate::commands::data::{load_workspace_manifest, workspace_manifest_path};
 use crate::commands::decontam::{
     run_decontam, unmeasured, Check, DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE, NOT_MEASURED,
 };
+use crate::commands::manifest::{load_workspace_manifest, workspace_manifest_path};
 use crate::commands::product::{enc, HttpStatusError, Seam};
 use crate::commands::provenance::{
     detect_spdx_license, validate_license, UNKNOWN_LICENSE, UNVERIFIED_LICENSE,
@@ -403,6 +403,10 @@ fn format_list(val: &Value) -> String {
 
 /// A bank compiled here without a reference was written, and is not certified.
 fn certified(out: &Value) -> Result<()> {
+    if out["compilation"]["exploratory"] == json!(true) {
+        eprintln!("exploratory: below the coverage floor; written without a certificate");
+        return Ok(());
+    }
     if out["compilation"]["decontam_passed"] == json!(false) {
         let why = out["compilation"]["decontam_policy"]
             .as_str()

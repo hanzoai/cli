@@ -197,7 +197,10 @@ pub(crate) fn compile_hmem_v1_sources(
         }
         (ds, Some(pr))
     };
-    let decontam_proof_sha256 = proof.filter(|_| measured);
+    // Below the coverage floor nothing is certified.
+    let exploratory = measured && compared.is_some_and(|c| c.is_exploratory());
+    let certified = measured && !exploratory;
+    let decontam_proof_sha256 = proof.filter(|_| certified);
 
     let bank_id = pkg_name.unwrap_or(domain).to_string();
     let row_quant = match quant {
@@ -242,7 +245,7 @@ pub(crate) fn compile_hmem_v1_sources(
     meta.insert("dataset_sha256".into(), json!(dataset_sha256));
     meta.insert("decontam_policy".into(), json!(decontam_policy));
     meta.insert("decontam_manifest".into(), json!(manifest));
-    meta.insert("decontam_passed".into(), json!(measured));
+    meta.insert("decontam_passed".into(), json!(certified));
     meta.insert("decontam_comparison".into(), json!(compared));
     meta.insert("license_source".into(), json!(license_source));
     meta.insert("decontam_proof_sha256".into(), json!(decontam_proof_sha256));
@@ -300,7 +303,7 @@ pub(crate) fn compile_hmem_v1_sources(
         "base_model_sha256": base_model_sha256,
         "dataset_sha256": dataset_sha256,
         "decontam_policy": decontam_policy,
-        "decontam_passed": measured,
+        "decontam_passed": certified,
         "decontam_proof_sha256": decontam_proof_sha256,
         "comparison": compared,
         "records_indexed": total_records,
@@ -331,11 +334,15 @@ pub(crate) fn compile_hmem_v1_sources(
                     dataset_sha256: dataset_sha256.clone(),
                     license: clean_license.clone(),
                     decontam_policy: decontam_policy.clone(),
-                    decontam_passed: measured,
+                    decontam_passed: certified,
                     decontam_proof_sha256: decontam_proof_sha256.clone().unwrap_or_default(),
                     comparison: compared,
                     license_source: Some(license_source.to_string()),
-                    decontam_status: status(measured).to_string(),
+                    decontam_status: if exploratory {
+                        "EXPLORATORY".to_string()
+                    } else {
+                        status(measured).to_string()
+                    },
                     mounted_models: prev_mounts,
                     mount_engine_url: None,
                     built_at: Utc::now().to_rfc3339(),
@@ -359,7 +366,8 @@ pub(crate) fn compile_hmem_v1_sources(
             "base_model_sha256": base_model_sha256,
             "license": clean_license,
             "dataset_sha256": dataset_sha256,
-            "decontam_passed": measured,
+            "decontam_passed": certified,
+            "exploratory": exploratory,
             "decontam_proof_sha256": decontam_proof_sha256,
             "decontam_policy": decontam_policy,
             "comparison": compared,

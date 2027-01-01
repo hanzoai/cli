@@ -7,12 +7,11 @@
 //! `gpqa-exclusion-manifest-v1` decontamination with zero Python/shell bridges.
 
 use anyhow::{bail, Context, Result};
-use audit::compared::{Comparison, MIN_COVERAGE};
+use audit::compared::MIN_COVERAGE;
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use hanzo_client::Method;
 use hanzo_gen::learning::corpus::{self, CorpusSubcommand};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -20,18 +19,20 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::commands::decontam::{
-    certifiable, counted, run_decontam, unmeasured, Check, DEFAULT_EXCLUSION_MANIFEST,
-    DEFAULT_NGRAM_SIZE,
+    certifiable, counted, run_decontam, unmeasured, Check, DecontamReport,
+    DEFAULT_EXCLUSION_MANIFEST, DEFAULT_NGRAM_SIZE,
 };
 use crate::commands::exit::audited;
+use crate::commands::manifest::{
+    load_workspace_manifest, save_workspace_manifest, status, workspace_manifest_path,
+    DataManifest, DatasetRecord,
+};
 use crate::commands::product::{enc, Seam};
 use crate::commands::provenance::{
-    detect_spdx_license, hash_dataset_path, validate_license, FileHashEntry, UNKNOWN_LICENSE,
-    UNVERIFIED_LICENSE,
+    detect_spdx_license, hash_dataset_path, validate_license, UNKNOWN_LICENSE,
 };
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
-
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DataCommands {
@@ -220,150 +221,17 @@ pub struct DataCompileArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DatasetRecord {
-    pub name: String,
-    pub path: String,
-    pub sha256: String,
-    pub size_bytes: u64,
-    pub file_count: usize,
-    pub record_count: usize,
-    pub license: String,
-    #[serde(default)]
-    pub license_detected: bool,
-    #[serde(default)]
-    pub files: Vec<FileHashEntry>,
-    pub decontam_policy: String,
-    #[serde(default = "default_true")]
-    pub decontam_passed: bool,
-    pub decontam_proof_sha256: Option<String>,
-    pub registered_at: String,
-    /// What the decontamination check had to compare; absent in older records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comparison: Option<Comparison>,
-    /// `detected`, `declared` or `unknown`; absent in older records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub license_source: Option<String>,
-    /// `PASS` or `NOT_MEASURED`, settled on every read.
-    #[serde(default)]
-    pub decontam_status: String,
-}
-
-impl DatasetRecord {
-    /// What an older record claims is shown only as far as it can show it: a
-    /// pass without counts was not measured, and an apache-2.0 nobody detected
-    /// or recorded as declared may have been assumed.
-    fn settle(&mut self) {
-        let measured = self.decontam_passed && self.comparison.is_some_and(|c| c.measured());
-        if !measured {
-            self.decontam_passed = false;
-            self.decontam_proof_sha256 = None;
-            if !self.decontam_policy.starts_with("not measured") {
-                self.decontam_policy = "not measured: no comparison on record".to_string();
-            }
-        }
-        self.decontam_status = status(measured, true).to_string();
-        if self.license_source.is_none() {
-            let assumed = |license: &str| license == "apache-2.0";
-            if !self.license_detected && assumed(&self.license) {
-                self.license = UNVERIFIED_LICENSE.to_string();
-            }
-            if !(self.license_detected && assumed(&self.license)) {
-                for file in &mut self.files {
-                    if assumed(&file.license) {
-                        file.license = UNVERIFIED_LICENSE.to_string();
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct DataManifest {
-    pub version: u32,
-    pub updated_at: String,
-    pub entries: BTreeMap<String, DatasetRecord>,
-}
-
-/// Canonical workspace manifest path: `.hanzo/data/manifest.json`
-/// (overridable via `HANZO_DATA_MANIFEST` or `HANZO_DATA_REGISTRY`).
-pub fn workspace_manifest_path() -> PathBuf {
-    for var in ["HANZO_DATA_MANIFEST", "HANZO_DATA_REGISTRY"] {
-        if let Ok(p) = std::env::var(var) {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".hanzo")
-        .join("data")
-        .join("manifest.json")
-}
-
-pub fn load_workspace_manifest(path: &Path) -> Result<DataManifest> {
-    let mut manifest = read_workspace_manifest(path)?;
-    manifest
-        .entries
-        .values_mut()
-        .for_each(DatasetRecord::settle);
-    Ok(manifest)
-}
-
-fn read_workspace_manifest(path: &Path) -> Result<DataManifest> {
-    if !path.is_file() {
-        return Ok(DataManifest {
-            version: 1,
-            updated_at: String::new(),
-            entries: BTreeMap::new(),
-        });
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading dataset manifest {}", path.display()))?;
-    if raw.trim().is_empty() {
-        return Ok(DataManifest {
-            version: 1,
-            updated_at: String::new(),
-            entries: BTreeMap::new(),
-        });
-    }
-    if let Ok(m) = serde_json::from_str::<DataManifest>(&raw) {
-        return Ok(m);
-    }
-    // Support legacy flat map format seamlessly
-    let entries: BTreeMap<String, DatasetRecord> = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing dataset manifest {}", path.display()))?;
-    Ok(DataManifest {
-        version: 1,
-        updated_at: Utc::now().to_rfc3339(),
-        entries,
-    })
-}
-
-fn save_workspace_manifest(path: &Path, manifest: &mut DataManifest) -> Result<()> {
-    manifest.version = 1;
-    manifest.updated_at = Utc::now().to_rfc3339();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(manifest)?;
-    std::fs::write(path, body)
-        .with_context(|| format!("writing dataset manifest {}", path.display()))
-}
-
-fn status(measured: bool, passed: bool) -> &'static str {
-    match (measured, passed) {
-        (false, _) => "NOT_MEASURED",
-        (true, true) => "PASS",
-        (true, false) => "FAIL",
-    }
+/// What is said of a check asked for below the coverage floor.
+fn exploratory(report: &DecontamReport) -> String {
+    format!(
+        "EXPLORATORY: {} of {} rows compared (coverage {:.3}, minimum {} is below the floor); \
+         no certificate, matched {}",
+        report.rows_comparable,
+        report.records_scanned,
+        report.coverage,
+        report.min_coverage,
+        report.matched
+    )
 }
 
 fn find_manifest_entry<'a>(manifest: &'a DataManifest, target: &str) -> Option<&'a DatasetRecord> {
@@ -466,11 +334,15 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 registered_at: Utc::now().to_rfc3339(),
                 comparison: Some(report.comparison()),
                 license_source: Some(source.to_string()),
-                decontam_status: status(report.passed, true).to_string(),
+                decontam_status: if report.exploratory && report.measured {
+                    "EXPLORATORY".to_string()
+                } else {
+                    status(report.passed, true).to_string()
+                },
             };
             let mpath = workspace_manifest_path();
             let mut manifest = load_workspace_manifest(&mpath)?;
-            manifest.entries.insert(name.clone(), rec.clone());
+            manifest.record(rec.clone());
             save_workspace_manifest(&mpath, &mut manifest)?;
 
             if args.remote {
@@ -502,6 +374,9 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             }
             if !report.measured {
                 return Err(unmeasured("added", report.why(), "--manifest <FILE>"));
+            }
+            if report.exploratory {
+                eprintln!("{}", exploratory(&report));
             }
             Ok(())
         }
@@ -687,6 +562,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 }
                 let mut results = Vec::new();
                 let mut measured = true;
+                let mut certified = true;
                 let mut why = String::new();
                 for rec in manifest.entries.values() {
                     validate_license(&rec.license)?;
@@ -710,6 +586,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                         );
                     }
                     measured &= decontam.measured;
+                    certified &= !decontam.exploratory;
                     if !decontam.measured {
                         why = decontam.why().to_string();
                     }
@@ -725,13 +602,15 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                     }));
                 }
                 let out = json!({
-                    "verified": measured,
+                    "verified": measured && certified,
                     "manifest": mpath.display().to_string(),
                     "datasets_verified": results.len(),
                     "results": results,
                 });
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
+                } else if measured && !certified {
+                    println!("EXPLORATORY: coverage floor not met, nothing is verified");
                 } else if measured {
                     println!(
                         "VERIFIED {} dataset(s) in {} (SHA-256=OK, SPDX=OK, decontam=PASS)",
@@ -797,7 +676,7 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
                 );
             }
             let out = json!({
-                "verified": decontam.measured,
+                "verified": decontam.measured && !decontam.exploratory,
                 "path": target_path.display().to_string(),
                 "sha256": stats.sha256,
                 "records": stats.record_count,
@@ -806,12 +685,16 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             });
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if decontam.measured && decontam.exploratory {
+                println!("{}", exploratory(&decontam));
             } else if decontam.measured {
                 println!(
-                    "VERIFIED {} (sha256={}…, {} records, decontam=PASS, matched {})",
+                    "VERIFIED {} (sha256={}…, {} records, decontam=PASS, coverage {:.3} (minimum {}), matched {})",
                     target_path.display(),
                     &stats.sha256[..12],
                     stats.record_count,
+                    decontam.coverage,
+                    decontam.min_coverage,
                     decontam.matched
                 );
             }
@@ -939,10 +822,14 @@ pub async fn run(cfg: &mut Config, cmd: DataCommands) -> Result<()> {
             let dirty = report.contaminated_records > 0;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !dirty && report.measured && report.exploratory {
+                println!("Filter {}", exploratory(&report));
             } else if let (false, Some(proof)) = (dirty, &report.proof_sha256) {
                 println!(
-                    "Filter PASS — scanned={}, contaminated=0, proof={}, matched {}",
+                    "Filter PASS — scanned={}, contaminated=0, coverage={:.3} (minimum {}), proof={}, matched {}",
                     report.records_scanned,
+                    report.coverage,
+                    report.min_coverage,
                     &proof[..16],
                     report.matched
                 );

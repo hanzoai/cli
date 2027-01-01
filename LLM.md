@@ -1985,3 +1985,7 @@ stored with every record, bank and certificate. A record without counts reads as
 `NOT_MEASURED`; an older apache-2.0 nobody detected or recorded as declared reads
 as `unverified`. The registry's proof stays text (empty when there is none):
 released builds fail on anything else.
+A short row is a finding only from 8 words, or as a whole distinctive reference
+text; every string field is matched unless `--text` names one. Records and banks
+an earlier version wrote are never rewritten (`commands/manifest.rs`,
+`memory/registry.rs` keep their bytes); they are only shown as unmeasured.

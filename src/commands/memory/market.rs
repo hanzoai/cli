@@ -73,7 +73,7 @@ pub(crate) async fn publish_bank(seam: &Seam, args: &PublishArgs) -> Result<Valu
     let passed = stamp("decontam_passed").and_then(Value::as_bool);
     let compared = stamp("decontam_comparison")
         .and_then(|v| serde_json::from_value::<Comparison>(v.clone()).ok())
-        .is_some_and(|c| c.measured());
+        .is_some_and(|c| c.publishable());
     if !compared || passed == Some(false) || pkg_entry.as_ref().is_some_and(|p| !p.decontam_passed)
     {
         return Err(unmeasured(

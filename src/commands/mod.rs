@@ -33,6 +33,7 @@ pub mod learn;
 pub mod lifecycle;
 pub mod lifecycle_verbs;
 pub mod man;
+pub mod manifest;
 pub mod mcp;
 pub mod memory;
 pub mod model;
