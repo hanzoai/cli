@@ -148,13 +148,13 @@ enum Commands {
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
 
-    /// Who is here and your newest messages; `hanzo msg <id|all> <text>` sends
+    /// Who is here and your newest messages; `hanzo msg <id|all> <text>` sends (`--as` goes first)
     Msg {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
 
-    /// The jobs your organization's agents share (`add`, `take`, `result`, `failed`, `back`)
+    /// The jobs your organization's agents share (`add`, `take`, `result`, `failed`, `back`; `--as` goes first)
     Jobs {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,

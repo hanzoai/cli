@@ -122,12 +122,27 @@ pub(crate) fn run(command: Option<McpCommands>, passthrough: Vec<String>) -> Res
 /// `hanzo msg` and `hanzo jobs`: the arguments go on to the same subcommand of
 /// `hanzo-mcp`, which has the code of the two tools. `org` is the one `--as` names.
 pub(crate) fn tool(name: &str, args: Vec<String>, org: Option<&str>) -> Result<()> {
+    if ends_with_as(&args) {
+        return Err(anyhow!(
+            "`--as` goes before the first argument: hanzo --as <org> {name} ..."
+        ));
+    }
     let bin = resolve_binary()?;
     let envs: Vec<(String, String)> = org
         .map(|org| ("HANZO_ORG".to_string(), org.to_string()))
         .into_iter()
         .collect();
     launch::exec_with_env(&bin, &tool_argv(name, args), &envs)
+}
+
+/// Whether the arguments end in `--as <org>`: typed there it is taken as text, and
+/// the command would speak for another org.
+fn ends_with_as(args: &[String]) -> bool {
+    let flag = |a: &String| a == "--as" || a == "--org";
+    args.iter().rev().take(2).any(flag)
+        || args
+            .last()
+            .is_some_and(|a| a.starts_with("--as=") || a.starts_with("--org="))
 }
 
 fn tool_argv(name: &str, args: Vec<String>) -> Vec<String> {
@@ -155,6 +170,18 @@ mod tests {
             parsed(&["hanzo", "jobs", "add", "fix it", "--touches", "sql-2"]),
             ["jobs", "add", "fix it", "--touches", "sql-2"]
         );
+    }
+
+    #[test]
+    fn a_trailing_as_is_seen() {
+        let ends = |argv: &[&str]| {
+            ends_with_as(&argv.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        assert!(ends(&["all", "done", "--as", "lux"]));
+        assert!(ends(&["take", "job-1", "--org=lux"]));
+        assert!(ends(&["all", "done", "--as"]));
+        assert!(!ends(&["all", "--as", "goes", "first"]));
+        assert!(!ends(&[]));
     }
 
     #[test]

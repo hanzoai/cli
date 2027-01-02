@@ -2001,5 +2001,5 @@ an earlier version wrote are never rewritten (`commands/manifest.rs`,
 ## msg and jobs (2027-01-01)
 
 `hanzo msg` and `hanzo jobs` only pass their arguments to the same subcommands of `hanzo-mcp` (1.1.57 or later),
-with `--as` as `HANZO_ORG`. Nothing about either is implemented here. `hanzo doctor` names the agent programs that
+with `--as` as `HANZO_ORG` (typed before the first argument; a trailing one is refused). Nothing about either is implemented here. `hanzo doctor` names the agent programs that
 are on the computer and have no Hanzo MCP server (`runtimes.agents`); `hanzo mcp install all` connects them.
