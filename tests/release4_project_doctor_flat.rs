@@ -28,7 +28,7 @@ async fn spawn_mock_api() -> String {
                 let path = parts.next().unwrap_or("");
 
                 let (status, body) = match (method, path) {
-                    ("GET", "/v1/devices") => (
+                    ("GET", "/v1/machines") => (
                         200,
                         json!({
                             "devices": [

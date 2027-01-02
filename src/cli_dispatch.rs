@@ -65,7 +65,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Gen(args) => Box::pin(commands::forward::harness(args, config)).await?,
         Commands::Rsi(args) => commands::forward::rsi(args).await?,
         Commands::Monitor(args) => commands::monitor::run(&args).await?,
-        Commands::Devices(args) => commands::machines::run(&mut config, args).await?,
+        Commands::Machines(args) => commands::machines::run(&mut config, args).await?,
         Commands::Gpus(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Vm { args } => resources::dispatch_vm(&mut config, args).await?,
         Commands::Runners { command } => match command {

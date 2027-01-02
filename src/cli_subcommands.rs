@@ -442,7 +442,7 @@ pub(crate) enum SandboxCommands {
         #[arg(long, default_value = "local")]
         node: String,
     },
-    /// Show the models the fleet's engines report on `/v1/devices`
+    /// Show the models the fleet's engines report on `/v1/machines`
     Models,
     /// Pull model weights targeting a specific node
     Pull {

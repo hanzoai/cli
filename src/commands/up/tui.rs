@@ -1,7 +1,7 @@
 //! Terminal UI operations dashboard for Hanzo:
 //! - [1] Compute — this machine and its siblings (home; `compute.rs`)
 //! - [2] Sandboxes & Agent Workspaces (Isolated microVMs & containers)
-//! - [3] Models the fleet's `local_ai` engines report on `/v1/devices`
+//! - [3] Models the fleet's `local_ai` engines report on `/v1/machines`
 //! - [4] Cloud App Services (IAM, KMS, Gateway, Storage, PubSub, Router, MicroVM)
 //! - [5] Usage: fleet counts; engine figures read `—` until a record carries them
 //! - [6] Savings (spend, cache and Kai, measured apart from estimated; `savings.rs`)
@@ -67,7 +67,7 @@ impl DashboardView {
             DashboardView::Compute => {
                 "This machine and its siblings: GPU, memory, disk, network, serving"
             }
-            DashboardView::LocalModels => "Models the fleet's engines report on /v1/devices",
+            DashboardView::LocalModels => "Models the fleet's engines report on /v1/machines",
             DashboardView::CloudServices => {
                 "Unified cloud subsystems, microVMs & zero-trust transport"
             }
@@ -147,7 +147,7 @@ pub enum FocusedPane {
 
 // ── Local Models Data Models ────────────────────────────────────────────────
 
-/// One model a fleet machine's `/v1/devices` record says its engine exposes.
+/// One model a fleet machine's `/v1/machines` record says its engine exposes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalModel {
     pub id: String,
@@ -209,7 +209,7 @@ pub struct App {
     pub status_message: Option<(String, Instant)>,
     pub should_quit: bool,
     pub next_id: usize,
-    /// The last fleet read off `/v1/devices`, or the sentence it failed with.
+    /// The last fleet read off `/v1/machines`, or the sentence it failed with.
     pub fleet: Option<Fleet>,
     pub fleet_rx: Option<std::sync::mpsc::Receiver<Fleet>>,
     /// Where the sandbox list is kept (`~/.hanzo/sandboxes.json`), or nowhere:
@@ -340,7 +340,7 @@ impl App {
     /// device record carries engine metrics.
     pub fn fleet_note(&self) -> String {
         match &self.fleet {
-            None => "reading /v1/devices".into(),
+            None => "reading /v1/machines".into(),
             Some(Err(e)) => e.clone(),
             Some(Ok(_)) => crate::commands::monitor::NO_ENGINE_METRICS.into(),
         }
@@ -2351,7 +2351,7 @@ fn render_local_models_view(f: &mut Frame, area: Rect, app: &App) {
     // Models Table
     let model_block = Block::default()
         .title(Span::styled(
-            " Fleet Models (engines on /v1/devices records) ",
+            " Fleet Models (engines on /v1/machines records) ",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -2602,7 +2602,7 @@ fn render_cloud_services_view(f: &mut Frame, area: Rect, app: &App) {
 
 // ── [5] Usage View ──────────────────────────────────────────────────────────
 
-/// Usage: the fleet's counts off `/v1/devices`, and the engine figures, which read
+/// Usage: the fleet's counts off `/v1/machines`, and the engine figures, which read
 /// `—` with the reason: no device record carries engine metrics, or the fleet
 /// read failed (its own sentence, e.g. signed out).
 fn render_usage_view(f: &mut Frame, area: Rect, app: &App) {

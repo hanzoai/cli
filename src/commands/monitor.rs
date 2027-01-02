@@ -4,8 +4,8 @@
 //! stream (`GET /v1/events`) and redraws on each state change.
 //!
 //! The fleet (`hanzo status --infer`, the `hanzo up`
-//! board) is the org's device registry, `GET /v1/devices`, read through the seam
-//! `hanzo devices list` reads through: one row per record, named by the record,
+//! board) is the org's device registry, `GET /v1/machines`, read through the seam
+//! `hanzo machines list` reads through: one row per record, named by the record,
 //! hardware and engines as the device reported them. Nothing about a machine is
 //! written here; what the record does not carry reads `—`.
 
@@ -44,7 +44,7 @@ pub struct Args {
     pub hanzod: String,
 }
 
-/// One machine of the fleet, as its `/v1/devices` record states it. The record
+/// One machine of the fleet, as its `/v1/machines` record states it. The record
 /// names no engine metrics endpoint, so nothing here is a live engine reading:
 /// a figure the record does not carry is absent and renders `—`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,7 +64,7 @@ pub struct NodeStats {
     pub last_seen: Option<String>,
 }
 
-/// The fleet: one [`NodeStats`] per `/v1/devices` record, in the registry's order.
+/// The fleet: one [`NodeStats`] per `/v1/machines` record, in the registry's order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClusterTelemetry {
     pub nodes: Vec<NodeStats>,
@@ -80,7 +80,7 @@ impl ClusterTelemetry {
 /// carries an engine metrics endpoint to read them from.
 pub const NO_ENGINE_METRICS: &str = "— (no device record carries engine metrics)";
 
-/// A `/v1/devices` record as a fleet row.
+/// A `/v1/machines` record as a fleet row.
 pub fn node_stats(d: &Machine) -> NodeStats {
     let accelerator = d
         .accelerator
@@ -118,7 +118,7 @@ pub fn node_stats(d: &Machine) -> NodeStats {
     }
 }
 
-/// The fleet off `GET /v1/devices`, read through the seam `hanzo devices`
+/// The fleet off `GET /v1/machines`, read through the seam `hanzo machines`
 /// reads through: a refusal is that command's error, word for word.
 pub async fn fleet(seam: &Seam) -> Result<ClusterTelemetry> {
     let (_, records) = machines::fetch_machines(seam, None, None).await?;
@@ -128,7 +128,7 @@ pub async fn fleet(seam: &Seam) -> Result<ClusterTelemetry> {
 }
 
 /// The signed-in caller's fleet. Signed out, it fails with the sentence
-/// `hanzo devices` prints, and the command exits non-zero.
+/// `hanzo machines` prints, and the command exits non-zero.
 pub async fn collect_telemetry(cfg: &mut Config) -> Result<ClusterTelemetry> {
     fleet(&machines::open(cfg).await?).await
 }
@@ -594,7 +594,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Three `/v1/devices` records as the cloud returns them: `isis` online with a
+    /// Three `/v1/machines` records as the cloud returns them: `isis` online with a
     /// login and a `local_ai` engine (one model listed twice), `ra` offline with
     /// nothing reported, `van` with memory but no accelerator.
     const MACHINES: &str = r#"{"devices":[
@@ -690,7 +690,7 @@ mod tests {
         let text = dashboard(&ClusterTelemetry::default());
         assert!(text.contains("0 machines · 0 online"));
         assert!(text.contains("hanzo link"));
-        assert!(!text.contains("hanzo devices link"));
+        assert!(!text.contains("hanzo machines link"));
     }
 
     #[tokio::test]
@@ -700,7 +700,7 @@ mod tests {
         let telem = fleet(&seam).await.unwrap();
         let names: Vec<&str> = telem.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["isis", "ra", "van"]);
-        assert!(srv.await.unwrap().starts_with("GET /v1/devices "));
+        assert!(srv.await.unwrap().starts_with("GET /v1/machines "));
     }
 
     #[tokio::test]

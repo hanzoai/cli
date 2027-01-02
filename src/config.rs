@@ -68,8 +68,8 @@ pub struct Config {
     #[serde(default)]
     pub layout: ConsoleLayout,
 
-    /// The selected target device for `hanzo devices use <device-id>` and
-    /// Hanzo device routing.
+    /// The selected target machine for `hanzo machines use <machine-id>` and
+    /// Hanzo machine routing.
     #[serde(default)]
     pub device: DeviceState,
 
@@ -115,13 +115,13 @@ pub struct ClusterState {
     pub active: Option<String>,
 }
 
-/// Selected target device for `hanzo devices use` and Hanzo device routing.
+/// Selected target machine for `hanzo machines use` and Hanzo machine routing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceState {
-    /// Selected target device ID; `None` until `hanzo devices use <device-id>`.
+    /// Selected target machine ID; `None` until `hanzo machines use <machine-id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
-    /// This machine's own `/v1/devices` id, as its last link answered it; the
+    /// This machine's own `/v1/machines` id, as its last link answered it; the
     /// console joins this machine to its registry record by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,

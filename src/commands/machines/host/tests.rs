@@ -2,7 +2,7 @@ use super::*;
 use ring::signature::{UnparsedPublicKey, ED25519};
 
 /// One record of the fake registry: its id, name, device key, share_scope,
-/// heartbeat status, revoked status (causing `POST /v1/devices` with its key to
+/// heartbeat status, revoked status (causing `POST /v1/machines` with its key to
 /// fail with `revoked_status`), and gateway rate-limiting flag.
 #[derive(Clone, Debug)]
 struct Held {
@@ -22,9 +22,9 @@ fn problem(status: u16, detail: &str) -> Value {
 
 type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
 
-/// A fake `/v1/devices` answering the routes a link uses as cloud's device
+/// A fake `/v1/machines` answering the routes a link uses as cloud's device
 /// app does: a link by a held key overwrites that record's name (or refuses
-/// with `revoked_status` if revoked), `PATCH /v1/devices/{id}/share` updates
+/// with `revoked_status` if revoked), `PATCH /v1/machines/{id}/share` updates
 /// `share_scope`, and a heartbeat is accepted only when the record's key
 /// verifies it. Returns its base URL, the records, and each request as
 /// `METHOD /path`.
@@ -67,7 +67,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
             let (status, reply) = {
                 let mut held = records.lock().unwrap();
                 match line.split_once(' ').unwrap() {
-                    ("GET", "/v1/devices") => (
+                    ("GET", "/v1/machines") => (
                         200,
                         json!({
                             "devices": held
@@ -83,7 +83,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                                 .collect::<Vec<_>>()
                         }),
                     ),
-                    ("POST", "/v1/devices") => {
+                    ("POST", "/v1/machines") => {
                         let key = body["key"].as_str().unwrap().to_string();
                         let name = body["name"].as_str().unwrap().to_string();
                         match held.iter_mut().find(|h| h.key == key) {
@@ -111,9 +111,9 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                     }
                     ("PATCH", path) => {
                         let id = path
-                            .strip_prefix("/v1/devices/")
+                            .strip_prefix("/v1/machines/")
                             .and_then(|p| p.strip_suffix("/share"))
-                            .expect("PATCH must target /v1/devices/{id}/share");
+                            .expect("PATCH must target /v1/machines/{id}/share");
                         let scope = body["share_scope"].as_str().unwrap_or("").to_string();
                         match held.iter_mut().find(|h| h.id == id) {
                             Some(h) => {
@@ -125,7 +125,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                     }
                     ("POST", path) => {
                         let id = path
-                            .strip_prefix("/v1/devices/")
+                            .strip_prefix("/v1/machines/")
                             .and_then(|p| p.strip_suffix("/heartbeat"))
                             .unwrap();
                         match held.iter().find(|h| h.id == id) {
@@ -298,9 +298,9 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
     assert_eq!(
         log.lock().unwrap().as_slice(),
         [
-            "GET /v1/devices",
-            "POST /v1/devices/dev_dgx/heartbeat",
-            "POST /v1/devices/dev_isis/heartbeat",
+            "GET /v1/machines",
+            "POST /v1/machines/dev_dgx/heartbeat",
+            "POST /v1/machines/dev_isis/heartbeat",
         ],
         "the record is found by the beat only its key signs; no link sends a name"
     );
@@ -326,7 +326,7 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
     .unwrap();
     assert_eq!(
         log.lock().unwrap().as_slice(),
-        ["GET /v1/devices", "POST /v1/devices/dev_isis/heartbeat"],
+        ["GET /v1/machines", "POST /v1/machines/dev_isis/heartbeat"],
         "the recorded id is tried first"
     );
     assert_eq!(records.lock().unwrap()[1].name, "isis");
@@ -370,7 +370,7 @@ async fn a_beat_refused_as_too_soon_or_not_newer_still_names_the_holder() {
         assert_eq!(got.interval_secs, 30, "{status}");
         assert_eq!(records.lock().unwrap()[1].name, "isis", "{status}");
         assert!(
-            !log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"),
+            !log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"),
             "{status}: no link"
         );
         assert_eq!(
@@ -439,7 +439,7 @@ async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
         "{err:#}"
     );
     assert_eq!(records.lock().unwrap()[0].name, "isis");
-    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"));
     assert_eq!(cfg.device.id, None);
 }
 
@@ -470,7 +470,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
     assert_eq!(got.id, "dev_new");
     assert_eq!(records.lock().unwrap()[1].name, default_hostname());
     assert_eq!(records.lock().unwrap()[0].name, "dgx");
-    assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
+    assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"));
 
     // `hanzo link --name isis` renames it, as asked.
     let got = register(
@@ -496,7 +496,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
 }
 
 /// (a) Revoked device key (`403`/`409`/`410` with `"revoked"`) automatically
-/// rotates `source-key.ed25519` (`0600`) and retries `POST /v1/devices` once
+/// rotates `source-key.ed25519` (`0600`) and retries `POST /v1/machines` once
 /// to succeed, signing the immediate heartbeat with the rotated key.
 #[tokio::test]
 async fn revoked_device_key_auto_rotates_and_retries_once() {
@@ -552,14 +552,14 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
             assert_eq!(mode, 0o600, "status {status}: rotated key must be 0600");
         }
 
-        // Two POST /v1/devices calls (revoked + retried), then PATCH share, then heartbeat.
+        // Two POST /v1/machines calls (revoked + retried), then PATCH share, then heartbeat.
         assert_eq!(
             log.lock().unwrap().as_slice(),
             [
-                "POST /v1/devices",
-                "POST /v1/devices",
-                "PATCH /v1/devices/dev_new/share",
-                "POST /v1/devices/dev_new/heartbeat",
+                "POST /v1/machines",
+                "POST /v1/machines",
+                "PATCH /v1/machines/dev_new/share",
+                "POST /v1/machines/dev_new/heartbeat",
             ],
             "status {status}"
         );
@@ -570,8 +570,8 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
     }
 }
 
-/// (b) Linked device sends `PATCH /v1/devices/{id}/share {"share_scope":"org"}`
-/// by default immediately after `POST /v1/devices` (and before heartbeat), and
+/// (b) Linked device sends `PATCH /v1/machines/{id}/share {"share_scope":"org"}`
+/// by default immediately after `POST /v1/machines` (and before heartbeat), and
 /// omits it when `--private` (`share_org = false`) is requested.
 #[tokio::test]
 async fn linked_device_shares_with_org_by_default_and_respects_private() {
@@ -601,13 +601,13 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(
         log.lock().unwrap().as_slice(),
         [
-            "POST /v1/devices",
-            "PATCH /v1/devices/dev_new/share",
-            "POST /v1/devices/dev_new/heartbeat",
+            "POST /v1/machines",
+            "PATCH /v1/machines/dev_new/share",
+            "POST /v1/machines/dev_new/heartbeat",
         ]
     );
 
-    // `--private` skips PATCH /v1/devices/{id}/share.
+    // `--private` skips PATCH /v1/machines/{id}/share.
     let tmp2 = tempfile::tempdir().unwrap();
     let (key_path2, _) = write_keypair(tmp2.path());
     let (base2, records2, log2) = fake_registry(vec![]).await;
@@ -633,10 +633,10 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(records2.lock().unwrap()[0].share_scope, "personal");
     assert_eq!(
         log2.lock().unwrap().as_slice(),
-        ["POST /v1/devices", "POST /v1/devices/dev_new/heartbeat"]
+        ["POST /v1/machines", "POST /v1/machines/dev_new/heartbeat"]
     );
 
-    // Network share scope (`share_scope: "network"`, used by `hanzo contribute`) sets via PATCH /v1/devices/{id}/share.
+    // Network share scope (`share_scope: "network"`, used by `hanzo contribute`) sets via PATCH /v1/machines/{id}/share.
     let tmp3 = tempfile::tempdir().unwrap();
     let (key_path3, _) = write_keypair(tmp3.path());
     let (base3, records3, log3) = fake_registry(vec![]).await;
@@ -663,9 +663,9 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(
         log3.lock().unwrap().as_slice(),
         [
-            "POST /v1/devices",
-            "PATCH /v1/devices/dev_new/share",
-            "POST /v1/devices/dev_new/heartbeat",
+            "POST /v1/machines",
+            "PATCH /v1/machines/dev_new/share",
+            "POST /v1/machines/dev_new/heartbeat",
         ]
     );
 }
@@ -911,12 +911,12 @@ fn revoke_not_found_gives_actionable_hint() {
     let by_name = format_revoke_not_found("my-laptop", "machine not found").to_string();
     assert!(by_name.contains("revoke machine failed (404): machine not found"));
     assert!(by_name.contains("mch_"), "{by_name}");
-    assert!(by_name.contains("`hanzo devices`"), "{by_name}");
+    assert!(by_name.contains("`hanzo machines`"), "{by_name}");
 
     let by_id = format_revoke_not_found("mch_0123456789abcdef", "machine not found").to_string();
     assert!(by_id.contains("revoke machine failed (404): machine not found"));
     assert!(by_id.contains("already be revoked"), "{by_id}");
-    assert!(by_id.contains("`hanzo devices`"), "{by_id}");
+    assert!(by_id.contains("`hanzo machines`"), "{by_id}");
 }
 
 #[tokio::test]
@@ -950,7 +950,7 @@ fn host_link_opts_defaults_to_org_shared_not_private() {
 #[test]
 fn a_failed_auto_link_does_not_read_as_a_failed_sign_in() {
     let said =
-        super::unlinked("/v1/devices -> 403: no pinned digest for hanzo-cloud on linux-amd64");
+        super::unlinked("/v1/machines -> 403: no pinned digest for hanzo-cloud on linux-amd64");
     assert!(said.starts_with("you are signed in."), "{said}");
     assert!(said.contains("hanzod on this machine"), "{said}");
     assert!(said.contains("git push do not need it"), "{said}");

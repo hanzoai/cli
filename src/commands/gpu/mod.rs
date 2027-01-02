@@ -4,7 +4,7 @@
 //! `GET /v1/gpus/queue`, `POST /v1/gpus/run`, `POST /v1/gpus/:id/run`,
 //! `DELETE /v1/gpus/queue/:id`) through [`Seam`] using the active Hanzo IAM
 //! session (`store::active_token`, `HANZO_API_KEY`, or `HANZO_API_TOKEN`) and
-//! `--as <ORG>` org context. Composes cleanly with `hanzo devices` (`/v1/devices`).
+//! `--as <ORG>` org context. Composes cleanly with `hanzo machines` (`/v1/machines`).
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -83,7 +83,7 @@ pub struct GpuArgs {
     #[command(subcommand)]
     pub command: Option<GpuCommand>,
 
-    /// Filter GPUs by linked device ID (from `hanzo devices`)
+    /// Filter GPUs by linked machine ID (from `hanzo machines`)
     #[arg(long, value_name = "ID")]
     pub device: Option<String>,
 
@@ -113,7 +113,7 @@ pub enum GpuCommand {
     /// List available org GPUs (`GET /v1/gpus`)
     #[command(visible_alias = "ls")]
     List {
-        /// Filter GPUs by linked device ID (from `hanzo devices`)
+        /// Filter GPUs by linked machine ID (from `hanzo machines`)
         #[arg(long, value_name = "ID")]
         device: Option<String>,
         /// Filter GPUs by compute backend (`cuda`, `metal`, `rocm`)
@@ -1138,7 +1138,7 @@ async fn cancel(cfg: &mut Config, job_id: &str, as_json: bool) -> Result<()> {
 
 pub(crate) fn render_gpus_table(gpus: &[Gpu]) -> String {
     if gpus.is_empty() {
-        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo devices`\n"
+        return "no GPUs found — run `hanzo link` on a GPU host or check `hanzo machines`\n"
             .to_string();
     }
     let mut out = String::new();

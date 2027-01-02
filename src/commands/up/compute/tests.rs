@@ -63,7 +63,7 @@ fn target(id: &str, host: &str, status: &str, at: &str) -> Target {
     t
 }
 
-/// The registry: one record `dev_<name>` per name, as `/v1/devices` answers.
+/// The registry: one record `dev_<name>` per name, as `/v1/machines` answers.
 fn registry(names: &[&str]) -> Update {
     Update::Linked(Ok(names
         .iter()

@@ -39,7 +39,7 @@ fn strict_top_level_grammar_is_exactly_30_nouns_13_lifecycle_verbs_5_onboarding_
         "gen",
         "rsi",
         "monitor",
-        "devices",
+        "machines",
         "gpus",
         "vm",
         "runners",
@@ -879,6 +879,7 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     }
     for no_subcommand in [
         ["hanzo", "compute", "link"].as_slice(),
+        ["hanzo", "compute", "machines"].as_slice(),
         ["hanzo", "compute", "devices"].as_slice(),
     ] {
         assert!(
@@ -891,7 +892,7 @@ fn leading_globals_and_compute_vm_and_link_parse() {
     }
     for bad in [
         ["hanzo", "compute", "link", "status"].as_slice(),
-        ["hanzo", "devices", "link"].as_slice(),
+        ["hanzo", "machines", "link"].as_slice(),
         ["hanzo", "link", "ssh", "--port", "2222", "--install"].as_slice(),
         ["hanzo", "link", "git", "--port", "2222"].as_slice(),
         ["hanzo", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),

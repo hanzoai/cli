@@ -1882,8 +1882,8 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
-            &["devices"],
-            "List and select linked devices",
+            &["machines"],
+            "List and select linked and cloud machines",
             obj_schema(
                 json!({
                     "class": { "type": "string" },

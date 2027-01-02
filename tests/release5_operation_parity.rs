@@ -58,7 +58,7 @@ fn canonical_registry_has_strict_bijection_across_cli_mcp_schema_python_sdk_desk
         .collect();
     for canonical in [
         "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
-        "mcp", "gen", "rsi", "devices",
+        "mcp", "gen", "rsi", "machines",
         "monitor", "cloud", "auth", "config", "run", "ps", "logs", "watch", "stop", "resume",
         "retry", "inspect", "login", "init", "link", "doctor",
     ] {

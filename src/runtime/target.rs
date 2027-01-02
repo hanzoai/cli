@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 use crate::runtime::project::{discover_cwd_project, LoadedProject, ReproducibilityPin};
 
-const MACHINES_PATH: &str = "/v1/devices";
+const MACHINES_PATH: &str = "/v1/machines";
 const ONLINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
 
 // ── Execution Target Algebra ─────────────────────────────────────────────────
@@ -817,7 +817,7 @@ fn infer_worker_backend(obj: &Map<String, Value>, gpus: &[Value]) -> String {
     "CPU".to_string()
 }
 
-/// Parse `/v1/devices` JSON into sanitized `WorkerNode` entries.
+/// Parse `/v1/machines` JSON into sanitized `WorkerNode` entries.
 pub fn workers_from_fleet_json(val: &Value) -> Vec<WorkerNode> {
     let rows: Vec<&Value> = if let Some(arr) = val.as_array() {
         arr.iter().collect()
@@ -1291,7 +1291,7 @@ pub fn resolve_placement(
     }
 }
 
-/// Query `/v1/devices` through `seam` and return sanitized `WorkerNode`s.
+/// Query `/v1/machines` through `seam` and return sanitized `WorkerNode`s.
 pub async fn fetch_fleet_workers(seam: &Seam) -> Result<Vec<WorkerNode>> {
     let val = seam
         .send_json(

@@ -1,5 +1,5 @@
 //! Merged product-tree (`hanzo cloud <product>` + canonical noun absorption),
-//! science eval/artifacts, mcp/rsi/bot, devices, and cloud kms tests.
+//! science eval/artifacts, mcp/rsi/bot, machines, and cloud kms tests.
 
 use crate::*;
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -383,18 +383,18 @@ fn mcp_rsi_bot_inbox_prompt_are_top_level() {
 }
 
 #[test]
-fn devices_gpus_vm_runner_and_link_are_top_level() {
+fn machines_gpus_vm_runner_and_link_are_top_level() {
     let hand = Cli::command();
     let merged = commands::product::augment(hand.clone());
 
     for argv in [
         [
-            "hanzo", "devices", "--class", "cuda", "--state", "online", "--json",
+            "hanzo", "machines", "--class", "cuda", "--state", "online", "--json",
         ]
         .as_slice(),
-        ["hanzo", "devices", "accounts", "--json"].as_slice(),
-        ["hanzo", "devices", "usage", "--json"].as_slice(),
-        ["hanzo", "devices", "use", "mch_dgx01", "--json"].as_slice(),
+        ["hanzo", "machines", "accounts", "--json"].as_slice(),
+        ["hanzo", "machines", "usage", "--json"].as_slice(),
+        ["hanzo", "machines", "use", "mch_dgx01", "--json"].as_slice(),
         ["hanzo", "gpus", "--json"].as_slice(),
         ["hanzo", "link", "status"].as_slice(),
         ["hanzo", "link", "status", "--json"].as_slice(),
@@ -418,7 +418,8 @@ fn devices_gpus_vm_runner_and_link_are_top_level() {
 
     for gone in [
         ["hanzo", "compute", "machines"].as_slice(),
-        ["hanzo", "cloud", "devices"].as_slice(),
+        ["hanzo", "cloud", "machines"].as_slice(),
+        ["hanzo", "devices"].as_slice(),
     ] {
         let m = merged.clone().try_get_matches_from(gone);
         assert!(

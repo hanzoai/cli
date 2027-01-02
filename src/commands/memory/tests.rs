@@ -321,7 +321,7 @@ async fn build_compiles_local_hmem_pure_rust_and_queues_remote_flow_jobs() {
     assert_eq!(verified["verified"], json!(true));
 
     let (base_url, reqs) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/devices") => MockResp::Json(
+        ("GET", "/v1/machines") => MockResp::Json(
             200,
             json!({"devices": [{"id": "dgx", "hostname": "dgx", "status": "online", "busy": false}]}),
         ),

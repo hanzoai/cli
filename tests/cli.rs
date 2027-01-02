@@ -431,7 +431,7 @@ fn help_lists_the_resource_nouns() {
     let help = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     for surface in [
         "dev", "factory", "git", "ci", "cd", "science", "model", "dataset", "memory", "autopilot",
-        "mcp", "gen", "rsi", "devices", "gpus", "monitor", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
+        "mcp", "gen", "rsi", "machines", "gpus", "monitor", "cloud", "auth", "config", "build", "test", "serve", "run", "ps", "logs",
         "watch", "stop", "resume", "retry", "inspect", "login", "init", "link", "doctor",
     ] {
         assert!(

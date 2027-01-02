@@ -786,7 +786,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             summary: "Skipped fleet devices check in offline mode".into(),
             fixable: false,
             fixed: false,
-            detail: "Pass without --offline to probe /v1/devices".into(),
+            detail: "Pass without --offline to probe /v1/machines".into(),
         };
     }
     #[derive(Serialize, Deserialize)]
@@ -847,7 +847,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                 fixable: false,
                 fixed: false,
                 detail: if online.is_empty() {
-                    "No online machines reported by /v1/devices".into()
+                    "No online machines reported by /v1/machines".into()
                 } else {
                     format!("Online workers: {}", online.join(", "))
                 },
@@ -860,7 +860,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             summary: "Linked fleet check requires authentication".into(),
             fixable: false,
             fixed: false,
-            detail: "Run 'hanzo login' to query /v1/devices".into(),
+            detail: "Run 'hanzo login' to query /v1/machines".into(),
         },
         Ok(Err(e)) => {
             if let Some((cached, age)) = fleet_cache.get::<CachedFleet>(&fleet_key).into_any() {
@@ -876,14 +876,14 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                     ),
                     fixable: false,
                     fixed: false,
-                    detail: format!("Could not reach /v1/devices ({e:#}); showing cached fleet"),
+                    detail: format!("Could not reach /v1/machines ({e:#}); showing cached fleet"),
                 }
             } else {
                 DiagnosticCheck {
                     id: "devices.fleet".into(),
                     category: "devices".into(),
                     status: DiagnosticStatus::Warn,
-                    summary: "Could not reach /v1/devices".into(),
+                    summary: "Could not reach /v1/machines".into(),
                     fixable: false,
                     fixed: false,
                     detail: format!("{e:#}"),
@@ -904,7 +904,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                     ),
                     fixable: false,
                     fixed: false,
-                    detail: "GET /v1/devices timed out after 8s; showing cached fleet".into(),
+                    detail: "GET /v1/machines timed out after 8s; showing cached fleet".into(),
                 }
             } else {
                 DiagnosticCheck {
@@ -914,7 +914,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                     summary: "Fleet worker probe timed out".into(),
                     fixable: false,
                     fixed: false,
-                    detail: "GET /v1/devices timed out after 8s".into(),
+                    detail: "GET /v1/machines timed out after 8s".into(),
                 }
             }
         }
@@ -1129,7 +1129,7 @@ async fn check_endpoints(cfg: &Config, offline: bool) -> Vec<DiagnosticCheck> {
 
     let probes = [
         ("endpoints.flow", "Flow", "/v1/flow/status"),
-        ("endpoints.machines", "Machines", "/v1/devices"),
+        ("endpoints.machines", "Machines", "/v1/machines"),
         ("endpoints.research", "Research", "/v1/science/runs"),
     ];
 

@@ -162,8 +162,8 @@ enum Commands {
     /// Live telemetry dashboard for the GPU inference cluster and its models
     Monitor(commands::monitor::Args),
 
-    /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/devices`)
-    Devices(commands::machines::MachinesArgs),
+    /// Linked and cloud machines, provider accounts, usage, and target selection (`/v1/machines`)
+    Machines(commands::machines::MachinesArgs),
 
     /// Manage org GPUs, inspect availability, view the GPU queue, and run GPU workloads (`/v1/gpus`)
     Gpus(commands::gpu::GpuArgs),

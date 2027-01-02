@@ -1,4 +1,4 @@
-//! This host as a machine in `/v1/devices`: its persistent Ed25519 key, its link
+//! This host as a machine in `/v1/machines`: its persistent Ed25519 key, its link
 //! under the signed-in person, and its signed heartbeat. A heartbeat is a JSON
 //! document sent as a string and signed over `hanzo-source-heartbeat/2`, the id and
 //! the document's SHA-256 (cloud `apps/device/device.go beatMessage`), so every
@@ -72,7 +72,7 @@ fn is_signed_in(cfg: &Config) -> bool {
 }
 
 /// Best-effort auto-link: if signed in, register/heartbeat this machine on
-/// `/v1/devices` using its persistent Ed25519 device keypair, renaming no record
+/// `/v1/machines` using its persistent Ed25519 device keypair, renaming no record
 /// (see [`register`]). Never fails the caller; emits a non-fatal warning when
 /// offline or unreachable.
 pub async fn ensure_linked(cfg: &mut Config) {
@@ -105,7 +105,7 @@ fn unlinked(why: &str) -> String {
     )
 }
 
-/// This machine's `/v1/devices` id from a link, as `ensure_linked` makes it but
+/// This machine's `/v1/machines` id from a link, as `ensure_linked` makes it but
 /// printing nothing; the link records the id in config `[device] id` and renames
 /// no record. `None` while signed out and in a hermetic test.
 pub async fn device_id(cfg: &mut Config) -> Option<Result<String>> {
@@ -214,7 +214,7 @@ struct Registered {
     worker_synced: bool,
 }
 
-/// Whether a `POST /v1/devices` error indicates the device key was revoked
+/// Whether a `POST /v1/machines` error indicates the device key was revoked
 /// (410, or 403/409/4xx carrying `"revoked"`).
 fn is_revoked_reply(reply: &Reply) -> bool {
     if reply.status == 410 {
@@ -229,12 +229,12 @@ fn is_revoked_reply(reply: &Reply) -> bool {
     detail.contains("revoked")
 }
 
-/// Best-effort share scope update on a linked machine (`PATCH /v1/devices/{id}/share`).
+/// Best-effort share scope update on a linked machine (`PATCH /v1/machines/{id}/share`).
 async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
     match seam
         .send(
             Method::PATCH,
-            &format!("/v1/devices/{id}/share"),
+            &format!("/v1/machines/{id}/share"),
             &[],
             Some(json!({ "share_scope": scope })),
         )
@@ -258,7 +258,7 @@ async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
     }
 }
 
-/// Best-effort cloud `/v1/devices/{id}/share` scope sync for a linked machine
+/// Best-effort cloud `/v1/machines/{id}/share` scope sync for a linked machine
 /// (used by `hanzo contribute` to elevate to `"network"` on opt-in or revoke
 /// to `"personal"` on disable). Non-fatal when offline, signed out, unlinked,
 /// or in hermetic test mode.
@@ -339,8 +339,8 @@ async fn sync_hanzod_worker(url: &str, device_id: &str) -> bool {
 /// holds the key. Cloud's link overwrites a record's name, so it is never sent
 /// over a record found that way.
 ///
-/// If `POST /v1/devices` fails because the key was revoked, rotates `key_path`
-/// to a fresh Ed25519 keypair (`0600`) and retries `POST /v1/devices` once.
+/// If `POST /v1/machines` fails because the key was revoked, rotates `key_path`
+/// to a fresh Ed25519 keypair (`0600`) and retries `POST /v1/machines` once.
 /// Immediately after obtaining `device_id` (before entering any heartbeat loop),
 /// shares the device with the active org (unless `share_org` is false) and
 /// best-effort syncs local `hanzod`'s SSE worker.
@@ -413,13 +413,23 @@ async fn register(
 
     let mut rotated = false;
     let mut reply = seam
-        .send(Method::POST, "/v1/devices", &[], Some(build_link_body(&kp)))
+        .send(
+            Method::POST,
+            "/v1/machines",
+            &[],
+            Some(build_link_body(&kp)),
+        )
         .await?;
     if is_revoked_reply(&reply) {
         kp = rotate_keypair(opts.key_path)?;
         rotated = true;
         reply = seam
-            .send(Method::POST, "/v1/devices", &[], Some(build_link_body(&kp)))
+            .send(
+                Method::POST,
+                "/v1/machines",
+                &[],
+                Some(build_link_body(&kp)),
+            )
             .await?;
         if is_revoked_reply(&reply) {
             return Err(Revoked.into());
@@ -535,7 +545,7 @@ fn interval(reply: &Value) -> u64 {
         .max(5)
 }
 
-/// Guard holding the background signed Ed25519 `/v1/devices/{id}/heartbeat`
+/// Guard holding the background signed Ed25519 `/v1/machines/{id}/heartbeat`
 /// task while `hanzo link` stays alive. Aborted on drop.
 pub struct HeartbeatGuard(tokio::task::JoinHandle<()>);
 
@@ -545,7 +555,7 @@ impl Drop for HeartbeatGuard {
     }
 }
 
-/// Options passed from `hanzo link` for `/v1/devices` registration and
+/// Options passed from `hanzo link` for `/v1/machines` registration and
 /// signed Ed25519 heartbeats.
 #[derive(Debug, Clone, Default)]
 pub struct HostLinkOpts {
@@ -748,7 +758,7 @@ async fn beat(
     );
     seam.send(
         Method::POST,
-        &format!("/v1/devices/{id}/heartbeat"),
+        &format!("/v1/machines/{id}/heartbeat"),
         &[],
         Some(json!({ "beat": doc, "sig": sig })),
     )
@@ -795,9 +805,9 @@ impl std::error::Error for Revoked {}
 
 fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
     let hint = if !(id.starts_with("mch_") || id.starts_with("dev_") || id.starts_with("src_")) {
-        "`hanzo devices revoke` takes a machine id (mch_… / dev_…), not a hostname — run `hanzo devices` to see linked machine ids"
+        "`hanzo machines revoke` takes a machine id (mch_… / dev_…), not a hostname — run `hanzo machines` to see linked machine ids"
     } else {
-        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo devices` to check"
+        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo machines` to check"
     };
     anyhow!("revoke machine failed (404): {detail}\n  hint: {hint}")
 }
@@ -805,7 +815,7 @@ fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
 pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
     let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
     let reply = seam
-        .send(Method::DELETE, &format!("/v1/devices/{id}"), &[], None)
+        .send(Method::DELETE, &format!("/v1/machines/{id}"), &[], None)
         .await?;
     if reply.status == 404 {
         let detail = envelope_error(&reply.body)
@@ -851,7 +861,7 @@ pub async fn add_account(
         "value": value,
     });
     let val = expect_ok(
-        seam.send(Method::POST, "/v1/devices/accounts", &[], Some(body))
+        seam.send(Method::POST, "/v1/machines/accounts", &[], Some(body))
             .await?,
         "add provider account",
     )?;
@@ -873,7 +883,7 @@ pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
     expect_ok(
         seam.send(
             Method::DELETE,
-            &format!("/v1/devices/accounts/{id}"),
+            &format!("/v1/machines/accounts/{id}"),
             &[],
             None,
         )

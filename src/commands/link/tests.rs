@@ -408,6 +408,10 @@ fn hanzo_link_is_the_one_way_with_device_flags_and_devices_link_is_gone() {
         crate::Cli::try_parse_from(["hanzo", "compute", "link"]),
         Err(_) | Ok(crate::Cli { command: None, .. })
     ));
+    assert!(crate::Cli::try_parse_from(["hanzo", "compute", "machines", "link"]).is_err());
+    assert!(
+        crate::Cli::try_parse_from(["hanzo", "compute", "machines", "link", "--private"]).is_err()
+    );
     assert!(crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link"]).is_err());
     assert!(
         crate::Cli::try_parse_from(["hanzo", "compute", "devices", "link", "--private"]).is_err()

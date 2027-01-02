@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::iam::provider;
 
 /// One provider instance's state on a device, as the heartbeat sends it and
-/// `/v1/devices` returns it (cloud `SourceProvider`): `kind` is `login`, `key` or
+/// `/v1/machines` returns it (cloud `SourceProvider`): `kind` is `login`, `key` or
 /// `local_ai` (a local inference engine), `models` the model ids it exposes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineProvider {

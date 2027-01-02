@@ -40,7 +40,7 @@ async fn spawn_mock_fleet(workers: Value) -> (String, Arc<Mutex<Vec<RecordedReq>
                 });
 
                 let (status, body) = match (method.as_str(), path.as_str()) {
-                    ("GET", "/v1/devices") => (200, workers_ref.to_string()),
+                    ("GET", "/v1/machines") => (200, workers_ref.to_string()),
                     _ => (404, json!({ "error": "not found" }).to_string()),
                 };
                 let resp = format!(
@@ -434,8 +434,8 @@ async fn dry_run_placement_works_across_all_execution_commands_with_zero_leaks()
     assert!(
         recorded
             .iter()
-            .all(|r| r.method == "GET" && r.path == "/v1/devices"),
-        "dry-run must only query GET /v1/devices: {recorded:?}"
+            .all(|r| r.method == "GET" && r.path == "/v1/machines"),
+        "dry-run must only query GET /v1/machines: {recorded:?}"
     );
 }
 

@@ -1300,7 +1300,7 @@ async fn fetch_fleet_raw(seam: &Seam) -> Result<Value> {
                 "/v1/devices/fleet/workers",
                 &[],
                 None,
-                "/v1/devices",
+                "/v1/machines",
                 &[],
                 None,
                 "list fleet workers",

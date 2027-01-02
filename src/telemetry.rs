@@ -128,7 +128,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Gen(..) => "gen",
         Commands::Rsi(..) => "rsi",
         Commands::Monitor(_) => "monitor",
-        Commands::Devices(..) => "devices",
+        Commands::Machines(..) => "machines",
         Commands::Gpus(..) => "gpus",
         Commands::Vm { .. } => "vm",
         Commands::Runners { .. } => "runners",

@@ -155,7 +155,7 @@ fn assert_no_internal_leaks(text: &str) {
 async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
     let home = tempfile::tempdir().unwrap();
     let (api_url, reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/devices") => Resp::Json(
+        ("GET", "/v1/machines") => Resp::Json(
             200,
             json!({
                 "devices": [{
@@ -392,7 +392,7 @@ async fn universal_sse_lifecycle_last_run_cursor_resume_and_zero_polling() {
 async fn high_level_science_verbs_and_fail_closed_gates() {
     let home = tempfile::tempdir().unwrap();
     let (api_url, _reqs) = spawn_mock_api(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/devices") => Resp::Json(
+        ("GET", "/v1/machines") => Resp::Json(
             200,
             json!({
                 "devices": [{

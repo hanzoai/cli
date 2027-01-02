@@ -109,7 +109,7 @@ fn canonical_resource_vocabulary_parses_cleanly() {
         "dgx",
     ])
     .is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "devices", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "machines", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "cloud", "status", "--local"]).is_ok());
 
     // Top-level lifecycle verbs

@@ -323,7 +323,7 @@ const AHEAD: usize = 0;
 /// auth-walled prefixes in the re-pinned document (2885 total, 2813 present,
 /// 0 absent, 161 products served). No previously decidable route went blind.
 /// 72 -> 76 on @323dbe6310 (v8.5.1501): four new literal GETs added under
-/// non-404 prefixes — `GET /v1/devices/usage` (`/v1/devices` 401),
+/// non-404 prefixes — `GET /v1/machines/usage` (`/v1/machines` 401),
 /// `GET /v1/mesh/publish` (`/v1/mesh` 401), and `GET /v1/commerce/review`,
 /// `GET /v1/commerce/review/sites` (`/v1/commerce/review` 503). No previously decidable route
 /// went blind (2960 total, 2879 present, 5 absent, 164 products served).
@@ -1789,7 +1789,7 @@ mod tests {
         for p in [
             "/v1/devices/k8s/clusters",
             "/v1/cd/applications",
-            "/v1/devices",
+            "/v1/machines",
         ] {
             let from = local
                 .get(p)

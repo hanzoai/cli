@@ -91,7 +91,7 @@ const DEFAULT_ACTIVITY_TYPE: &str = "research.bench";
 const DEFAULT_JOBS_LIMIT: usize = 20;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 600;
 const MAX_IDEMPOTENT_SLOTS: usize = 64;
-const MACHINES_PATH: &str = "/v1/devices";
+const MACHINES_PATH: &str = "/v1/machines";
 const AGENT_TARGETS_PATH: &str = "/v1/agent/targets";
 const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const ONLINE_MACHINE_STATES: &[&str] = &["online", "ready", "idle", "busy", "running", "active"];
@@ -5929,7 +5929,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/devices") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
                         "devices": [
@@ -6227,7 +6227,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let busy_now = all_busy_bg.load(std::sync::atomic::Ordering::SeqCst);
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/devices") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
                         "devices": [
@@ -6370,7 +6370,7 @@ mod tests {
         let (base_url, reqs) = spawn_mock_dispatch_server(move |req| {
             let path = req.path.as_str();
             match (req.method.as_str(), path) {
-                ("GET", "/v1/devices") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
                         "devices": [{
@@ -6603,7 +6603,7 @@ mod tests {
                     }
 
                     let (status, resp_body) = match (method, path) {
-                        ("GET", "/v1/devices") => (
+                        ("GET", "/v1/machines") => (
                             200,
                             json!({"devices": [{"id": "dgx", "status": "online", "busy": false, "memory": "128 GiB"}]}),
                         ),
@@ -6736,7 +6736,7 @@ mod tests {
     async fn dispatch_job_stamps_scientist_attribution_and_records_science_operation() {
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/devices") => (
+                ("GET", "/v1/machines") => (
                     200,
                     json!({
                         "devices": [{

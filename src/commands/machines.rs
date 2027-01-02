@@ -1,9 +1,9 @@
-//! `hanzo devices` — every linked and cloud machine,
+//! `hanzo machines` — every linked and cloud machine,
 //! CPU pools, GPUs, provider accounts, usage, and target selection.
 //! Link this host with `hanzo link`.
 //!
-//! Talks to Hanzo Cloud (`/v1/devices`, `/v1/gpus`,
-//! `/v1/devices/accounts`, `/v1/devices/usage`) through [`Seam`] using the
+//! Talks to Hanzo Cloud (`/v1/machines`, `/v1/gpus`,
+//! `/v1/machines/accounts`, `/v1/machines/usage`) through [`Seam`] using the
 //! active Hanzo IAM Bearer session (`HANZO_API_KEY`, `HANZO_API_TOKEN`, or
 //! keyring) and `--as <org>`.
 
@@ -41,7 +41,7 @@ pub struct MachinesArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum MachinesCommand {
-    /// List linked and cloud machines (`GET /v1/devices`)
+    /// List linked and cloud machines (`GET /v1/machines`)
     #[command(visible_alias = "ls")]
     List {
         /// Filter by execution class (e.g. cuda, rocm, metal, cpu, vulkan, inference, train)
@@ -54,13 +54,13 @@ pub enum MachinesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke/unlink a machine (`DELETE /v1/devices/:id`); its key cannot link again
+    /// Revoke/unlink a machine (`DELETE /v1/machines/:id`); its key cannot link again
     #[command(visible_alias = "rm")]
     Revoke {
         /// Machine id (`mch_...` or `dev_...`)
         id: String,
     },
-    /// Unified provider accounts (`/v1/devices/accounts`): list, seal a key, remove one
+    /// Unified provider accounts (`/v1/machines/accounts`): list, seal a key, remove one
     #[command(args_conflicts_with_subcommands = true)]
     Accounts {
         #[command(subcommand)]
@@ -69,7 +69,7 @@ pub enum MachinesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show machine and model usage summary (`GET /v1/devices/usage`)
+    /// Show machine and model usage summary (`GET /v1/machines/usage`)
     Usage {
         /// Optional grouping dimension (`source`, `machine`, `provider`, `model`, `user`, `day`)
         #[arg(long, value_parser = ["source", "machine", "provider", "model", "user", "day"])]
@@ -96,7 +96,7 @@ pub enum MachinesCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AccountsCommand {
-    /// Seal a provider API key into Hanzo KMS (`POST /v1/devices/accounts`)
+    /// Seal a provider API key into Hanzo KMS (`POST /v1/machines/accounts`)
     Add {
         /// Provider catalog name (e.g. `anthropic`, `openai`, `google`, `openrouter`)
         #[arg(long)]
@@ -111,7 +111,7 @@ pub enum AccountsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a KMS-sealed provider account (`DELETE /v1/devices/accounts/:id`)
+    /// Remove a KMS-sealed provider account (`DELETE /v1/machines/accounts/:id`)
     #[command(visible_alias = "delete")]
     Rm { id: String },
 }
@@ -169,8 +169,7 @@ pub struct Machine {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MachinesResponse {
-    #[serde(default, deserialize_with = "null_as_default")]
-    #[serde(rename = "devices")]
+    #[serde(default, deserialize_with = "null_as_default", alias = "devices")]
     pub machines: Vec<Machine>,
 }
 
@@ -223,7 +222,7 @@ pub(crate) fn usage_query(by: Option<&str>, from: Option<&str>, to: Option<&str>
     query
 }
 
-/// The seam every `/v1/devices` and `/v1/gpus` read opens.
+/// The seam every `/v1/machines` and `/v1/gpus` read opens.
 pub(crate) async fn open(cfg: &mut Config) -> Result<Seam> {
     Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await
 }
@@ -235,7 +234,7 @@ pub(crate) async fn fetch_machines(
 ) -> Result<(Value, Vec<Machine>)> {
     let query = machines_query(class, state);
     let val = seam
-        .send_json(Method::GET, "/v1/devices", &query, None, "list machines")
+        .send_json(Method::GET, "/v1/machines", &query, None, "list machines")
         .await?;
     let machines = decode_machines(&val)?;
     Ok((val, machines))
@@ -244,7 +243,7 @@ pub(crate) async fn fetch_machines(
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
     seam.send_json(
         Method::GET,
-        "/v1/devices/accounts",
+        "/v1/machines/accounts",
         &[],
         None,
         "list provider accounts",
@@ -261,7 +260,7 @@ async fn fetch_usage(
     let query = usage_query(by, from, to);
     seam.send_json(
         Method::GET,
-        "/v1/devices/usage",
+        "/v1/machines/usage",
         &query,
         None,
         "fetch machine usage",
@@ -270,11 +269,14 @@ async fn fetch_usage(
 }
 
 pub(crate) fn decode_machines(val: &Value) -> Result<Vec<Machine>> {
-    if let Some(arr) = val.get("devices") {
+    if let Some(arr) = val.get("machines").or_else(|| val.get("devices")) {
         return serde_json::from_value::<Vec<Machine>>(arr.clone())
             .context("decoding machines list from response");
     }
-    if let Some(arr) = val.get("data").and_then(|d| d.get("devices")) {
+    if let Some(arr) = val
+        .get("data")
+        .and_then(|d| d.get("machines").or_else(|| d.get("devices")))
+    {
         return serde_json::from_value::<Vec<Machine>>(arr.clone())
             .context("decoding machines list from data envelope");
     }
@@ -385,7 +387,7 @@ pub(crate) fn render_accounts_table(val: &Value) -> String {
         .cloned()
         .unwrap_or_default();
     if accounts.is_empty() {
-        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo devices accounts add`\n".to_string();
+        return "no unified provider accounts found — run `hanzo link --share-providers` or `hanzo machines accounts add`\n".to_string();
     }
     let mut out = String::new();
     for a in accounts {
@@ -632,7 +634,7 @@ mod tests {
         let machines_body = r#"{"devices":[{"id":"mch_dgx01","kind":"desktop","name":"dgx","os":"linux","arch":"arm64","version":"8.5.1518","state":"online","routable":true,"last_seen":"2026-12-16T08:00:00Z","linked_at":"2026-12-01T00:00:00Z","zap":"https://zap.hanzo.ai/v1/dev/zap/mch_dgx01","share_scope":"org","owned":true,"owner_label":"z@hanzo.ai","execution_classes":["cuda"],"accelerator":"GB10","memory_gb":128}]}"#;
         let (base, srv) = spawn_mock_server(
             "GET",
-            "/v1/devices?execution_class=cuda&state=online",
+            "/v1/machines?execution_class=cuda&state=online",
             "200 OK",
             machines_body,
         )
@@ -647,7 +649,7 @@ mod tests {
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;
         let (base, srv) =
-            spawn_mock_server("GET", "/v1/devices/accounts", "200 OK", accounts_body).await;
+            spawn_mock_server("GET", "/v1/machines/accounts", "200 OK", accounts_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let acc_val = fetch_accounts(&seam).await.unwrap();
         assert_eq!(acc_val["accounts"][0]["id"], "acc_1");
@@ -655,7 +657,8 @@ mod tests {
         srv.await.unwrap();
 
         let usage_body = r#"{"totals":{"requests":42,"tokens":10000},"sources":[]}"#;
-        let (base, srv) = spawn_mock_server("GET", "/v1/devices/usage", "200 OK", usage_body).await;
+        let (base, srv) =
+            spawn_mock_server("GET", "/v1/machines/usage", "200 OK", usage_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let usage_val = fetch_usage(&seam, None, None, None).await.unwrap();
         assert_eq!(usage_val["totals"]["requests"], 42);

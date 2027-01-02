@@ -4,7 +4,7 @@
 //! every two seconds by a [`Sampler`]; its siblings are the org's run-targets
 //! (`GET /v1/agent/targets`), each carrying the SAME `spec` + `metrics` its own
 //! heartbeat sent — the rows platform.hanzo.ai draws — and every other machine
-//! the person has linked (`GET /v1/devices`), which has no reading but is on
+//! the person has linked (`GET /v1/machines`), which has no reading but is on
 //! the page, online or not. Networks are the org's zero-trust overlay
 //! (`GET /v1/mesh`); accounts are the identities this CLI holds. While the
 //! console is open the machine beats, so it is on the platform too.
@@ -70,7 +70,7 @@ pub struct Target {
     pub spec: Spec,
     pub metrics: Metrics,
     pub metrics_at: Option<String>,
-    /// The `/v1/devices` record this target beats for, when the cloud states it
+    /// The `/v1/machines` record this target beats for, when the cloud states it
     /// (`deviceId`); the only way a heartbeat joins a registry record.
     pub device_id: Option<String>,
 }
@@ -85,7 +85,7 @@ pub struct Network {
     pub nodes: i64,
 }
 
-/// One linked machine as `GET /v1/devices` answers it (a device the person
+/// One linked machine as `GET /v1/machines` answers it (a device the person
 /// linked, whether or not it beats as a run-target), or a hanzod mesh card or
 /// k3s node in the same shape.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -197,7 +197,7 @@ pub enum Update {
     /// What each sibling's own hanzod says of it, by lowercase hostname.
     Peers(HashMap<String, PeerState>),
     Networks(Result<Vec<Network>, String>),
-    /// This machine's own `/v1/devices` id, as a link at start answered it, or
+    /// This machine's own `/v1/machines` id, as a link at start answered it, or
     /// why the link failed.
     Device(Result<String, String>),
     Accounts {
@@ -213,7 +213,7 @@ pub struct Unit {
     pub key: String,
     /// The name the machine is registered under now.
     pub label: String,
-    /// The id of the `/v1/devices` record this row is; `None` for an
+    /// The id of the `/v1/machines` record this row is; `None` for an
     /// unregistered host.
     pub record: Option<String>,
     /// The name its operating system gives it, which k3s nodes, pods and mesh
@@ -352,10 +352,10 @@ pub struct Board {
     pub local: Option<Machine>,
     pub targets: Vec<Target>,
     pub fleet: Reading,
-    /// The `/v1/devices` records, `None` until the registry first answers.
+    /// The `/v1/machines` records, `None` until the registry first answers.
     pub linked: Option<Vec<Linked>>,
     pub links: Reading,
-    /// This machine's own `/v1/devices` id, as its last link answered it.
+    /// This machine's own `/v1/machines` id, as its last link answered it.
     pub device: Option<String>,
     pub cluster_nodes: Vec<Linked>,
     pub caps: HashMap<String, Caps>,
@@ -814,7 +814,7 @@ impl Board {
     }
 
     /// Every machine, this one first, then the online ones, GPU machines before
-    /// the rest. A machine is a `/v1/devices` record and carries the record's
+    /// the rest. A machine is a `/v1/machines` record and carries the record's
     /// name. What reports a host without naming a record (this machine's own
     /// reading, a heartbeat, a hanzod mesh card, a k3s node) is grouped by the host
     /// name it reports. A group joins a record only by an id this CLI or cloud
@@ -1508,7 +1508,7 @@ impl Unit {
     }
 
     /// Whether `--machine <want>` picks this row: its label, case aside, or the
-    /// id of its `/v1/devices` record.
+    /// id of its `/v1/machines` record.
     pub fn named(&self, want: &str) -> bool {
         want.eq_ignore_ascii_case(&self.label) || self.record.as_deref() == Some(want)
     }
@@ -1571,7 +1571,7 @@ fn linked_at(l: &Linked) -> Option<i64> {
 }
 
 async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    let rows = read(cfg, "/v1/devices", "devices").await?;
+    let rows = read(cfg, "/v1/machines", "devices").await?;
     Ok(rows
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
@@ -1778,7 +1778,7 @@ type PeerRank = (bool, bool, u64, u64);
 /// Parses `hanzod`'s `/v1/mesh` peer list into one `Linked` row per host name,
 /// the best-ranked card of each (mesh port, GPU, memory, then freshness). A card
 /// is unsigned, so its `device_id` is not read: a row fills in the machine whose
-/// host name it reports and never names a `/v1/devices` record.
+/// host name it reports and never names a `/v1/machines` record.
 pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
     let Some(peers) = val.get("peers").and_then(|v| v.as_array()) else {
         return Vec::new();

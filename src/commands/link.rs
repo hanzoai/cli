@@ -225,7 +225,7 @@ async fn start_ttyd(port: u16, shell: &Shell, writable: bool) -> Result<Ttyd> {
 }
 
 /// Flags for `hanzo link` — the single canonical command to link this machine:
-/// Hanzo ZT network join, `/v1/devices` Ed25519 registration (with revoked-key
+/// Hanzo ZT network join, `/v1/machines` Ed25519 registration (with revoked-key
 /// auto-rotation, default `share_scope: "org"` + `--private` opt-out, local
 /// `hanzod :3690/v1/node/worker` SSE sync, and signed heartbeats), run-target,
 /// and console shell.
@@ -240,7 +240,7 @@ pub struct LinkOpts {
     /// Session title shown in the console
     #[arg(long)]
     pub title: Option<String>,
-    /// Display name for this host in `/v1/devices` (defaults to hostname)
+    /// Display name for this host in `/v1/machines` (defaults to hostname)
     #[arg(long)]
     pub name: Option<String>,
     /// Reachable ZAP endpoint (`https://...` or `wss://...`)
@@ -316,7 +316,7 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     crate::commands::remote::configure(&home)?;
     if opts.once {
         // Best-effort ZT join when an OAuth session is active (cron/CI using
-        // `HANZO_API_KEY` still links `/v1/devices` cleanly without OAuth).
+        // `HANZO_API_KEY` still links `/v1/machines` cleanly without OAuth).
         if let Ok(caller) = Caller::sign_in(cfg, None).await {
             join_zt(&caller, opts.json).await;
         }
@@ -374,14 +374,14 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
         }
     }
 
-    // Link this host in `/v1/devices` (auto-rotating a revoked machine key,
+    // Link this host in `/v1/machines` (auto-rotating a revoked machine key,
     // default `share_scope: "org"` with `--private` opt-out, local `hanzod`
     // SSE worker sync, and background signed Ed25519 heartbeats).
     let _machine_beat = match crate::commands::machines::host::link(cfg, opts.host_opts()).await {
         Ok(guard) => guard,
         Err(e) if opts.has_explicit_machine_flags() => return Err(e),
         Err(e) => {
-            crate::warn(&format!("could not link machine in /v1/devices: {e:#}"));
+            crate::warn(&format!("could not link machine in /v1/machines: {e:#}"));
             None
         }
     };
