@@ -18,6 +18,7 @@ permissions:
 jobs:
   publish:
     runs-on: [light-linux]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 

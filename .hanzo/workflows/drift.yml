@@ -40,7 +40,12 @@ permissions:
 
 jobs:
   drift:
-    runs-on: [linux]
+    runs-on: [linux, cpu=4, mem=8Gi, disk-req=4Gi]
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTC_WRAPPER: ''
+      CARGO_BUILD_RUSTC_WRAPPER: ''
     steps:
       - uses: actions/checkout@v4
         with:

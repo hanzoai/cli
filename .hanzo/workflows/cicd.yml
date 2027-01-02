@@ -52,6 +52,11 @@ on:
         description: "Expected sha256 of openapi.yaml at that ref. Empty = do not verify."
         required: false
         default: ''
+
+concurrency:
+  group: cicd-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   cicd:
     uses: hanzoai/ci/.github/workflows/build.yml@7b62029b1f2e3557a4499e4c3b9c85589995d48a
