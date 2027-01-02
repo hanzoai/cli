@@ -69,7 +69,12 @@ pub async fn connect_ssh(
     }
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let target = format!("127.0.0.1:{port}");
-    let dns = self::publish(&caller, "ssh", &target).await?;
+    let label = Root::need()
+        .ok()
+        .map(|r| hanzo_gen::context::hostname(&r))
+        .and_then(|h| crate::commands::ssh::machine_ssh_service_label(&h).ok())
+        .unwrap_or_else(|| "ssh".to_string());
+    let dns = self::publish(&caller, &label, &target).await?;
     println!("{} {} → {target}", "✓".green(), dns.cyan().bold());
     tunnel(cfg, &signer, zt::Mode::Host).await
 }
@@ -472,10 +477,98 @@ pub(crate) async fn socks(host: &str, port: u16) -> Result<tokio::net::TcpStream
     Ok(stream)
 }
 
+/// Best-effort: when local `sshd` is listening on `127.0.0.1:<port>`, publish
+/// `ssh-<machine>` on Hanzo ZT so `hanzo link` alone is enough for `hanzo ssh <machine>`
+/// and `ssh <machine>.zt` without a separate `hanzo link ssh` step.
+pub(crate) async fn ensure_machine_ssh_published(
+    caller: &Caller,
+    machine: &str,
+    port: u16,
+    quiet: bool,
+) {
+    if !loopback_port_ready(port) {
+        return;
+    }
+    let Ok(label) = crate::commands::ssh::machine_ssh_service_label(machine) else {
+        return;
+    };
+    let target = format!("127.0.0.1:{port}");
+    match publish(caller, &label, &target).await {
+        Ok(dns) if !quiet => println!("{} ssh {} → {target}", "→".green(), dns.cyan()),
+        Ok(_) => {}
+        Err(e) => tracing::debug!("skipping auto-publish of {label} ({e})"),
+    }
+}
+
+/// Ordered ZT service hostnames `dial_stdio` tries for a given SSH target so
+/// both platform-bound `ssh.<m>.hanzo` and `hanzo link`-published `ssh-<m>.hanzo.zt`
+/// work seamlessly for `hanzo ssh evo`, `hanzo ssh evo.local`, and `ssh evo.zt`.
+pub(super) fn dial_stdio_candidates(host: &str) -> Vec<String> {
+    let trimmed = host.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Some(m) = lower
+        .strip_prefix("ssh.")
+        .and_then(|rest| rest.strip_suffix(".hanzo"))
+        .filter(|m| crate::commands::ssh::machine_name(m).is_ok() && !m.contains('.'))
+    {
+        push_unique(trimmed.to_string());
+        push_unique(format!("ssh-{m}.hanzo.zt"));
+        push_unique(format!("ssh-{m}.hanzo"));
+        return out;
+    }
+    if let Some(m) = lower
+        .strip_suffix(".local")
+        .filter(|m| crate::commands::ssh::machine_name(m).is_ok() && !m.contains('.'))
+    {
+        push_unique(format!("ssh.{m}.hanzo"));
+        push_unique(format!("ssh-{m}.hanzo.zt"));
+        push_unique(format!("ssh-{m}.hanzo"));
+        return out;
+    }
+    if let Some(m) = lower.strip_suffix(".zt").filter(|m| {
+        !m.contains('.')
+            && *m != "git"
+            && *m != "factory"
+            && !m.starts_with("ssh-")
+            && crate::commands::ssh::machine_name(m).is_ok()
+    }) {
+        push_unique(trimmed.to_string());
+        push_unique(format!("ssh.{m}.hanzo"));
+        push_unique(format!("ssh-{m}.hanzo.zt"));
+        push_unique(format!("ssh-{m}.hanzo"));
+        return out;
+    }
+    push_unique(trimmed.to_string());
+    out
+}
+
 /// `hanzo link dial-stdio <HOST> [PORT]` — proxy stdin/stdout to `HOST:PORT` over
 /// Hanzo ZT (SSH `ProxyCommand`).
 pub async fn dial_stdio(host: &str, port: u16) -> Result<()> {
-    let mut stream = socks(host, port).await?;
+    let candidates = dial_stdio_candidates(host);
+    let mut last_err = None;
+    let mut stream = None;
+    for candidate in &candidates {
+        match socks(candidate, port).await {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = match stream {
+        Some(s) => s,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow!("no ZT target for {host}:{port}")));
+        }
+    };
     let mut stdio = StdioStream {
         stdin: tokio::io::stdin(),
         stdout: tokio::io::stdout(),
@@ -1187,4 +1280,27 @@ pub async fn rm(cfg: &mut Config, name: String, signer: Signer) -> Result<()> {
     caller.unpublish(&svc.id).await?;
     println!("{} {fqn} is off {}'s network", "✓".green(), caller.org);
     Ok(())
+}
+
+#[cfg(test)]
+mod ssh_dial_tests {
+    use super::dial_stdio_candidates;
+
+    #[test]
+    fn dial_stdio_expands_platform_and_link_published_ssh_targets() {
+        assert_eq!(
+            dial_stdio_candidates("ssh.evo.hanzo"),
+            vec!["ssh.evo.hanzo", "ssh-evo.hanzo.zt", "ssh-evo.hanzo"]
+        );
+        assert_eq!(
+            dial_stdio_candidates("evo.local"),
+            vec!["ssh.evo.hanzo", "ssh-evo.hanzo.zt", "ssh-evo.hanzo"]
+        );
+        assert_eq!(
+            dial_stdio_candidates("evo.zt"),
+            vec!["evo.zt", "ssh.evo.hanzo", "ssh-evo.hanzo.zt", "ssh-evo.hanzo"]
+        );
+        assert_eq!(dial_stdio_candidates("git.zt"), vec!["git.zt"]);
+        assert_eq!(dial_stdio_candidates("ssh-evo.hanzo.zt"), vec!["ssh-evo.hanzo.zt"]);
+    }
 }

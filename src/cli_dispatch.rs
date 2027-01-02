@@ -325,6 +325,15 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
                 commands::link::dial_stdio(&host, port).await?;
             }
         },
+        Commands::Ssh {
+            machine,
+            user,
+            via,
+            signer,
+            args,
+        } => {
+            commands::ssh::run(&mut config, machine, user, via, signer, args).await?;
+        }
         Commands::Contribute {
             zen8_beta,
             stake,

@@ -157,6 +157,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Logout { .. } => "logout",
         Commands::Init { .. } => "init",
         Commands::Link { .. } => "link",
+        Commands::Ssh { .. } => "ssh",
         Commands::Contribute { .. } => "contribute",
         Commands::Doctor { .. } => "doctor",
         Commands::Upgrade { .. } => "upgrade",

@@ -337,6 +337,16 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     // shell with it.
     join_zt(&caller, opts.json).await;
 
+    // Auto-publish local sshd (127.0.0.1:22) as `ssh-<machine>` on Hanzo ZT so
+    // `hanzo link` alone makes `hanzo ssh <machine>` and `ssh <machine>.zt` work.
+    if let Ok(root) = Root::need() {
+        let ssh_machine = opts
+            .name
+            .clone()
+            .unwrap_or_else(|| context::hostname(&root));
+        fabric::ensure_machine_ssh_published(&caller, &ssh_machine, 22, opts.json).await;
+    }
+
     // One unified ZT tunnel: *.zt SOCKS5 (127.0.0.1:1085) and bound service
     // hosting — reuses an existing listener if already up. Held for the lifetime of `hanzo link`.
     let _unified_tunnel = match fabric::ensure_unified_tunnel(cfg, &Signer::default(), false).await

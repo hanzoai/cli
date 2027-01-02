@@ -1447,7 +1447,9 @@ mod tests {
     use crate::commands::console::providers::kubernetes::ResourceKind;
     use crate::commands::console::providers::workloads::CensusSnapshot;
     use crate::commands::up::compute::tests::light;
-    use crate::commands::up::compute::{Linked, Target as Registered, TopRow, Update};
+    use crate::commands::up::compute::{
+        Linked, Target as Registered, TopRow, Update, BORDER_FOCUS,
+    };
     use crate::config::ConsoleLayout;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use hanzo_gen::context::{Gpu, Machine, Metrics, Spec};

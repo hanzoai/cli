@@ -67,7 +67,7 @@ async fn over_zt(
     signer: &Signer,
     args: &[String],
 ) -> Result<()> {
-    let service = service_name(machine);
+    let mut service = service_name(machine);
     if signer.token_command.is_none() && fabric::unified_socks_ready(zt::DEFAULT_SOCKS_PORT) {
         let exe = std::env::current_exe().context("resolving our own binary")?;
         eprintln!(
@@ -78,6 +78,14 @@ async fn over_zt(
         return launch::exec(ssh, &unified_zt_ssh_args(&exe, machine, user, args));
     }
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
+    if let Ok(list) = caller.services().await {
+        let self_service = format!("{}.{}", machine_ssh_service_label(machine)?, caller.org);
+        if !list.iter().any(|s| s.service == service)
+            && list.iter().any(|s| s.service == self_service)
+        {
+            service = self_service;
+        }
+    }
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
     let caps = zt::proxy_caps(&bin)?;
@@ -130,9 +138,20 @@ fn over_access(ssh: &Path, machine: &str, user: Option<&str>, args: &[String]) -
     launch::exec(ssh, &access_ssh_args(&cloudflared, &host, user, args))
 }
 
-/// A machine name: one DNS label, lowercased.
-fn machine_name(s: &str) -> Result<String> {
-    let l = s.trim().to_ascii_lowercase();
+/// A machine name: one DNS label, lowercased. Strips optional `ssh.` prefix
+/// and `.local` / `.zt` / `.hanzo` suffixes so `evo`, `evo.local`, `evo.zt`,
+/// and `ssh.evo.hanzo` all resolve to `evo`.
+pub(crate) fn machine_name(s: &str) -> Result<String> {
+    let mut l = s.trim().to_ascii_lowercase();
+    for suffix in [".ssh.zt", ".hanzo.zt", ".local", ".hanzo", ".zt"] {
+        if let Some(stripped) = l.strip_suffix(suffix) {
+            l = stripped.to_string();
+            break;
+        }
+    }
+    if let Some(stripped) = l.strip_prefix("ssh.") {
+        l = stripped.to_string();
+    }
     let inner = |i: usize| i > 0 && i + 1 < l.len();
     if l.is_empty()
         || l.len() > 63
@@ -144,6 +163,17 @@ fn machine_name(s: &str) -> Result<String> {
         bail!("{s:?} is not a machine name: 1-63 lowercase letters, digits and inner hyphens");
     }
     Ok(l)
+}
+
+/// Single-label ZT service name published automatically by `hanzo link` for a
+/// machine's local SSH daemon (e.g. `ssh-evo`).
+pub(crate) fn machine_ssh_service_label(machine: &str) -> Result<String> {
+    let m = machine_name(machine)?;
+    let label = format!("ssh-{m}");
+    if label.len() > 63 {
+        bail!("machine name {m:?} too long for ssh ZT service label");
+    }
+    Ok(label)
 }
 
 /// The fabric service that carries a machine's sshd.
@@ -320,9 +350,15 @@ mod tests {
     #[test]
     fn a_machine_is_one_lowercase_label() {
         assert_eq!(machine_name(" DGX ").unwrap(), "dgx");
+        assert_eq!(machine_name("evo.local").unwrap(), "evo");
+        assert_eq!(machine_name("evo.zt").unwrap(), "evo");
+        assert_eq!(machine_name("evo.hanzo").unwrap(), "evo");
+        assert_eq!(machine_name("ssh.evo.hanzo").unwrap(), "evo");
+        assert_eq!(machine_ssh_service_label("evo.local").unwrap(), "ssh-evo");
         for bad in [
             "",
-            "dgx.local",
+            ".local",
+            "a.b.c",
             "-dgx",
             "dgx-",
             "d g x",

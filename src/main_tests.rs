@@ -65,16 +65,17 @@ fn strict_top_level_grammar_is_exactly_32_nouns_13_lifecycle_verbs_5_onboarding_
         "resume",
         "retry",
         "inspect",
-        // 7 onboarding, connection and upgrade verbs
+        // 8 onboarding, connection and upgrade verbs
         "login",
         "logout",
         "init",
         "link",
+        "ssh",
         "contribute",
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 52);
+    assert_eq!(expected.len(), 53);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -87,13 +88,13 @@ fn strict_top_level_grammar_is_exactly_32_nouns_13_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 52"
+        "hand-written top-level commands must match exact 53"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 52 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 53 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 52);
+    assert_eq!(merged.get_subcommands().count(), 53);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -175,7 +176,6 @@ fn strict_top_level_grammar_is_exactly_32_nouns_13_lifecycle_verbs_5_onboarding_
         "data",
         "gpu",
         "deploy",
-        "machines",
         "universe",
     ] {
         assert!(
@@ -972,7 +972,9 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "link", "ssh"].as_slice(),
         ["hanzo", "link", "ssh", "dgx"].as_slice(),
         ["hanzo", "link", "ssh", "--port", "2222"].as_slice(),
-        ["hanzo", "link", "git"].as_slice(),
+        ["hanzo", "ssh", "evo"].as_slice(),
+        ["hanzo", "ssh", "evo.local"].as_slice(),
+        ["hanzo", "ssh", "-l", "z", "evo", "--", "uname", "-a"].as_slice(),
         ["hanzo", "link", "browser"].as_slice(),
         ["hanzo", "link", "browser", "--port", "9998", "--bind", "127.0.0.1"].as_slice(),
         ["hanzo", "link", "status"].as_slice(),

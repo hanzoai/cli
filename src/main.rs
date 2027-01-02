@@ -401,6 +401,23 @@ enum Commands {
         opts: commands::link::LinkOpts,
     },
 
+    /// Connect to a linked Hanzo machine over Hanzo ZT (`hanzo ssh evo`, `hanzo ssh evo.local`)
+    Ssh {
+        /// Target machine name (e.g. `evo`, `evo.local`, `evo.zt`, `dgx`)
+        machine: String,
+        /// Remote SSH user
+        #[arg(short = 'l', long)]
+        user: Option<String>,
+        /// Transport (`zt` default, or `access`)
+        #[arg(long, value_enum, default_value_t = commands::ssh::Via::Zt)]
+        via: commands::ssh::Via,
+        #[command(flatten)]
+        signer: commands::link::Signer,
+        /// Additional arguments forwarded to `ssh`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`, `credits`, `mine`)
     Contribute {
         /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
