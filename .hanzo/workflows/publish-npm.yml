@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   publish:
-    runs-on: [light-linux]
+    runs-on: [ramfs]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
