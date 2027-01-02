@@ -22,6 +22,39 @@ pub(crate) enum CiCommands {
         #[command(subcommand)]
         command: CiRunsCommands,
     },
+    /// Queue or inspect a local-priority hanzo-vm CI run on hanzod (/v1/ci)
+    Local {
+        /// Repository workspace directory [default: .]
+        #[arg(default_value = ".")]
+        workspace: std::path::PathBuf,
+        /// Shell command to execute inside the isolated hanzo-vm microVM
+        #[arg(long)]
+        cmd: Option<String>,
+        /// CI admission priority: local (overrides global CI limits) or normal
+        #[arg(long, default_value = "local")]
+        priority: String,
+        /// MicroVM vCPUs
+        #[arg(long, default_value_t = 4)]
+        cpus: u32,
+        /// MicroVM memory in MiB
+        #[arg(long, default_value_t = 4096)]
+        memory_mb: u64,
+        /// Timeout in seconds
+        #[arg(long, default_value_t = 1800)]
+        timeout_secs: u64,
+        /// Allow public internet egress from the microVM
+        #[arg(long)]
+        allow_net: bool,
+        /// Wait for the local VM CI run to finish
+        #[arg(long)]
+        wait: bool,
+        /// Print local hanzod /v1/ci runner status instead of queuing a run
+        #[arg(long)]
+        status: bool,
+        /// Print JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

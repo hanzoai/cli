@@ -60,6 +60,144 @@ pub(crate) async fn watch_build(cfg: &mut Config, id: &str, json: bool) -> Resul
     watch(&open(cfg).await?, id, None, json).await
 }
 
+fn local_hanzod_url() -> String {
+    std::env::var("HANZO_DAEMON_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:3690".to_string())
+}
+
+fn build_local_ci_payload(
+    workspace: &Path,
+    cmd: &str,
+    priority: &str,
+    cpus: u32,
+    memory_mb: u64,
+    timeout_secs: u64,
+    allow_net: bool,
+    wait: bool,
+) -> Value {
+    let repo = workspace
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "local".to_string());
+    json!({
+        "repo": repo,
+        "workspace": workspace.display().to_string(),
+        "command": cmd,
+        "priority": priority,
+        "cpus": cpus,
+        "memory_mb": memory_mb,
+        "timeout_secs": timeout_secs,
+        "allow_net": allow_net,
+        "wait": wait,
+    })
+}
+
+/// Queue or inspect a local-priority `hanzo-vm` CI run via local `hanzod` (`/v1/ci`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn local_ci(
+    cfg: &mut Config,
+    workspace: &Path,
+    cmd: Option<&str>,
+    priority: &str,
+    cpus: u32,
+    memory_mb: u64,
+    timeout_secs: u64,
+    allow_net: bool,
+    wait: bool,
+    show_status: bool,
+    json_out: bool,
+) -> Result<()> {
+    let base = local_hanzod_url();
+    let token = open(cfg).await.ok().map(|s| s.token).unwrap_or_default();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(if wait { timeout_secs + 60 } else { 30 }))
+        .build()
+        .context("build local ci http client")?;
+
+    if show_status {
+        let mut req = client.get(format!("{base}/v1/ci/status"));
+        if !token.is_empty() {
+            req = req.bearer_auth(&token);
+        }
+        let resp = req.send().await.context("query local hanzod /v1/ci/status")?;
+        let status_code = resp.status();
+        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status_code.is_success() {
+            bail!("local hanzod /v1/ci/status returned HTTP {status_code}: {body}");
+        }
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        } else {
+            println!(
+                "hanzod local CI: runtime={} vm_ready={} global_cap={} local_slots={} running={}/local:{} queued={}",
+                body["runtime"].as_str().unwrap_or("hanzo-vm"),
+                body["vm_images_ready"].as_bool().unwrap_or(false),
+                body["global_max_concurrent"].as_u64().unwrap_or(0),
+                body["local_priority_slots"].as_u64().unwrap_or(0),
+                body["running_total"].as_u64().unwrap_or(0),
+                body["running_local"].as_u64().unwrap_or(0),
+                body["queued_local"].as_u64().unwrap_or(0)
+                    + body["queued_normal"].as_u64().unwrap_or(0),
+            );
+        }
+        return Ok(());
+    }
+
+    let command = cmd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("--cmd is required unless --status is passed"))?;
+    let abs_ws = std::fs::canonicalize(workspace)
+        .with_context(|| format!("resolve workspace {}", workspace.display()))?;
+    let payload = build_local_ci_payload(
+        &abs_ws,
+        command,
+        priority,
+        cpus,
+        memory_mb,
+        timeout_secs,
+        allow_net,
+        wait,
+    );
+
+    let mut req = client.post(format!("{base}/v1/ci/runs")).json(&payload);
+    if !token.is_empty() {
+        req = req.bearer_auth(&token);
+    }
+    let resp = req.send().await.context("submit local ci run to hanzod")?;
+    let status_code = resp.status();
+    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status_code.is_success() {
+        bail!("local hanzod /v1/ci/runs returned HTTP {status_code}: {body}");
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        println!(
+            "ci run {} status={} priority={} override_global={} duration={}ms",
+            body["id"].as_str().unwrap_or("-"),
+            body["status"].as_str().unwrap_or("-"),
+            body["priority"].as_str().unwrap_or(priority),
+            body["override_global_limit"].as_bool().unwrap_or(false),
+            body["duration_ms"].as_u64().unwrap_or(0),
+        );
+        if let Some(tail) = body["output_tail"].as_str().filter(|s| !s.is_empty()) {
+            println!("{tail}");
+        }
+    }
+    if wait && body["status"].as_str() != Some("passed") {
+        bail!(
+            "local ci run {} finished with status={}",
+            body["id"].as_str().unwrap_or("-"),
+            body["status"].as_str().unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
 /// The seam as the person signed in, or as the run's own identity inside one.
 async fn open(cfg: &mut Config) -> Result<Seam> {
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND)
@@ -968,5 +1106,24 @@ mod tests {
         }
         let err = clone_url("https://u:tok@host").unwrap_err().to_string();
         assert!(!err.contains("tok"), "{err}");
+    }
+
+    #[test]
+    fn local_ci_payload_preserves_local_priority_and_limits() {
+        let p = build_local_ci_payload(
+            Path::new("/tmp/browser"),
+            "cargo test",
+            "local",
+            4,
+            4096,
+            600,
+            false,
+            true,
+        );
+        assert_eq!(p["repo"], "browser");
+        assert_eq!(p["priority"], "local");
+        assert_eq!(p["cpus"], 4);
+        assert_eq!(p["memory_mb"], 4096);
+        assert_eq!(p["wait"], true);
     }
 }

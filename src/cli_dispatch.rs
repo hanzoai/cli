@@ -393,6 +393,33 @@ async fn dispatch_ci(command: Option<CiCommands>, config: &mut config::Config) -
         CiCommands::Runs {
             command: CiRunsCommands::Watch { id, json },
         } => commands::factory::watch_build(config, &id, json).await,
+        CiCommands::Local {
+            workspace,
+            cmd,
+            priority,
+            cpus,
+            memory_mb,
+            timeout_secs,
+            allow_net,
+            wait,
+            status,
+            json,
+        } => {
+            commands::factory::local_ci(
+                config,
+                &workspace,
+                cmd.as_deref(),
+                &priority,
+                cpus,
+                memory_mb,
+                timeout_secs,
+                allow_net,
+                wait,
+                status,
+                json,
+            )
+            .await
+        }
     }
 }
 
