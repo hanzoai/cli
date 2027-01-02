@@ -1,5 +1,5 @@
 //! Unified execution target, typed resource flags, placement resolver, run receipts,
-//! and native binary ZAP v2 run lifecycle (`/v1/flows/engine` + `/v1/ws` + `POST /v1/zap`).
+//! and native binary ZAP run lifecycle (`/v1/flows/engine` + `/v1/ws` + `POST /v1/zap`).
 //!
 //! One algebraic model shared across `hanzo model`, `hanzo science`, `hanzo memory`,
 //! and all 8 lifecycle verbs — zero duplicated flag definitions and zero leaked internal IDs.

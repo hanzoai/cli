@@ -580,14 +580,14 @@ pub(crate) fn encode_rpc_request(
 
 pub(crate) fn decode_rpc_response(f: &[u8]) -> Result<(u16, &[u8])> {
     if f.len() < HEADER {
-        bail!("short ZAP v2 frame: {} bytes", f.len());
+        bail!("short ZAP frame: {} bytes", f.len());
     }
     if &f[0..4] != MAGIC {
         bail!("not a ZAP frame (bad magic)");
     }
     let version = u16::from_le_bytes([f[4], f[5]]);
     if version != VERSION_2 {
-        bail!("ZAP frame version {version} is unsupported (expected pure binary ZAP v2)");
+        bail!("ZAP frame version {version} is unsupported (expected binary ZAP)");
     }
     match u16::from_le_bytes([f[6], f[7]]) >> 8 {
         FRAME_RPC_RESP => {}
@@ -602,7 +602,7 @@ pub(crate) fn decode_rpc_response(f: &[u8]) -> Result<(u16, &[u8])> {
         bail!("frame declares {size} bytes but {} arrived", f.len());
     }
     if root < HEADER || (root & 7) != 0 || root + RESP_ROOT_SIZE > size {
-        bail!("root object at {root} does not fit in {size}-byte ZAP v2 frame");
+        bail!("root object at {root} does not fit in {size}-byte ZAP frame");
     }
     let status = u16::from_le_bytes([f[root + RESP_STATUS], f[root + RESP_STATUS + 1]]);
     let body = read_var(f, size, root + RESP_PAYLOAD)?;
@@ -822,7 +822,7 @@ fn seal(mut f: Vec<u8>) -> Vec<u8> {
 
 fn parse_op_header(f: &[u8], expected_type: u16, min_slots: usize) -> Result<(usize, usize)> {
     if f.len() < HEADER {
-        bail!("short ZAP v2 frame: {} bytes", f.len());
+        bail!("short ZAP frame: {} bytes", f.len());
     }
     if &f[0..4] != MAGIC {
         bail!("not a ZAP frame (bad magic)");

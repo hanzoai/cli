@@ -1,4 +1,4 @@
-//! Shared canonical binary ZAP v2 realtime codec and transport over:
+//! Shared canonical binary ZAP realtime codec and transport over:
 //! - `POST /v1/zap` (`application/x-zap`, length-prefixed cursor replay)
 //! - `GET /v1/ws` (full-duplex binary WebSocket with `0x0010` Subscribe,
 //!   `0x0013` EventPush, `0x0012` Ack, `0x0011` Unsubscribe, and durable `seq`
@@ -53,7 +53,7 @@ pub const METHOD_UNSUBSCRIBE: u32 = METHOD_ZAP_UNSUBSCRIBE;
 pub const METHOD_ACK: u32 = METHOD_ZAP_ACK;
 pub const METHOD_EVENT_PUSH: u32 = METHOD_ZAP_EVENT_PUSH;
 
-/// Decoded ZAP v2 Router Response envelope.
+/// Decoded ZAP Router Response envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZapResponse<'a> {
     pub status: u32,
@@ -158,20 +158,20 @@ pub fn topic_for_namespace(org: Option<&str>, namespace: &str) -> String {
     scoped_topic(org, base)
 }
 
-/// Encode a ZAP v2 Router Request envelope (44-byte header + `cap` + `payload`).
+/// Encode a ZAP Router Request envelope (44-byte header + `cap` + `payload`).
 pub fn encode_zap_request(method: u32, promise_id: u32, cap: &[u8], payload: &[u8]) -> Vec<u8> {
     router_request(method, promise_id, cap, payload)
 }
 
-/// Encode a ZAP v2 Router Response envelope (36-byte header + `body`).
+/// Encode a ZAP Router Response envelope (36-byte header + `body`).
 pub fn encode_zap_response(status: u32, promise_id: u32, body: &[u8]) -> Vec<u8> {
     router_response(status, promise_id, body)
 }
 
-/// Zero-copy decode of a ZAP v2 Router Response envelope.
+/// Zero-copy decode of a ZAP Router Response envelope.
 pub fn decode_zap_response(frame: &[u8]) -> io::Result<ZapResponse<'_>> {
     if frame.len() < 16 || &frame[0..4] != ZAP_MAGIC {
-        return Err(bad_wire("not a ZAP v2 frame"));
+        return Err(bad_wire("not a ZAP frame"));
     }
     if u16::from_le_bytes([frame[4], frame[5]]) != ZAP_VERSION {
         return Err(bad_wire("unsupported ZAP frame version"));
@@ -568,7 +568,7 @@ pub async fn subscribe_replay(
     })
 }
 
-/// Shared full-duplex binary WebSocket ZAP v2 event stream over `GET /v1/ws`.
+/// Shared full-duplex binary WebSocket ZAP event stream over `GET /v1/ws`.
 pub struct ZapStream {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     url: String,

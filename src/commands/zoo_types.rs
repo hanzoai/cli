@@ -598,7 +598,7 @@ pub enum ZooCommand {
     /// Liveness & upstream readiness of `/v1/zoo` (`GET /v1/zoo/health`)
     Health,
 
-    /// Stream live binary ZAP v2 Zoo events over `/v1/ws`, or one-shot cursor replay over `POST /v1/zap` (zero polling)
+    /// Stream live binary ZAP Zoo events over `/v1/ws`, or one-shot cursor replay over `POST /v1/zap` (zero polling)
     Stream {
         /// Optional species filter
         #[arg(long, value_name = "SPECIES")]

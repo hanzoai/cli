@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-// ---- Minimal real Pure Binary ZAP v2 over Binary WebSocket test server -----
+// ---- Minimal real Pure Binary ZAP over Binary WebSocket test server -----
 
 const ZAP_MAGIC: &[u8; 4] = b"ZAP\0";
 const ZAP_HEADER: usize = 16;

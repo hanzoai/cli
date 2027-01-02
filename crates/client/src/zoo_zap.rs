@@ -1,4 +1,4 @@
-//! Typed `/v1/zoo` adapter over the shared binary ZAP v2 stream client
+//! Typed `/v1/zoo` adapter over the shared binary ZAP stream client
 //! ([`crate::zap_stream`]). Zero duplicated wire framing.
 
 use std::time::Duration;
@@ -112,7 +112,7 @@ pub async fn subscribe_zap_replay(
     })
 }
 
-/// Full-duplex binary WebSocket ZAP v2 Zoo event stream over `GET /v1/ws`.
+/// Full-duplex binary WebSocket ZAP Zoo event stream over `GET /v1/ws`.
 pub struct ZooZapStream {
     inner: ZapStream,
     query: ZooStreamQuery,

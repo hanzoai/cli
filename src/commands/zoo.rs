@@ -3,7 +3,7 @@
 //! certification tracking, model lineage, artifacts, receipts, releases,
 //! research hypotheses/experiments/runs/evaluations/benchmarks/datasets/memory/papers,
 //! autonomous fleet, network/commons/contributions/verifications/rewards/chain,
-//! HTTP SSE watching (`/v1/zoo/stream`), and native binary ZAP v2 realtime
+//! HTTP SSE watching (`/v1/zoo/stream`), and native binary ZAP realtime
 //! streaming (`/v1/zap` & `/v1/ws`).
 
 use std::io::Write;
@@ -1359,7 +1359,7 @@ pub(crate) async fn replay_to_writer(
     Ok(())
 }
 
-/// Full-duplex binary ZAP v2 WebSocket stream (`GET /v1/ws`) until EOF or Ctrl-C.
+/// Full-duplex binary ZAP WebSocket stream (`GET /v1/ws`) until EOF or Ctrl-C.
 /// Zero polling, zero sleep; tracks durable `seq` cursor and acks each event (`0x0012`).
 pub(crate) async fn stream_to_writer(
     client: &ZooClient<Http>,

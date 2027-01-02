@@ -1,4 +1,4 @@
-//! Canonical native binary ZAP v2 flow event streaming (`/v1/ws` + `POST /v1/zap`)
+//! Canonical native binary ZAP flow event streaming (`/v1/ws` + `POST /v1/zap`)
 //! with durable numeric `seq` cursor persistence in `~/.hanzo/state/zap-cursor`.
 //!
 //! Gracefully falls back to legacy `GET /v1/flow/events` SSE ONLY when talking to
@@ -28,7 +28,7 @@ pub const TERMINAL_FLOW_EVENTS: &[&str] = &[
     "flow.canceled",
 ];
 
-/// Options controlling a binary ZAP v2 flow event subscription or replay.
+/// Options controlling a binary ZAP flow event subscription or replay.
 #[derive(Debug, Clone, Default)]
 pub struct FlowStreamOptions {
     /// Explicit ZAP topic override (e.g. `workflow.events`, `workflow.gpu`, `deploy.events`).
@@ -70,7 +70,7 @@ fn jstr_nested<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
 }
 
 impl FlowEvent {
-    /// Parse a binary ZAP v2 [`ZapEvent`] into a structured [`FlowEvent`].
+    /// Parse a binary ZAP [`ZapEvent`] into a structured [`FlowEvent`].
     pub fn from_zap(ev: &ZapEvent) -> Self {
         let data = ev.payload_str().into_owned();
         let v: Value = serde_json::from_slice(&ev.payload).unwrap_or(Value::Null);
@@ -200,7 +200,7 @@ impl SseEventParser {
     }
 }
 
-// ── Durable ZAP v2 Cursor Persistence ────────────────────────────────────────
+// ── Durable ZAP Cursor Persistence ────────────────────────────────────────
 
 pub fn zap_cursor_path() -> PathBuf {
     state_dir().join("zap-cursor")
@@ -293,7 +293,7 @@ pub fn resolve_flow_topic(
     }
 }
 
-/// Stream or replay flow events natively over binary ZAP v2 (`/v1/ws` full-duplex
+/// Stream or replay flow events natively over binary ZAP (`/v1/ws` full-duplex
 /// or `POST /v1/zap` one-shot cursor replay). Strictly zero polling and zero sleep.
 pub async fn stream_flow_events_zap(
     seam: &Seam,
@@ -402,7 +402,7 @@ pub async fn stream_flow_events_zap(
     Ok(seen)
 }
 
-/// Resumable binary ZAP v2 flow stream (with automatic cursor persistence).
+/// Resumable binary ZAP flow stream (with automatic cursor persistence).
 pub async fn stream_flow_events_resumable(
     seam: &Seam,
     namespace: &str,

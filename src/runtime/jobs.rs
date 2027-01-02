@@ -1,4 +1,4 @@
-//! Unified pure-Rust run lifecycle over `/v1/flows/engine` + native binary ZAP v2
+//! Unified pure-Rust run lifecycle over `/v1/flows/engine` + native binary ZAP
 //! streaming (`/v1/ws` + `POST /v1/zap`).
 //!
 //! Zero polling loops, zero sleep loops, zero leaked internal device/queue identifiers.
@@ -576,7 +576,7 @@ pub async fn retry_flow_run(seam: &Seam, namespace: &str, id: &str) -> Result<Va
 }
 
 /// Stream logs for a `/v1/flows/engine` run: fetches initial snapshot/logs, then if
-/// `follow` or `replay_once` is set subscribes/replays over native binary ZAP v2
+/// `follow` or `replay_once` is set subscribes/replays over native binary ZAP
 /// (`/v1/ws` + `POST /v1/zap`, zero polling!).
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_run_logs(

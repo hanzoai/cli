@@ -662,7 +662,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["logs"],
-            "View or follow logs for a local application or run over native binary ZAP v2 (/v1/ws, POST /v1/zap)",
+            "View or follow logs for a local application or run over native binary ZAP (/v1/ws, POST /v1/zap)",
             obj_schema(
                 json!({
                     "target": { "type": "string" },
@@ -681,7 +681,7 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["watch"],
-            "Stream live native binary ZAP v2 notifications over /v1/ws or replay via POST /v1/zap (zero polling)",
+            "Stream live native binary ZAP notifications over /v1/ws or replay via POST /v1/zap (zero polling)",
             obj_schema(
                 json!({
                     "id": { "type": "string" },

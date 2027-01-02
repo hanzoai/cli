@@ -3,7 +3,7 @@
 //! `jin`, `satori`, `zoo`, `search`, `guard`, `agents`).
 //!
 //! Supports both anonymous public reads and authenticated Bearer + `X-Org-Id`
-//! reads/writes, loopback `.no_proxy()`, and native binary ZAP v2 realtime
+//! reads/writes, loopback `.no_proxy()`, and native binary ZAP realtime
 //! subscriptions over `POST /v1/zap` (cursor replay) and `GET /v1/ws` (full-duplex).
 
 use std::sync::Arc;
@@ -83,7 +83,7 @@ impl ZooClient<Http> {
         zoo_zap::subscribe_zap_replay(&self.base, self.token.as_deref(), org, query, timeout).await
     }
 
-    /// Open a full-duplex binary WebSocket ZAP v2 subscription on `GET /v1/ws`
+    /// Open a full-duplex binary WebSocket ZAP subscription on `GET /v1/ws`
     /// (`0x0010` Subscribe + `0x0013` EventPush + `0x0012` Ack + durable `seq` cursor).
     pub async fn open_zap_stream(
         &self,
@@ -118,7 +118,7 @@ impl ZooClient<Http> {
         .await
     }
 
-    /// Stream live binary ZAP v2 events over `GET /v1/ws` until EOF or until
+    /// Stream live binary ZAP events over `GET /v1/ws` until EOF or until
     /// `on_event` returns `false`. Zero polling, zero sleep. Returns the highest
     /// observed durable bus sequence cursor.
     pub async fn stream_events(

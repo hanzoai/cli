@@ -1,4 +1,4 @@
-//! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, native ZAP v2 orchestration.
+//! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, native ZAP orchestration.
 //! One verb per operation (zero aliases): `status`, `eval`, `resume-rung1`.
 //! Live event streaming lives exclusively on top-level `hanzo watch`.
 
@@ -305,7 +305,7 @@ async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     }))
 }
 
-/// Pure event-driven workflow event stream over native binary ZAP v2 (`/v1/ws`),
+/// Pure event-driven workflow event stream over native binary ZAP (`/v1/ws`),
 /// with loopback-only local dev daemon fallback — zero polling, zero sleep.
 pub(crate) async fn watch_sse_events(
     seam: &Seam,

@@ -1,4 +1,4 @@
-//! Byte-level ZAP v2 frame codec, binary `POST /v1/zap` replay, and
+//! Byte-level ZAP frame codec, binary `POST /v1/zap` replay, and
 //! full-duplex `/v1/ws` WebSocket subscription tests.
 
 use super::*;
@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 #[test]
-fn zap_v2_envelope_and_opcodes_exact_bytes() {
+fn zap_envelope_and_opcodes_exact_bytes() {
     let cap = b"tok-123";
     let payload = encode_subscribe_payload(7, 42, "t-hanzo-zoo.public");
     assert_eq!(payload[0], 1);

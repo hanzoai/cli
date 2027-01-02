@@ -1,4 +1,4 @@
-//! Full-duplex binary WebSocket (`/v1/ws`) ZAP v2 streaming tests for `hanzo zoo stream`.
+//! Full-duplex binary WebSocket (`/v1/ws`) ZAP streaming tests for `hanzo zoo stream`.
 
 use std::sync::{Arc, Mutex};
 

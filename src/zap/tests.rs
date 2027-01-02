@@ -90,7 +90,7 @@ async fn mock_ws_write_server_bin(conn: &mut tokio::net::UnixStream, payload: &[
 }
 
 #[test]
-fn pure_binary_zap_v2_request_contains_zero_http_strings() {
+fn pure_binary_zap_request_contains_zero_http_strings() {
     let req = encode_rpc_request(7, "POST", "/v1/kv", "tok-123", "hanzo", br#"{"a":1}"#);
     assert_eq!(&req[0..4], b"ZAP\0");
     assert_eq!(u16::from_le_bytes([req[4], req[5]]), 2);
@@ -330,7 +330,7 @@ async fn send_endpoint_roundtrips_over_loopback_tcp() {
     let req_frame = srv.await.unwrap();
     assert!(
         !req_frame.windows(8).any(|w| w == b"HTTP/1.1"),
-        "pure binary ZAP v2 must carry zero HTTP/1.1 strings"
+        "pure binary ZAP must carry zero HTTP/1.1 strings"
     );
     let target = read_var(&req_frame, req_frame.len(), HEADER + REQ_TARGET).unwrap();
     assert_eq!(target, b"/v1/edge/dns/health");

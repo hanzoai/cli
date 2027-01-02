@@ -375,7 +375,7 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and native ZAP v2 orchestration
+    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and native ZAP orchestration
     Curve(crate::commands::science_curve::CurveArgs),
     /// Emit a live agent heartbeat (`POST /v1/zoo/agents/heartbeat`, `--done` -> `DELETE /v1/zoo/agents/<id>`)
     Heartbeat(Box<crate::commands::science_fleet::HeartbeatArgs>),
@@ -812,7 +812,7 @@ pub struct DispatchJobArgs {
     /// Experiment cohort identifier for cross-agent comparison
     #[arg(long = "experiment-group")]
     pub experiment_group: Option<String>,
-    /// Subscribe to live native binary ZAP v2 stream (`/v1/ws`) until terminal completion
+    /// Subscribe to live native binary ZAP stream (`/v1/ws`) until terminal completion
     #[arg(long)]
     pub wait: bool,
     /// Unified execution, resource, and placement flags
@@ -3396,7 +3396,7 @@ impl<'a> SseWaitState<'a> {
 }
 
 /// Wait for a GPU queue activity via immediate status pre-check + live native
-/// binary ZAP v2 stream (`/v1/ws`), with loopback-only local dev fallback to
+/// binary ZAP stream (`/v1/ws`), with loopback-only local dev fallback to
 /// `GET /v1/flow/events?namespace=<ns>`, then fetch final activity details.
 async fn wait_gpu_job(
     seam: &Seam,

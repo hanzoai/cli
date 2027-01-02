@@ -1,6 +1,6 @@
 //! `hanzo watch` — the SOLE watch command across the Hanzo CLI.
 //!
-//! Pure event-driven native binary ZAP v2 stream over `/v1/ws` (full-duplex
+//! Pure event-driven native binary ZAP stream over `/v1/ws` (full-duplex
 //! `0x0010` Subscribe + `0x0013` EventPush + `0x0012` Ack) and `POST /v1/zap`
 //! one-shot cursor replay (`--replay-once`), with durable `seq` cursor
 //! persistence in `~/.hanzo/state/zap-cursor` (zero polling, zero sleep).
@@ -31,10 +31,10 @@ pub struct WatchArgs {
     /// Flow namespace to watch (defaults to `runs`; maps to `workflow.events`, `workflow.gpu`, or `deploy.events`)
     #[arg(long, default_value = DEFAULT_FLOW_NAMESPACE)]
     pub namespace: String,
-    /// Explicit canonical ZAP v2 topic (e.g. `workflow.events`, `workflow.gpu`, `deploy.events`)
+    /// Explicit canonical ZAP topic (e.g. `workflow.events`, `workflow.gpu`, `deploy.events`)
     #[arg(long, value_name = "TOPIC")]
     pub topic: Option<String>,
-    /// Durable ZAP v2 bus sequence cursor to resume/replay from (`0` = live tail)
+    /// Durable ZAP bus sequence cursor to resume/replay from (`0` = live tail)
     #[arg(long, value_name = "SEQ")]
     pub cursor: Option<u64>,
     /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
@@ -48,7 +48,7 @@ pub struct WatchArgs {
     pub json: bool,
 }
 
-/// Pure event-driven binary ZAP v2 stream (`/v1/ws`) — zero polling, zero sleep.
+/// Pure event-driven binary ZAP stream (`/v1/ws`) — zero polling, zero sleep.
 #[allow(dead_code)]
 pub(crate) async fn stream_flow_events(
     seam: &Seam,

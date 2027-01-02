@@ -1,4 +1,4 @@
-//! Typed request, query, response, and ZAP v2 realtime event models for the
+//! Typed request, query, response, and ZAP realtime event models for the
 //! `/v1/zoo/*` Global AI Zoo API (all 10 canonical species: `zen` 1–8, `kai`,
 //! `enso`, `sekai`, `jin`, `satori`, `zoo`, `search`, `guard`, `agents`).
 
@@ -146,7 +146,7 @@ pub struct MemoryBanksQuery {
     pub include_private: bool,
 }
 
-/// Filters and cursor options for live binary ZAP v2 Zoo event streaming
+/// Filters and cursor options for live binary ZAP Zoo event streaming
 /// over `/v1/ws` (full-duplex) or `POST /v1/zap` (one-shot cursor replay).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZooStreamQuery {
@@ -781,9 +781,9 @@ pub struct UpdatesOut {
     pub total: usize,
 }
 
-// ── Binary ZAP v2 Realtime Events (`/v1/zap` & `/v1/ws`) ─────────────────────
+// ── Binary ZAP Realtime Events (`/v1/zap` & `/v1/ws`) ─────────────────────
 
-/// One decoded binary ZAP v2 `MethodEventPush` (`0x0013`) Zoo event delivered
+/// One decoded binary ZAP `MethodEventPush` (`0x0013`) Zoo event delivered
 /// over `/v1/ws` (full-duplex) or `POST /v1/zap` (length-prefixed cursor replay).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ZooZapEvent {

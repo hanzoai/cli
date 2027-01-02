@@ -1,5 +1,5 @@
 //! Universal top-level lifecycle verbs (`ps`, `logs`, `stop`, `resume`, `retry`, `inspect`)
-//! unifying local runtime workloads, `/v1/flows/engine` runs over native binary ZAP v2
+//! unifying local runtime workloads, `/v1/flows/engine` runs over native binary ZAP
 //! (`/v1/ws` + `POST /v1/zap`), and `/v1/science` runs.
 
 use anyhow::{bail, Result};
@@ -80,7 +80,7 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
 
 /// `hanzo logs [ID] [--last] [-f|--follow] [--cursor SEQ] [--replay-once] [--namespace NS] [--json]`
 ///
-/// Streams live native binary ZAP v2 workflow events over `/v1/ws` (or one-shot
+/// Streams live native binary ZAP workflow events over `/v1/ws` (or one-shot
 /// cursor replay over `POST /v1/zap`) when `--follow` or `--replay-once` is used
 /// on a remote run (zero polling!).
 #[allow(clippy::too_many_arguments)]

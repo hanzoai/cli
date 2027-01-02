@@ -1114,7 +1114,7 @@ async fn call_attached(
     }
 }
 
-/// Ensure `hanzod` is running and send a request over pure binary ZAP v2 Binary WebSocket (Unix)
+/// Ensure `hanzod` is running and send a request over pure binary ZAP Binary WebSocket (Unix)
 /// or loopback HTTP (Windows).
 async fn call(method: &Method, path: &str, token: &str, body: Option<Value>) -> Result<Reply> {
     let addr = host::http_addr();

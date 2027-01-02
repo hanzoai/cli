@@ -106,7 +106,7 @@ enum Commands {
         command: BenchmarksCommands,
     },
 
-    /// Global AI Zoo Open Intelligence surface — models, families, generations, lineage, gates, receipts, research, fleet, network, commons, chain, SSE watch, and ZAP v2 streaming (`/v1/zoo/*`)
+    /// Global AI Zoo Open Intelligence surface — models, families, generations, lineage, gates, receipts, research, fleet, network, commons, chain, SSE watch, and ZAP streaming (`/v1/zoo/*`)
     Zoo(Box<commands::zoo_types::ZooArgs>),
 
     /// Models, weights, training, distillation, editing, continual learning, and inference
@@ -267,17 +267,17 @@ enum Commands {
         json: bool,
     },
 
-    /// View or follow logs for a local application or run (`--follow` streams native binary ZAP v2)
+    /// View or follow logs for a local application or run (`--follow` streams native binary ZAP)
     Logs {
         /// Application name or run ID
         target: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Follow live log output over binary ZAP v2 (`/v1/ws`, zero polling)
+        /// Follow live log output over binary ZAP (`/v1/ws`, zero polling)
         #[arg(short = 'f', long = "follow")]
         follow: bool,
-        /// Durable ZAP v2 bus sequence cursor to resume/replay from (`0` = live tail)
+        /// Durable ZAP bus sequence cursor to resume/replay from (`0` = live tail)
         #[arg(long, value_name = "SEQ")]
         cursor: Option<u64>,
         /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
@@ -291,7 +291,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Stream live binary ZAP v2 event notifications over `/v1/ws` or replay via `POST /v1/zap` (zero polling)
+    /// Stream live binary ZAP event notifications over `/v1/ws` or replay via `POST /v1/zap` (zero polling)
     Watch(commands::watch::WatchArgs),
 
     /// Stop a running flow run or gracefully drain and stop the local runtime
