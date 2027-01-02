@@ -23,12 +23,22 @@ github() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -q -sS
 newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
 
 check() {
-  local tag=$1 version sha code
+  local tag=$1 version sha code i
   version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
   [ "v$version" = "$tag" ] || die "tag $tag but Cargo.toml is $version"
   # The release points at this commit, so GitHub has to have it.
+  # Pushing a tag starts this job alongside the async Factory -> GitHub sync,
+  # so wait briefly on 404 for the mirrored ref/commit to land.
   sha=$(git rev-parse 'HEAD^{commit}')
-  code=$(github -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$REPO/commits/$sha")
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    code=$(github -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$REPO/commits/$sha")
+    if [ "$code" = 200 ] || [ "$code" != 404 ]; then
+      break
+    fi
+    if [ "$i" -lt 12 ]; then
+      sleep 5
+    fi
+  done
   [ "$code" = 200 ] || die "github.com/$REPO answered $code for $sha: merge to main and wait for the mirror"
   echo "sha=$sha" >> "$GITHUB_OUTPUT"
 }
