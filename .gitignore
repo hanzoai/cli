@@ -12,7 +12,10 @@ __pycache__/
 *.pyc
 
 
-# Local-only agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md are tracked symlinks to LLM.md).
+# Local-only agent instruction symlinks to LLM.md (gitignored, never tracked).
+CLAUDE.md
+AGENTS.md
+GEMINI.md
 QWEN.md
 .cursorrules
 .windsurfrules
