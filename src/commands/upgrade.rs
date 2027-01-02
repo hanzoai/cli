@@ -311,6 +311,11 @@ fn table(script: &str) -> Vec<Native> {
             } else {
                 return None;
             };
+            let repo = if name == "dev" && repo == "hanzoai/codex" {
+                "hanzoai/dev"
+            } else {
+                repo
+            };
             (!name.is_empty() && repo.contains('/') && !binary.is_empty()).then(|| Native {
                 name: name.into(),
                 repo: repo.into(),
@@ -412,7 +417,7 @@ pub const DEFAULT_RELEASE_BASE_URL: &str = "https://hanzo.sh/releases";
 /// Canonical native binaries inspected by `hanzo upgrade --check`.
 /// Mirrors live `hanzo.sh`'s `TOOLS=` table (`hanzo`, `hanzod`, `zt`, `gen`, `hanzo-mcp`, `hanzo-cloud`).
 /// Note: `hanzo-gen` is also compiled into `hanzo` for `plan()`, and explicit `--check dev` is
-/// accepted below to match `NATIVE`'s legacy `dev` entry (`hanzoai/codex`).
+/// accepted below to match `NATIVE`'s `dev` entry (`hanzoai/dev`).
 const AUDIT_TOOLS: &[(&str, &str, &str)] = &[
     // (plan name, repo, binary)
     ("hanzo", "hanzoai/cli", "hanzo"),
@@ -980,7 +985,7 @@ fn audit_targets(names: &[String]) -> Result<Vec<AuditTarget>> {
             "gen" | "hanzo-gen" => ("hanzoai/gen", "gen"),
             "mcp" | "hanzo-mcp" => ("hanzoai/mcp", "hanzo-mcp"),
             "cloud" | "hanzo-cloud" => ("hanzoai/cloud", "hanzo-cloud"),
-            "dev" | "hanzo-dev" => ("hanzoai/codex", "dev"),
+            "dev" | "hanzo-dev" => ("hanzoai/dev", "dev"),
             _ => {
                 let mut list: Vec<&str> = AUDIT_TOOLS.iter().map(|(_, _, b)| *b).collect();
                 list.push("dev");
@@ -3786,7 +3791,7 @@ mod tests {
         let script = "\
 #!/bin/sh
 TOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli
-dev:dev:hanzoai/codex:dev:hanzo-dev
+dev:dev:hanzoai/dev:dev:hanzo-dev
 node:hanzod:hanzoai/node:hanzod:hanzo-node
 zt:hanzozt:hanzozt/zt:zt:hanzozt
 gen:hanzo-gen:hanzoai/gen:gen:hanzo-gen
@@ -4079,7 +4084,40 @@ ROWS
             "hanzo.exe"
         ));
         assert!(!is_root_tar_entry(Path::new("../hanzo.exe"), "hanzo.exe"));
-        assert!(audit_targets(&names(&["dev"])).is_ok());
+        let dev_target = audit_targets(&names(&["dev"])).unwrap();
+        assert_eq!(
+            dev_target,
+            vec![AuditTarget {
+                repo: "hanzoai/dev".into(),
+                binary: "dev".into(),
+            }]
+        );
+        let hanzo_dev_target = audit_targets(&names(&["hanzo-dev"])).unwrap();
+        assert_eq!(hanzo_dev_target, dev_target);
+    }
+
+    #[test]
+    fn dev_tool_table_resolves_canonical_hanzoai_dev_repo() {
+        let canonical = "\
+#!/bin/sh
+TOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli
+dev:dev:hanzoai/dev:dev:hanzo-dev'
+";
+        let rows = table(canonical);
+        let dev = rows.iter().find(|t| t.name == "dev").unwrap();
+        assert_eq!(dev.repo, "hanzoai/dev");
+        assert_eq!(dev.binary, "dev");
+        assert_eq!(dev.alias, "hanzo-dev");
+
+        let legacy = "\
+#!/bin/sh
+TOOLS='dev:dev:hanzoai/codex:dev:hanzo-dev'
+";
+        let legacy_rows = table(legacy);
+        let legacy_dev = legacy_rows.iter().find(|t| t.name == "dev").unwrap();
+        assert_eq!(legacy_dev.repo, "hanzoai/dev");
+        assert_eq!(legacy_dev.binary, "dev");
+        assert_eq!(legacy_dev.alias, "hanzo-dev");
     }
 
     #[tokio::test]
