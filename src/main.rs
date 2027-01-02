@@ -625,6 +625,12 @@ fn main() -> std::process::ExitCode {
     report_outcome(run_parsed(raw_args))
 }
 
+const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+async fn flush_telemetry(telemetry: &hanzo_event::Telemetry) {
+    let _ = tokio::time::timeout(TELEMETRY_FLUSH_TIMEOUT, telemetry.flush()).await;
+}
+
 fn run_parsed(raw_args: Vec<String>) -> Result<()> {
     let hand = Cli::command();
     let first_non_global = leading_globals(&raw_args);
@@ -695,7 +701,7 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                 }
             }
             telemetry.command("product", started.elapsed(), outcome.is_ok());
-            telemetry.flush().await;
+            flush_telemetry(&telemetry).await;
             outcome
         });
     }
@@ -744,7 +750,7 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                     }
                 }
                 telemetry.command(command_label, started.elapsed(), outcome.is_ok());
-                telemetry.flush().await;
+                flush_telemetry(&telemetry).await;
                 outcome
             }
             None => {
@@ -764,7 +770,7 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                     }
                 }
                 telemetry.command("dev", started.elapsed(), outcome.is_ok());
-                telemetry.flush().await;
+                flush_telemetry(&telemetry).await;
                 outcome
             }
         }

@@ -269,6 +269,21 @@ pub(crate) fn resolve_auto_learn_url(
         .map(str::to_string)
 }
 
+/// Whether `session` should synchronously probe localhost for a private AI
+/// endpoint before launching the coding harness.
+///
+/// Interactive sessions (empty prompt) skip the pre-launch HTTP probe so the
+/// terminal draws immediately (`< 100ms`); `hanzo-gen` restores and probes
+/// project learning asynchronously in the background after boot.
+pub(crate) fn should_probe_local_ai_sync(args: &SessionArgs, prompt: &str) -> bool {
+    !prompt.is_empty()
+        && !args.local.learn
+        && !args.local.no_learn
+        && !args.remote.cloud_execution
+        && args.remote.teleport.is_none()
+        && !args.local.cloud
+}
+
 /// THE coding-session launcher. Every spelling the CLI offers — a bare
 /// `hanzo [flags] [task]`, `hanzo dev …` and `hanzo dev --<tool> …` — arrives
 /// here, and they differ in NOTHING but how the backend was named (resolved
@@ -308,15 +323,14 @@ pub async fn session(config: &mut Config, mut args: SessionArgs) -> Result<()> {
         .as_deref()
         .and_then(hanzo_gen::ReasoningEffort::parse);
 
-    // Automatically enable continuous project-local learning whenever a local private Zen 7 AI
-    // is running on this machine (unless opted out via `--no-learn`, `HANZO_NO_LEARN=1`, or
-    // `[learning] enabled = false`).
-    if !args.local.learn
-        && !args.local.no_learn
-        && !args.remote.cloud_execution
-        && args.remote.teleport.is_none()
-        && !args.local.cloud
-    {
+    let prompt = session_prompt(&args);
+
+    // Automatically enable continuous project-local learning on non-interactive
+    // runs whenever a local private Zen 7 AI is running on this machine (unless
+    // opted out via `--no-learn`, `HANZO_NO_LEARN=1`, or `[learning] enabled = false`).
+    // Interactive TUI boots skip this synchronous HTTP probe so startup stays <100ms;
+    // `hanzo-gen` runs learning activation and restoration asynchronously.
+    if should_probe_local_ai_sync(&args, &prompt) {
         if let Ok(cwd) = std::env::current_dir() {
             let detected = hanzo_gen::learning::detect_local_private_ai(None).await;
             if let Some(url) = resolve_auto_learn_url(&args, &cwd, detected.as_deref()) {
@@ -333,7 +347,6 @@ pub async fn session(config: &mut Config, mut args: SessionArgs) -> Result<()> {
         }
     }
 
-    let prompt = session_prompt(&args);
     let hanzod_available = if args.remote.daemon {
         true
     } else if prompt.is_empty()
@@ -574,5 +587,59 @@ mod network_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn interactive_boot_skips_synchronous_local_ai_probe() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: SessionArgs,
+        }
+
+        let parse = |argv: &[&str]| TestCli::try_parse_from(argv).unwrap().args;
+
+        for argv in [
+            &["hanzo"][..],
+            &["hanzo", "dev"][..],
+            &["hanzo", "--model", "zen6"][..],
+            &["hanzo", "dev", "--model", "zen6"][..],
+            &["hanzo", "   "][..],
+        ] {
+            let args = parse(argv);
+            let prompt = session_prompt(&args);
+            assert!(
+                !should_probe_local_ai_sync(&args, &prompt),
+                "expected interactive boot to skip sync probe for {argv:?}"
+            );
+        }
+
+        for argv in [
+            &["hanzo", "fix the build"][..],
+            &["hanzo", "dev", "fix the build"][..],
+        ] {
+            let args = parse(argv);
+            let prompt = session_prompt(&args);
+            assert!(
+                should_probe_local_ai_sync(&args, &prompt),
+                "expected one-shot run to allow sync probe for {argv:?}"
+            );
+        }
+
+        for argv in [
+            &["hanzo", "--learn", "fix the build"][..],
+            &["hanzo", "--no-learn", "fix the build"][..],
+            &["hanzo", "--cloud", "fix the build"][..],
+            &["hanzo", "--metered", "fix the build"][..],
+        ] {
+            let args = parse(argv);
+            let prompt = session_prompt(&args);
+            assert!(
+                !should_probe_local_ai_sync(&args, &prompt),
+                "expected opt-out/remote flags to skip sync probe for {argv:?}"
+            );
+        }
     }
 }
