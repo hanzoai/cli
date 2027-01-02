@@ -229,12 +229,21 @@ fn is_revoked_reply(reply: &Reply) -> bool {
     detail.contains("revoked")
 }
 
-/// Best-effort share scope update on a linked machine (`PATCH /v1/machines/{id}/share`).
-async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
+/// Best-effort share scope update on a linked device (`PATCH /v1/devices/{id}/share`).
+/// Fails closed on empty or path-traversal IDs without issuing any HTTP request.
+pub(crate) async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
+    let Ok(id) = validate_device_id(id) else {
+        tracing::warn!(
+            machine_id = %id,
+            share_scope = %scope,
+            "refusing share_scope update for invalid device id"
+        );
+        return false;
+    };
     match seam
         .send(
             Method::PATCH,
-            &format!("/v1/machines/{id}/share"),
+            &format!("/v1/devices/{id}/share"),
             &[],
             Some(json!({ "share_scope": scope })),
         )
@@ -415,7 +424,7 @@ async fn register(
     let mut reply = seam
         .send(
             Method::POST,
-            "/v1/machines",
+            "/v1/devices",
             &[],
             Some(build_link_body(&kp)),
         )
@@ -426,7 +435,7 @@ async fn register(
         reply = seam
             .send(
                 Method::POST,
-                "/v1/machines",
+                "/v1/devices",
                 &[],
                 Some(build_link_body(&kp)),
             )
@@ -745,6 +754,7 @@ async fn beat(
     providers: &[MachineProvider],
     busy: i32,
 ) -> Result<Reply> {
+    let id = validate_device_id(id)?;
     let doc = beat_document(
         &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         version,
@@ -758,7 +768,7 @@ async fn beat(
     );
     seam.send(
         Method::POST,
-        &format!("/v1/machines/{id}/heartbeat"),
+        &format!("/v1/devices/{id}/heartbeat"),
         &[],
         Some(json!({ "beat": doc, "sig": sig })),
     )
@@ -803,19 +813,44 @@ impl std::fmt::Display for Revoked {
 
 impl std::error::Error for Revoked {}
 
+/// Validates a linked device id before interpolating it into a URL path.
+/// Fails closed on empty strings, whitespace, slashes, query/fragment/percent
+/// characters, control characters, or path-traversal segments (`..`) so a
+/// crafted id can never escape `/v1/devices/{id}` into `/v1/machines/{id}`.
+fn validate_device_id(raw: &str) -> Result<&str> {
+    let id = raw.trim();
+    if id.is_empty() {
+        bail!("device id must not be empty");
+    }
+    if id == "." || id == ".." || id.starts_with('.') || id.contains("..") {
+        bail!("invalid device id `{id}`: path traversal is not allowed");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!(
+            "invalid device id `{id}`: only ASCII letters, digits, '_', '-', and '.' are allowed"
+        );
+    }
+    Ok(id)
+}
+
 fn format_revoke_not_found(id: &str, detail: &str) -> anyhow::Error {
     let hint = if !(id.starts_with("mch_") || id.starts_with("dev_") || id.starts_with("src_")) {
-        "`hanzo machines revoke` takes a machine id (mch_… / dev_…), not a hostname — run `hanzo machines` to see linked machine ids"
+        "`hanzo machines revoke` takes a linked device id (dev_… / mch_…), not a hostname — run `hanzo machines` to see linked machine ids"
     } else {
-        "that machine is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo machines` to check"
+        "that device is not linked under the active identity/org (it may already be revoked or belong to another org) — run `hanzo machines` to check"
     };
     anyhow!("revoke machine failed (404): {detail}\n  hint: {hint}")
 }
 
-pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
-    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
+/// Revokes/unlinks a linked device on the given [`Seam`] via `DELETE /v1/devices/{id}`.
+/// NEVER calls `DELETE /v1/machines/{id}`, which is Cloud's destructive VM termination route.
+pub(crate) async fn revoke_on_seam(seam: &Seam, id: &str) -> Result<()> {
+    let id = validate_device_id(id)?;
     let reply = seam
-        .send(Method::DELETE, &format!("/v1/machines/{id}"), &[], None)
+        .send(Method::DELETE, &format!("/v1/devices/{id}"), &[], None)
         .await?;
     if reply.status == 404 {
         let detail = envelope_error(&reply.body)
@@ -826,12 +861,20 @@ pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
-            .unwrap_or_else(|| "source not found".to_string());
+            .unwrap_or_else(|| "device not found".to_string());
         return Err(format_revoke_not_found(id, &detail));
     }
     expect_ok(reply, "revoke machine")?;
-    println!("{} revoked machine {id}", "✓".green());
+    println!("{} revoked device {id}", "✓".green());
     Ok(())
+}
+
+/// Revoke/unlink a linked device (`DELETE /v1/devices/{id}`); its Ed25519 key
+/// cannot link again. Never terminates cloud VMs (`DELETE /v1/machines/{id}`).
+pub async fn revoke(cfg: &mut Config, id: &str) -> Result<()> {
+    let id = validate_device_id(id)?;
+    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
+    revoke_on_seam(&seam, id).await
 }
 
 pub async fn add_account(
@@ -861,7 +904,7 @@ pub async fn add_account(
         "value": value,
     });
     let val = expect_ok(
-        seam.send(Method::POST, "/v1/machines/accounts", &[], Some(body))
+        seam.send(Method::POST, "/v1/devices/accounts", &[], Some(body))
             .await?,
         "add provider account",
     )?;
@@ -878,12 +921,15 @@ pub async fn add_account(
     Ok(())
 }
 
-pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
-    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
+/// Removes a KMS-sealed provider account on the given [`Seam`] via
+/// `DELETE /v1/devices/accounts/{id}`. Fails closed on empty or path-traversal
+/// IDs so a crafted id can never escape into `/v1/machines/{id}`.
+pub(crate) async fn delete_account_on_seam(seam: &Seam, id: &str) -> Result<()> {
+    let id = validate_device_id(id)?;
     expect_ok(
         seam.send(
             Method::DELETE,
-            &format!("/v1/machines/accounts/{id}"),
+            &format!("/v1/devices/accounts/{id}"),
             &[],
             None,
         )
@@ -892,6 +938,12 @@ pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
     )?;
     println!("{} removed provider account {id}", "✓".green());
     Ok(())
+}
+
+pub async fn delete_account(cfg: &mut Config, id: &str) -> Result<()> {
+    let id = validate_device_id(id)?;
+    let seam = Seam::open(cfg, DEFAULT_BRAND).await?;
+    delete_account_on_seam(&seam, id).await
 }
 
 /// A refusal's message: an envelope's, else an RFC 9457 problem's `detail`, the

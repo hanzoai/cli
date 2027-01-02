@@ -81,6 +81,23 @@ impl ViewTab {
         }
     }
 
+    /// Compact tab label used on narrow terminals (< ~112 cols) so all 10 tabs
+    /// remain visible and clickable at 80+ cols without clipping `9 Agents` / `0 Factory`.
+    pub fn compact_title(self) -> &'static str {
+        match self {
+            Self::Machines => "1 Mach",
+            Self::Workloads => "2 Work",
+            Self::Models => "3 Mod",
+            Self::Services => "4 Svc",
+            Self::Network => "5 Net",
+            Self::Storage => "6 Stor",
+            Self::Events => "7 Evt",
+            Self::Usage => "8 Use",
+            Self::Agents => "9 Agt",
+            Self::Factory => "0 CI",
+        }
+    }
+
     /// The view's name, as the palette says it.
     pub fn name(self) -> &'static str {
         &self.title()[2..]
@@ -517,6 +534,13 @@ pub(super) fn project<'a>(
             shown.models = models;
             slice = Slice::default();
         }
+        ViewTab::Workloads => {
+            // Always show ALL fleet/cluster workloads globally across every machine.
+            let base: Vec<&lens::Entry<ResourceRow>> = app.rows.entries.iter().collect();
+            slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
+            shown.rows = slice.ids.iter().map(|&i| &base[i].row).collect();
+            shown.models = models;
+        }
         _ => {
             let base: Vec<&lens::Entry<ResourceRow>> = app
                 .rows
@@ -752,7 +776,11 @@ pub(super) struct App {
     services: Ledger<UnifiedWorkload>,
     census: CensusSnapshot,
     cloud_agents: Vec<AgentSession>,
+    agents_cloud_ok: Option<bool>,
     gpu_runs: Vec<GpuRun>,
+    gpu_runs_ok: Option<bool>,
+    cloud_gpus: Vec<crate::commands::gpu::Gpu>,
+    gpus_ok: Option<bool>,
     agent_rows: Ledger<AgentRow>,
     factory_meta: FactorySnapshot,
     factory_rows: Ledger<FactoryRun>,
@@ -787,7 +815,9 @@ fn top_row(w: &UnifiedWorkload) -> TopRow {
         name: w.name.clone(),
         kind: w.runtime.label().to_string(),
         host: w.host.clone(),
+        gpu: String::new(),
         status: w.status.clone(),
+        stale: false,
         cpu: w.cpu_pct,
         mem: w.mem_pct,
         bad: w.unhealthy,
@@ -812,7 +842,11 @@ impl App {
             services: Ledger::default(),
             census: CensusSnapshot::default(),
             cloud_agents: Vec::new(),
+            agents_cloud_ok: None,
             gpu_runs: Vec::new(),
+            gpu_runs_ok: None,
+            cloud_gpus: Vec::new(),
+            gpus_ok: None,
             agent_rows: Ledger::default(),
             factory_meta: FactorySnapshot::default(),
             factory_rows: Ledger::default(),
@@ -905,17 +939,52 @@ impl App {
         });
     }
 
-    /// Rebuilds the unified `9 Agents` ledger (local census agents + cloud
-    /// sessions + managed GPU runs) and syncs active cloud agents/GPU jobs onto
-    /// the `1 Machines` board's `workloads` pane.
+    /// Rebuilds the `9 Agents` ledger (local coding agents + cloud coding
+    /// agent sessions + separated bot agents ONLY — strictly separated from
+    /// running GPU jobs) and syncs active managed GPU runs onto the `1 Machines`
+    /// global `workloads` pane.
     fn rebuild_agents(&mut self, now: Instant, board: &mut Board) {
-        let combined = cloud::combine_agent_rows(&self.census, &self.cloud_agents, &self.gpu_runs);
-        let cloud_top: Vec<TopRow> = combined
+        let local_gpu = board
+            .local
+            .as_ref()
+            .and_then(cloud::local_gpu_info_from_machine);
+        let bot_agents = board.bot_agent_sessions();
+        let gpus_stale = self.gpus_ok == Some(false);
+        let combined = cloud::combine_agent_rows(
+            &self.census,
+            &self.cloud_agents,
+            &bot_agents,
+            &self.cloud_gpus,
+            local_gpu.as_ref(),
+            gpus_stale,
+        );
+        let cloud_top: Vec<TopRow> = self
+            .gpu_runs
             .iter()
-            .filter_map(AgentRow::to_cloud_top_row)
+            .filter_map(GpuRun::to_top_row)
             .collect();
         board.set_cloud_workloads(cloud_top);
         self.agent_rows.observe(now, combined);
+    }
+
+    fn agents_source_banner(&self, board: &Board) -> String {
+        let local_host = if !self.census.hostname.is_empty() {
+            self.census.hostname.as_str()
+        } else if !board.host.is_empty() {
+            board.host.as_str()
+        } else {
+            "local"
+        };
+        let local_count = self.census.agents.len();
+        let cloud_reach = match self.agents_cloud_ok {
+            Some(true) => cloud::CloudAgentReach::Ok(self.cloud_agents.len()),
+            Some(false) if !self.cloud_agents.is_empty() => {
+                cloud::CloudAgentReach::Stale(self.cloud_agents.len())
+            }
+            Some(false) => cloud::CloudAgentReach::Unavailable,
+            None => cloud::CloudAgentReach::Unavailable,
+        };
+        cloud::format_agent_source_banner(local_host, local_count, cloud_reach)
     }
 
     fn spawn_read(&mut self) {
@@ -1113,11 +1182,46 @@ impl App {
                 let now = board.now();
                 let at = Instant::now();
                 self.cloud_read_at = Some(at);
-                self.cloud_agents = snap.agents;
-                self.gpu_runs = snap.gpu_runs;
-                self.factory_meta = snap.factory;
-                self.factory_rows
-                    .observe(now, self.factory_meta.runs.clone());
+                // Preserve prior cloud agents on poll failure and mark explicitly stale
+                // (never conflating failed polling with `done` or erasing active sessions!).
+                if snap.agents_ok {
+                    self.cloud_agents = snap.agents;
+                } else {
+                    for a in &mut self.cloud_agents {
+                        a.stale = true;
+                    }
+                }
+                self.agents_cloud_ok = Some(snap.agents_ok);
+
+                // Preserve prior GPU runs on poll failure and mark explicitly stale
+                // (never wiping running jobs from `workloads` or turning them into `completed`!).
+                if snap.gpu_runs_ok {
+                    self.gpu_runs = snap.gpu_runs;
+                } else {
+                    for r in &mut self.gpu_runs {
+                        r.stale = true;
+                    }
+                }
+                self.gpu_runs_ok = Some(snap.gpu_runs_ok);
+
+                if snap.gpus_ok {
+                    self.cloud_gpus = snap.gpus.clone();
+                }
+                self.gpus_ok = Some(snap.gpus_ok);
+                board.set_cloud_gpus_result(snap.gpus, snap.gpus_ok);
+                board.mark_cloud_reachable(snap.cloud_ok);
+
+                // Preserve prior Factory runs on poll failure and mark `factory_meta.stale = true`.
+                if snap.factory.error.is_none() {
+                    self.factory_meta = snap.factory;
+                    self.factory_rows
+                        .observe(now, self.factory_meta.runs.clone());
+                } else if !self.factory_meta.runs.is_empty() {
+                    self.factory_meta.stale = true;
+                    self.factory_meta.error = snap.factory.error;
+                } else {
+                    self.factory_meta = snap.factory;
+                }
                 self.rebuild_agents(now, board);
                 self.cloud_due = at + Duration::from_secs(15);
             }
@@ -1995,6 +2099,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             });
             let head = screen::Head::of(app.ns.as_deref());
             let stamp = app.stamp();
+            let agents_banner = app.agents_source_banner(&board);
             let depth = app.depth;
             let lens = lens_ref(&ui, &board).clone();
             terminal.draw(|f| {
@@ -2011,6 +2116,7 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         svc: &shown.svc,
                         models: &shown.models,
                         agents: &shown.agents,
+                        agents_banner: &agents_banner,
                         factory: &shown.factory,
                         factory_meta: &app.factory_meta,
                         census: &app.census,
@@ -3052,5 +3158,153 @@ mod tests {
             ..drawer::Drawer::default()
         });
         assert_eq!(scope_of(&ui), Scope::Drawer);
+    }
+
+    #[test]
+    fn failed_cloud_poll_preserves_jobs_agents_and_factory_as_stale_then_recovers_cleanly() {
+        let mut a = app();
+        let mut ui = Ui::new(ViewTab::Machines, String::new());
+        let mut board = Board::default();
+
+        // Tick 1: Live poll succeeds with active GPU job `j1`, active cloud agent `s1`, and Factory run `#10`.
+        a.land(
+            Landed::Cloud(Box::new(CloudSnapshot {
+                agents: vec![AgentSession {
+                    id: "s1".into(),
+                    agent: "claude".into(),
+                    host: "dgx".into(),
+                    status: "running".into(),
+                    title: "live work".into(),
+                    ..Default::default()
+                }],
+                agents_ok: true,
+                gpu_runs: vec![GpuRun {
+                    id: "j1".into(),
+                    status: "running".into(),
+                    host: "dgx".into(),
+                    gpu: "GB10 122G 4%".into(),
+                    zoo_family: "zen7".into(),
+                    study_id: "qual".into(),
+                    ..Default::default()
+                }],
+                gpu_runs_ok: true,
+                gpus: crate::commands::gpu::decode_gpus(&serde_json::json!({
+                    "gpus": [{"id": "dev_dgx:0", "device_id": "dev_dgx", "hostname": "dgx", "name": "NVIDIA GB10", "memory_gb": 122, "utilization_pct": 4.0, "status": "busy"}]
+                }))
+                .unwrap(),
+                gpus_ok: true,
+                cloud_ok: true,
+                factory: FactorySnapshot {
+                    runs: vec![FactoryRun {
+                        id: 10,
+                        org: "hanzoai".into(),
+                        repo: "cli".into(),
+                        verdict: "in_progress".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                errors: Vec::new(),
+            })),
+            &mut ui,
+            &mut board,
+        );
+        assert_eq!(a.gpu_runs.len(), 1);
+        assert!(!a.gpu_runs[0].stale);
+        assert_eq!(a.cloud_agents.len(), 1);
+        assert!(!a.cloud_agents[0].stale);
+        let w1 = board.workloads(None);
+        assert_eq!(w1.len(), 1);
+        assert!(!w1[0].stale);
+        assert_eq!(w1[0].status, "running");
+
+        // Tick 2: Polling fails (`gpu_runs_ok=false`, `agents_ok=false`, `factory.error=Some(...)`) with empty vecs.
+        // Active job `j1`, agent `s1`, and Factory run `#10` MUST NOT vanish or become `completed`/`done` —
+        // they stay preserved and explicitly marked `stale`!
+        a.land(
+            Landed::Cloud(Box::new(CloudSnapshot {
+                agents: Vec::new(),
+                agents_ok: false,
+                gpu_runs: Vec::new(),
+                gpu_runs_ok: false,
+                gpus: Vec::new(),
+                gpus_ok: false,
+                cloud_ok: false,
+                factory: FactorySnapshot {
+                    error: Some("timed out after 15s".into()),
+                    ..Default::default()
+                },
+                errors: vec!["timed out after 15s".into()],
+            })),
+            &mut ui,
+            &mut board,
+        );
+        assert_eq!(a.gpu_runs.len(), 1, "failed job poll must preserve prior job");
+        assert!(a.gpu_runs[0].stale, "preserved job must be marked stale");
+        assert_eq!(a.gpu_runs[0].status, "running", "stale job must NOT become completed");
+        let w2 = board.workloads(None);
+        assert_eq!(w2.len(), 1, "active job must stay in Board workloads during poll failure");
+        assert!(w2[0].stale, "Board TopRow must carry stale=true");
+        assert_eq!(w2[0].status, "running");
+
+        assert_eq!(a.cloud_agents.len(), 1, "failed agent poll must preserve prior cloud agent");
+        assert!(a.cloud_agents[0].stale, "preserved cloud agent must be marked stale");
+        assert_eq!(a.cloud_agents[0].status, "running", "stale agent must NOT become done");
+        assert!(a.agents_source_banner(&board).contains("cloud: stale(1)"));
+        let stale_row = a
+            .agent_rows
+            .entries
+            .iter()
+            .find_map(|e| match &e.row {
+                AgentRow::Agent(s) if s.id == "s1" => Some(s),
+                _ => None,
+            })
+            .expect("preserved agent row s1");
+        assert!(
+            stale_row.gpu_stale,
+            "failed /v1/gpus poll must propagate gpu_stale to preserved AgentSession row"
+        );
+        assert!(stale_row.gpu.contains("stale"), "{}", stale_row.gpu);
+
+        assert_eq!(a.factory_meta.runs.len(), 1, "failed factory poll must preserve prior runs");
+        assert!(a.factory_meta.stale);
+
+        // Tick 3: Poll recovers (`gpu_runs_ok=true`, `agents_ok=true`): `j1` genuinely completes and clears stale!
+        a.land(
+            Landed::Cloud(Box::new(CloudSnapshot {
+                agents: vec![AgentSession {
+                    id: "s1".into(),
+                    agent: "claude".into(),
+                    host: "dgx".into(),
+                    status: "done".into(),
+                    ..Default::default()
+                }],
+                agents_ok: true,
+                gpu_runs: vec![GpuRun {
+                    id: "j1".into(),
+                    status: "completed".into(),
+                    host: "dgx".into(),
+                    gpu: "GB10 122G 0%".into(),
+                    ..Default::default()
+                }],
+                gpu_runs_ok: true,
+                gpus: crate::commands::gpu::decode_gpus(&serde_json::json!({
+                    "gpus": [{"id": "dev_dgx:0", "device_id": "dev_dgx", "hostname": "dgx", "name": "NVIDIA GB10", "memory_gb": 122, "utilization_pct": 4.0, "status": "busy"}]
+                }))
+                .unwrap(),
+                gpus_ok: true,
+                cloud_ok: true,
+                factory: FactorySnapshot::default(),
+                errors: Vec::new(),
+            })),
+            &mut ui,
+            &mut board,
+        );
+        assert_eq!(a.gpu_runs.len(), 1);
+        assert!(!a.gpu_runs[0].stale, "recovery must clear stale on gpu_runs");
+        assert_eq!(a.gpu_runs[0].status, "completed");
+        assert!(!a.cloud_agents[0].stale, "recovery must clear stale on cloud_agents");
+        assert_eq!(a.cloud_agents[0].status, "done");
+        assert!(a.agents_source_banner(&board).contains("cloud: ok(1)"));
     }
 }

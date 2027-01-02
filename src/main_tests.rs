@@ -1319,3 +1319,28 @@ fn git_pulls_and_issues_parse_cleanly() {
         assert_eq!(telemetry::label(&cmd), expected_label);
     }
 }
+
+#[test]
+fn bare_hanzo_preserves_explicit_link_flag_and_config_default() {
+    assert!(
+        config::Config::default().code.link,
+        "config::Config::default().code.link must default to true"
+    );
+
+    let bare = Cli::try_parse_from(["hanzo"]).expect("bare hanzo parses");
+    assert!(bare.command.is_none());
+    assert!(
+        !bare.code.link,
+        "bare `hanzo` must leave cli.code.link=false so config.code.link and ImplicitInteractive apply"
+    );
+    assert!(!bare.code.no_link);
+
+    let explicit = Cli::try_parse_from(["hanzo", "--link"]).expect("hanzo --link parses");
+    assert!(explicit.command.is_none());
+    assert!(explicit.code.link, "explicit `--link` must set cli.code.link=true");
+
+    let opted_out = Cli::try_parse_from(["hanzo", "--no-link"]).expect("hanzo --no-link parses");
+    assert!(opted_out.command.is_none());
+    assert!(opted_out.code.no_link);
+    assert!(!opted_out.code.link);
+}

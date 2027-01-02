@@ -276,19 +276,35 @@ pub(super) fn detail(
             },
             fields: vec![
                 field("id", Some(s.id.clone())),
-                field("agent", Some(s.agent.clone())),
+                field("parent", Some(s.parent_session_id.clone())),
+                field("machine", Some(s.host.clone())),
                 field("account", Some(s.account.clone())),
-                field("host", Some(s.host.clone())),
+                field("agent", Some(s.agent.clone())),
+                field("actor", Some(s.actor.clone())),
                 field("status", Some(s.status.clone())),
-                field("kind", Some(s.kind.clone())),
+                field(
+                    "gpu",
+                    if s.gpu.is_empty() {
+                        Some("—".to_string())
+                    } else if s.gpu_stale && !s.gpu.contains("stale") {
+                        Some(format!("{} (stale)", s.gpu))
+                    } else {
+                        Some(s.gpu.clone())
+                    },
+                ),
+                field("repo", Some(s.repo.clone())),
+                field("branch", Some(s.branch.clone())),
+                field("pr", Some(s.pr.clone())),
                 field("mode", Some(s.mode.clone())),
-                field("sandbox", Some(s.sandbox.clone())),
+                field("title", Some(s.title.clone())),
+                field("last_event", Some(s.last_event.clone())),
+                field("progress", Some(s.progress.clone())),
+                field("error", Some(s.error.clone())),
                 field("pid", s.pid),
                 field("cpu", s.cpu_pct.map(|c| format!("{c:.1}%"))),
                 field("memory", s.mem_pct.map(|m| format!("{m:.1}%"))),
                 field("started", Some(s.started_at.clone())),
                 field("updated", Some(s.updated_at.clone())),
-                field("title", Some(s.title.clone())),
             ],
             body: Body::None,
         },

@@ -694,6 +694,10 @@ impl Seam {
     /// (active) account is always first (and refreshed via `Seam::open`). When
     /// a run-scoped credential file or `HANZO_API_KEY` is active, returns only
     /// that single machine seam so personal vault accounts are never mixed in.
+    ///
+    /// Secondary vault accounts are loaded in a single bounded blocking pass so
+    /// a large or slow `auth_accounts.json` / secondary account never stalls or
+    /// poisons the primary seam.
     pub(crate) async fn open_all(cfg: &mut Config, brand: &str) -> Result<Vec<(String, Self)>> {
         let primary = Self::open(cfg, brand).await?;
         let machine_scoped = primary.credential_file.is_some()
@@ -710,25 +714,44 @@ impl Seam {
             .unwrap_or_default();
         let origin = primary.origin.clone();
         let mut out = vec![(active_label.clone(), primary)];
-        for id in store::live(cfg, brand) {
-            let label = id.to_string();
-            if label == active_label {
-                continue;
-            }
-            if let Ok(Some(tok)) = store::token_for(cfg, brand, &id) {
-                if !tok.access_token.is_empty() && !store::spent(&tok.access_token) {
-                    out.push((
-                        label,
-                        Self {
-                            origin: origin.clone(),
-                            token: tok.access_token,
-                            credential_file: None,
-                            org: None,
-                            wire: Http::default(),
-                        },
-                    ));
+
+        let cfg_snap = cfg.clone();
+        let brand_owned = brand.to_string();
+        let active_skip = active_label.clone();
+        let secondary_tokens = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                let mut found = Vec::new();
+                for id in store::live(&cfg_snap, &brand_owned) {
+                    let label = id.to_string();
+                    if label == active_skip {
+                        continue;
+                    }
+                    if let Ok(Some(tok)) = store::token_for(&cfg_snap, &brand_owned, &id) {
+                        if !tok.access_token.is_empty() && !store::spent(&tok.access_token) {
+                            found.push((label, tok.access_token));
+                        }
+                    }
                 }
-            }
+                found
+            }),
+        )
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or_default();
+
+        for (label, token) in secondary_tokens {
+            out.push((
+                label,
+                Self {
+                    origin: origin.clone(),
+                    token,
+                    credential_file: None,
+                    org: None,
+                    wire: Http::default(),
+                },
+            ));
         }
         Ok(out)
     }
@@ -891,6 +914,18 @@ impl Seam {
 
     pub(crate) fn is_http_origin(&self) -> bool {
         matches!(self.origin, Origin::Http(_))
+    }
+
+    /// Deterministic origin key for per-origin route caches (e.g. 404 fallback caching).
+    pub(crate) fn origin_key(&self) -> String {
+        match &self.origin {
+            Origin::Http(base) => base.trim_end_matches('/').to_string(),
+            Origin::Zap(ep) => ep.http_fallback_base(),
+            #[cfg(unix)]
+            Origin::Local(path) => format!("local:{}", path.display()),
+            #[cfg(not(unix))]
+            Origin::Local(base) => base.trim_end_matches('/').to_string(),
+        }
     }
 
     /// Resolve the HTTP base URL for streaming endpoints (e.g. SSE `/v1/flow/events`).

@@ -252,9 +252,10 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
+                println!("{}", summary.fleet_gpu.format_line());
                 println!(
-                    "{:<20} {:<10} {:<14} {:<14} {:<24} ACCOUNT",
-                    "NAME", "STATE", "PLATFORM", "KIND", "GPU"
+                    "{:<20} {:<10} {:<14} {:<12} {:<18} {:<8} ACCOUNT",
+                    "NAME", "STATE", "PLATFORM", "KIND", "GPU", "UTIL"
                 );
                 for m in &summary.linked {
                     let plat = if m.os.is_empty() && m.arch.is_empty() {
@@ -262,13 +263,20 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                     } else {
                         format!("{}/{}", m.os, m.arch)
                     };
+                    let util = match (m.gpu_util_pct, m.gpu_stale) {
+                        (Some(u), true) => format!("~{u:.0}%*"),
+                        (Some(u), false) => format!("{u:.0}%"),
+                        (None, true) => "stale".to_string(),
+                        (None, false) => "—".to_string(),
+                    };
                     println!(
-                        "{:<20} {:<10} {:<14} {:<14} {:<24} {}",
+                        "{:<20} {:<10} {:<14} {:<12} {:<18} {:<8} {}",
                         m.name,
                         m.state,
                         plat,
                         m.kind,
                         m.gpu_model.as_deref().unwrap_or("—"),
+                        util,
                         m.account.as_deref().unwrap_or("—"),
                     );
                 }
@@ -287,11 +295,21 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                 if !summary.gpus.is_empty() {
                     println!("\nGPUs ({}):", summary.gpus.len());
                     for g in &summary.gpus {
+                        let mem = g
+                            .effective_memory_gb()
+                            .map(|gb| format!("{gb:.0}G"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let util = g
+                            .utilization_pct
+                            .map(|u| format!("{u:.0}%"))
+                            .unwrap_or_else(|| "—".to_string());
                         println!(
-                            "  {:<18} {:<14} {:<10} {}",
+                            "  {:<18} {:<12} {:<10} {:<7} {:<6} {}",
                             g.id,
                             g.device_name,
                             g.effective_status(),
+                            mem,
+                            util,
                             g.name,
                         );
                     }
@@ -302,27 +320,66 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
         Some(ConsoleSubcommand::Agents) => {
             let census = collect_census(&[]);
             let mut cfg = Config::load(None).unwrap_or_default();
-            let snap = cloud::fetch_all_cloud(&mut cfg).await;
-            let mut all = cloud::local_agents_from_census(&census);
-            all.extend(snap.agents);
+            let ((cloud_agents, agents_ok, gpus, gpus_ok, bot_agents), local_gpu) = tokio::join!(
+                cloud::fetch_agents_cli(&mut cfg),
+                cloud::probe_local_gpu_info(),
+            );
+            let gpu_info = cloud::build_gpu_info_index(&gpus);
+            let local_host = if census.hostname.is_empty() {
+                None
+            } else {
+                Some(census.hostname.as_str())
+            };
+            let local_sessions = cloud::local_agents_from_census(&census);
+            let local_count = local_sessions.len();
+            let mut all = local_sessions;
+            let mut seen_ids: std::collections::HashSet<String> =
+                all.iter().map(|s| s.id.clone()).collect();
+            let mut cloud_count = 0usize;
+            for s in cloud_agents.into_iter().chain(bot_agents) {
+                if seen_ids.insert(s.id.clone()) {
+                    all.push(s);
+                    cloud_count += 1;
+                }
+            }
+            cloud::enrich_agent_sessions_with_gpus(
+                &mut all,
+                &gpu_info,
+                local_host,
+                local_gpu.as_ref(),
+                !gpus_ok,
+            );
+            let all = cloud::order_agent_tree(all);
+            let banner = cloud::format_agent_source_banner(
+                local_host.unwrap_or("local"),
+                local_count,
+                if agents_ok || cloud_count > 0 {
+                    cloud::CloudAgentReach::Ok(cloud_count)
+                } else {
+                    cloud::CloudAgentReach::Unavailable
+                },
+            );
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&all)?);
             } else if all.is_empty() {
-                println!("No local or cloud coding agents detected.");
+                println!("No coding agents detected.");
+                println!("{banner}");
             } else {
+                println!("{banner}");
                 println!(
-                    "{:<16} {:<14} {:<14} {:<12} {:<24} TITLE",
-                    "AGENT", "HOST", "ACCOUNT", "STATUS", "ID"
+                    "{:<22} {:<10} {:<10} {:<16} {:<36} UPDATED",
+                    "AGENT", "MACHINE", "STATUS", "GPU", "ACTIVITY"
                 );
                 for a in &all {
+                    let name = format!("{} {}{}", a.status_glyph(), a.tree_prefix, a.agent);
                     println!(
-                        "{:<16} {:<14} {:<14} {:<12} {:<24} {}",
-                        a.agent,
+                        "{:<22} {:<10} {:<10} {:<16} {:<36} {}",
+                        name,
                         if a.host.is_empty() { "—" } else { &a.host },
-                        if a.account.is_empty() { "—" } else { &a.account },
-                        a.status,
-                        a.id,
-                        a.title,
+                        if a.status.is_empty() { "unknown" } else { &a.status },
+                        if a.gpu.is_empty() { "—" } else { &a.gpu },
+                        a.activity_summary(),
+                        a.updated_age(),
                     );
                 }
             }
@@ -337,26 +394,30 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                 println!("No managed GPU jobs reported.");
             } else {
                 println!(
-                    "{:<24} {:<10} {:<14} {:<14} {:<10} {:<16} CREATED",
-                    "ID", "STATUS", "GPU / HOST", "ACCOUNT", "FAMILY", "STUDY / TYPE"
+                    "{:<14} {:<12} {:<18} {:<18} {:<10} JOB ID",
+                    "ACCOUNT", "HOST", "GPU", "KIND", "STATUS"
                 );
                 for r in &snap.gpu_runs {
-                    let info = if !r.study_id.is_empty() {
-                        &r.study_id
-                    } else if !r.run_type.is_empty() {
-                        &r.run_type
-                    } else {
-                        "—"
+                    let kind = match (
+                        r.zoo_family.is_empty(),
+                        r.study_id.is_empty(),
+                        r.run_type.is_empty(),
+                    ) {
+                        (false, false, _) => format!("{}/{}", r.zoo_family, r.study_id),
+                        (false, true, false) => format!("{}/{}", r.zoo_family, r.run_type),
+                        (false, true, true) => r.zoo_family.clone(),
+                        (true, false, _) => r.study_id.clone(),
+                        (true, true, false) => r.run_type.clone(),
+                        (true, true, true) => "—".to_string(),
                     };
                     println!(
-                        "{:<24} {:<10} {:<14} {:<14} {:<10} {:<16} {}",
-                        r.id,
-                        r.status,
-                        if r.gpu.is_empty() { "—" } else { &r.gpu },
+                        "{:<14} {:<12} {:<18} {:<18} {:<10} {}",
                         if r.account.is_empty() { "—" } else { &r.account },
-                        if r.zoo_family.is_empty() { "—" } else { &r.zoo_family },
-                        info,
-                        r.created_at,
+                        if r.host.is_empty() { "—" } else { &r.host },
+                        if r.gpu.is_empty() { "—" } else { &r.gpu },
+                        kind,
+                        r.status,
+                        r.id,
                     );
                 }
             }
