@@ -583,6 +583,18 @@ fn main() -> std::process::ExitCode {
             hanzo_gen::exec::run_argv(&args, hanzo_gen::Root::need()?, host).await
         }));
     }
+    if matches!(tail, [git, verb, ..] if git == "git" && commands::remote::is_git_verb(verb)) {
+        return match commands::remote::run_git_passthrough(&tail[1..]) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("hanzo git: {err:#}\n").as_bytes(),
+                );
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if matches!(tail, [dev, server, ..] if dev == "dev" && server == "app-server") {
         let args = tail[2..].to_vec();
         return report_outcome(run_async(move || async move {
