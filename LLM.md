@@ -561,7 +561,7 @@ beside `hanzo` and, given the mesh mTLS bundle, adds `url."zap://git.zt/".instea
 `https://git.zt/`, and legacy Factory aliases (`git@git.hanzo.zt:`, `git@git.hanzo.ai:`, `https://git.hanzo.ai/`, `https://factory.hanzo.ai/`), unsets a
 `core.sshCommand` naming `git-ssh`, and keeps Hanzo ZT's SOCKS5 up on `127.0.0.1:1085`.
 
-The helper dials `git.hanzo.zt:9653` through it, requires a certificate naming
+The helper dials `zap://git.zt` (`:9999`) through it, requires a certificate naming
 `git.hanzo.zt` (intermediates must be CAs), and uses the mesh mTLS bundle
 (`HANZO_PQ_TLS_DIR` or `/etc/hanzo/pq-zap-tls`; ML-KEM-1024, ML-DSA). It opens
 `git.upload` or `git.receive` (cloud `apps/git/duplex.go`) with an `OpRequest` (0x82)
