@@ -8,6 +8,7 @@
 //! disappears: the list's title counts what the history holds.
 
 use super::fuzzy::Query;
+use super::providers::cloud::{AgentRow, FactoryRun};
 use super::providers::kubernetes::ResourceRow;
 use super::providers::workloads::UnifiedWorkload;
 use crate::commands::up::compute::{gpu_name, ModelRow, TopRow, Unit};
@@ -497,7 +498,126 @@ impl Item for Unit {
             ),
             Facet::Node => Some(self.label.clone()),
             Facet::Model => self.metrics.model.clone(),
-            Facet::Org => None,
+            Facet::Org => self.account.clone(),
+        }
+    }
+}
+
+impl Item for AgentRow {
+    fn key(&self) -> String {
+        match self {
+            AgentRow::Agent(s) => format!("agent:{}:{}", s.account, s.id),
+            AgentRow::GpuRun(r) => format!("gpu:{}:{}", r.account, r.id),
+        }
+    }
+    fn name(&self) -> &str {
+        match self {
+            AgentRow::Agent(s) => {
+                if !s.agent.is_empty() {
+                    &s.agent
+                } else {
+                    &s.id
+                }
+            }
+            AgentRow::GpuRun(r) => &r.id,
+        }
+    }
+    fn fields(&self) -> Vec<String> {
+        match self {
+            AgentRow::Agent(s) => vec![
+                s.agent.clone(),
+                s.title.clone(),
+                s.host.clone(),
+                s.account.clone(),
+                s.status.clone(),
+                s.id.clone(),
+                s.kind.clone(),
+                s.mode.clone(),
+                s.sandbox.clone(),
+            ],
+            AgentRow::GpuRun(r) => vec![
+                r.id.clone(),
+                r.gpu.clone(),
+                r.host.clone(),
+                r.account.clone(),
+                r.status.clone(),
+                r.zoo_family.clone(),
+                r.study_id.clone(),
+                r.run_type.clone(),
+            ],
+        }
+    }
+    fn rank(&self) -> u8 {
+        if self.is_unhealthy() {
+            0
+        } else if self.is_active() {
+            1
+        } else if self.is_finished() {
+            3
+        } else {
+            2
+        }
+    }
+    fn done(&self) -> bool {
+        self.is_finished()
+    }
+    fn facet(&self, facet: Facet) -> Option<String> {
+        let real = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        match (self, facet) {
+            (row, Facet::Status) => real(row.status_display()),
+            (row, Facet::Org) => real(row.account_display()),
+            (row, Facet::Node) => real(row.host_display()),
+            (AgentRow::Agent(s), Facet::Model) => real(&s.agent),
+            (AgentRow::GpuRun(r), Facet::Model) => {
+                real(&r.zoo_family).or_else(|| real(&r.run_type))
+            }
+        }
+    }
+}
+
+impl Item for FactoryRun {
+    fn key(&self) -> String {
+        format!("{}/{}/#{}", self.org, self.repo, self.id)
+    }
+    fn name(&self) -> &str {
+        if !self.repo.is_empty() {
+            &self.repo
+        } else {
+            &self.workflow
+        }
+    }
+    fn fields(&self) -> Vec<String> {
+        vec![
+            self.repo_slug(),
+            self.verdict.clone(),
+            format!("#{}", self.id),
+            self.workflow.clone(),
+            self.branch.clone(),
+            self.sha.clone(),
+            self.title.clone(),
+            self.actor.clone(),
+        ]
+    }
+    fn rank(&self) -> u8 {
+        if self.is_failed() {
+            0
+        } else if self.is_active() {
+            1
+        } else {
+            2
+        }
+    }
+    fn done(&self) -> bool {
+        // Keep completed CI runs visible in the Factory view without hiding after GRACE.
+        false
+    }
+    fn facet(&self, facet: Facet) -> Option<String> {
+        let real = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        match facet {
+            Facet::Status => real(&self.verdict),
+            Facet::Org => real(&self.org),
+            Facet::Node => real(&self.repo_slug()),
+            Facet::Model => real(&self.branch),
         }
     }
 }

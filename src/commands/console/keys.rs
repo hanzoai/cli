@@ -332,6 +332,16 @@ pub static BINDINGS: &[Bind] = &[
     ),
     bind(
         ROWS,
+        &["0"],
+        Cmd::Tab(0),
+        "Panes and views",
+        "jump to a view",
+        "",
+        "",
+        "",
+    ),
+    bind(
+        ROWS,
         &["["],
         Cmd::TabPrev,
         "Panes and views",
@@ -444,7 +454,7 @@ pub static BINDINGS: &[Bind] = &[
     ),
     bind(
         ROWS,
-        &["0"],
+        &["ga"],
         Cmd::AllNamespaces,
         "Go",
         "all namespaces",
@@ -561,6 +571,16 @@ pub static BINDINGS: &[Bind] = &[
         "delete, which stops a pod; asks first",
         "",
         "delete",
+        "",
+    ),
+    bind(
+        ROWS,
+        &["c"],
+        Cmd::Act(Act::Cancel),
+        "Row actions",
+        "cancel a GPU job or agent session; asks first",
+        "",
+        "cancel",
         "",
     ),
     bind(
@@ -1455,7 +1475,7 @@ mod tests {
         }
         assert!(
             rows.iter()
-                .any(|(k, h)| k == "1-9" && *h == "jump to a view"),
+                .any(|(k, h)| k == "1-9 0" && *h == "jump to a view"),
             "{rows:?}"
         );
         assert!(lines.contains(&HelpLine::Group("Mouse")));

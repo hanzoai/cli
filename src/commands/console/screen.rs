@@ -12,6 +12,7 @@ use super::input::{nav, scope_of, scrolled, Go, InputMode, Intent, Of, Pick, Ui}
 use super::keys::{self, Cmd, HelpLine, Hint};
 use super::lens::{self, lit, Lens, Slice};
 use super::palette::Palette;
+use super::providers::cloud::{AgentRow, FactoryRun, FactorySnapshot};
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
 use crate::commands::up::compute::{
@@ -36,6 +37,9 @@ pub(super) struct View<'a> {
     pub rows: &'a [&'a ResourceRow],
     pub svc: &'a [&'a UnifiedWorkload],
     pub models: &'a [ModelRow],
+    pub agents: &'a [&'a AgentRow],
+    pub factory: &'a [&'a FactoryRun],
+    pub factory_meta: &'a FactorySnapshot,
     pub census: &'a CensusSnapshot,
     pub machine: Option<&'a Unit>,
     /// What the lens of the table in front left, parallel to its rows.
@@ -527,6 +531,8 @@ pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
         ViewTab::Machines => compute::render_page(f, body, v.board),
         ViewTab::Services => draw_services(f, body, ui, v),
         ViewTab::Models => draw_models(f, body, ui, v),
+        ViewTab::Agents => draw_agents(f, body, ui, v),
+        ViewTab::Factory => draw_factory(f, body, ui, v),
         ViewTab::Usage => {
             let c = v.census;
             let text = format!(
@@ -881,6 +887,151 @@ fn draw_models(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
             Constraint::Length(16),
             Constraint::Length(8),
             Constraint::Length(9),
+        ],
+        rows,
+        &mut ui.table,
+        empty,
+    );
+}
+
+fn draw_agents(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
+    let q = Query::new(&v.lens.query);
+    let mut agent_count = 0usize;
+    let mut gpu_count = 0usize;
+    let rows: Vec<Row> = v
+        .agents
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            match row {
+                AgentRow::Agent(_) => agent_count += 1,
+                AgentRow::GpuRun(_) => gpu_count += 1,
+            }
+            let done = v.slice.done.get(i).copied().unwrap_or(false);
+            let st_low = row.status_display().trim().to_ascii_lowercase();
+            let style = Style::default().fg(if done {
+                Color::DarkGray
+            } else if row.is_unhealthy() {
+                Color::Red
+            } else if matches!(st_low.as_str(), "running" | "active") {
+                Color::Green
+            } else if matches!(st_low.as_str(), "queued" | "pending" | "starting") {
+                Color::Yellow
+            } else {
+                Color::Gray
+            });
+            let host = row.host_display();
+            let acct = row.account_display();
+            Row::new([
+                Cell::from(row.kind_label()),
+                name_cell(&row.short_name(), done, &q, style),
+                Cell::from(if host.is_empty() { "—" } else { host }),
+                Cell::from(if acct.is_empty() { "—" } else { acct }),
+                Cell::from(if done { "done" } else { row.status_display() }),
+                Cell::from(row.detail_summary()),
+            ])
+            .style(style)
+        })
+        .collect();
+    let title = format!(
+        " Agents & GPU Jobs [{}] · {agent_count} agents · {gpu_count} gpu jobs{} ",
+        v.agents.len(),
+        lens::tag(v.lens, v.slice),
+    );
+    let empty = if v.lens.narrows() {
+        "no match — Esc clears the filter".into()
+    } else if v.slice.hidden > 0 {
+        format!("{} finished hidden — t shows them", v.slice.hidden)
+    } else {
+        "no coding agents or managed GPU jobs reported".into()
+    };
+    table(
+        f,
+        area,
+        title,
+        &["KIND", "AGENT / JOB", "HOST / GPU", "ACCOUNT", "STATUS", "DETAIL"],
+        &[
+            Constraint::Length(9),
+            Constraint::Length(32),
+            Constraint::Length(14),
+            Constraint::Length(14),
+            Constraint::Length(12),
+            Constraint::Min(20),
+        ],
+        rows,
+        &mut ui.table,
+        empty,
+    );
+}
+
+fn draw_factory(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
+    let q = Query::new(&v.lens.query);
+    let rows: Vec<Row> = v
+        .factory
+        .iter()
+        .map(|run| {
+            let style = Style::default().fg(match run.verdict.as_str() {
+                "success" => Color::Green,
+                "failure" | "timed_out" | "error" => Color::Red,
+                "in_progress" | "running" | "queued" | "waiting" | "pending" => Color::Yellow,
+                "cancelled" | "canceled" => Color::DarkGray,
+                _ => Color::Gray,
+            });
+            let repo = run.repo_slug();
+            Row::new([
+                name_cell(&repo, false, &q, style),
+                Cell::from(run.verdict.as_str()),
+                Cell::from(format!("#{}", run.id)),
+                Cell::from(run.branch.as_str()),
+                Cell::from(run.short_sha()),
+                Cell::from(run.workflow.as_str()),
+                Cell::from(run.actor.as_str()),
+                Cell::from(run.title.as_str()),
+            ])
+            .style(style)
+        })
+        .collect();
+    let online: i64 = v.factory_meta.pools.iter().map(|p| p.online).sum();
+    let registered: i64 = v.factory_meta.pools.iter().map(|p| p.runners).sum();
+    let runner_summary = if let Some(ref fault) = v.factory_meta.runners_fault {
+        format!(" · runners unreadable ({fault})")
+    } else if !v.factory_meta.pools.is_empty() {
+        format!(
+            " · {} queued · {online}/{registered} runners online",
+            v.factory_meta.queued
+        )
+    } else {
+        String::new()
+    };
+    let stale = if v.factory_meta.stale { " · stale" } else { "" };
+    let title = format!(
+        " Hanzo Factory CI [{}]{runner_summary}{stale}{} ",
+        v.factory.len(),
+        lens::tag(v.lens, v.slice),
+    );
+    let empty = if v.lens.narrows() {
+        "no match — Esc clears the filter".into()
+    } else if let Some(ref err) = v.factory_meta.error {
+        format!("factory unavailable: {err}")
+    } else {
+        "no CI runs reported".into()
+    };
+    table(
+        f,
+        area,
+        title,
+        &[
+            "REPO", "VERDICT", "RUN", "BRANCH", "SHA", "WORKFLOW", "ACTOR", "TITLE",
+        ],
+        &[
+            Constraint::Length(24),
+            Constraint::Length(12),
+            Constraint::Length(8),
+            Constraint::Length(12),
+            Constraint::Length(8),
+            Constraint::Length(16),
+            Constraint::Length(10),
+            Constraint::Min(16),
         ],
         rows,
         &mut ui.table,
@@ -1492,6 +1643,7 @@ mod tests {
         let slice = slice.cloned().unwrap_or(slice_of);
         let lens = lens_ref(ui, board).clone();
         let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let empty_factory = FactorySnapshot::default();
         term.draw(|f| {
             draw(
                 f,
@@ -1505,6 +1657,9 @@ mod tests {
                     rows,
                     svc: &[],
                     models: &models,
+                    agents: &[],
+                    factory: &[],
+                    factory_meta: &empty_factory,
                     census: &census(),
                     machine: machine.as_ref(),
                     slice: &slice,
@@ -1809,7 +1964,8 @@ mod tests {
             assert_eq!(r.x, right, "no dead gap before {tab:?}");
             right = r.right();
             let digit = tab.title().chars().next().unwrap();
-            assert_eq!(digit.to_digit(10), Some(i as u32 + 1));
+            let expected = ((i + 1) % 10) as u32;
+            assert_eq!(digit.to_digit(10), Some(expected));
             assert_eq!(
                 ViewTab::from_digit(digit),
                 Some(*tab),
@@ -2944,6 +3100,12 @@ mod tests {
         // The cloud simply does not answer: said, but there is nothing to sign in to.
         let mut b = board();
         b.apply(Update::Fleet(Err("connection refused".into())));
+        assert_eq!(
+            b.cloud(),
+            Cloud::Ok,
+            "partial failure when linked is Ok must not falsely claim cloud unreachable"
+        );
+        b.apply(Update::Linked(Err("connection refused".into())));
         let t = words(&b);
         assert!(t.contains("cloud not reachable"), "{t}");
         assert!(click_auth(&mut b).is_none());
@@ -3219,6 +3381,206 @@ mod tests {
             let r = pick_rect(area, &p);
             assert!(r.width <= area.width && r.height <= area.height);
             let _ = pick_lines(area, &p);
+        }
+    }
+
+    #[test]
+    fn agents_and_factory_tabs_render_and_gpu_cancel_frames_confirm_dialog() {
+        use super::super::app::Subject;
+        use super::super::providers::cloud::{AgentRow, AgentSession, FactoryRun, FactorySnapshot, GpuRun, RunnerPool};
+
+        assert_eq!(ViewTab::from_digit('9'), Some(ViewTab::Agents));
+        assert_eq!(ViewTab::from_digit('0'), Some(ViewTab::Factory));
+
+        let b = board();
+        let kube = offline();
+        let head = head_of(&kube);
+        let agent = AgentRow::Agent(AgentSession {
+            id: "sess_agy_1".into(),
+            account: "hanzo/z".into(),
+            agent: "agy".into(),
+            host: "ra".into(),
+            status: "running".into(),
+            title: "console polish".into(),
+            local: true,
+            pid: Some(4242),
+            ..Default::default()
+        });
+        let gpu_run = AgentRow::GpuRun(GpuRun {
+            id: "run_dgx_99".into(),
+            status: "queued".into(),
+            gpu: "dgx".into(),
+            gpu_id: "gpu_gb10_0".into(),
+            host: "dgx".into(),
+            attempt: 1,
+            zoo_family: "zen7".into(),
+            study_id: "qual-1".into(),
+            run_type: "research.bench".into(),
+            created_at: "2027-01-01T12:00:00Z".into(),
+            account: "admin/z".into(),
+        });
+        let agents = [&agent, &gpu_run];
+        let run = FactoryRun {
+            id: 142,
+            org: "hanzoai".into(),
+            repo: "cli".into(),
+            workflow: "release".into(),
+            branch: "main".into(),
+            sha: "4bf04cba9999".into(),
+            status: "in_progress".into(),
+            conclusion: String::new(),
+            verdict: "in_progress".into(),
+            title: "console complete".into(),
+            actor: "z".into(),
+            url: "https://factory.hanzo.ai/hanzoai/cli/actions/runs/142".into(),
+            started_at: "2027-01-02T01:00:00Z".into(),
+            ended_at: String::new(),
+        };
+        let factory_meta = FactorySnapshot {
+            runs: vec![run.clone()],
+            pools: vec![RunnerPool {
+                pool: "linux-amd64".into(),
+                runners: 4,
+                online: 2,
+                busy: 1,
+                queued: 3,
+                dead: false,
+            }],
+            queued: 3,
+            ..Default::default()
+        };
+        let factory_refs = [&run];
+
+        // 1. Render `9 Agents` tab with coding agent + GPU job
+        let mut u_agents = ui(ViewTab::Agents);
+        u_agents.table.select(Some(1));
+        let slice_a = Slice {
+            ids: vec![0, 1],
+            done: vec![false, false],
+            total: 2,
+            hidden: 0,
+        };
+        let lens_a = Lens::default();
+        let mut term = Terminal::new(TestBackend::new(130, 30)).unwrap();
+        term.draw(|f| {
+            draw(
+                f,
+                &mut u_agents,
+                &View {
+                    kind: ResourceKind::Pods,
+                    ns: Some("hanzo"),
+                    head: &head,
+                    kube: &kube,
+                    board: &b,
+                    rows: &[],
+                    svc: &[],
+                    models: &[],
+                    agents: &agents,
+                    factory: &[],
+                    factory_meta: &factory_meta,
+                    census: &census(),
+                    machine: b.machine().as_ref(),
+                    slice: &slice_a,
+                    lens: &lens_a,
+                    acts: &[Act::Open, Act::Cancel, Act::CopyId],
+                    detail: None,
+                    stamp: "read 0s ago",
+                },
+            )
+        })
+        .unwrap();
+        let t_agents = text(term.backend().buffer());
+        for want in ["9 Agents", "0 Factory", "agy", "zen7/qual-1", "dgx", "admin/z", "queued"] {
+            assert!(t_agents.contains(want), "missing {want:?} in Agents view:\n{t_agents}");
+        }
+
+        // 2. Render GPU job cancel confirm dialog framing
+        u_agents.mode = InputMode::Confirm {
+            act: Act::Cancel,
+            subject: Box::new(Subject::Agent(gpu_run.clone())),
+        };
+        term.draw(|f| {
+            draw(
+                f,
+                &mut u_agents,
+                &View {
+                    kind: ResourceKind::Pods,
+                    ns: Some("hanzo"),
+                    head: &head,
+                    kube: &kube,
+                    board: &b,
+                    rows: &[],
+                    svc: &[],
+                    models: &[],
+                    agents: &agents,
+                    factory: &[],
+                    factory_meta: &factory_meta,
+                    census: &census(),
+                    machine: b.machine().as_ref(),
+                    slice: &slice_a,
+                    lens: &lens_a,
+                    acts: &[Act::Open, Act::Cancel, Act::CopyId],
+                    detail: None,
+                    stamp: "read 0s ago",
+                },
+            )
+        })
+        .unwrap();
+        let t_confirm = text(term.backend().buffer());
+        for want in ["Confirm", "cancel?", "gpu job", "run_dgx_99", "dgx (admin/z)"] {
+            assert!(t_confirm.contains(want), "missing {want:?} in confirm dialog:\n{t_confirm}");
+        }
+        assert!(u_agents.asked);
+
+        // 3. Render `0 Factory` tab with live CI run + runner/queue summary
+        let mut u_factory = ui(ViewTab::Factory);
+        u_factory.table.select(Some(0));
+        let slice_f = Slice {
+            ids: vec![0],
+            done: vec![false],
+            total: 1,
+            hidden: 0,
+        };
+        term.draw(|f| {
+            draw(
+                f,
+                &mut u_factory,
+                &View {
+                    kind: ResourceKind::Pods,
+                    ns: Some("hanzo"),
+                    head: &head,
+                    kube: &kube,
+                    board: &b,
+                    rows: &[],
+                    svc: &[],
+                    models: &[],
+                    agents: &[],
+                    factory: &factory_refs,
+                    factory_meta: &factory_meta,
+                    census: &census(),
+                    machine: b.machine().as_ref(),
+                    slice: &slice_f,
+                    lens: &lens_a,
+                    acts: &[Act::Open, Act::CopyId, Act::Browse],
+                    detail: None,
+                    stamp: "read 0s ago",
+                },
+            )
+        })
+        .unwrap();
+        let t_factory = text(term.backend().buffer());
+        for want in [
+            "Hanzo Factory CI [1]",
+            "3 queued",
+            "2/4 runners online",
+            "hanzoai/cli",
+            "in_progress",
+            "#142",
+            "4bf04cb",
+            "release",
+            "console complete",
+        ] {
+            assert!(t_factory.contains(want), "missing {want:?} in Factory view:\n{t_factory}");
         }
     }
 }

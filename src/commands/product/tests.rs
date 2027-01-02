@@ -861,3 +861,80 @@ fn model_table_renders_progressive_enso_glyphs_and_hides_enso_free() {
     assert!(!rendered.contains("○ enso-ultra"));
     assert!(!rendered.contains("○ enso-flash"));
 }
+
+#[test]
+fn resolve_secondary_account_token_fails_closed_on_missing_or_expired() {
+    let held = vec![
+        ("hanzo/z".to_string(), Some("tok_hanzo".to_string()), true),
+        ("admin/z".to_string(), Some("tok_admin".to_string()), true),
+        ("stale/z".to_string(), None, false),
+    ];
+    assert_eq!(
+        dispatch::resolve_secondary_account_token("admin/z", &held).unwrap(),
+        "tok_admin"
+    );
+    let expired = dispatch::resolve_secondary_account_token("stale/z", &held)
+        .unwrap_err()
+        .to_string();
+    assert!(expired.contains("session has expired"), "{expired}");
+
+    let missing = dispatch::resolve_secondary_account_token("ghost/nobody", &held)
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("is not signed in"), "{missing}");
+}
+
+#[tokio::test]
+async fn open_account_enforces_run_credential_confinement_and_fails_closed_when_missing() {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+
+    struct RestoreEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HANZO_API_KEY_FILE", v),
+                None => std::env::remove_var("HANZO_API_KEY_FILE"),
+            }
+            match &self.1 {
+                Some(v) => std::env::set_var("HANZO_API_KEY", v),
+                None => std::env::remove_var("HANZO_API_KEY"),
+            }
+        }
+    }
+    let _restore = RestoreEnv(
+        std::env::var_os("HANZO_API_KEY_FILE"),
+        std::env::var_os("HANZO_API_KEY"),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cred_file = dir.path().join("run-cred");
+    std::fs::write(&cred_file, "run-confined-token\n").unwrap();
+
+    // 1. Run-scoped credential file confinement: arbitrary account label cannot escape.
+    std::env::set_var("HANZO_API_KEY_FILE", &cred_file);
+    std::env::remove_var("HANZO_API_KEY");
+    let mut cfg = crate::config::Config::default();
+    let seam = dispatch::Seam::open_account(&mut cfg, "hanzo", "admin/z")
+        .await
+        .expect("confined run-credential seam should open");
+    assert_eq!(seam.current_token().unwrap(), "run-confined-token");
+
+    // 2. Machine HANZO_API_KEY confinement.
+    std::env::remove_var("HANZO_API_KEY_FILE");
+    std::env::set_var("HANZO_API_KEY", "machine-key-token");
+    let seam_key = dispatch::Seam::open_account(&mut cfg, "hanzo", "admin/z")
+        .await
+        .expect("confined machine-key seam should open");
+    assert_eq!(seam_key.current_token().unwrap(), "machine-key-token");
+
+    // 3. Unconfined missing secondary account fails closed instead of falling through.
+    std::env::remove_var("HANZO_API_KEY_FILE");
+    std::env::remove_var("HANZO_API_KEY");
+    let missing_res = dispatch::Seam::open_account(&mut cfg, "hanzo", "nonexistent/nobody").await;
+    let err = missing_res
+        .err()
+        .expect("missing secondary account must fail closed")
+        .to_string();
+    assert!(err.contains("is not signed in"), "{err}");
+}

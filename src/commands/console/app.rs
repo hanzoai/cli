@@ -10,6 +10,9 @@ use super::input::{self, lens_mut, lens_ref, pick_for, InputMode, Intent, Names,
 use super::keys::Resolved;
 use super::lens::{self, narrow, Facet, Ledger, Lens, Slice};
 use super::palette::{self, Known, Pal, Palette};
+use super::providers::cloud::{
+    self, AgentRow, AgentSession, CloudSnapshot, FactoryRun, FactorySnapshot, GpuRun,
+};
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{
     collect_census, CensusSnapshot, UnifiedWorkload, WorkloadRuntime,
@@ -45,10 +48,12 @@ pub enum ViewTab {
     Storage = 5,
     Events = 6,
     Usage = 7,
+    Agents = 8,
+    Factory = 9,
 }
 
 impl ViewTab {
-    pub const ALL: [ViewTab; 8] = [
+    pub const ALL: [ViewTab; 10] = [
         Self::Machines,
         Self::Workloads,
         Self::Models,
@@ -57,6 +62,8 @@ impl ViewTab {
         Self::Storage,
         Self::Events,
         Self::Usage,
+        Self::Agents,
+        Self::Factory,
     ];
 
     pub fn title(self) -> &'static str {
@@ -69,6 +76,8 @@ impl ViewTab {
             Self::Storage => "6 Storage",
             Self::Events => "7 Events",
             Self::Usage => "8 Usage",
+            Self::Agents => "9 Agents",
+            Self::Factory => "0 Factory",
         }
     }
 
@@ -78,8 +87,11 @@ impl ViewTab {
     }
 
     pub fn from_digit(c: char) -> Option<Self> {
-        let at = c.to_digit(10)?.checked_sub(1)? as usize;
-        Self::ALL.get(at).copied()
+        match c {
+            '1'..='9' => Self::ALL.get((c as u8 - b'1') as usize).copied(),
+            '0' => Some(Self::Factory),
+            _ => None,
+        }
     }
 
     pub fn next(self) -> Self {
@@ -131,6 +143,7 @@ pub enum Act {
     Gpus,
     Restart,
     Delete,
+    Cancel,
     Gpu,
     CopyId,
     Browse,
@@ -152,6 +165,7 @@ impl Act {
             Act::Gpus => "gpu list",
             Act::Restart => "restart",
             Act::Delete => "delete",
+            Act::Cancel => "cancel",
             Act::Gpu => "gpu on/off",
             Act::CopyId => "copy id",
             Act::Browse => "open in browser",
@@ -161,7 +175,10 @@ impl Act {
     /// Changes something, or runs something inside the cluster: needs
     /// `--allow-mutations`, and a yes.
     pub(super) fn mutates(self) -> bool {
-        matches!(self, Act::Restart | Act::Delete | Act::Gpu | Act::Shell)
+        matches!(
+            self,
+            Act::Restart | Act::Delete | Act::Cancel | Act::Gpu | Act::Shell
+        )
     }
 
     /// Asks before it does: everything that mutates, and opening an address.
@@ -178,6 +195,8 @@ pub(super) enum Subject {
     Model(Unit, ModelRow),
     Work(TopRow),
     Service(UnifiedWorkload),
+    Agent(AgentRow),
+    Factory(FactoryRun),
 }
 
 /// `ns/name` of a cluster row, or just its name when it has no namespace.
@@ -204,6 +223,8 @@ impl Subject {
             Subject::Model(u, m) => format!("{} on {}", m.id, u.label),
             Subject::Work(w) => w.name.clone(),
             Subject::Service(w) => w.name.clone(),
+            Subject::Agent(a) => a.short_name(),
+            Subject::Factory(r) => format!("{} #{}", r.repo_slug(), r.id),
         }
     }
 
@@ -215,6 +236,8 @@ impl Subject {
             Subject::Model(_, m) => m.id.clone(),
             Subject::Work(w) => w.name.clone(),
             Subject::Service(w) => w.name.clone(),
+            Subject::Agent(a) => a.short_name(),
+            Subject::Factory(r) => format!("{} #{}", r.repo_slug(), r.id),
         }
     }
 
@@ -225,6 +248,10 @@ impl Subject {
             Subject::Model(..) => "model",
             Subject::Work(_) => "workload",
             Subject::Service(_) => "service",
+            Subject::Agent(AgentRow::Agent(s)) if s.local => "local agent",
+            Subject::Agent(AgentRow::Agent(_)) => "agent session",
+            Subject::Agent(AgentRow::GpuRun(_)) => "gpu job",
+            Subject::Factory(_) => "ci run",
         }
     }
 
@@ -237,6 +264,17 @@ impl Subject {
             Subject::Model(u, _) => u.label.clone(),
             Subject::Work(w) => w.host.clone(),
             Subject::Service(w) => w.host.clone(),
+            Subject::Agent(a) => {
+                let host = a.host_display();
+                let acct = a.account_display();
+                match (host.is_empty(), acct.is_empty()) {
+                    (false, false) => format!("{host} ({acct})"),
+                    (false, true) => host.to_string(),
+                    (true, false) => acct.to_string(),
+                    (true, true) => "cloud".to_string(),
+                }
+            }
+            Subject::Factory(r) => r.repo_slug(),
         }
     }
 
@@ -248,20 +286,29 @@ impl Subject {
             Subject::Model(_, m) => m.id.clone(),
             Subject::Work(w) => w.name.clone(),
             Subject::Service(w) => w.name.clone(),
+            Subject::Agent(a) => a.id_for_copy(),
+            Subject::Factory(r) => {
+                if r.sha.is_empty() {
+                    format!("#{}", r.id)
+                } else {
+                    format!("#{} {}", r.id, r.short_sha())
+                }
+            }
         }
     }
 
-    /// What `o` opens: only an address the console really has. A model that is
-    /// loaded on this machine answers at its port; a row may say where it is.
+    /// What `o` opens: only a validated HTTP(S) address the console really has.
     pub(super) fn url(&self) -> Option<String> {
-        match self {
+        let candidate = match self {
             Subject::Row(r) => web(&r.detail),
             Subject::Model(u, m) if u.local && m.loaded => {
                 m.port.map(|p| format!("http://127.0.0.1:{p}"))
             }
             Subject::Service(w) => web(&w.detail),
+            Subject::Factory(r) if !r.url.is_empty() => Some(r.url.clone()),
             _ => None,
-        }
+        }?;
+        cloud::validated_http_url(&candidate)
     }
 
     /// What a dialog says before `act` is done to it: the act, the kind, the
@@ -335,6 +382,14 @@ impl Subject {
                 acts
             }
             Subject::Model(..) | Subject::Work(_) | Subject::Service(_) => vec![Act::Open],
+            Subject::Agent(a) => {
+                let mut acts = vec![Act::Open];
+                if a.is_cancellable() {
+                    acts.push(Act::Cancel);
+                }
+                acts
+            }
+            Subject::Factory(_) => vec![Act::Open],
         };
         acts.push(Act::CopyId);
         if self.url().is_some() {
@@ -396,6 +451,8 @@ pub(super) struct Shown<'a> {
     pub rows: Vec<&'a ResourceRow>,
     pub svc: Vec<&'a UnifiedWorkload>,
     pub models: Vec<ModelRow>,
+    pub agents: Vec<&'a AgentRow>,
+    pub factory: Vec<&'a FactoryRun>,
     /// What the lens of the table in front left, parallel to its rows.
     pub slice: Slice,
 }
@@ -406,6 +463,8 @@ impl Shown<'_> {
         match tab {
             ViewTab::Services => self.svc.len(),
             ViewTab::Models => self.models.len(),
+            ViewTab::Agents => self.agents.len(),
+            ViewTab::Factory => self.factory.len(),
             ViewTab::Usage | ViewTab::Machines => 0,
             _ => self.rows.len(),
         }
@@ -426,6 +485,8 @@ pub(super) fn project<'a>(
         rows: Vec::new(),
         svc: Vec::new(),
         models: Vec::new(),
+        agents: Vec::new(),
+        factory: Vec::new(),
         slice: Slice::default(),
     };
     match ui.tab {
@@ -439,6 +500,18 @@ pub(super) fn project<'a>(
                 .collect();
             slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
             shown.svc = slice.ids.iter().map(|&i| &base[i].row).collect();
+        }
+        ViewTab::Agents => {
+            let base: Vec<&lens::Entry<AgentRow>> = app.agent_rows.entries.iter().collect();
+            slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
+            shown.agents = slice.ids.iter().map(|&i| &base[i].row).collect();
+            shown.models = models;
+        }
+        ViewTab::Factory => {
+            let base: Vec<&lens::Entry<FactoryRun>> = app.factory_rows.entries.iter().collect();
+            slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
+            shown.factory = slice.ids.iter().map(|&i| &base[i].row).collect();
+            shown.models = models;
         }
         ViewTab::Machines | ViewTab::Usage => {
             shown.models = models;
@@ -466,6 +539,8 @@ fn row_key(tab: ViewTab, shown: &Shown, i: usize) -> Option<String> {
     match tab {
         ViewTab::Services => shown.svc.get(i).map(|w| w.key()),
         ViewTab::Models => shown.models.get(i).map(|m| m.key()),
+        ViewTab::Agents => shown.agents.get(i).map(|a| a.key()),
+        ViewTab::Factory => shown.factory.get(i).map(|r| r.key()),
         ViewTab::Machines | ViewTab::Usage => None,
         _ => shown.rows.get(i).map(|r| r.key()),
     }
@@ -525,6 +600,15 @@ pub(super) fn subject_of(
             shown.models.get(at?)?.clone(),
         )),
         ViewTab::Services => Some(Subject::Service((*shown.svc.get(at?)?).clone())),
+        ViewTab::Agents => {
+            let idx = at?;
+            let mut row = (*shown.agents.get(idx)?).clone();
+            if shown.slice.done.get(idx).copied().unwrap_or(false) {
+                row.mark_gone();
+            }
+            Some(Subject::Agent(row))
+        }
+        ViewTab::Factory => Some(Subject::Factory((*shown.factory.get(at?)?).clone())),
         ViewTab::Usage => None,
         _ => shown.rows.get(at?).map(|r| Subject::Row((*r).clone())),
     }
@@ -571,6 +655,7 @@ enum Done {
 /// What was lost when a task beside the loop panicked: what it was to bring.
 enum Lost {
     Read(u64),
+    Cloud,
     Names,
     Body(String),
     Act,
@@ -586,6 +671,7 @@ enum Landed {
         nodes: Option<Vec<ResourceRow>>,
         census: Option<Box<CensusSnapshot>>,
     },
+    Cloud(Box<CloudSnapshot>),
     Names(Result<Vec<String>, String>),
     Body {
         key: String,
@@ -617,6 +703,10 @@ impl Landed {
                     c
                 }),
             },
+            Landed::Cloud(mut snap) => {
+                clean::cloud(&mut snap);
+                Landed::Cloud(snap)
+            }
             Landed::Names(found) => Landed::Names(
                 found
                     .map(|l| l.iter().map(|n| clean::line(n)).collect())
@@ -661,6 +751,14 @@ pub(super) struct App {
     nodes: Vec<ResourceRow>,
     services: Ledger<UnifiedWorkload>,
     census: CensusSnapshot,
+    cloud_agents: Vec<AgentSession>,
+    gpu_runs: Vec<GpuRun>,
+    agent_rows: Ledger<AgentRow>,
+    factory_meta: FactorySnapshot,
+    factory_rows: Ledger<FactoryRun>,
+    cloud_read_at: Option<Instant>,
+    cloud_due: Instant,
+    cloud_reading: bool,
     names: Names,
     /// When the cluster was last read well.
     read_at: Option<Instant>,
@@ -713,6 +811,14 @@ impl App {
             nodes: Vec::new(),
             services: Ledger::default(),
             census: CensusSnapshot::default(),
+            cloud_agents: Vec::new(),
+            gpu_runs: Vec::new(),
+            agent_rows: Ledger::default(),
+            factory_meta: FactorySnapshot::default(),
+            factory_rows: Ledger::default(),
+            cloud_read_at: None,
+            cloud_due: Instant::now(),
+            cloud_reading: false,
             names: Names::default(),
             read_at: None,
             problem: None,
@@ -762,7 +868,7 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.reading.is_some() || self.jobs > 0 || self.names.loading
+        self.reading.is_some() || self.cloud_reading || self.jobs > 0 || self.names.loading
     }
 
     /// When the cluster was last read, in the words the footer uses.
@@ -778,11 +884,38 @@ impl App {
         }
     }
 
-    /// Reads the cluster when it is due, beside the loop.
+    /// Reads the cluster and cloud surfaces when due, beside the loop.
     fn tick(&mut self) {
-        if self.reading != Some(self.epoch) && Instant::now() >= self.due {
+        let now = Instant::now();
+        if self.reading != Some(self.epoch) && now >= self.due {
             self.spawn_read();
         }
+        if !self.cloud_reading && now >= self.cloud_due {
+            self.spawn_cloud_read();
+        }
+    }
+
+    fn spawn_cloud_read(&mut self) {
+        self.cloud_reading = true;
+        let tx = self.tx.clone();
+        beside(self.tx.clone(), Lost::Cloud, async move {
+            let mut cfg = Config::load(None).unwrap_or_default();
+            let snap = cloud::fetch_all_cloud(&mut cfg).await;
+            let _ = tx.send(Landed::Cloud(Box::new(snap)));
+        });
+    }
+
+    /// Rebuilds the unified `9 Agents` ledger (local census agents + cloud
+    /// sessions + managed GPU runs) and syncs active cloud agents/GPU jobs onto
+    /// the `1 Machines` board's `workloads` pane.
+    fn rebuild_agents(&mut self, now: Instant, board: &mut Board) {
+        let combined = cloud::combine_agent_rows(&self.census, &self.cloud_agents, &self.gpu_runs);
+        let cloud_top: Vec<TopRow> = combined
+            .iter()
+            .filter_map(AgentRow::to_cloud_top_row)
+            .collect();
+        board.set_cloud_workloads(cloud_top);
+        self.agent_rows.observe(now, combined);
     }
 
     fn spawn_read(&mut self) {
@@ -961,6 +1094,7 @@ impl App {
                             .collect(),
                     );
                     self.census = *c;
+                    self.rebuild_agents(now, board);
                 }
                 // Never hammer a cluster that is failing: wait longer each time.
                 // The machines page is fed by hanzod's event stream, so the cluster
@@ -973,6 +1107,19 @@ impl App {
                     Duration::from_secs(10)
                 };
                 self.due = at + wait;
+            }
+            Landed::Cloud(snap) => {
+                self.cloud_reading = false;
+                let now = board.now();
+                let at = Instant::now();
+                self.cloud_read_at = Some(at);
+                self.cloud_agents = snap.agents;
+                self.gpu_runs = snap.gpu_runs;
+                self.factory_meta = snap.factory;
+                self.factory_rows
+                    .observe(now, self.factory_meta.runs.clone());
+                self.rebuild_agents(now, board);
+                self.cloud_due = at + Duration::from_secs(15);
             }
             Landed::Names(found) => {
                 self.names.loading = false;
@@ -1026,6 +1173,10 @@ impl App {
                             Instant::now() + Duration::from_secs((3u64 << self.failures).min(30));
                     }
                 }
+                Lost::Cloud => {
+                    self.cloud_reading = false;
+                    self.cloud_due = Instant::now() + Duration::from_secs(15);
+                }
                 Lost::Names => {
                     self.names.loading = false;
                     self.names.fresh = false;
@@ -1051,6 +1202,7 @@ impl App {
                     Done::Changed(s) => {
                         ui.status = s;
                         self.due = Instant::now();
+                        self.cloud_due = Instant::now();
                     }
                     Done::Modal(title, body) if matches!(ui.mode, InputMode::Normal) => {
                         ui.mode = InputMode::Modal {
@@ -1077,7 +1229,19 @@ impl App {
             .iter()
             .map(|e| e.row.clone())
             .collect();
-        palette::entries(&self.known(board, &units, &rows, &services))
+        let agents: Vec<AgentRow> = self
+            .agent_rows
+            .entries
+            .iter()
+            .map(|e| e.row.clone())
+            .collect();
+        let factory: Vec<FactoryRun> = self
+            .factory_rows
+            .entries
+            .iter()
+            .map(|e| e.row.clone())
+            .collect();
+        palette::entries(&self.known(board, &units, &rows, &services, &agents, &factory))
     }
 
     /// What the palette can offer: everything the console has read.
@@ -1087,6 +1251,8 @@ impl App {
         units: &'a [Unit],
         rows: &'a [ResourceRow],
         services: &'a [UnifiedWorkload],
+        agents: &'a [AgentRow],
+        factory: &'a [FactoryRun],
     ) -> Known<'a> {
         Known {
             board,
@@ -1094,6 +1260,8 @@ impl App {
             rows,
             pods: &self.pods,
             services,
+            agents,
+            factory,
             namespaces: &self.names.list,
             contexts: &self.kube.available_contexts,
         }
@@ -1121,9 +1289,27 @@ impl App {
                 f,
             ),
             (ViewTab::Services, _) => lens::values(self.services.entries.iter().map(|e| &e.row), f),
+            (ViewTab::Agents, _) => {
+                lens::values(self.agent_rows.entries.iter().map(|e| &e.row), f)
+            }
+            (ViewTab::Factory, _) => {
+                lens::values(self.factory_rows.entries.iter().map(|e| &e.row), f)
+            }
             (ViewTab::Usage, _) => Vec::new(),
             _ => lens::values(self.rows.entries.iter().map(|e| &e.row), f),
         }
+    }
+
+    fn spawn_cancel_agent(&mut self, row: AgentRow) {
+        let (tx, read_only) = (self.tx.clone(), self.read_only);
+        self.jobs += 1;
+        beside(self.tx.clone(), Lost::Act, async move {
+            let done = match cloud::cancel_agent_row(&row, read_only).await {
+                Ok(msg) => Done::Changed(msg),
+                Err(e) => Done::Status(format!("cancel failed: {e}")),
+            };
+            let _ = tx.send(Landed::Done(done));
+        });
     }
 
     /// The action that goes to the network runs beside the loop and lands as a
@@ -1251,6 +1437,24 @@ impl App {
                 };
                 ui.table.select(Some(0));
             }
+            Subject::Agent(a) => {
+                ui.tab = ViewTab::Agents;
+                ui.lens[ViewTab::Agents as usize] = Lens {
+                    query: a.id_for_copy(),
+                    history: true,
+                    ..Lens::default()
+                };
+                ui.table.select(Some(0));
+            }
+            Subject::Factory(r) => {
+                ui.tab = ViewTab::Factory;
+                ui.lens[ViewTab::Factory as usize] = Lens {
+                    query: format!("#{}", r.id),
+                    history: true,
+                    ..Lens::default()
+                };
+                ui.table.select(Some(0));
+            }
         }
     }
 
@@ -1317,6 +1521,14 @@ impl App {
             (Act::Models, Subject::Machine(_)) => cx.board.pane = Pane::Models,
             (Act::Workloads, Subject::Machine(_)) => cx.board.pane = Pane::Workloads,
             (Act::Gpu, Subject::Machine(u)) => ui.status = cx.board.toggle_gpu_of(u),
+            (Act::Cancel, Subject::Agent(a)) => {
+                if !a.is_cancellable() {
+                    ui.status = format!("{} cannot be cancelled ({})", a.short_name(), a.status_display());
+                } else {
+                    self.spawn_cancel_agent(a.clone());
+                    ui.status = format!("cancelling {}…", a.short_name());
+                }
+            }
             (Act::Gpus, Subject::Machine(_)) => {
                 cx.board.gpus_open = !cx.board.gpus_open;
                 ui.status = format!(
@@ -1505,6 +1717,10 @@ impl App {
         match intent {
             Intent::Tab(tab) => {
                 cx.ui.tab = tab;
+                if matches!(tab, ViewTab::Agents | ViewTab::Factory) && self.cloud_read_at.is_none()
+                {
+                    self.cloud_due = Instant::now();
+                }
                 if let Some(kind) = tab.kind() {
                     if kind != self.kind {
                         self.kind = kind;
@@ -1640,6 +1856,7 @@ impl App {
                         cx.board.set_layout(kept_layout(None));
                         cx.ui.status = format!("switched to {}", done.identity);
                         self.due = Instant::now();
+                        self.cloud_due = Instant::now();
                     }
                     Err(e) => cx.ui.status = format!("switch failed: {e:#}"),
                 }
@@ -1684,6 +1901,7 @@ impl App {
                 *cx.board = Board::start();
                 cx.board.set_layout(kept_layout(None));
                 self.due = Instant::now();
+                self.cloud_due = Instant::now();
             }
             Intent::Run(act) => match cx.subject.clone() {
                 Some(s) => self.run(act, s, false, cx),
@@ -1768,7 +1986,11 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
             let acts = subject.as_ref().map(Subject::acts).unwrap_or_default();
             let detail: Option<Detail> = ui.drawer.is_some().then(|| {
                 subject.as_ref().map_or_else(Detail::nothing, |s| {
-                    drawer::detail(s, &board, app.read_at, app.body_of(s))
+                    let read_at = match s {
+                        Subject::Agent(_) | Subject::Factory(_) => app.cloud_read_at,
+                        _ => app.read_at,
+                    };
+                    drawer::detail(s, &board, read_at, app.body_of(s))
                 })
             });
             let head = screen::Head::of(app.ns.as_deref());
@@ -1788,6 +2010,9 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
                         rows: &shown.rows,
                         svc: &shown.svc,
                         models: &shown.models,
+                        agents: &shown.agents,
+                        factory: &shown.factory,
+                        factory_meta: &app.factory_meta,
                         census: &app.census,
                         machine: machine.as_ref(),
                         slice: &shown.slice,
@@ -1921,18 +2146,52 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn view_tab_arrows_cycle_1_to_8() {
+    fn view_tab_arrows_cycle_1_to_0() {
         let mut t = ViewTab::Machines;
         for expected in ViewTab::ALL.iter().skip(1) {
             t = t.next();
             assert_eq!(t, *expected);
         }
         assert_eq!(t.next(), ViewTab::Machines);
-        assert_eq!(ViewTab::Machines.prev(), ViewTab::Usage);
+        assert_eq!(ViewTab::Machines.prev(), ViewTab::Factory);
         assert_eq!(ViewTab::from_digit('1'), Some(ViewTab::Machines));
         assert_eq!(ViewTab::from_digit('8'), Some(ViewTab::Usage));
-        assert_eq!(ViewTab::from_digit('9'), None);
+        assert_eq!(ViewTab::from_digit('9'), Some(ViewTab::Agents));
+        assert_eq!(ViewTab::from_digit('0'), Some(ViewTab::Factory));
         assert_eq!(ViewTab::Services.name(), "Services");
+        assert_eq!(ViewTab::Agents.name(), "Agents");
+        assert_eq!(ViewTab::Factory.name(), "Factory");
+    }
+
+    #[test]
+    fn subject_url_rejects_non_http_and_whitespace_urls() {
+        let good = Subject::Factory(FactoryRun {
+            id: 1,
+            org: "hanzoai".into(),
+            repo: "cli".into(),
+            url: "https://factory.hanzo.ai/hanzoai/cli/actions/runs/1".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            good.url().as_deref(),
+            Some("https://factory.hanzo.ai/hanzoai/cli/actions/runs/1")
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://factory.hanzo.ai/hanzoai/cli actions/1",
+            "https://factory.hanzo.ai/hanzoai/cli\nfoo",
+        ] {
+            let s = Subject::Factory(FactoryRun {
+                id: 1,
+                org: "hanzoai".into(),
+                repo: "cli".into(),
+                url: bad.into(),
+                ..Default::default()
+            });
+            assert!(s.url().is_none(), "accepted bad url {bad:?}");
+            assert!(!s.acts().contains(&Act::Browse));
+        }
     }
 
     fn row(kind: ResourceKind, ns: &str, name: &str, node: &str) -> ResourceRow {
@@ -2211,6 +2470,8 @@ mod tests {
             rows: names.to_vec(),
             svc: Vec::new(),
             models: Vec::new(),
+            agents: Vec::new(),
+            factory: Vec::new(),
             slice: Slice::default(),
         }
     }

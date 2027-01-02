@@ -1306,6 +1306,12 @@ fn a_failed_fleet_read_keeps_the_rows_and_says_why_in_three_different_ways() {
     let rows = b.units().len();
 
     b.apply(Update::Fleet(Err("connection refused".into())));
+    assert_eq!(
+        b.cloud(),
+        Cloud::Ok,
+        "partial failure while linked is Ok does not report cloud unreachable"
+    );
+    b.apply(Update::Linked(Err("connection refused".into())));
     assert_eq!(b.units().len(), rows, "the old table is kept, not replaced");
     assert_eq!(b.cloud(), Cloud::Unreachable);
     // The machines list greys the last known rows and says so; it never prints the raw error.
@@ -2151,4 +2157,216 @@ async fn nvidia_smi_single_flight_prevents_overlapping_probes_and_recovers_from_
         cleared,
         "guard must reset once the timed-out child is killed and reaped"
     );
+}
+
+#[test]
+fn board_cloud_returns_ok_when_either_fleet_or_links_succeeded_and_surfaces_auth_errors() {
+    let mut b = Board::default();
+    b.apply(Update::Accounts {
+        active: Some("hanzo/z".into()),
+        all: vec!["hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    // Fleet succeeded, linked failed with 404 -> cloud IS reachable!
+    b.apply(Update::Fleet(Ok(vec![])));
+    b.apply(Update::Linked(Err("404 not found".into())));
+    assert_eq!(b.cloud(), Cloud::Ok);
+
+    // Links succeeded, fleet failed with non-auth error -> cloud IS reachable!
+    let mut b2 = Board::default();
+    b2.apply(Update::Accounts {
+        active: Some("hanzo/z".into()),
+        all: vec!["hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    b2.apply(Update::Linked(Ok(vec![])));
+    b2.apply(Update::Fleet(Err("502 bad gateway".into())));
+    assert_eq!(b2.cloud(), Cloud::Ok);
+
+    // Fleet failed while links is still Pending -> unreachable (no cloud read succeeded yet).
+    let mut b3 = Board::default();
+    b3.apply(Update::Accounts {
+        active: Some("hanzo/z".into()),
+        all: vec!["hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    b3.apply(Update::Fleet(Err("connection refused".into())));
+    assert_eq!(b3.cloud(), Cloud::Unreachable);
+
+    // Auth expiration surfaces even if the other surface was Ok.
+    let mut b4 = Board::default();
+    b4.apply(Update::Accounts {
+        active: Some("hanzo/z".into()),
+        all: vec!["hanzo/z".into()],
+        api: "https://api.hanzo.ai".into(),
+    });
+    b4.apply(Update::Fleet(Ok(vec![])));
+    b4.apply(Update::Linked(Err("401 unauthorized".into())));
+    assert_eq!(b4.cloud(), Cloud::Expired);
+}
+
+#[tokio::test]
+async fn linked_falls_back_from_v1_machines_404_to_v1_devices_and_aggregates_multi_account() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn mock_server(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..routes.len() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let path = parts.get(1).copied().unwrap_or("").to_string();
+                seen.push(path.clone());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).await.unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let not_found = ("", "404 Not Found", "{\"error\":\"not found\"}".to_string());
+                let (_, status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path.as_str())
+                    .unwrap_or(&not_found);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (addr, handle)
+    }
+
+    // Account 1 (`hanzo/z`): `/v1/machines` returns 404 -> falls back cleanly to `/v1/devices`!
+    let (url1, srv1) = mock_server(vec![
+        (
+            "/v1/machines",
+            "404 Not Found",
+            serde_json::json!({"error": "not found"}).to_string(),
+        ),
+        (
+            "/v1/devices",
+            "200 OK",
+            serde_json::json!({
+                "devices": [
+                    {"id": "dev_dgx", "name": "dgx", "state": "online", "os": "linux", "arch": "arm64"},
+                    {"id": "dev_shared", "name": "evo", "state": "offline", "os": "linux", "arch": "amd64"}
+                ]
+            })
+            .to_string(),
+        ),
+    ])
+    .await;
+
+    // Account 2 (`admin/z`): `/v1/machines` succeeds directly with an online record for `dev_shared` + `dev_isis`.
+    let (url2, srv2) = mock_server(vec![(
+        "/v1/machines",
+        "200 OK",
+        serde_json::json!({
+            "devices": [
+                {"id": "dev_shared", "name": "evo", "state": "online", "os": "linux", "arch": "amd64"},
+                {"id": "dev_isis", "name": "isis", "state": "online", "os": "darwin", "arch": "arm64"}
+            ]
+        })
+        .to_string(),
+    )])
+    .await;
+
+    // Account 3 (`extra/z`): fails with 403 — must NEVER poison primary Ok!
+    let (url3, srv3) = mock_server(vec![(
+        "/v1/machines",
+        "403 Forbidden",
+        serde_json::json!({"error": "forbidden"}).to_string(),
+    )])
+    .await;
+
+    let seams = vec![
+        (
+            "hanzo/z".to_string(),
+            Seam::for_http_test(url1, "secret_token_1", None),
+        ),
+        (
+            "admin/z".to_string(),
+            Seam::for_http_test(url2, "secret_token_2", None),
+        ),
+        (
+            "extra/z".to_string(),
+            Seam::for_http_test(url3, "secret_token_3", None),
+        ),
+    ];
+
+    let rows = read_across_seams(seams, "/v1/machines", Some("/v1/devices"), "devices")
+        .await
+        .expect("multi-account read must succeed despite secondary 403");
+    let parsed: Vec<Linked> = rows
+        .into_iter()
+        .filter_map(|(acct, v)| {
+            let mut l: Linked = serde_json::from_value(v).ok()?;
+            l.account = Some(acct);
+            Some(l)
+        })
+        .collect();
+    let deduped = dedup_linked(parsed);
+    let json_dump = serde_json::to_string(&deduped).unwrap();
+    assert!(!json_dump.contains("secret_token_1"));
+    assert!(!json_dump.contains("secret_token_2"));
+    assert!(!json_dump.contains("secret_token_3"));
+
+    assert_eq!(deduped.len(), 3);
+    let dgx = deduped.iter().find(|m| m.id == "dev_dgx").unwrap();
+    assert_eq!(dgx.account.as_deref(), Some("hanzo/z"));
+    let evo = deduped.iter().find(|m| m.id == "dev_shared").unwrap();
+    assert_eq!(evo.state, "online", "online record wins dedup tie-break");
+    assert_eq!(evo.account.as_deref(), Some("admin/z"));
+    let isis = deduped.iter().find(|m| m.id == "dev_isis").unwrap();
+    assert_eq!(isis.account.as_deref(), Some("admin/z"));
+
+    let (p1, p2, p3) = tokio::join!(srv1, srv2, srv3);
+    assert_eq!(p1.unwrap(), vec!["/v1/machines", "/v1/devices"]);
+    assert_eq!(p2.unwrap(), vec!["/v1/machines"]);
+    assert_eq!(p3.unwrap(), vec!["/v1/machines"]);
+}
+
+#[test]
+fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
+    let mut b = Board {
+        host: "dgx".into(),
+        device: Some("dev_dgx".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(registry(&["dgx", "evo"]));
+    b.set_top(vec![TopRow {
+        name: "agy".into(),
+        kind: "Agent".into(),
+        host: "dgx".into(),
+        status: "Running".into(),
+        cpu: 3.0,
+        mem: 1.0,
+        bad: false,
+    }]);
+    b.set_cloud_workloads(vec![TopRow {
+        name: "zen7/qual (run_1)".into(),
+        kind: "GPU Job".into(),
+        host: "dgx".into(),
+        status: "running".into(),
+        cpu: 0.0,
+        mem: 0.0,
+        bad: false,
+    }]);
+    let units = b.units();
+    let dgx = units.iter().find(|u| u.label == "dgx").unwrap();
+    let work = b.workloads(Some(dgx));
+    let names: Vec<&str> = work.iter().map(|w| w.name.as_str()).collect();
+    assert!(names.contains(&"agy"), "{names:?}");
+    assert!(names.contains(&"zen7/qual (run_1)"), "{names:?}");
 }

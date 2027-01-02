@@ -1,4 +1,4 @@
-//! `hanzo console` — Unified Infrastructure Operations CLI & 9-view Ratatui TUI.
+//! `hanzo console` — Unified Infrastructure Operations CLI & 10-view Ratatui TUI.
 //! Every interactive capability is also exposed as a scriptable subcommand with `--json`.
 
 pub mod app;
@@ -13,8 +13,10 @@ pub mod providers;
 mod screen;
 mod theme;
 
+use crate::config::Config;
 use anyhow::Result;
 use clap::{Args, Subcommand};
+use providers::cloud;
 use providers::kubernetes::{KubeProvider, ResourceKind};
 use providers::workloads::collect_census;
 
@@ -68,6 +70,18 @@ pub enum ConsoleSubcommand {
     Services,
     /// Unified workload census across k8s pods, embedded Cloud plugins, systemd, and native processes
     Workloads,
+    /// List fleet machines across all signed-in accounts (`/v1/machines` → `/v1/devices`, targets, GPUs)
+    #[command(visible_alias = "ma")]
+    Machines,
+    /// List all detected local and cloud coding agents across all signed-in accounts & machines
+    #[command(visible_alias = "ag")]
+    Agents,
+    /// List all managed GPU jobs (`/v1/gpus/runs`) across all signed-in accounts
+    #[command(visible_alias = "gpu-jobs")]
+    Jobs,
+    /// List live Hanzo Factory CI runs and runner queue summary
+    #[command(visible_alias = "ci")]
+    Factory,
     /// List active local/fleet inference models and engines
     Models,
     /// List Kubernetes events
@@ -226,6 +240,166 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                         w.status,
                         w.detail
                     );
+                }
+            }
+            Ok(())
+        }
+        Some(ConsoleSubcommand::Machines) => {
+            let mut cfg = Config::load(None).unwrap_or_default();
+            let summary = cloud::fetch_machines_summary(&mut cfg)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "{:<20} {:<10} {:<14} {:<14} {:<24} ACCOUNT",
+                    "NAME", "STATE", "PLATFORM", "KIND", "GPU"
+                );
+                for m in &summary.linked {
+                    let plat = if m.os.is_empty() && m.arch.is_empty() {
+                        "—".to_string()
+                    } else {
+                        format!("{}/{}", m.os, m.arch)
+                    };
+                    println!(
+                        "{:<20} {:<10} {:<14} {:<14} {:<24} {}",
+                        m.name,
+                        m.state,
+                        plat,
+                        m.kind,
+                        m.gpu_model.as_deref().unwrap_or("—"),
+                        m.account.as_deref().unwrap_or("—"),
+                    );
+                }
+                if !summary.targets.is_empty() {
+                    println!("\nRun targets ({}):", summary.targets.len());
+                    for t in &summary.targets {
+                        println!(
+                            "  {:<20} {:<10} {:<16} {}",
+                            if t.label.is_empty() { &t.host } else { &t.label },
+                            t.status,
+                            t.host,
+                            t.account.as_deref().unwrap_or("—"),
+                        );
+                    }
+                }
+                if !summary.gpus.is_empty() {
+                    println!("\nGPUs ({}):", summary.gpus.len());
+                    for g in &summary.gpus {
+                        println!(
+                            "  {:<18} {:<14} {:<10} {}",
+                            g.id,
+                            g.device_name,
+                            g.effective_status(),
+                            g.name,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(ConsoleSubcommand::Agents) => {
+            let census = collect_census(&[]);
+            let mut cfg = Config::load(None).unwrap_or_default();
+            let snap = cloud::fetch_all_cloud(&mut cfg).await;
+            let mut all = cloud::local_agents_from_census(&census);
+            all.extend(snap.agents);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&all)?);
+            } else if all.is_empty() {
+                println!("No local or cloud coding agents detected.");
+            } else {
+                println!(
+                    "{:<16} {:<14} {:<14} {:<12} {:<24} TITLE",
+                    "AGENT", "HOST", "ACCOUNT", "STATUS", "ID"
+                );
+                for a in &all {
+                    println!(
+                        "{:<16} {:<14} {:<14} {:<12} {:<24} {}",
+                        a.agent,
+                        if a.host.is_empty() { "—" } else { &a.host },
+                        if a.account.is_empty() { "—" } else { &a.account },
+                        a.status,
+                        a.id,
+                        a.title,
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some(ConsoleSubcommand::Jobs) => {
+            let mut cfg = Config::load(None).unwrap_or_default();
+            let snap = cloud::fetch_all_cloud(&mut cfg).await;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&snap.gpu_runs)?);
+            } else if snap.gpu_runs.is_empty() {
+                println!("No managed GPU jobs reported.");
+            } else {
+                println!(
+                    "{:<24} {:<10} {:<14} {:<14} {:<10} {:<16} CREATED",
+                    "ID", "STATUS", "GPU / HOST", "ACCOUNT", "FAMILY", "STUDY / TYPE"
+                );
+                for r in &snap.gpu_runs {
+                    let info = if !r.study_id.is_empty() {
+                        &r.study_id
+                    } else if !r.run_type.is_empty() {
+                        &r.run_type
+                    } else {
+                        "—"
+                    };
+                    println!(
+                        "{:<24} {:<10} {:<14} {:<14} {:<10} {:<16} {}",
+                        r.id,
+                        r.status,
+                        if r.gpu.is_empty() { "—" } else { &r.gpu },
+                        if r.account.is_empty() { "—" } else { &r.account },
+                        if r.zoo_family.is_empty() { "—" } else { &r.zoo_family },
+                        info,
+                        r.created_at,
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some(ConsoleSubcommand::Factory) => {
+            let mut cfg = Config::load(None).unwrap_or_default();
+            let snap = cloud::fetch_all_cloud(&mut cfg).await;
+            let f = snap.factory;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&f)?);
+            } else {
+                if let Some(ref fault) = f.runners_fault {
+                    println!("Runners: unreadable ({fault})");
+                } else if !f.pools.is_empty() {
+                    let online: i64 = f.pools.iter().map(|p| p.online).sum();
+                    let reg: i64 = f.pools.iter().map(|p| p.runners).sum();
+                    println!(
+                        "Runners: {online}/{reg} online · queue: {} waiting",
+                        f.queued
+                    );
+                }
+                if let Some(ref err) = f.error {
+                    println!("Factory unavailable: {err}");
+                } else if f.runs.is_empty() {
+                    println!("No CI runs reported.");
+                } else {
+                    println!(
+                        "{:<26} {:<12} {:<8} {:<12} {:<8} {:<16} TITLE",
+                        "REPO", "VERDICT", "RUN", "BRANCH", "SHA", "WORKFLOW"
+                    );
+                    for r in &f.runs {
+                        println!(
+                            "{:<26} {:<12} #{:<7} {:<12} {:<8} {:<16} {}",
+                            r.repo_slug(),
+                            r.verdict,
+                            r.id,
+                            r.branch,
+                            r.short_sha(),
+                            r.workflow,
+                            r.title,
+                        );
+                    }
                 }
             }
             Ok(())
