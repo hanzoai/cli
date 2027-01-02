@@ -203,10 +203,10 @@ pub struct StoredIdentity {
 pub struct CodeState {
     pub link: bool,
     /// The Claude theme `hanzo dev --claude` applies by default. "auto" honors the
-    /// user's light/dark preference — Alucard (light Dracula) for a light theme,
-    /// Dracula (dark) otherwise. Or name one ("dracula"/"alucard"); "none" disables.
-    /// Overridden per-invocation with `--theme`. The user's own theme is restored
-    /// when the session ends.
+    /// user's light/dark preference — Alucard for a light theme, Mono (true-black
+    /// borderless monochrome) otherwise. Or name one ("mono"/"dracula"/"alucard");
+    /// "none" disables. Overridden per-invocation with `--theme`. The user's own
+    /// theme is restored when the session ends.
     pub theme: String,
     /// The user signed in with a coding agent's own account (Claude, ChatGPT,
     /// Antigravity, Cursor). A session on that agent keeps the agent's login

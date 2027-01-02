@@ -16,7 +16,8 @@ use super::providers::cloud::{AgentRow, FactoryRun, FactorySnapshot};
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
 use crate::commands::up::compute::{
-    self, Board, Cloud, Drag, ModelRow, Pane, Unit, BORDER, RAISED, RAISED_BORDER, SOFT,
+    self, Board, Cloud, Drag, ModelRow, Pane, Unit, BORDER, CANVAS, RAISED, RAISED_BORDER, SOFT,
+    TEXT_DIM, TEXT_MUTED,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -67,7 +68,8 @@ impl Head {
     }
 }
 
-/// Header, body, footer: the footer is a rule, a line of hints and a line of status.
+/// Header, body, footer: header and footer separate from the body by breathing
+/// space and subtle surface contrast rather than full-width divider lines.
 pub(super) fn frame(area: Rect) -> [Rect; 3] {
     let parts = Layout::default()
         .direction(Direction::Vertical)
@@ -503,11 +505,11 @@ pub(super) fn press(
 }
 
 fn dim() -> Style {
-    Style::default().fg(Color::DarkGray)
+    Style::default().fg(TEXT_DIM)
 }
 
-/// The row under the cursor: bright text on a soft grey fill, never white and
-/// never reversed.
+/// The row under the cursor: bright text on a subtle monochrome fill, never white
+/// and never reversed.
 fn selected() -> Style {
     Style::default()
         .fg(Color::White)
@@ -515,16 +517,18 @@ fn selected() -> Style {
         .bg(SOFT)
 }
 
-/// A column heading: light grey and bold.
+/// A column heading: crisp monochrome light grey and bold.
 fn heading() -> Style {
-    Style::default()
-        .fg(Color::Gray)
-        .add_modifier(Modifier::BOLD)
+    Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD)
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
+    f.render_widget(
+        Block::default().style(Style::default().bg(CANVAS)),
+        f.area(),
+    );
     let [head, body, foot] = frame(f.area());
     draw_header(f, head, ui, v);
     match ui.tab {
@@ -576,12 +580,8 @@ pub(super) fn draw(f: &mut Frame, ui: &mut Ui, v: &View) {
 }
 
 fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
-    f.render_widget(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(BORDER)),
-        area,
-    );
+    let bar = Rect::new(area.x, area.y, area.width, 1).intersection(area);
+    f.render_widget(Block::default().style(Style::default().bg(RAISED)), bar);
     let h = header(
         area,
         v.head,
@@ -638,11 +638,11 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
     }
 }
 
-/// A framed panel: a dim border and a light grey title that is not bold.
+/// A framed panel: a dim border and a crisp monochrome title that is not bold.
 fn framed(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default()
         .title(title)
-        .title_style(Style::default().fg(Color::Gray))
+        .title_style(Style::default().fg(TEXT_MUTED))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(BORDER))
 }
@@ -1078,18 +1078,14 @@ fn fit(hints: Vec<Hint>, room: usize) -> Vec<Hint> {
     keep
 }
 
-/// The footer: a rule, the keys that do something now (each a press target) or the
-/// search being typed, and a status line with the spinner and how fresh the lists are.
+/// The footer: a blank breathing row, the keys that do something now (each a
+/// press target) or the search being typed, and a status bar with the spinner
+/// and how fresh the lists are.
 fn draw_footer(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
-    f.render_widget(
-        Block::default()
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(BORDER)),
-        area,
-    );
     ui.hints.clear();
     let line = Rect::new(area.x, area.y + 1, area.width, 1).intersection(area);
     let note = Rect::new(area.x, area.y + 2, area.width, 1).intersection(area);
+    f.render_widget(Block::default().style(Style::default().bg(RAISED)), note);
     let mut from = area.x + 1;
     if matches!(ui.mode, InputMode::Search) {
         let (x, y) = found(ui, v);
@@ -1136,7 +1132,7 @@ fn draw_footer(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
         String::new()
     };
     f.render_widget(
-        Paragraph::new(format!(" {spin}{}", ui.status)).style(Style::default().fg(Color::Gray)),
+        Paragraph::new(format!(" {spin}{}", ui.status)).style(Style::default().fg(TEXT_MUTED)),
         left,
     );
     f.render_widget(Paragraph::new(stamp).style(dim()), right);
@@ -1262,11 +1258,11 @@ fn draw_palette(f: &mut Frame, area: Rect, p: &Palette) {
     );
 }
 
-/// A popup's frame: its own background, a lighter grey border, a light grey title.
+/// A popup's frame: its own background, a lighter grey border, a crisp monochrome title.
 fn raised(title: String, border: Color) -> Block<'static> {
     Block::default()
         .title(title)
-        .title_style(Style::default().fg(Color::Gray))
+        .title_style(Style::default().fg(TEXT_MUTED))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border))
         .style(Style::default().bg(RAISED))
@@ -3581,6 +3577,49 @@ mod tests {
             "console complete",
         ] {
             assert!(t_factory.contains(want), "missing {want:?} in Factory view:\n{t_factory}");
+        }
+    }
+
+    #[test]
+    fn true_black_monochrome_canvas_and_borderless_header_footer() {
+        let b = board();
+        let buf = render(&mut ui(ViewTab::Machines), &b, &offline(), &[]);
+        let ls = lines(&buf);
+        let [head, _, foot] = frame(AREA);
+
+        // Header gap row and footer gap row have no horizontal divider line.
+        assert!(
+            !ls[(head.y + 2) as usize].contains('─'),
+            "header must not draw a full-width horizontal divider: {}",
+            ls[(head.y + 2) as usize]
+        );
+        assert!(
+            !ls[foot.y as usize].contains('─'),
+            "footer must not draw a full-width horizontal divider: {}",
+            ls[foot.y as usize]
+        );
+
+        // Canvas uses true black (#000000) and bar fills use subtle monochrome contrast.
+        assert_eq!(buf[(0, head.y + 2)].bg, CANVAS);
+        assert_eq!(buf[(0, foot.y)].bg, CANVAS);
+        assert_eq!(buf[(0, head.y)].bg, RAISED);
+        assert_eq!(buf[(0, foot.y + 2)].bg, RAISED);
+        for c in [
+            CANVAS,
+            RAISED,
+            SOFT,
+            BORDER,
+            BORDER_FOCUS,
+            RAISED_BORDER,
+            TEXT_DIM,
+            TEXT_MUTED,
+        ] {
+            match c {
+                Color::Rgb(r, g, b) => {
+                    assert_eq!((r, g), (g, b), "must be neutral grayscale: {c:?}")
+                }
+                other => panic!("expected Rgb grayscale constant, got {other:?}"),
+            }
         }
     }
 }

@@ -3,7 +3,7 @@
 //! with `NO_COLOR` set there are none, and what colour said (the cursor row, a search
 //! match, a dim line) is said with reverse, underline and dim instead.
 
-use crate::commands::up::compute::{BORDER_FOCUS, RAISED, RAISED_BORDER, SOFT};
+use crate::commands::up::compute::{BORDER_FOCUS, CANVAS, RAISED, RAISED_BORDER, SOFT, TEXT_DIM};
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 
@@ -77,6 +77,7 @@ fn sixteen(c: Color) -> Color {
         c if c == RAISED_BORDER => Color::DarkGray,
         c if c == SOFT => Color::DarkGray,
         c if c == RAISED => Color::Reset,
+        c if c == CANVAS => Color::Reset,
         Color::Rgb(r, g, b) => nearest(r, g, b),
         c => c,
     }
@@ -103,7 +104,7 @@ pub fn finish(buf: &mut Buffer, depth: Depth) {
                 if bg == SOFT {
                     cell.modifier.insert(Modifier::REVERSED);
                 }
-                if fg == Color::DarkGray {
+                if fg == Color::DarkGray || fg == TEXT_DIM {
                     cell.modifier.insert(Modifier::DIM);
                 }
                 if fg == Color::Yellow && cell.modifier.contains(Modifier::BOLD) {
@@ -212,5 +213,20 @@ mod tests {
         let mut b = cell(Color::Green, Color::Reset, Modifier::empty());
         finish(&mut b, Depth::Mono);
         assert_eq!(b[(0, 0)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn monochrome_canvas_and_dim_grayscale_degrade_cleanly() {
+        let mut b = cell(TEXT_DIM, CANVAS, Modifier::empty());
+        finish(&mut b, Depth::Ansi16);
+        assert_eq!(
+            (b[(0, 0)].fg, b[(0, 0)].bg),
+            (Color::DarkGray, Color::Reset)
+        );
+
+        let mut b = cell(TEXT_DIM, CANVAS, Modifier::empty());
+        finish(&mut b, Depth::Mono);
+        assert!(b[(0, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!((b[(0, 0)].fg, b[(0, 0)].bg), (Color::Reset, Color::Reset));
     }
 }

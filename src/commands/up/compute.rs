@@ -3487,7 +3487,7 @@ pub fn bar(frac: f64, width: usize) -> String {
 
 // ---- colors (sparkDash's bands) ---------------------------------------------
 
-const DIM: Color = Color::Rgb(140, 145, 155);
+const DIM: Color = TEXT_DIM;
 const ACCENT: Color = Color::Cyan;
 
 /// Bars: warning above 60%, danger above 85%.
@@ -3653,22 +3653,28 @@ fn render_cores(f: &mut Frame, area: Rect, cores: &[f64], per_row: usize) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Panel borders: a dim neutral grey, never white.
-pub const BORDER: Color = Color::Rgb(70, 74, 84);
-/// The border of the list that has the keys: a little lighter, still grey.
-pub const BORDER_FOCUS: Color = Color::Rgb(120, 126, 140);
-/// A popup or dropdown stands off the page: a lighter border on its own background.
-pub const RAISED_BORDER: Color = Color::Rgb(95, 100, 112);
-pub const RAISED: Color = Color::Rgb(24, 27, 34);
-/// The row under the cursor: a soft grey fill under bright text.
-pub const SOFT: Color = Color::Rgb(48, 53, 66);
+/// True-black monochrome canvas background (`#000000`).
+pub const CANVAS: Color = Color::Rgb(0, 0, 0);
+/// Crisp secondary monochrome text (`#D4D4D4`).
+pub const TEXT_MUTED: Color = Color::Rgb(212, 212, 212);
+/// Dim neutral grayscale text (`#8A8A8A`).
+pub const TEXT_DIM: Color = Color::Rgb(138, 138, 138);
+/// Panel borders: a dim neutral grey (`#404040`), never white.
+pub const BORDER: Color = Color::Rgb(64, 64, 64);
+/// The border of the list that has the keys: a lighter neutral grey (`#8A8A8A`).
+pub const BORDER_FOCUS: Color = Color::Rgb(138, 138, 138);
+/// A popup or dropdown stands off the page: a lighter neutral border on its own background.
+pub const RAISED_BORDER: Color = Color::Rgb(102, 102, 102);
+pub const RAISED: Color = Color::Rgb(14, 14, 14);
+/// The row under the cursor: a subtle monochrome fill (`#141414`) under bright text.
+pub const SOFT: Color = Color::Rgb(20, 20, 20);
 
 fn panel(title: String) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER))
-        .title(Span::styled(title, Style::default().fg(Color::Gray)))
+        .title(Span::styled(title, Style::default().fg(TEXT_MUTED)))
 }
 
 /// The readings of one machine, as the lines of its two halves. A line a machine
