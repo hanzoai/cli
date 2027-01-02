@@ -8,7 +8,7 @@
 #
 # NO images: the CLI is a binary a person installs, not a container a cluster
 # runs. NO binaries: this repo's binaries are the five-target cross-build in
-# .hanzo/workflows/release-matrix.yml (cargo-zigbuild + a vendored macOS SDK) —
+# .hanzo/workflows/release.yml (cargo-zigbuild + a pinned macOS SDK) —
 # that is genuinely per-repo build logic and it is already correct; the generic
 # Go-shaped lane here cannot produce it. NO deploy: nothing here rolls out.
 #

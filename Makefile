@@ -13,7 +13,6 @@ build:
 test:
 	@sh scripts/test-installer-strict.sh
 	@sh scripts/test-generate-check.sh
-	@sh scripts/test-release-waivers.sh
 	@bash scripts/test-release-publish.sh
 	@cargo build --quiet --features maintainer --bin driftgate --bin genproduct --locked
 	@HANZO_HERMETIC_TEST=1 HANZO_TELEMETRY=0 XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast $(TEST_ARGS)

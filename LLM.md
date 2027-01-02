@@ -123,7 +123,7 @@ The remaining gaps are elsewhere:
   PATH. It now calls THIS installer instead, so there is one download path and
   one asset-naming rule, not two.
 - releases are what installers actually resolve, and they are cut by the
-  `Release Matrix` workflow. A version bump that never becomes a release ships
+  `release` workflow (`scripts/release.sh`). A version bump that never becomes a release ships
   nothing — main can be current while every install path still serves an old
   build. That is not hypothetical: v1.9.13, v1.9.15, v1.9.16 and v1.9.17 were
   all tagged while users were still resolving v1.9.12, so `hanzo dev` was
@@ -133,10 +133,10 @@ The remaining gaps are elsewhere:
   brew served a build answering `hanzo serve` where every other path served
   `hanzo up`. The tap's own gate could not see it: it checks each url against the
   sha256 beside it, which stays green forever on a stale but self-consistent
-  pair. Freshness is a fact about the RELEASE, so the `tap` job in
-  `release-matrix.yml` writes `hanzoai/homebrew-tap` `Formula/hanzo.rb` on every
+  pair. Freshness is a fact about the RELEASE, so
+  `scripts/release.sh` writes `hanzoai/homebrew-tap` `Formula/hanzo.rb` on every
   tag — the version line and four checksums, taken from the `.sha256` sidecars
-  the build already uploaded rather than a second reading of the bytes, and each
+  the build already made rather than a second reading of the bytes, and each
   rewrite READ BACK, because an anchor that stops matching would leave the
   previous release's checksum under the new url and say nothing. Four targets:
   Homebrew has no windows. It pushes the Factory with `FACTORY_TOKEN` and the push
@@ -731,7 +731,7 @@ a capture taken from it could never be re-derived and never be checked.
 - `make verify` — THE DRIFT GATE (`src/bin/driftgate.rs`). The other question: is
   the document still TRUE of the running server, in BOTH directions? It has ONE
   home, `.hanzo/workflows/drift.yml`, carrying all four ways of asking — push, PR,
-  the nightly schedule, a click — plus the same command in the release matrix
+  the nightly schedule, a click — plus the same question in the release
   before an artifact is minted. It is its own JOB, needing only a clone, a compiler
   and the network, because it lived in `hanzo.yml`'s `test:` list first and that
   list runs inside hanzoai/ci's shared lane behind the client step, the KMS login
