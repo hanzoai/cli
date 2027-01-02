@@ -88,18 +88,10 @@ Hanzo IAM (`hanzo.ai`) owns all authentication, tokens, sessions, SSO, recovery,
 Hanzo KMS only for Hanzo service secrets; use approved credential interfaces. Record KMS paths, never values. Never log/commit/expose tokens, private keys, cookies, mnemonics, or passwords. Hash passwords with bcrypt/Argon2 when required. No production secrets in tests or credential copying between users/machines.
 
 ## Source
-For Hanzo repositories, preferred layout: `<HOME>/work/<org>/<repo>` under real org (`hanzoai`, `hanzo-inc`, `luxdao`, `zooai`, `zenlm`, `zap-proto`, etc.). Discover existing checkout; no duplicate clones. Use `git worktree`, preserve authorized relocations/links. Scratch/builds/benchmarks outside source; shared model cache. Read repo `LLM.md`; update in place, untracked. Honor external repos' conventions. Never assume `/home/z`, `/Users/z`, or a specific machine.
+For Hanzo repositories, preferred layout: `<HOME>/work/<org>/<repo>` under real org (`hanzoai`, `luxdao`, `zooai`, `zenlm`, `zap-proto`, etc.). Discover existing checkout; no duplicate clones. Use `git worktree`, preserve authorized relocations/links. Scratch/builds/benchmarks outside source; shared model cache. Read repo `LLM.md`; update in place, untracked. Honor external repos' conventions. Never assume `/home/z`, `/Users/z`, or a specific machine.
 
-## Fleet
-Apply only to authorized Hanzo/Lux/Zoo infrastructure.
-
-Five homes: `<org>/<svc>` source + semver image → `<org>/universe` pinned declarations → `<org>/operator` reconciliation → `<org>/internal` production truth/runbooks → `hanzoai/docs` public usage. No floating cluster tags. Usage→docs; specs→HIPs/Universe; automation→operator; production→internal.
-
-CI: root `hanzo.yml`, Hanzo git fleet; cluster BuildKit runners (`hanzo-build`), platform runner API; CD through `cd.hanzo.ai`; observe/control through platform. Every build and test runs in Hanzo Factory CI, never on a host (not small, not capped, not by a subagent): push the branch over Hanzo ZT (`zap://git.zt/<org>/<repo>`, set up by `hanzo link git`) and open a Factory PR, or run `hanzo build --cloud` / `hanzo test --cloud`. Runs queue and run in parallel; one PR per repo; never cancel or jump another agent's run. Watch with `hanzo factory status` and `hanzo factory runs`. No GitHub builders, no GitHub pushes.
-
-Kubernetes-first, Dockerless UDE: `hanzo up` for developers; approved operator/CI manages clusters. DOKS clusters: `hanzo-k8s`, `lux-k8s`, `zoo-k8s`; approved `hanzoai/ingress`, `static`, `gateway`, not nginx/caddy substitutes. Verify target and authorization.
-
-LAN mesh: `dgx` (GB10) and `evo` (Strix Halo); discover live status. Production traffic may run there. Keep root disk below 85%; no builds or tests on them. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
+## Build & Deploy
+Use each repository's documented CI/CD workflow (`hanzo.yml` / Factory CI) and pinned semver images. Never commit secrets or bypass review/CI gates.
 
 ## Science
 One ledger: `/v1/science`, composed by `/v1/science`. Every build, test, eval and benchmark runs as a managed job and files there, from any agent on any machine, through the same tools: MCP `research`, `hanzo-research dispatch|jobs|ledger|post|sync`, `hanzo science`, `hanzo research`.
@@ -121,7 +113,7 @@ Primary network IDs: `1` main, `2` test, `3` local, `1337` localnet. Sovereign L
 Papers, proofs, audits: LaTeX. HIPs authoritative (including `HIP-1528`); consult current spec before normative changes. `LLM.md` is the only tracked project memory file in every repo (minimal, concise); symlink `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `QWEN.md` → `LLM.md` locally (gitignored, never tracked); no random summaries. Comments describe behavior with spec citations; no boilerplate concealment/confidentiality prose.
 
 ## Multi-Agent Coordination (`hanzo-mcp`) & Factory
-All agents (Claude, Codex, Antigravity, Hanzo) coordinate via **`hanzo-mcp`** (`memory`, `tracker`, `agent`/`inbox`, `think`, `research` ledger) to share state and avoid overlapping branches or runs (`HIP-1528`). All pushes, PRs, issues, reviews, and CI go strictly to **Hanzo Factory** (`git@git.zt` / `https://factory.hanzo.ai`) — never push to GitHub. Internal cloud-API system prompts stay in private `hanzo-inc/*`; OSS (`hanzoai/*`) keeps minimal public prompts only.
+All agents (Claude, Codex, Antigravity, Hanzo) coordinate via **`hanzo-mcp`** (`memory`, `tracker`, `agent`/`inbox`, `think`, `research` ledger) to share state and avoid overlapping branches or runs (`HIP-1528`). All pushes, PRs, issues, reviews, and CI go strictly to **Hanzo Factory** (`git@git.zt` / `https://factory.hanzo.ai`) — never push to GitHub. Keep private deployment prompts out of public OSS repositories.
 
 Browser MCP extension: `hanzoai/extension` canonical. Inspect source and published version; patch releases only for existing 1.x line; never assume publication is current.
 
