@@ -961,7 +961,7 @@ pub(crate) enum AuthCommands {
         #[arg(long, value_name = "TIME")]
         ttl: Option<iam::ttl::Ttl>,
     },
-    /// Git credential helper for factory.hanzo.ai and git.hanzo.ai
+    /// Git credential helper for git.zt (and legacy Factory hosts)
     #[command(name = "git-credential")]
     GitCredential {
         /// Git credential operation (`get`, `store`, or `erase`)

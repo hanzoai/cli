@@ -3,7 +3,7 @@
 # linter check the labels against reality.
 #
 # These are Factory labels. They are advertised by the git-runner pool registered
-# to git.hanzo.ai (hanzo/git-runner-0..9), NOT by an ARC scale set on the hanzoai
+# to git.zt (hanzo/git-runner-0..9), NOT by an ARC scale set on the hanzoai
 # GitHub org — that scale set is gone, and github.com now has zero runners at any
 # level. The pipeline that uses this label lives in `.hanzo/workflows/`.
 self-hosted-runner:

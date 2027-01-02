@@ -729,7 +729,7 @@ fn legacy_chain_error(bin: &Path, detail: &str) -> anyhow::Error {
          Install the unified `hanzod` daemon with:\n  \
            hanzo upgrade hanzod\n\
          Or build and install it from source (hanzoai/node `daemon/`):\n  \
-           cargo install --git https://factory.hanzo.ai/hanzoai/node --locked hanzod --root ~/.hanzo",
+           cargo install --git https://git.zt/hanzoai/node --locked hanzod --root ~/.hanzo",
         bin.display()
     )
 }

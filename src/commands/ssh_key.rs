@@ -2,7 +2,7 @@
 //!
 //! Mirrors `gh ssh-key` (`list`, `add`, `delete`) against the unified
 //! `/v1/git/keys` endpoint on Hanzo Cloud using the active Hanzo IAM Bearer session
-//! (or `HANZO_API_TOKEN`). Nothing calls `git.hanzo.ai` API endpoints.
+//! (or `HANZO_API_TOKEN`). Nothing calls `git.zt` API endpoints.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 # The canonical fleet pipeline, driven by this repo's root hanzo.yml. Every
 # real detail lives there; this file is the trigger set and nothing else.
 #
-# The runners are git.hanzo.ai's. The pool that answers `linux-amd64` is
+# The runners are git.zt's. The pool that answers `linux-amd64` is
 # registered there; github.com has none at any level, so a job github.com picks
 # up simply queues. Hanzo Git reads BOTH `.hanzo/workflows` and
 # `.github/workflows`, and GitHub reads only `.github/workflows` — so a file

@@ -2169,18 +2169,18 @@ mod tests {
             id: 1,
             org: "hanzoai".into(),
             repo: "cli".into(),
-            url: "https://factory.hanzo.ai/hanzoai/cli/actions/runs/1".into(),
+            url: "https://git.zt/hanzoai/cli/actions/runs/1".into(),
             ..Default::default()
         });
         assert_eq!(
             good.url().as_deref(),
-            Some("https://factory.hanzo.ai/hanzoai/cli/actions/runs/1")
+            Some("https://git.zt/hanzoai/cli/actions/runs/1")
         );
         for bad in [
             "javascript:alert(1)",
             "file:///etc/passwd",
-            "https://factory.hanzo.ai/hanzoai/cli actions/1",
-            "https://factory.hanzo.ai/hanzoai/cli\nfoo",
+            "https://git.zt/hanzoai/cli actions/1",
+            "https://git.zt/hanzoai/cli\nfoo",
         ] {
             let s = Subject::Factory(FactoryRun {
                 id: 1,

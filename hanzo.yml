@@ -12,7 +12,7 @@
 # that is genuinely per-repo build logic and it is already correct; the generic
 # Go-shaped lane here cannot produce it. NO deploy: nothing here rolls out.
 #
-# That path is `.hanzo/`, not `.github/`: the runners belong to git.hanzo.ai and
+# That path is `.hanzo/`, not `.github/`: the runners belong to git.zt and
 # github.com has none, so a pipeline under `.github/` queues forever instead of
 # building. Both CI files in this repo live under `.hanzo/workflows/` for that
 # one reason.

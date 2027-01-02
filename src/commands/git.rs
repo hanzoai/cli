@@ -931,7 +931,7 @@ pub(crate) fn resolve_repo_name(
 /// Extract the repository name from any git remote URL:
 /// - `zap://git.zt/hanzoai/cli.git`
 /// - `git@git.zt:hanzoai/cli.git`
-/// - `https://factory.hanzo.ai/hanzoai/cli.git`
+/// - `https://git.zt/hanzoai/cli.git`
 /// - `https://api.hanzo.ai/v1/git/hanzoai/project/cli.git`
 pub(crate) fn parse_repo_from_remote_url(remote: &str) -> Result<String> {
     let trimmed = remote.trim();
@@ -1242,6 +1242,7 @@ mod tests {
     fn parse_repo_from_all_remote_url_forms() {
         for (url, expected) in [
             ("git@git.zt:hanzoai/cli.git", "cli"),
+            ("https://git.zt/hanzoai/engine.git", "engine"),
             ("git@git.hanzo.ai:hanzoai/cli", "cli"),
             ("https://factory.hanzo.ai/hanzoai/engine.git", "engine"),
             ("https://api.hanzo.ai/v1/git/hanzoai/proj/widgets.git", "widgets"),
@@ -1254,6 +1255,7 @@ mod tests {
             );
         }
         assert!(parse_repo_from_remote_url("").is_err());
+        assert!(parse_repo_from_remote_url("https://git.zt").is_err());
         assert!(parse_repo_from_remote_url("https://factory.hanzo.ai").is_err());
         assert!(parse_repo_from_remote_url("git@git.zt:hanzoai/..").is_err());
     }

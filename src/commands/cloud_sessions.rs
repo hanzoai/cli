@@ -582,11 +582,15 @@ fn git(args: &[&str]) -> Result<String> {
 fn repository(remote: &str) -> Result<String> {
     let value = if let Some(path) = remote.strip_prefix("git@github.com:") {
         format!("github.com/{path}")
-    } else if let Some(path) = remote.strip_prefix("git@git.hanzo.ai:") {
+    } else if let Some(path) = remote
+        .strip_prefix("git@git.zt:")
+        .or_else(|| remote.strip_prefix("git@git.hanzo.zt:"))
+        .or_else(|| remote.strip_prefix("git@git.hanzo.ai:"))
+    {
         path.to_owned()
     } else {
         let url = reqwest::Url::parse(remote)
-            .context("origin must be on GitHub or git.hanzo.ai; use --repo")?;
+            .context("origin must be on GitHub or git.zt; use --repo")?;
         if !url.username().is_empty() && !(url.scheme() == "ssh" && url.username() == "git")
             || url.password().is_some()
         {
@@ -594,10 +598,10 @@ fn repository(remote: &str) -> Result<String> {
         }
         match url.host_str() {
             Some("github.com") => format!("github.com{}", url.path()),
-            Some("git.hanzo.ai" | "git.zt") => url.path().trim_start_matches('/').to_owned(),
-            _ => bail!(
-                "origin is not on GitHub or git.hanzo.ai; use --repo with a supported repository"
-            ),
+            Some("git.zt" | "git.hanzo.zt" | "git.hanzo.ai" | "factory.hanzo.ai") => {
+                url.path().trim_start_matches('/').to_owned()
+            }
+            _ => bail!("origin is not on GitHub or git.zt; use --repo with a supported repository"),
         }
     };
     let value = value.trim_end_matches('/').trim_end_matches(".git");
@@ -698,6 +702,11 @@ mod tests {
             assert_eq!(repository(input).unwrap(), "github.com/acme/app");
         }
         assert_eq!(repository("zap://git.zt/acme/app.git").unwrap(), "acme/app");
+        assert_eq!(repository("git@git.zt:acme/app.git").unwrap(), "acme/app");
+        assert_eq!(
+            repository("https://git.zt/acme/app.git").unwrap(),
+            "acme/app"
+        );
         assert_eq!(
             repository("git@git.hanzo.ai:acme/app.git").unwrap(),
             "acme/app"

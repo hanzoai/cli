@@ -1,7 +1,7 @@
 //! Loopback-only `.zt` HTTP CONNECT & direct HTTP proxy (`hanzo link browser`).
 //!
 //! Allows Chrome, Firefox, Safari, and the Hanzo Browser Extension to resolve
-//! and connect to `https://git.zt`, `https://git.hanzo.zt`, `https://sql.zt`,
+//! and connect to `https://git.zt`, `https://sql.zt`,
 //! `https://o11y.zt`, and any unpublished private `<service>.zt` over the
 //! native Hanzo ZT fabric without exposing a general-purpose proxy.
 //!

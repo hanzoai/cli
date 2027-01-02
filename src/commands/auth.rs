@@ -125,11 +125,11 @@ pub async fn token(cfg: &mut Config, brand: &str, ttl: Option<Ttl>) -> Result<()
 }
 
 /// Hosts whose HTTPS git `hanzo auth git-credential` answers for.
-const GIT_HOSTS: &[&str] = &["factory.hanzo.ai", "git.hanzo.ai"];
+const GIT_HOSTS: &[&str] = &["git.zt", "factory.hanzo.ai", "git.hanzo.ai"];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GitCredentialOp {
-    /// Emit credentials for factory.hanzo.ai or git.hanzo.ai
+    /// Emit credentials for git.zt (or legacy Factory hosts)
     Get,
     /// No-op (the token is never written to disk)
     Store,
@@ -1258,6 +1258,10 @@ mod tests {
     #[test]
     fn git_credential_answers_only_https_factory_hosts() {
         let asks = |input: &str| asks_for_factory(std::io::Cursor::new(input.to_string())).unwrap();
+        assert!(asks("protocol=https\nhost=git.zt\n\n"));
+        assert!(asks("protocol=https\nhost=GIT.ZT\n"));
+        assert!(!asks("protocol=http\nhost=git.zt\n\n"));
+        assert!(!asks("protocol=https\nhost=git.zt.evil.com\n\n"));
         assert!(asks("protocol=https\nhost=factory.hanzo.ai\n\n"));
         assert!(asks("protocol=https\nhost=GIT.HANZO.AI\n"));
         assert!(!asks("protocol=http\nhost=factory.hanzo.ai\n\n"));

@@ -82,7 +82,7 @@ pub(crate) const CLOUD_HTTPS_NODE_PORT: u16 = 30443;
 pub(crate) const LOCAL_HTTPS_PORT: u16 = 36943;
 pub(crate) const LOCAL_DNS_PORT: u16 = 36953;
 
-/// Default OSS Cloud image (`git@git.hanzo.zt:hanzoai/cloud.git`).
+/// Default OSS Cloud image (`git@git.zt:hanzoai/cloud.git`).
 pub const CLOUD: &str = "ghcr.io/hanzoai/cloud:latest";
 /// Canonical Hanzo-owned OCI registry image (`cli#57`).
 pub const CLOUD_OCI: &str = "oci.hanzo.ai/hanzoai/cloud:latest";

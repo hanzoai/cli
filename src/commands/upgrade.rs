@@ -3802,7 +3802,7 @@ unavailable_rows() {
     cat <<'ROWS'
 desktop|no standalone desktop release is published yet
 engine|the engine is built into hanzod; install hanzod
-bot|source is at git@git.hanzo.zt:hanzoai/bot.git; its current release has no prebuilt binaries
+bot|source is at git@git.zt:hanzoai/bot.git; its current release has no prebuilt binaries
 ROWS
 }
 ";

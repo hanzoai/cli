@@ -141,11 +141,11 @@ The remaining gaps are elsewhere:
   previous release's checksum under the new url and say nothing. Four targets:
   Homebrew has no windows. It pushes the Factory with `FACTORY_TOKEN` and the push
   mirror carries it to github, where `brew tap` clones — the first run wrote
-  github directly and left git.hanzo.ai a commit behind, with the mirror aimed at
+  github directly and left git.zt a commit behind, with the mirror aimed at
   a github main it no longer contained.
 
 **CI runs on the Factory. This is the whole story, and both halves bit us.**
-- `runs-on: hanzo-build-linux-amd64` is a **git.hanzo.ai** label, advertised by
+- `runs-on: hanzo-build-linux-amd64` is a **git.zt** label, advertised by
   the `git-runner-0..9` pool (28 labels, every one mapping to
   `docker://catthehacker/ubuntu:act-24.04`). **github.com has zero runners** at
   org or repo level — the ARC scale set that once served this label is gone,
@@ -159,7 +159,7 @@ The remaining gaps are elsewhere:
   and fails LAST — after checkout, the tag check, Zig, cargo-zigbuild, the macOS
   SDK, the test gate and all five cross-builds have passed. The only symptom is
   `could not create or find release <tag>`. Use `secrets.GH_PAT` (org secret at
-  git.hanzo.ai/hanzoai; repo-level secrets are empty and org secrets inherit).
+  git.zt/hanzoai; repo-level secrets are empty and org secrets inherit).
 - The split to keep straight: **BUILD is the Factory's, DISTRIBUTION is GitHub's.**
   hanzo.sh resolves `api.github.com/repos/hanzoai/cli/releases/latest`, so assets
   must land on GitHub Releases no matter where they were compiled. That crossing
@@ -558,7 +558,7 @@ carries a `requestId`, which a cloud session start and every operation that decl
 **Git to the Factory** is `zap://git.zt/<org>/<repo>` (`commands/remote.rs`, the
 `git-remote-zap` helper; also `hanzo git-remote-zap`). `hanzo link` links the helper
 beside `hanzo` and, given the mesh mTLS bundle, adds `url."zap://git.zt/".insteadOf` for `git@git.zt:`,
-`git@git.hanzo.ai:`, `https://git.hanzo.ai/` and `https://factory.hanzo.ai/`, unsets a
+`https://git.zt/`, and legacy Factory aliases (`git@git.hanzo.zt:`, `git@git.hanzo.ai:`, `https://git.hanzo.ai/`, `https://factory.hanzo.ai/`), unsets a
 `core.sshCommand` naming `git-ssh`, and keeps Hanzo ZT's SOCKS5 up on `127.0.0.1:1085`.
 
 The helper dials `git.hanzo.zt:9653` through it, requires a certificate naming
@@ -568,8 +568,8 @@ The helper dials `git.hanzo.zt:9653` through it, requires a certificate naming
 whose payload is the repository and the IAM token, each behind a `u16` LE length, then
 carries git in `StreamFrame`s (0x84; DATA 1, END 2, CANCEL 4).
 
-`auth git-credential` answers HTTPS git for `factory.hanzo.ai` and
-`git.hanzo.ai` with the IAM access token.
+`auth git-credential` answers HTTPS git for `git.zt` (and legacy
+`factory.hanzo.ai` / `git.hanzo.ai`) with the IAM access token.
 
 Hanzo ZT is the network: hanzozt/zt, an OpenZiti fork — not ZeroTier, not WireGuard.
 Controller `https://zt-api.hanzo.ai`, router `edge.zt.hanzo.ai:3022`. `hanzo net` is
@@ -993,7 +993,7 @@ and why.
   ref `.spec-lock` already names.
 
   What MOVES the ref is one step in `.hanzo/workflows/drift.yml`: read hanzoai/
-  cloud's main off git.hanzo.ai, fetch the document at that COMMIT, write the lock,
+  cloud's main off git.zt, fetch the document at that COMMIT, write the lock,
   regenerate, re-capture the evidence, commit to main. It runs even when
   `live-check` failed, because production having moved is exactly when the pin
   wants moving.
@@ -1995,7 +1995,7 @@ an earlier version wrote are never rewritten (`commands/manifest.rs`,
 - **Data**: 1 DB per service (`<service>.db` SQLite OSS <-> `<service>` Postgres DB on shared `hanzo-sql`) + `org_id` + fail-closed RLS; zero `s_<52>` schemas except lazy-only `base`; heavy append-only data in `hanzo-datastore` + `s3`.
 - **Transport**: unified Pure-PQ mTLS 1.3 ZAP `:9999` (`zap://<host>.zt`) + local UDS; zero HTTP consensus or legacy ports; optional external JSON-RPC only (`127.0.0.1:3690` `hanzod`, `:9630` `luxd`, `:2000` `zood`).
 - **Coordination**: multi-agent state and runs go through `hanzo-mcp` (`memory`, `tracker`, `agent`/`inbox`, `think`, `research` ledger).
-- **Git & CI**: pushes, PRs, issues, reviews, and CI live strictly on Hanzo Factory (`git@git.zt` / `https://factory.hanzo.ai`) — zero GitHub pushes, zero host builds.
+- **Git & CI**: pushes, PRs, issues, reviews, and CI live strictly on Hanzo Factory (`git@git.zt` / `https://git.zt`) — zero GitHub pushes, zero host builds.
 - **Project memory**: `LLM.md` is the only tracked agent doc; keep `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `QWEN.md` as local gitignored symlinks to `LLM.md`.
 
 ## msg and jobs (2027-01-01)

@@ -886,7 +886,7 @@ pub(crate) fn parse_factory_runs(body: &Value) -> Result<Vec<FactoryRun>, String
             .or_else(|| {
                 if !org.is_empty() && !repo.is_empty() && id > 0 {
                     let candidate = format!(
-                        "https://factory.hanzo.ai/{}/{}/actions/runs/{id}",
+                        "https://git.zt/{}/{}/actions/runs/{id}",
                         enc(&org),
                         enc(&repo)
                     );
@@ -1530,13 +1530,13 @@ mod tests {
         };
         assert_eq!(run.short_sha(), "12345🔥a");
 
-        assert!(validated_http_url("https://factory.hanzo.ai/hanzoai/cli/actions/runs/1").is_some());
+        assert!(validated_http_url("https://git.zt/hanzoai/cli/actions/runs/1").is_some());
         for bad in [
             "",
             "javascript:alert(1)",
             "file:///etc/passwd",
-            "https://factory.hanzo.ai/a b",
-            "https://factory.hanzo.ai/org/repo\ninjected",
+            "https://git.zt/a b",
+            "https://git.zt/org/repo\ninjected",
             "https:///no-host",
         ] {
             assert!(validated_http_url(bad).is_none(), "accepted bad url {bad:?}");
@@ -1550,7 +1550,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed[0].url,
-            "https://factory.hanzo.ai/hanzo%20ai/my%20repo/actions/runs/9"
+            "https://git.zt/hanzo%20ai/my%20repo/actions/runs/9"
         );
     }
 
@@ -1596,7 +1596,7 @@ mod tests {
         assert_eq!(snap.runs[0].id, 77);
         assert_eq!(
             snap.runs[0].url,
-            "https://factory.hanzo.ai/hanzoai/cli/actions/runs/77"
+            "https://git.zt/hanzoai/cli/actions/runs/77"
         );
         assert!(snap.runners_fault.is_some());
         let _ = srv.await;

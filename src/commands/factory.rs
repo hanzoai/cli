@@ -1,4 +1,4 @@
-//! `hanzo factory` — the Hanzo Factory (git.hanzo.ai) as one noun: its runners,
+//! `hanzo factory` — the Hanzo Factory (git.zt) as one noun: its runners,
 //! its queue, its runs, and the images it builds.
 //!
 //! Every verb is a route cloud already serves, sent as the person signed in

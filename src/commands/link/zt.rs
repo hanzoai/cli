@@ -420,7 +420,7 @@ async fn install(dest: &std::path::Path) -> Result<PathBuf> {
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         anyhow!(
             "no zt build for {}-{}. Get one from https://hanzo.sh/releases/hanzozt/zt \
-             (or build from git@git.hanzo.zt:hanzozt/zt.git) and put it on PATH",
+             (or build from git@git.zt:hanzozt/zt.git) and put it on PATH",
             std::env::consts::OS,
             std::env::consts::ARCH
         )

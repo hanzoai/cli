@@ -762,7 +762,7 @@ impl App {
                     },
                     NetworkLogEntry {
                         date: "30 Mar, 19:54:15".into(),
-                        host: "git.hanzo.ai".into(),
+                        host: "git.zt".into(),
                         hits: 5,
                         status: NetworkStatus::Allowed,
                     },

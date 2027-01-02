@@ -113,7 +113,7 @@ Primary network IDs: `1` main, `2` test, `3` local, `1337` localnet. Sovereign L
 Papers, proofs, audits: LaTeX. HIPs authoritative (including `HIP-1528`); consult current spec before normative changes. `LLM.md` is the only tracked project memory file in every repo (minimal, concise); symlink `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `QWEN.md` → `LLM.md` locally (gitignored, never tracked); no random summaries. Comments describe behavior with spec citations; no boilerplate concealment/confidentiality prose.
 
 ## Multi-Agent Coordination (`hanzo-mcp`) & Factory
-All agents (Claude, Codex, Antigravity, Hanzo) coordinate via **`hanzo-mcp`** (`memory`, `tracker`, `agent`/`inbox`, `think`, `research` ledger) to share state and avoid overlapping branches or runs (`HIP-1528`). All pushes, PRs, issues, reviews, and CI go strictly to **Hanzo Factory** (`git@git.zt` / `https://factory.hanzo.ai`) — never push to GitHub. Keep private deployment prompts out of public OSS repositories.
+All agents (Claude, Codex, Antigravity, Hanzo) coordinate via **`hanzo-mcp`** (`memory`, `tracker`, `agent`/`inbox`, `think`, `research` ledger) to share state and avoid overlapping branches or runs (`HIP-1528`). All pushes, PRs, issues, reviews, and CI go strictly to **Hanzo Factory** (`git@git.zt` / `https://git.zt`) — never push to GitHub. Keep private deployment prompts out of public OSS repositories.
 
 Browser MCP extension: `hanzoai/extension` canonical. Inspect source and published version; patch releases only for existing 1.x line; never assume publication is current.
 

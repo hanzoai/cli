@@ -3428,7 +3428,7 @@ mod tests {
             verdict: "in_progress".into(),
             title: "console complete".into(),
             actor: "z".into(),
-            url: "https://factory.hanzo.ai/hanzoai/cli/actions/runs/142".into(),
+            url: "https://git.zt/hanzoai/cli/actions/runs/142".into(),
             started_at: "2027-01-02T01:00:00Z".into(),
             ended_at: String::new(),
         };

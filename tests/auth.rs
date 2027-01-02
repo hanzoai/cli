@@ -647,10 +647,10 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
 fn git_credential_helper_filters_hosts_and_reports_unsigned_cleanly() {
     let home = Home::new();
 
-    // Not signed in on factory.hanzo.ai -> empty stdout, exact stderr, exit 1
+    // Not signed in on git.zt -> empty stdout, exact stderr, exit 1
     let unsigned = hanzo(&home)
         .args(["auth", "git-credential", "get"])
-        .write_stdin("protocol=https\nhost=factory.hanzo.ai\n\n")
+        .write_stdin("protocol=https\nhost=git.zt\n\n")
         .output()
         .unwrap();
     assert!(!unsigned.status.success());
@@ -668,11 +668,11 @@ fn git_credential_helper_filters_hosts_and_reports_unsigned_cleanly() {
     assert!(other.stdout.is_empty());
     assert!(other.stderr.is_empty());
 
-    // Signed in -> answers factory.hanzo.ai and git.hanzo.ai, ignores others, no-ops store/erase
+    // Signed in -> answers git.zt and legacy Factory hosts, ignores others, no-ops store/erase
     let tok = jwt("hanzo", "z", Some("z@hanzo.ai"));
     sign_in(&home, &tok);
 
-    for host in ["factory.hanzo.ai", "git.hanzo.ai"] {
+    for host in ["git.zt", "factory.hanzo.ai", "git.hanzo.ai"] {
         let out = hanzo(&home)
             .args(["auth", "git-credential", "get"])
             .write_stdin(format!("protocol=https\nhost={host}\n\n"))
