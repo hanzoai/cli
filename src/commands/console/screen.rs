@@ -16,8 +16,8 @@ use super::providers::cloud::{AgentRow, FactoryRun, FactorySnapshot};
 use super::providers::kubernetes::{ClusterHealth, KubeProvider, ResourceKind, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
 use crate::commands::up::compute::{
-    self, Board, Cloud, Drag, ModelRow, Pane, Unit, BORDER, CANVAS, RAISED, RAISED_BORDER, SOFT,
-    TEXT_DIM, TEXT_MUTED,
+    self, Board, Cloud, Drag, FleetModelRow, Pane, Unit, BORDER, CANVAS, RAISED, RAISED_BORDER,
+    SOFT, TEXT_DIM, TEXT_MUTED,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -37,8 +37,10 @@ pub(super) struct View<'a> {
     pub board: &'a Board,
     pub rows: &'a [&'a ResourceRow],
     pub svc: &'a [&'a UnifiedWorkload],
-    pub models: &'a [ModelRow],
+    pub models: &'a [FleetModelRow],
     pub agents: &'a [&'a AgentRow],
+    /// Source reachability & coverage line for the Global Agent View.
+    pub agents_banner: &'a str,
     pub factory: &'a [&'a FactoryRun],
     pub factory_meta: &'a FactorySnapshot,
     pub census: &'a CensusSnapshot,
@@ -98,9 +100,19 @@ pub(super) struct Header {
     /// What the cloud says about the account, left of the account's own item.
     pub auth: Rect,
     pub tabs: Vec<(ViewTab, Rect)>,
+    /// True when the terminal is too narrow for full 10-tab titles and uses compact labels.
+    pub compact_tabs: bool,
 }
 
 const TITLE: &str = " hanzo console ";
+
+fn tab_label(tab: ViewTab, compact: bool) -> &'static str {
+    if compact {
+        tab.compact_title()
+    } else {
+        tab.title()
+    }
+}
 
 pub(super) fn header(
     area: Rect,
@@ -141,14 +153,25 @@ pub(super) fn header(
         label: "account",
         value: signed.to_string(),
     });
+    let full_tab_width: u16 = ViewTab::ALL
+        .iter()
+        .map(|t| t.title().chars().count() as u16 + 2)
+        .sum();
+    let compact_tabs = area.width < full_tab_width;
     let mut tabs = Vec::new();
     let mut x = area.x;
     for tab in ViewTab::ALL {
-        let w = tab.title().chars().count() as u16 + 2;
+        let label = tab_label(tab, compact_tabs);
+        let w = label.chars().count() as u16 + 2;
         tabs.push((tab, Rect::new(x, area.y + 1, w, 1).intersection(area)));
         x += w;
     }
-    Header { chips, auth, tabs }
+    Header {
+        chips,
+        auth,
+        tabs,
+        compact_tabs,
+    }
 }
 
 /// A count of characters as columns, never more than a terminal can have.
@@ -626,10 +649,11 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, v: &View) {
     }
     // The active view is bold white; the others are dim. Nothing is filled or underlined.
     for (tab, r) in h.tabs {
+        let label = tab_label(tab, h.compact_tabs);
         let title = if tab == ui.tab {
-            Span::styled(tab.title(), white.add_modifier(Modifier::BOLD))
+            Span::styled(label, white.add_modifier(Modifier::BOLD))
         } else {
-            Span::styled(tab.title(), dim())
+            Span::styled(label, dim())
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![Span::raw(" "), title, Span::raw(" ")])),
@@ -747,20 +771,28 @@ fn draw_cluster(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
             .style(style)
         })
         .collect();
-    let scoped = matches!(
-        v.kind,
-        ResourceKind::Pods | ResourceKind::Nodes | ResourceKind::Events
-    );
+    let global_workloads = ui.tab == ViewTab::Workloads;
+    let scoped = !global_workloads
+        && matches!(
+            v.kind,
+            ResourceKind::Pods | ResourceKind::Nodes | ResourceKind::Events
+        );
     let who = if scoped { v.machine } else { None };
+    let scope_tag = if global_workloads {
+        " · all machines".to_string()
+    } else {
+        on(who)
+    };
     let title = format!(
         " {}({}) [{}]{}{} ",
         v.kind.title(),
         v.ns.unwrap_or("all"),
         v.rows.len(),
-        on(who),
+        scope_tag,
         lens::tag(v.lens, v.slice),
     );
     let empty = nothing(v.lens, v.slice, who, Some(v.kube));
+    let machine_col = if global_workloads { "MACHINE" } else { "NODE/IP" };
     table(
         f,
         area,
@@ -771,7 +803,7 @@ fn draw_cluster(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
             "READY",
             "STATUS",
             "RESTARTS",
-            "NODE/IP",
+            machine_col,
             "AGE",
             "DETAIL",
         ],
@@ -854,87 +886,156 @@ fn draw_models(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
     let rows: Vec<Row> = v
         .models
         .iter()
-        .map(|m| {
-            let rate = v.machine.and_then(|u| u.rate(&m.id));
-            let (state, color) = match (m.loaded, rate) {
+        .map(|fm| {
+            let m = &fm.model;
+            let (state, color) = match (m.loaded, fm.rate_tps) {
                 (true, Some(d)) => (format!("● {} tok/s", compute::tokens(d)), Color::Green),
-                (true, None) => ("● idle".to_string(), Color::Green),
+                (true, None) => ("● loaded".to_string(), Color::Green),
                 (false, _) => ("○ on disk".to_string(), Color::DarkGray),
             };
             Row::new([
+                Cell::from(if fm.machine.is_empty() {
+                    "—"
+                } else {
+                    fm.machine.as_str()
+                })
+                .style(Style::default().fg(Color::White)),
                 name_cell(&m.id, false, &q, Style::default().fg(Color::Gray)),
                 Cell::from(state).style(Style::default().fg(color)),
-                Cell::from(m.port.map(|p| format!(":{p}")).unwrap_or_default()),
-                Cell::from(m.size_gib.map(|g| format!("{g:.1}G")).unwrap_or_default()),
+                Cell::from(
+                    m.port
+                        .map(|p| format!(":{p}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
+                Cell::from(
+                    m.size_gib
+                        .map(|g| format!("{g:.1}G"))
+                        .unwrap_or_else(|| "—".to_string()),
+                ),
             ])
         })
         .collect();
-    let loaded = v.models.iter().filter(|m| m.loaded).count();
+    let loaded = v.models.iter().filter(|fm| fm.model.loaded).count();
+    let avail = v.models.len().saturating_sub(loaded);
+    let (_, reporting_machines, total_machines) = v.board.fleet_models();
+    let unreported = total_machines.saturating_sub(reporting_machines);
     let title = format!(
-        " Models{} · {loaded} loaded · {} total{} ",
-        on(v.machine),
-        v.models.len(),
+        " Models · {loaded} loaded · {avail} available across {reporting_machines}/{total_machines} machines{} ",
         lens::tag(v.lens, v.slice),
     );
-    let empty = nothing(v.lens, v.slice, v.machine, None);
-    table(
-        f,
-        area,
-        title,
-        &["MODEL", "STATE", "PORT", "SIZE"],
-        &[
-            Constraint::Length(36),
+    let empty = if v.lens.narrows() {
+        "no match — Esc clears the filter".to_string()
+    } else {
+        format!("no models reported across {total_machines} machine(s)")
+    };
+    let mut block = framed(title);
+    if unreported > 0 {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {unreported} machine(s) report no model telemetry "),
+            dim(),
+        )));
+    }
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" {empty}"), dim())).block(block),
+            area,
+        );
+        return;
+    }
+    let t = Table::new(
+        rows,
+        vec![
+            Constraint::Length(14),
+            Constraint::Min(28),
             Constraint::Length(16),
             Constraint::Length(8),
             Constraint::Length(9),
         ],
-        rows,
-        &mut ui.table,
-        empty,
-    );
+    )
+    .header(Row::new(["MACHINE", "MODEL", "STATE", "PORT", "SIZE"]).style(heading()))
+    .row_highlight_style(Style::default().bg(SOFT).add_modifier(Modifier::BOLD))
+    .highlight_symbol("▶ ")
+    .block(block);
+    f.render_stateful_widget(t, area, &mut ui.table);
 }
 
 fn draw_agents(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
     let q = Query::new(&v.lens.query);
-    let mut agent_count = 0usize;
-    let mut gpu_count = 0usize;
+    let mut local_count = 0usize;
+    let mut cloud_count = 0usize;
     let rows: Vec<Row> = v
         .agents
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            match row {
-                AgentRow::Agent(_) => agent_count += 1,
-                AgentRow::GpuRun(_) => gpu_count += 1,
-            }
             let done = v.slice.done.get(i).copied().unwrap_or(false);
             let st_low = row.status_display().trim().to_ascii_lowercase();
+            let is_stale = matches!(row, AgentRow::Agent(s) if s.stale)
+                || matches!(row, AgentRow::GpuRun(r) if r.stale);
             let style = Style::default().fg(if done {
                 Color::DarkGray
             } else if row.is_unhealthy() {
                 Color::Red
+            } else if is_stale {
+                Color::Yellow
             } else if matches!(st_low.as_str(), "running" | "active") {
                 Color::Green
-            } else if matches!(st_low.as_str(), "queued" | "pending" | "starting") {
+            } else if matches!(
+                st_low.as_str(),
+                "waiting" | "paused" | "queued" | "pending" | "starting" | "stale"
+            ) {
                 Color::Yellow
             } else {
                 Color::Gray
             });
-            let host = row.host_display();
-            let acct = row.account_display();
-            Row::new([
-                Cell::from(row.kind_label()),
-                name_cell(&row.short_name(), done, &q, style),
-                Cell::from(if host.is_empty() { "—" } else { host }),
-                Cell::from(if acct.is_empty() { "—" } else { acct }),
-                Cell::from(if done { "done" } else { row.status_display() }),
-                Cell::from(row.detail_summary()),
-            ])
-            .style(style)
+            match row {
+                AgentRow::Agent(s) => {
+                    if s.local {
+                        local_count += 1;
+                    } else {
+                        cloud_count += 1;
+                    }
+                    let label = format!("{} {}{}", s.status_glyph(), s.tree_prefix, s.agent);
+                    let machine = if s.host.is_empty() { "—" } else { s.host.as_str() };
+                    let status = if done {
+                        "done"
+                    } else if s.stale {
+                        "stale"
+                    } else if s.status.is_empty() {
+                        "unknown"
+                    } else {
+                        s.status.as_str()
+                    };
+                    let gpu = if s.gpu.is_empty() { "—" } else { s.gpu.as_str() };
+                    Row::new([
+                        name_cell(&label, done, &q, style),
+                        Cell::from(machine),
+                        Cell::from(status),
+                        Cell::from(gpu),
+                        Cell::from(s.activity_summary()),
+                        Cell::from(s.updated_age()),
+                    ])
+                    .style(style)
+                }
+                AgentRow::GpuRun(r) => {
+                    cloud_count += 1;
+                    let host = if r.host.is_empty() { "—" } else { r.host.as_str() };
+                    let gpu = if r.gpu.is_empty() { "—" } else { r.gpu.as_str() };
+                    Row::new([
+                        name_cell(&r.short_name(), done, &q, style),
+                        Cell::from(host),
+                        Cell::from(if done { "done" } else { r.status.as_str() }),
+                        Cell::from(gpu),
+                        Cell::from(row.detail_summary()),
+                        Cell::from("—"),
+                    ])
+                    .style(style)
+                }
+            }
         })
         .collect();
     let title = format!(
-        " Agents & GPU Jobs [{}] · {agent_count} agents · {gpu_count} gpu jobs{} ",
+        " Agents [{}] · {local_count} local · {cloud_count} cloud{} ",
         v.agents.len(),
         lens::tag(v.lens, v.slice),
     );
@@ -942,26 +1043,43 @@ fn draw_agents(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
         "no match — Esc clears the filter".into()
     } else if v.slice.hidden > 0 {
         format!("{} finished hidden — t shows them", v.slice.hidden)
+    } else if !v.agents_banner.is_empty() {
+        format!("no coding agents detected · {}", v.agents_banner)
     } else {
-        "no coding agents or managed GPU jobs reported".into()
+        "no coding agents detected".into()
     };
-    table(
-        f,
-        area,
-        title,
-        &["KIND", "AGENT / JOB", "HOST / GPU", "ACCOUNT", "STATUS", "DETAIL"],
-        &[
-            Constraint::Length(9),
-            Constraint::Length(32),
-            Constraint::Length(14),
-            Constraint::Length(14),
-            Constraint::Length(12),
-            Constraint::Min(20),
-        ],
+    let mut block = framed(title);
+    if !v.agents_banner.is_empty() {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {} ", v.agents_banner),
+            dim(),
+        )));
+    }
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" {empty}"), dim())).block(block),
+            area,
+        );
+        return;
+    }
+    let t = Table::new(
         rows,
-        &mut ui.table,
-        empty,
-    );
+        vec![
+            Constraint::Length(22),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(16),
+            Constraint::Min(20),
+            Constraint::Length(8),
+        ],
+    )
+    .header(
+        Row::new(["AGENT", "MACHINE", "STATUS", "GPU", "ACTIVITY", "UPDATED"]).style(heading()),
+    )
+    .row_highlight_style(Style::default().bg(SOFT).add_modifier(Modifier::BOLD))
+    .highlight_symbol("▶ ")
+    .block(block);
+    f.render_stateful_widget(t, area, &mut ui.table);
 }
 
 fn draw_factory(f: &mut Frame, area: Rect, ui: &mut Ui, v: &View) {
@@ -1044,10 +1162,7 @@ fn found(ui: &Ui, v: &View) -> (usize, usize) {
     let s = match ui.tab {
         ViewTab::Machines => match v.board.pane {
             Pane::Machines => v.board.slice_units(&v.board.units()),
-            Pane::Models => v
-                .machine
-                .map(|u| v.board.slice_models(u).1)
-                .unwrap_or_default(),
+            Pane::Agents => v.board.slice_agents().1,
             Pane::Workloads => v.board.slice_work(v.machine).1,
         },
         _ => v.slice.clone(),
@@ -1442,13 +1557,14 @@ mod tests {
     use super::super::input::{lens_ref, pick_for, Names, PickKey};
     use super::super::keys::{Resolved, Scope};
     use super::super::lens::narrow;
+    use super::super::providers::cloud::AgentSession;
     use super::super::palette::{Entry, Pal};
     use super::*;
     use crate::commands::console::providers::kubernetes::ResourceKind;
     use crate::commands::console::providers::workloads::CensusSnapshot;
     use crate::commands::up::compute::tests::light;
     use crate::commands::up::compute::{
-        Linked, Target as Registered, TopRow, Update, BORDER_FOCUS,
+        Linked, ModelRow, Target as Registered, TopRow, Update, BORDER_FOCUS,
     };
     use crate::config::ConsoleLayout;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1554,7 +1670,10 @@ mod tests {
             name: name.into(),
             kind: "Pod".into(),
             host: host.into(),
+            gpu: String::new(),
             status: "Running (1/1)".into(),
+            account: String::new(),
+            stale: false,
             cpu,
             mem: 1.0,
             bad: false,
@@ -1564,6 +1683,32 @@ mod tests {
             work("hanzo/sql-0", "dbc", 2.0),
             work("hanzo/other-0", "dgx", 1.0),
         ]);
+        b.set_agents(vec![
+            AgentRow::Agent(AgentSession {
+                id: "local:agy:1".into(),
+                agent: "agy".into(),
+                host: "isis".into(),
+                gpu: "M3 Max".into(),
+                status: "running".into(),
+                local: true,
+                ..Default::default()
+            }),
+            AgentRow::Agent(AgentSession {
+                id: "s_claude".into(),
+                agent: "claude".into(),
+                host: "dgx".into(),
+                gpu: "GB10 4%".into(),
+                status: "running".into(),
+                ..Default::default()
+            }),
+            AgentRow::Agent(AgentSession {
+                id: "tgt_grok".into(),
+                agent: "Grokbot".into(),
+                host: "grok-bot-vm".into(),
+                status: "running".into(),
+                ..Default::default()
+            }),
+        ]);
         b
     }
 
@@ -1571,6 +1716,7 @@ mod tests {
         CensusSnapshot {
             hostname: "dbc".into(),
             workloads: Vec::new(),
+            agents: Vec::new(),
             embedded_plugins: Vec::new(),
             standalone_legacy_plugins: Vec::new(),
             postgres_backends: 0,
@@ -1626,10 +1772,8 @@ mod tests {
     ) -> Buffer {
         let head = head_of(kube);
         let machine = board.machine();
-        let (models, mut slice_of) = machine
-            .as_ref()
-            .map(|u| board.slice_models(u))
-            .unwrap_or_default();
+        let lens = lens_ref(ui, board).clone();
+        let (models, mut slice_of, _, _) = board.slice_fleet_models(&lens);
         if ui.tab != ViewTab::Models {
             slice_of = Slice {
                 ids: (0..rows.len()).collect(),
@@ -1639,7 +1783,6 @@ mod tests {
             };
         }
         let slice = slice.cloned().unwrap_or(slice_of);
-        let lens = lens_ref(ui, board).clone();
         let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         let empty_factory = FactorySnapshot::default();
         term.draw(|f| {
@@ -1656,6 +1799,7 @@ mod tests {
                     svc: &[],
                     models: &models,
                     agents: &[],
+                    agents_banner: "",
                     factory: &[],
                     factory_meta: &empty_factory,
                     census: &census(),
@@ -1882,8 +2026,8 @@ mod tests {
         assert!(t.contains("isis"), "{t}");
         assert!(!t.contains("dbc"), "the old host name leaked:\n{t}");
         assert!(
-            t.contains("hanzo/gateway-1") && !t.contains("hanzo/other-0"),
-            "{t}"
+            t.contains("hanzo/gateway-1") && t.contains("hanzo/other-0"),
+            "global workloads shows all machines using registered names:\n{t}"
         );
     }
 
@@ -1927,24 +2071,26 @@ mod tests {
         assert_eq!(b.machine().unwrap().label, "dgx");
         let t = text(&render(&mut u, &b, &offline(), &[]));
         assert!(t.contains("machine dgx"), "{t}");
-        assert!(t.contains("models · dgx"), "{t}");
-        assert!(t.contains("workloads · dgx"), "{t}");
+        assert!(!t.contains("models · "), "Screen 1 must not render a models list pane:\n{t}");
+        assert!(t.contains("agents · all machines"), "{t}");
+        assert!(t.contains("workloads & jobs · all machines"), "{t}");
         assert!(
-            t.contains("hanzo/other-0") && !t.contains("hanzo/gateway-1"),
-            "{t}"
+            t.contains("hanzo/other-0") && t.contains("hanzo/gateway-1"),
+            "workloads stays global across all machines:\n{t}"
         );
     }
 
     #[test]
-    fn a_click_on_a_model_focuses_it_and_the_models_say_what_serves() {
+    fn a_click_on_an_agent_focuses_it_on_screen_one() {
         let mut b = board();
         let head = head_of(&offline());
         let mut u = ui(ViewTab::Machines);
-        let (x, y) = first_row(page(&b).models, 0, 1);
+        let (x, y) = first_row(page(&b).agents, 1, 1);
         press(click(x, y), AREA, &mut u, &mut b, &head, 0);
-        assert_eq!((b.pane, b.model), (Pane::Models, 1));
+        assert_eq!((b.pane, b.agent), (Pane::Agents, 1));
         let t = text(&render(&mut u, &b, &offline(), &[]));
-        assert!(t.contains("41.2 tok/s") && t.contains("idle"), "{t}");
+        assert!(t.contains("agents · all machines · 3"), "{t}");
+        assert!(t.contains("claude") && t.contains("Grokbot"), "{t}");
     }
 
     #[test]
@@ -2154,7 +2300,7 @@ mod tests {
             "the row under the pointer is picked first"
         );
         b.select(0);
-        let (x, y) = first_row(page(&b).models, 0, 0);
+        let (x, y) = first_row(page(&b).agents, 1, 0);
         press(
             mouse(MouseEventKind::ScrollDown, x, y),
             AREA,
@@ -2164,8 +2310,8 @@ mod tests {
             0,
         );
         assert_eq!(
-            (b.pane, b.model),
-            (Pane::Models, 1),
+            (b.pane, b.agent),
+            (Pane::Agents, 1),
             "the wheel moves the list under the pointer, which has the keys from then on"
         );
     }
@@ -2217,10 +2363,10 @@ mod tests {
 
         let mut b = board();
         b.focus(1);
-        b.lens[Pane::Models as usize].query = "zzz".into();
+        b.lens[Pane::Agents as usize].query = "zzz".into();
         let t = text(&render(&mut ui(ViewTab::Machines), &b, &offline(), &[]));
         assert!(
-            t.contains("models · isis · /zzz") && t.contains("no match"),
+            t.contains("agents · all machines") && t.contains("/zzz") && t.contains("no match"),
             "{t}"
         );
 
@@ -2837,15 +2983,15 @@ mod tests {
         let g = page(&b);
         let body = frame(AREA)[1];
         let rest_h = body.height - g.unit.height;
-        assert_eq!(g.machines.width, g.models.width);
+        assert_eq!(g.machines.width, g.agents.width);
         assert!(
-            g.machines.height.abs_diff(g.models.height) <= 1,
+            g.machines.height.abs_diff(g.agents.height) <= 1,
             "50/50: {g:?}",
-            g = (g.machines, g.models)
+            g = (g.machines, g.agents)
         );
-        assert_eq!(g.machines.x, g.models.x);
+        assert_eq!(g.machines.x, g.agents.x);
         assert_eq!(g.workloads.height, rest_h, "full height");
-        assert!(g.workloads.height > g.machines.height && g.workloads.height > g.models.height);
+        assert!(g.workloads.height > g.machines.height && g.workloads.height > g.agents.height);
         assert_eq!(g.workloads.right(), body.right());
         assert!(
             g.unit.height <= 9,
@@ -2859,8 +3005,8 @@ mod tests {
         let (mut b, mut u) = (board(), ui(ViewTab::Machines));
         let head = head_of(&offline());
         let g = page(&b);
-        // The border between machines and models.
-        let y = g.models.y;
+        // The border between machines and agents.
+        let y = g.agents.y;
         assert!(press(click(10, y), AREA, &mut u, &mut b, &head, 0).is_none());
         press(
             mouse(MouseEventKind::Drag(MouseButton::Left), 10, y + 4),
@@ -2915,9 +3061,9 @@ mod tests {
         b.set_layout(ConsoleLayout::default());
         b.resize(1, 0);
         assert_eq!(b.layout().cols, 55);
-        b.pane = Pane::Models;
+        b.pane = Pane::Agents;
         b.resize(0, 1);
-        assert_eq!(b.layout().rows, 45, "taller models take from the machines");
+        assert_eq!(b.layout().rows, 45, "taller agents take from the machines");
         b.set_layout(ConsoleLayout::default());
         assert_eq!(b.layout(), ConsoleLayout { cols: 50, rows: 50 });
     }
@@ -2971,22 +3117,22 @@ mod tests {
         let body = frame(area)[1];
         let g = compute::page(body, &b, &b.units());
         let strip = g.strip.expect("the strip");
-        assert!(g.machines.area() > 0 && g.models.area() == 0 && g.workloads.area() == 0);
+        assert!(g.machines.area() > 0 && g.agents.area() == 0 && g.workloads.area() == 0);
         let (mut u, head) = (ui(ViewTab::Machines), head_of(&offline()));
-        // Click the models label: that list takes the whole body.
-        let models = compute::strip_cells(strip)[1].1;
+        // Click the agents label: that list takes the whole body.
+        let agents_tab = compute::strip_cells(strip)[1].1;
         press(
-            click(models.x + 2, models.y),
+            click(agents_tab.x + 2, agents_tab.y),
             area,
             &mut u,
             &mut b,
             &head,
             0,
         );
-        assert_eq!(b.pane, Pane::Models);
+        assert_eq!(b.pane, Pane::Agents);
         let g = compute::page(body, &b, &b.units());
-        assert!(g.models.area() > 0 && g.machines.area() == 0);
-        assert_eq!(g.models.width, 80);
+        assert!(g.agents.area() > 0 && g.machines.area() == 0);
+        assert_eq!(g.agents.width, 80);
     }
 
     #[test]
@@ -3000,7 +3146,7 @@ mod tests {
             for (name, r) in [
                 ("unit", g.unit),
                 ("machines", g.machines),
-                ("models", g.models),
+                ("agents", g.agents),
                 ("workloads", g.workloads),
             ] {
                 if r.area() == 0 {
@@ -3043,8 +3189,8 @@ mod tests {
         for label in ["isis", "dgx", "evo"] {
             covered(label, g.machines);
         }
-        for label in ["zen-7", "kai-2", "zen-7-mini"] {
-            covered(label, g.models);
+        for label in ["agy", "claude", "Grokbot"] {
+            covered(label, g.agents);
         }
         for label in ["gateway-1", "sql-0"] {
             covered(label, g.workloads);
@@ -3398,18 +3544,38 @@ mod tests {
             account: "hanzo/z".into(),
             agent: "agy".into(),
             host: "ra".into(),
+            gpu: "M1 Max".into(),
+            gpu_util_pct: None,
             status: "running".into(),
             title: "console polish".into(),
+            repo: "hanzoai/cli".into(),
+            branch: "main".into(),
             local: true,
             pid: Some(4242),
+            ..Default::default()
+        });
+        let child_agent = AgentRow::Agent(AgentSession {
+            id: "sess_claude_2".into(),
+            parent_session_id: "sess_agy_1".into(),
+            account: "admin/z".into(),
+            agent: "claude".into(),
+            host: "dgx".into(),
+            gpu: "GB10 4%".into(),
+            gpu_util_pct: Some(4.0),
+            status: "waiting".into(),
+            title: "subagent audit".into(),
+            tree_prefix: "└─ ".into(),
             ..Default::default()
         });
         let gpu_run = AgentRow::GpuRun(GpuRun {
             id: "run_dgx_99".into(),
             status: "queued".into(),
-            gpu: "dgx".into(),
+            gpu: "GB10 122G 4%".into(),
             gpu_id: "gpu_gb10_0".into(),
             host: "dgx".into(),
+            gpu_util_pct: Some(4.0),
+            gpu_stale: false,
+            stale: false,
             attempt: 1,
             zoo_family: "zen7".into(),
             study_id: "qual-1".into(),
@@ -3417,7 +3583,8 @@ mod tests {
             created_at: "2027-01-01T12:00:00Z".into(),
             account: "admin/z".into(),
         });
-        let agents = [&agent, &gpu_run];
+        let agents = [&agent, &child_agent];
+        let banner = "local(ra): 1 · cloud: ok(1) · remote hosts require cloud/peer session sync";
         let run = FactoryRun {
             id: 142,
             org: "hanzoai".into(),
@@ -3474,6 +3641,7 @@ mod tests {
                     svc: &[],
                     models: &[],
                     agents: &agents,
+                    agents_banner: banner,
                     factory: &[],
                     factory_meta: &factory_meta,
                     census: &census(),
@@ -3488,8 +3656,76 @@ mod tests {
         })
         .unwrap();
         let t_agents = text(term.backend().buffer());
-        for want in ["9 Agents", "0 Factory", "agy", "zen7/qual-1", "dgx", "admin/z", "queued"] {
+        for want in [
+            "9 Agents",
+            "0 Factory",
+            "AGENT",
+            "MACHINE",
+            "STATUS",
+            "GPU",
+            "ACTIVITY",
+            "UPDATED",
+            "agy",
+            "M1 Max",
+            "└─ claude",
+            "dgx",
+            "GB10 4%",
+            "waiting",
+            "local(ra): 1 · cloud: ok(1)",
+        ] {
             assert!(t_agents.contains(want), "missing {want:?} in Agents view:\n{t_agents}");
+        }
+        assert!(
+            !t_agents.contains("GPU Jobs"),
+            "9 Agents must stay strictly separate from GPU Jobs:\n{t_agents}"
+        );
+
+        // 1b. Narrow 80-col terminal switches to compact 10-tab labels so 9 Agt and 0 CI stay visible & clickable.
+        let mut narrow_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let narrow_area = Rect::new(0, 0, 80, 24);
+        let h_narrow = header(
+            frame(narrow_area)[0],
+            &head,
+            b.machine().as_ref().map(|u| u.label.as_str()),
+            b.account.as_deref(),
+            b.cloud(),
+        );
+        assert!(h_narrow.compact_tabs, "80-col header must enable compact tabs");
+        assert_eq!(h_narrow.tabs.len(), 10);
+        assert!(h_narrow.tabs[8].1.width > 0, "9 Agt tab must be clickable at 80 cols");
+        assert!(h_narrow.tabs[9].1.width > 0, "0 CI tab must be clickable at 80 cols");
+        narrow_term
+            .draw(|f| {
+                draw(
+                    f,
+                    &mut u_agents,
+                    &View {
+                        kind: ResourceKind::Pods,
+                        ns: Some("hanzo"),
+                        head: &head,
+                        kube: &kube,
+                        board: &b,
+                        rows: &[],
+                        svc: &[],
+                        models: &[],
+                        agents: &agents,
+                        agents_banner: banner,
+                        factory: &[],
+                        factory_meta: &factory_meta,
+                        census: &census(),
+                        machine: b.machine().as_ref(),
+                        slice: &slice_a,
+                        lens: &lens_a,
+                        acts: &[Act::Open, Act::Cancel, Act::CopyId],
+                        detail: None,
+                        stamp: "read 0s ago",
+                    },
+                )
+            })
+            .unwrap();
+        let t_narrow = text(narrow_term.backend().buffer());
+        for want in ["1 Mach", "9 Agt", "0 CI"] {
+            assert!(t_narrow.contains(want), "missing compact tab {want:?} at 80 cols:\n{t_narrow}");
         }
 
         // 2. Render GPU job cancel confirm dialog framing
@@ -3511,6 +3747,7 @@ mod tests {
                     svc: &[],
                     models: &[],
                     agents: &agents,
+                    agents_banner: banner,
                     factory: &[],
                     factory_meta: &factory_meta,
                     census: &census(),
@@ -3553,6 +3790,7 @@ mod tests {
                     svc: &[],
                     models: &[],
                     agents: &[],
+                    agents_banner: "",
                     factory: &factory_refs,
                     factory_meta: &factory_meta,
                     census: &census(),
@@ -3622,6 +3860,186 @@ mod tests {
                 }
                 other => panic!("expected Rgb grayscale constant, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn stale_running_agent_renders_in_yellow_not_green() {
+        let b = board();
+        let kube = offline();
+        let head = head_of(&kube);
+        let mut u = ui(ViewTab::Agents);
+        let stale_agent = AgentRow::Agent(AgentSession {
+            id: "s_stale".into(),
+            agent: "claude".into(),
+            host: "dgx".into(),
+            status: "running".into(),
+            stale: true,
+            title: "stale task".into(),
+            ..Default::default()
+        });
+        let agents_refs = [&stale_agent];
+        let slice_a = Slice {
+            ids: vec![0],
+            done: vec![false],
+            total: 1,
+            hidden: 0,
+        };
+        let lens_a = Lens::default();
+        let factory_meta = FactorySnapshot::default();
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| {
+            draw(
+                f,
+                &mut u,
+                &View {
+                    kind: ResourceKind::Pods,
+                    ns: Some("hanzo"),
+                    head: &head,
+                    kube: &kube,
+                    board: &b,
+                    rows: &[],
+                    svc: &[],
+                    models: &[],
+                    agents: &agents_refs,
+                    agents_banner: "local(ra): 0 · cloud: stale(1)",
+                    factory: &[],
+                    factory_meta: &factory_meta,
+                    census: &census(),
+                    machine: b.machine().as_ref(),
+                    slice: &slice_a,
+                    lens: &lens_a,
+                    acts: &[Act::Open, Act::CopyId],
+                    detail: None,
+                    stamp: "read 0s ago",
+                },
+            )
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let rendered = text(buf);
+        assert!(rendered.contains("stale"), "{rendered}");
+        // Find the row containing "claude" and verify its cells are NOT Color::Green
+        // and carry Color::Yellow (stale running warning color).
+        let row_y = (0..20u16)
+            .find(|&y| {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("claude") && line.contains("stale")
+            })
+            .expect("rendered stale agent row");
+        let fgs: Vec<Color> = (0..120u16)
+            .filter(|&x| !buf[(x, row_y)].symbol().trim().is_empty())
+            .map(|x| buf[(x, row_y)].fg)
+            .collect();
+        assert!(
+            !fgs.contains(&Color::Green),
+            "stale running agent must never render in Green: {fgs:?}"
+        );
+        assert!(
+            fgs.contains(&Color::Yellow),
+            "stale running agent must render in Yellow: {fgs:?}"
+        );
+    }
+
+    #[test]
+    fn screen_one_shows_explicit_resource_columns_jobs_and_agents_without_models_pane_and_tab_3_shows_fleet_models()
+    {
+        let mut b = board();
+        // Give `dgx` a reported model via peer telemetry so `3 Models` spans multiple machines.
+        b.peers.insert(
+            "dgx".into(),
+            compute::PeerState {
+                reachable: true,
+                last: Some(compute::Peer {
+                    at: 1_800_000_000,
+                    ram_used: Some(32 * (1i64 << 30)),
+                    ram_total: Some(128 * (1i64 << 30)),
+                    loaded: vec![ModelRow {
+                        id: "qwen3-coder".into(),
+                        loaded: true,
+                        port: Some(36900),
+                        size_gib: Some(24.0),
+                    }],
+                }),
+            },
+        );
+        // Add a managed GPU job alongside workloads.
+        b.set_cloud_workloads(vec![TopRow {
+            name: "zen7/qual (run_1)".into(),
+            kind: "job".into(),
+            host: "dgx".into(),
+            gpu: "GB10 122G 4%".into(),
+            status: "running".into(),
+            account: "hanzo/z".into(),
+            stale: false,
+            cpu: 0.0,
+            mem: 0.0,
+            bad: false,
+        }]);
+
+        // 1. Screen 1 (`1 Machines`) renders explicit CPU/MEM/DISK/GPU/GPU% (no bare UTIL),
+        //    renders Machines + Workloads & Jobs + Agents, and has NO models list pane!
+        let buf1 = render_at(
+            Rect::new(0, 0, 140, 40),
+            &mut ui(ViewTab::Machines),
+            &b,
+            &offline(),
+            &[],
+            None,
+            &[],
+            None,
+        );
+        let t1 = text(&buf1);
+        for want in [
+            "CPU",
+            "MEM",
+            "DISK",
+            "GPU",
+            "GPU%",
+            "workloads & jobs · all machines",
+            "job · zen7/qual",
+            "agents · all machines · 3",
+            "Grokbot",
+        ] {
+            assert!(t1.contains(want), "missing {want:?} on Screen 1:\n{t1}");
+        }
+        assert!(
+            !t1.contains("models · "),
+            "Screen 1 must NOT render a models pane:\n{t1}"
+        );
+        assert!(
+            !t1.contains("  UTIL  "),
+            "Machines table must use explicit GPU% rather than ambiguous UTIL:\n{t1}"
+        );
+
+        // 2. `3 Models` tab renders fleet-wide loaded & available models per machine with MACHINE column.
+        let buf3 = render_at(
+            Rect::new(0, 0, 130, 30),
+            &mut ui(ViewTab::Models),
+            &b,
+            &offline(),
+            &[],
+            None,
+            &[],
+            None,
+        );
+        let t3 = text(&buf3);
+        for want in [
+            "MACHINE",
+            "MODEL",
+            "STATE",
+            "PORT",
+            "SIZE",
+            "isis",
+            "zen-7",
+            "zen-7-mini",
+            "on disk",
+            "dgx",
+            "qwen3-coder",
+            "2/3 machines",
+            "1 machine(s) report no model telemetry",
+        ] {
+            assert!(t3.contains(want), "missing {want:?} on 3 Models:\n{t3}");
         }
     }
 }

@@ -11,7 +11,7 @@ use super::fuzzy::Query;
 use super::providers::cloud::{AgentRow, FactoryRun};
 use super::providers::kubernetes::ResourceRow;
 use super::providers::workloads::UnifiedWorkload;
-use crate::commands::up::compute::{gpu_name, ModelRow, TopRow, Unit};
+use crate::commands::up::compute::{gpu_name, FleetModelRow, ModelRow, TopRow, Unit};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::time::{Duration, Instant};
@@ -462,6 +462,36 @@ impl Item for ModelRow {
         match facet {
             Facet::Status => Some(if self.loaded { "loaded" } else { "on disk" }.to_string()),
             Facet::Model => Some(self.id.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl Item for FleetModelRow {
+    fn key(&self) -> String {
+        format!("{}:{}", self.machine_key, self.model.id)
+    }
+    fn name(&self) -> &str {
+        &self.model.id
+    }
+    fn fields(&self) -> Vec<String> {
+        vec![self.machine.clone(), self.model.id.clone()]
+    }
+    fn rank(&self) -> u8 {
+        u8::from(!self.model.loaded)
+    }
+    fn facet(&self, facet: Facet) -> Option<String> {
+        match facet {
+            Facet::Status => Some(
+                if self.model.loaded {
+                    "loaded"
+                } else {
+                    "available"
+                }
+                .to_string(),
+            ),
+            Facet::Node => Some(self.machine.clone()).filter(|s| !s.is_empty()),
+            Facet::Model => Some(self.model.id.clone()),
             _ => None,
         }
     }

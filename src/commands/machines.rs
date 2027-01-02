@@ -2,8 +2,8 @@
 //! CPU pools, GPUs, provider accounts, usage, and target selection.
 //! Link this host with `hanzo link`.
 //!
-//! Talks to Hanzo Cloud (`/v1/machines`, `/v1/gpus`,
-//! `/v1/machines/accounts`, `/v1/machines/usage`) through [`Seam`] using the
+//! Talks to Hanzo Cloud (`/v1/machines`, `/v1/devices`, `/v1/gpus`,
+//! `/v1/devices/accounts`, `/v1/devices/usage`) through [`Seam`] using the
 //! active Hanzo IAM Bearer session (`HANZO_API_KEY`, `HANZO_API_TOKEN`, or
 //! keyring) and `--as <org>`.
 
@@ -54,13 +54,13 @@ pub enum MachinesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke/unlink a machine (`DELETE /v1/machines/:id`); its key cannot link again
+    /// Revoke/unlink a linked device (`DELETE /v1/devices/:id`); its key cannot link again
     #[command(visible_alias = "rm")]
     Revoke {
-        /// Machine id (`mch_...` or `dev_...`)
+        /// Linked device id (`dev_...` or `mch_...`)
         id: String,
     },
-    /// Unified provider accounts (`/v1/machines/accounts`): list, seal a key, remove one
+    /// Unified provider accounts (`/v1/devices/accounts`): list, seal a key, remove one
     #[command(args_conflicts_with_subcommands = true)]
     Accounts {
         #[command(subcommand)]
@@ -69,7 +69,7 @@ pub enum MachinesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show machine and model usage summary (`GET /v1/machines/usage`)
+    /// Show machine and model usage summary (`GET /v1/devices/usage`)
     Usage {
         /// Optional grouping dimension (`source`, `machine`, `provider`, `model`, `user`, `day`)
         #[arg(long, value_parser = ["source", "machine", "provider", "model", "user", "day"])]
@@ -96,7 +96,7 @@ pub enum MachinesCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AccountsCommand {
-    /// Seal a provider API key into Hanzo KMS (`POST /v1/machines/accounts`)
+    /// Seal a provider API key into Hanzo KMS (`POST /v1/devices/accounts`)
     Add {
         /// Provider catalog name (e.g. `anthropic`, `openai`, `google`, `openrouter`)
         #[arg(long)]
@@ -111,7 +111,7 @@ pub enum AccountsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a KMS-sealed provider account (`DELETE /v1/machines/accounts/:id`)
+    /// Remove a KMS-sealed provider account (`DELETE /v1/devices/accounts/:id`)
     #[command(visible_alias = "delete")]
     Rm { id: String },
 }
@@ -243,7 +243,7 @@ pub(crate) async fn fetch_machines(
 async fn fetch_accounts(seam: &Seam) -> Result<Value> {
     seam.send_json(
         Method::GET,
-        "/v1/machines/accounts",
+        "/v1/devices/accounts",
         &[],
         None,
         "list provider accounts",
@@ -260,7 +260,7 @@ async fn fetch_usage(
     let query = usage_query(by, from, to);
     seam.send_json(
         Method::GET,
-        "/v1/machines/usage",
+        "/v1/devices/usage",
         &query,
         None,
         "fetch machine usage",
@@ -649,7 +649,7 @@ mod tests {
 
         let accounts_body = r#"{"accounts":[{"id":"acc_1","provider":"anthropic","kind":"key","label":"work","state":"sealed","classes":["inference"]}]}"#;
         let (base, srv) =
-            spawn_mock_server("GET", "/v1/machines/accounts", "200 OK", accounts_body).await;
+            spawn_mock_server("GET", "/v1/devices/accounts", "200 OK", accounts_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let acc_val = fetch_accounts(&seam).await.unwrap();
         assert_eq!(acc_val["accounts"][0]["id"], "acc_1");
@@ -658,7 +658,7 @@ mod tests {
 
         let usage_body = r#"{"totals":{"requests":42,"tokens":10000},"sources":[]}"#;
         let (base, srv) =
-            spawn_mock_server("GET", "/v1/machines/usage", "200 OK", usage_body).await;
+            spawn_mock_server("GET", "/v1/devices/usage", "200 OK", usage_body).await;
         let seam = Seam::for_http_test(&base, "test-jwt-123", Some("hanzo".into()));
         let usage_val = fetch_usage(&seam, None, None, None).await.unwrap();
         assert_eq!(usage_val["totals"]["requests"], 42);

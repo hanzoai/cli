@@ -30,12 +30,14 @@ use ratatui::{
 use serde::Deserialize;
 
 mod panels;
-use panels::{render_machines, render_models, render_top, row_rects};
+use panels::{render_agents, render_machines, render_top, row_rects};
 
 #[cfg(test)]
 pub(crate) mod tests;
 
 use crate::commands::console::lens::{narrow, Entry, Ledger, Lens, Slice};
+use crate::commands::console::providers::cloud;
+use crate::commands::gpu::Gpu as CloudGpu;
 use crate::commands::product::Seam;
 use crate::commands::{machines, network, status};
 use crate::config::{Config, ConsoleLayout};
@@ -52,7 +54,7 @@ const NET_EVERY: u64 = 3;
 /// How often `nvidia-smi` is asked about each GPU.
 const GPU_EVERY: Duration = Duration::from_secs(3);
 /// How long one cloud read may take before the page says so.
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(15);
 /// Points kept per series: twenty minutes of this machine at one every two seconds.
 const POINTS: usize = 600;
 /// Points an inline sparkline draws.
@@ -100,12 +102,76 @@ pub struct Linked {
     pub state: String,
     pub os: String,
     pub arch: String,
-    #[serde(alias = "accelerator")]
+    #[serde(alias = "accelerator", alias = "gpu")]
     pub gpu_model: Option<String>,
+    /// Live GPU utilization percentage (0..=100) merged from `/v1/gpus` or local probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<f64>,
+    /// True when the GPU telemetry attached to this machine is stale or offline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_stale: bool,
     pub last_seen: Option<String>,
+    /// Cloud agent binding name when this machine hosts a dedicated bot runtime (e.g. `grok-bot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Origin plane (`byo`, `visor`, `doks`, etc.) when reported by `/v1/machines`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// Source signed-in account (`owner/name`) that returned this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+}
+
+/// Returns true if `name` identifies a Grokbot agent/VM (`grok-bot*` / `grokbot*`).
+pub(crate) fn is_grokbot_name(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low.starts_with("grok-bot") || low.starts_with("grokbot")
+}
+
+/// Clean display label for a bot/agent target or linked agent binding.
+/// Confirmed `grok-bot*` entries render as plain `"Grokbot"` (no suffixes).
+pub(crate) fn bot_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_grokbot_name(trimmed) {
+        "Grokbot".to_string()
+    } else if trimmed.is_empty() {
+        "agent".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns true when a fleet `Target` represents a GPU-less bot/agent (such as
+/// `kind == "bot"` or `grok-bot-vm-*`) that belongs in `9 Agents` rather than
+/// `1 Machines`. Any target with real GPUs is NEVER hidden from `1 Machines`.
+pub(crate) fn is_bot_target(t: &Target) -> bool {
+    if !t.spec.gpus.is_empty() {
+        return false;
+    }
+    t.kind.eq_ignore_ascii_case("bot")
+        || is_grokbot_name(&t.label)
+        || is_grokbot_name(&t.host)
+}
+
+/// Returns true when a `Linked` record represents a GPU-less bot/agent VM
+/// (`kind == "bot"`, `agent.is_some()`, or `grok-bot*`) that belongs in
+/// `9 Agents` rather than `1 Machines`. Any machine with a real GPU is NEVER
+/// hidden from `1 Machines`.
+pub(crate) fn is_bot_linked(l: &Linked) -> bool {
+    let has_gpu = l
+        .gpu_model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && m != "—");
+    if has_gpu {
+        return false;
+    }
+    l.kind.eq_ignore_ascii_case("bot")
+        || l.agent
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|a| !a.is_empty())
+        || is_grokbot_name(&l.name)
 }
 
 /// Normalizes `(os, arch)` deterministically into canonical OCI/Go labels so
@@ -134,6 +200,71 @@ pub struct ModelRow {
     pub loaded: bool,
     pub port: Option<u16>,
     pub size_gib: Option<f64>,
+}
+
+/// One fleet-wide model entry on the `3 Models` tab, attributed to its host machine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FleetModelRow {
+    pub machine: String,
+    pub machine_key: String,
+    pub model: ModelRow,
+    pub rate_tps: Option<f64>,
+}
+
+/// Normalizes a CPU utilization reading into `0.0..=100.0` percentage:
+/// accepts either `0.0..=1.0` ratios (as sent by `Sampler` and `dgx` heartbeats
+/// like `cpuUtil: 0.874`) or `0.0..=100.0` percentages. Returns `None` for
+/// non-finite or negative inputs so unmeasured CPU always renders as `—`.
+pub(crate) fn normalize_cpu_pct(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    let pct = if raw <= 1.0 { raw * 100.0 } else { raw };
+    Some(pct.clamp(0.0, 100.0))
+}
+
+/// Computes root disk usage percentage (`0.0..=100.0`) from `disk_used`/`disk_total`,
+/// returning `None` (`—`) whenever disk telemetry is missing or zero.
+pub(crate) fn disk_pct(m: &Metrics) -> Option<f64> {
+    let (Some(used), Some(total)) = (m.disk_used, m.disk_total) else {
+        return None;
+    };
+    if total <= 0 || used < 0 {
+        return None;
+    }
+    Some(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Reads root filesystem (`"/"`) used and total bytes via a single OS `statvfs`
+/// syscall (zero subprocesses, zero raw configs/logs). Returns `None` on failure.
+#[cfg(unix)]
+fn probe_root_disk_bytes() -> Option<(i64, i64)> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let root = b"/\0".as_ptr().cast::<libc::c_char>();
+    let rc = unsafe { libc::statvfs(root, &mut st) };
+    if rc != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u128
+    } else {
+        st.f_bsize as u128
+    };
+    if unit == 0 {
+        return None;
+    }
+    let total = (st.f_blocks as u128).saturating_mul(unit);
+    let avail = (st.f_bavail as u128).saturating_mul(unit);
+    let used = total.saturating_sub(avail);
+    Some((
+        used.min(i64::MAX as u128) as i64,
+        total.min(i64::MAX as u128) as i64,
+    ))
+}
+
+#[cfg(not(unix))]
+fn probe_root_disk_bytes() -> Option<(i64, i64)> {
+    None
 }
 
 /// Counts a machine has or may schedule, as its hanzod's mesh card states them.
@@ -187,6 +318,10 @@ pub enum Update {
     Local(Box<Machine>),
     Fleet(Result<Vec<Target>, String>),
     Linked(Result<Vec<Linked>, String>),
+    /// Live org GPUs from `/v1/gpus`, merged onto matching machines for hardware + util%.
+    CloudGpus(Result<Vec<CloudGpu>, String>),
+    /// Whether any cloud endpoint (`agents`, `gpu_runs`, `gpus`) answered cleanly.
+    CloudReachable(bool),
     ClusterNodes(Vec<Linked>),
     /// Every mesh card's capacity, by lowercase hostname.
     Caps(HashMap<String, Caps>),
@@ -234,6 +369,13 @@ pub struct Unit {
     /// Each GPU's own readings: known for this machine only, where `nvidia-smi`
     /// answers. A sibling's heartbeat carries one set for all of its GPUs.
     pub gpus: Gpus,
+    /// Compact GPU hardware + VRAM summary merged from `/v1/gpus` or local probe
+    /// (e.g. `GB10 122G`, `8060S 122G`, `M4 Max 128G`, `M1 Max 64G`).
+    pub gpu_summary: Option<String>,
+    /// Live GPU utilization percentage (0..=100) from `/v1/gpus` or live probe.
+    pub gpu_util_pct: Option<f64>,
+    /// True when the GPU telemetry on this machine is stale, offline, or last-known.
+    pub gpu_stale: bool,
     /// Why there is no reading of it, when there is none.
     pub reason: Option<&'static str>,
     /// It sent a full reading (this machine's own, or a heartbeat): load, CPU and
@@ -287,17 +429,17 @@ pub enum Reading {
 pub enum Pane {
     #[default]
     Machines,
-    Models,
+    Agents,
     Workloads,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 3] = [Pane::Machines, Pane::Models, Pane::Workloads];
+    pub const ALL: [Pane; 3] = [Pane::Machines, Pane::Agents, Pane::Workloads];
 
     pub fn label(self) -> &'static str {
         match self {
             Pane::Machines => "machines",
-            Pane::Models => "models",
+            Pane::Agents => "agents",
             Pane::Workloads => "workloads",
         }
     }
@@ -363,6 +505,13 @@ pub struct Board {
     /// The `/v1/machines` records, `None` until the registry first answers.
     pub linked: Option<Vec<Linked>>,
     pub links: Reading,
+    /// Live org GPUs from `/v1/gpus`, merged onto machine rows for hardware + util%.
+    pub cloud_gpus: Vec<CloudGpu>,
+    /// Read state of `/v1/gpus` so the UI distinguishes live vs stale vs unavailable GPU telemetry.
+    pub gpus_state: Reading,
+    /// Current-tick reachability from sibling cloud surfaces (`/v1/gpus/runs`, `/v1/agent/sessions`).
+    /// Never sticky across a full outage: refreshed on every tick/snapshot.
+    pub cloud_ok: bool,
     /// This machine's own `/v1/machines` id, as its last link answered it.
     pub device: Option<String>,
     pub cluster_nodes: Vec<Linked>,
@@ -381,9 +530,12 @@ pub struct Board {
     pub selected: usize,
     /// The list that takes the keys.
     pub pane: Pane,
-    /// The model and the workload under the cursor, in their filtered lists.
-    pub model: usize,
+    /// The agent and the workload under the cursor, in their filtered lists.
+    pub agent: usize,
     pub work: usize,
+    /// Unified deduplicated local + cloud + bot agents rendered in Screen 1's
+    /// Agents pane (synced from `9 Agents` so attribution is 100% consistent).
+    pub agents: Ledger<cloud::AgentRow>,
     /// This machine's GPUs one by one.
     pub local_gpus: Gpus,
     /// What each sibling's own hanzod last said, for machines the cloud has no
@@ -412,7 +564,10 @@ pub struct TopRow {
     pub name: String,
     pub kind: String,
     pub host: String,
+    pub gpu: String,
     pub status: String,
+    pub account: String,
+    pub stale: bool,
     pub cpu: f32,
     pub mem: f32,
     pub bad: bool,
@@ -511,7 +666,7 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
 pub struct Page {
     pub unit: Rect,
     pub machines: Rect,
-    pub models: Rect,
+    pub agents: Rect,
     pub workloads: Rect,
     /// The strip that picks the list in the one-list layout.
     pub strip: Option<Rect>,
@@ -538,7 +693,7 @@ pub fn page(area: Rect, board: &Board, units: &[Unit]) -> Page {
         return Page {
             unit,
             machines: of(Pane::Machines),
-            models: of(Pane::Models),
+            agents: of(Pane::Agents),
             workloads: of(Pane::Workloads),
             strip: Some(strip),
         };
@@ -551,7 +706,7 @@ pub fn page(area: Rect, board: &Board, units: &[Unit]) -> Page {
     Page {
         unit,
         machines: Rect::new(rest.x, rest.y, left_w, machines_h),
-        models: Rect::new(
+        agents: Rect::new(
             rest.x,
             rest.y + machines_h,
             left_w,
@@ -599,10 +754,17 @@ impl Board {
             let local = tx.clone();
             handle.spawn(async move {
                 let mut sampler = Sampler::new();
-                while local
-                    .send(Update::Local(Box::new(sampler.machine().await)))
-                    .is_ok()
-                {
+                loop {
+                    let mut m = sampler.machine().await;
+                    if m.metrics.disk_total.is_none_or(|t| t <= 0) {
+                        if let Some((used, total)) = probe_root_disk_bytes() {
+                            m.metrics.disk_used = Some(used);
+                            m.metrics.disk_total = Some(total);
+                        }
+                    }
+                    if local.send(Update::Local(Box::new(m))).is_err() {
+                        break;
+                    }
                     tokio::time::sleep(TICK).await;
                 }
             });
@@ -656,7 +818,7 @@ impl Board {
                 }
             });
             handle.spawn(async move {
-                let mut cfg = Config::load(None).unwrap_or_default();
+                let cfg = Config::load(None).unwrap_or_default();
                 let held = store::live(&cfg, paths::DEFAULT_BRAND);
                 let active =
                     store::active(&cfg, paths::DEFAULT_BRAND).filter(|id| held.contains(id));
@@ -681,13 +843,72 @@ impl Board {
                     )
                 });
                 for tick in 0u64.. {
-                    if tick % NET_EVERY == 0
-                        && tx.send(Update::Networks(networks(&mut cfg).await)).is_err()
-                    {
-                        break;
+                    let read_net = tick % NET_EVERY == 0;
+                    // Open `Seam::open_all` ONCE per tick and fan out across all surfaces concurrently!
+                    let mut cfg_open = cfg.clone();
+                    let seams_res = tokio::time::timeout(
+                        PATIENCE,
+                        Seam::open_all(&mut cfg_open, paths::DEFAULT_BRAND),
+                    )
+                    .await;
+                    let seams = match seams_res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            let msg = status::opened(&e);
+                            if tx.send(Update::Fleet(Err(msg.clone()))).is_err()
+                                || tx.send(Update::Linked(Err(msg.clone()))).is_err()
+                                || tx.send(Update::CloudGpus(Err(msg))).is_err()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(FLEET).await;
+                            continue;
+                        }
+                        Err(_) => {
+                            let msg = format!("no answer in {}s", PATIENCE.as_secs());
+                            if tx.send(Update::Fleet(Err(msg.clone()))).is_err()
+                                || tx.send(Update::Linked(Err(msg.clone()))).is_err()
+                                || tx.send(Update::CloudGpus(Err(msg))).is_err()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(FLEET).await;
+                            continue;
+                        }
+                    };
+                    let (net_res, fleet_res, linked_res, gpu_fetch) = tokio::join!(
+                        async {
+                            if read_net {
+                                seams.first().map(|(_, s)| s.clone_for_read())
+                            } else {
+                                None
+                            }
+                            .map(|s| async move { networks_from_seam(&s).await })
+                        },
+                        fetch_fleet_from_seams(&seams),
+                        fetch_linked_from_seams(&seams),
+                        cloud::fetch_gpu_runs_from_seams(&seams),
+                    );
+                    if let Some(fut) = net_res {
+                        if tx.send(Update::Networks(fut.await)).is_err() {
+                            break;
+                        }
                     }
-                    if tx.send(Update::Fleet(fleet(&mut cfg).await)).is_err()
-                        || tx.send(Update::Linked(linked(&mut cfg).await)).is_err()
+                    let (_runs, gpus, gpus_ok, runs_ok, gpu_errs) = gpu_fetch;
+                    let gpus_update = if gpus_ok {
+                        Ok(gpus)
+                    } else {
+                        Err(gpu_errs
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "gpu telemetry unavailable".to_string()))
+                    };
+                    let any_cloud_ok =
+                        fleet_res.is_ok() || linked_res.is_ok() || gpus_ok || runs_ok;
+                    if tx.send(Update::CloudReachable(any_cloud_ok)).is_err()
+                        || tx.send(Update::CloudGpus(gpus_update)).is_err()
+                        || tx.send(Update::Fleet(fleet_res)).is_err()
+                        || tx.send(Update::Linked(linked_res)).is_err()
                     {
                         break;
                     }
@@ -738,13 +959,45 @@ impl Board {
                 }
                 self.targets = targets;
                 self.fleet = Reading::Ok;
+                self.refresh_top();
             }
-            Update::Fleet(Err(e)) => self.fleet = Reading::Failed(e),
+            Update::Fleet(Err(e)) => {
+                self.fleet = Reading::Failed(e);
+                if matches!(self.links, Reading::Failed(_))
+                    && matches!(self.gpus_state, Reading::Failed(_))
+                {
+                    self.cloud_ok = false;
+                }
+            }
             Update::Linked(Ok(l)) => {
                 self.linked = Some(l);
                 self.links = Reading::Ok;
             }
-            Update::Linked(Err(e)) => self.links = Reading::Failed(e),
+            Update::Linked(Err(e)) => {
+                self.links = Reading::Failed(e);
+                if matches!(self.fleet, Reading::Failed(_))
+                    && matches!(self.gpus_state, Reading::Failed(_))
+                {
+                    self.cloud_ok = false;
+                }
+            }
+            Update::CloudGpus(Ok(gpus)) => {
+                self.cloud_gpus = gpus;
+                self.gpus_state = Reading::Ok;
+                self.refresh_top();
+            }
+            Update::CloudGpus(Err(e)) => {
+                self.gpus_state = Reading::Failed(e);
+                if matches!(self.fleet, Reading::Failed(_))
+                    && matches!(self.links, Reading::Failed(_))
+                {
+                    self.cloud_ok = false;
+                }
+                self.refresh_top();
+            }
+            Update::CloudReachable(ok) => {
+                self.cloud_ok = ok;
+            }
             Update::ClusterNodes(nodes) => self.cluster_nodes = nodes,
             Update::Caps(caps) => self.caps = caps,
             Update::Gpu { key, label, result } => match result {
@@ -760,7 +1013,10 @@ impl Board {
                 self.models_state = Reading::Ok;
             }
             Update::Gpus(gpus) => self.local_gpus = *gpus,
-            Update::Peers(peers) => self.peers = peers,
+            Update::Peers(peers) => {
+                self.peers = peers;
+                self.refresh_top();
+            }
             Update::Networks(Ok(n)) => {
                 self.networks = n;
                 self.net = Reading::Ok;
@@ -797,7 +1053,18 @@ impl Board {
     fn fill_from_peers(&self, units: &mut [Unit]) {
         let cloud = self.cloud();
         for u in units.iter_mut().filter(|u| !u.beat) {
-            let state = self.peers.get(&u.host.to_lowercase());
+            let state = if !u.host.is_empty() {
+                self.peers
+                    .get(&u.host.to_lowercase())
+                    .or_else(|| self.peers.get(&cloud::normalize_host_key(&u.host)))
+            } else {
+                // Bare linked records (e.g. `van`, `ISI`) keep `u.host` empty for
+                // identity isolation, while still joining read-only local `hanzod`
+                // mesh peer telemetry by their registered label.
+                self.peers
+                    .get(&u.label.to_lowercase())
+                    .or_else(|| self.peers.get(&cloud::normalize_host_key(&u.label)))
+            };
             if let Some(peer) = state.and_then(|s| s.last.as_ref()) {
                 u.metrics.mem_used = peer.ram_used.unwrap_or(0);
                 if u.spec.memory == 0 {
@@ -841,8 +1108,13 @@ impl Board {
             groups[i].local = true;
             claims.extend(self.device.as_deref().map(|id| (i, id)));
         }
+        let cloud_gpu_index = cloud::build_gpu_info_index(&self.cloud_gpus);
         let mut beats: Vec<(Option<i64>, usize, &str)> = Vec::new();
-        for t in &self.targets {
+        for t in self
+            .targets
+            .iter()
+            .filter(|t| !is_bot_target(t) || cloud::target_has_cloud_gpu(&cloud_gpu_index, t))
+        {
             let i = group(&mut groups, if t.host.is_empty() { &t.id } else { &t.host });
             let g = &mut groups[i];
             if g.target.is_none_or(|n| seen(n) < seen(t)) {
@@ -856,17 +1128,21 @@ impl Board {
             let i = group(&mut groups, &n.name);
             groups[i].nodes.push(n);
         }
-        let Some(records) = self.linked.as_deref().filter(|_| !self.cloud().signs_in()) else {
+        let Some(raw_records) = self.linked.as_deref().filter(|_| !self.cloud().signs_in()) else {
             return groups
                 .iter()
                 .filter(|g| g.local)
                 .map(|g| self.unit(THIS_MACHINE.into(), None, Some(g)))
                 .collect();
         };
+        let records: Vec<&Linked> = raw_records
+            .iter()
+            .filter(|r| !is_bot_linked(r) || cloud::linked_has_cloud_gpu(&cloud_gpu_index, r))
+            .collect();
         let mut joined: Vec<Option<&Linked>> = vec![None; groups.len()];
         for (i, id) in claims {
             if joined[i].is_none() && !joined.iter().flatten().any(|r| r.id == id) {
-                joined[i] = records.iter().find(|r| r.id == id);
+                joined[i] = records.iter().copied().find(|r| r.id == id);
             }
         }
         // Pass 2: join authenticated Cloud heartbeats (`g.target`) and this
@@ -891,6 +1167,7 @@ impl Board {
             }
             let best = records
                 .iter()
+                .copied()
                 .filter(|r| !joined.iter().flatten().any(|j| j.id == r.id))
                 .filter(|r| host_key(&r.name) == key)
                 .max_by_key(|r| {
@@ -923,6 +1200,7 @@ impl Board {
         // live authenticated group above; keep distinct offline records visible.
         for r in records
             .iter()
+            .copied()
             .filter(|r| !joined.iter().flatten().any(|j| j.id == r.id))
         {
             let name = record_name(r);
@@ -932,6 +1210,94 @@ impl Board {
                 continue;
             }
             out.push(self.unit(name, Some(r), None));
+        }
+        // Surface GPU-only fleet hosts from `/v1/gpus` not yet present in
+        // `/v1/machines` or `/v1/agents/targets` so live fleet GPUs are never hidden.
+        if !self.cloud_gpus.is_empty() {
+            let gpu_info_index = cloud::build_gpu_info_index(&self.cloud_gpus);
+            let mut seen_ids: HashSet<String> = out
+                .iter()
+                .filter_map(|u| u.record.clone())
+                .collect();
+            let mut seen_hosts: HashSet<String> = out
+                .iter()
+                .flat_map(|u| [cloud::normalize_host_key(&u.label), cloud::normalize_host_key(&u.host)])
+                .filter(|k| !k.is_empty())
+                .collect();
+            for cg in &self.cloud_gpus {
+                let dev_id = cg.device_id.trim();
+                let id_prefix = cg
+                    .id
+                    .split_once(':')
+                    .map(|(p, _)| p.trim())
+                    .unwrap_or(cg.id.trim());
+                let host_label = if !cg.device_name.trim().is_empty() {
+                    cg.device_name.trim()
+                } else if !dev_id.is_empty() {
+                    dev_id
+                } else {
+                    id_prefix
+                };
+                if host_label.is_empty() {
+                    continue;
+                }
+                let hk = cloud::normalize_host_key(host_label);
+                if (!dev_id.is_empty() && seen_ids.contains(dev_id))
+                    || (!id_prefix.is_empty() && seen_ids.contains(id_prefix))
+                    || (dev_id.is_empty() && !hk.is_empty() && seen_hosts.contains(&hk))
+                {
+                    continue;
+                }
+                if !dev_id.is_empty() {
+                    seen_ids.insert(dev_id.to_string());
+                }
+                if !hk.is_empty() {
+                    seen_hosts.insert(hk);
+                }
+                let info = gpu_info_index.lookup(&[&cg.id, dev_id], &[host_label]);
+                let gpus_stale = matches!(self.gpus_state, Reading::Failed(_))
+                    || info.is_some_and(|i| i.stale);
+                let mem_bytes = info
+                    .and_then(|i| i.memory_gb)
+                    .map(|gb| (gb * (1u64 << 30) as f64) as i64)
+                    .unwrap_or(0);
+                let mut spec = Spec::default();
+                let count = info.map(|i| i.count.max(1)).unwrap_or(1);
+                let model = info
+                    .map(|i| i.raw_model.clone())
+                    .unwrap_or_else(|| cg.name.clone());
+                for _ in 0..count {
+                    spec.gpus.push(Gpu {
+                        vendor: String::new(),
+                        model: model.clone(),
+                        memory: mem_bytes,
+                    });
+                }
+                out.push(Unit {
+                    key: if !dev_id.is_empty() {
+                        dev_id.to_string()
+                    } else {
+                        cg.id.clone()
+                    },
+                    label: host_label.to_string(),
+                    record: (!dev_id.is_empty()).then(|| dev_id.to_string()),
+                    host: host_label.to_string(),
+                    local: false,
+                    online: !gpus_stale,
+                    at: None,
+                    spec,
+                    metrics: Metrics::default(),
+                    gpus: Gpus::default(),
+                    gpu_summary: info
+                        .map(cloud::HostGpuInfo::format_machine_gpu)
+                        .filter(|s| !s.is_empty()),
+                    gpu_util_pct: info.and_then(|i| i.util_pct),
+                    gpu_stale: gpus_stale,
+                    reason: Some("gpu inventory only"),
+                    beat: false,
+                    account: None,
+                });
+            }
         }
         let (mut out, mut rest): (Vec<Unit>, Vec<Unit>) = out.into_iter().partition(|u| u.local);
         self.fill_from_peers(&mut rest);
@@ -985,6 +1351,108 @@ impl Board {
             }
         }
         (spec.os, spec.arch) = canonical_os_arch(&spec.os, &spec.arch);
+
+        // Merge local probe + `/v1/gpus` hardware & utilization with strict
+        // identity isolation + specificity precedence: exact `device_id` first
+        // (never stealing another device's GPU via hostname fallback!), and a
+        // specific hardware model (`M1 Max`, `GB10`, `8060S`) ALWAYS beats generic `"GPU"`.
+        let local_info = local.and_then(cloud::local_gpu_info_from_machine);
+        let cloud_info = if !self.cloud_gpus.is_empty() {
+            let gpu_info_index = cloud::build_gpu_info_index(&self.cloud_gpus);
+            let mut explicit_ids: Vec<&str> = Vec::new();
+            let mut hostnames: Vec<&str> = Vec::new();
+            if let Some(r) = record {
+                if cloud::is_explicit_device_id(&r.id) {
+                    explicit_ids.push(&r.id);
+                }
+                hostnames.push(&r.name);
+            }
+            if let Some(t) = g.target {
+                if let Some(ref did) = t.device_id {
+                    if cloud::is_explicit_device_id(did) {
+                        explicit_ids.push(did);
+                    }
+                }
+                hostnames.push(&t.host);
+                hostnames.push(&t.label);
+            }
+            for n in &g.nodes {
+                if cloud::is_explicit_device_id(&n.id) {
+                    explicit_ids.push(&n.id);
+                }
+                hostnames.push(&n.name);
+            }
+            hostnames.push(&label);
+            hostnames.push(&g.host);
+            gpu_info_index
+                .lookup(&explicit_ids, &hostnames)
+                .map(|info| {
+                    let mut cloned = info.clone();
+                    if matches!(self.gpus_state, Reading::Failed(_)) {
+                        cloned.stale = true;
+                    }
+                    cloned
+                })
+        } else {
+            None
+        };
+
+        let merged_gpu = cloud::merge_host_gpu_info(local_info, cloud_info);
+        let mut gpu_summary: Option<String> = None;
+        let mut gpu_util_pct: Option<f64> = None;
+        let mut gpu_stale = false;
+        if let Some(info) = merged_gpu {
+            let mem_bytes = (info.memory_gb.unwrap_or(0.0) * (1u64 << 30) as f64) as i64;
+            if spec.gpus.is_empty() {
+                for _ in 0..info.count.max(1) {
+                    spec.gpus.push(Gpu {
+                        vendor: String::new(),
+                        model: info.raw_model.clone(),
+                        memory: mem_bytes,
+                    });
+                }
+            } else if spec.gpus.iter().all(|g| !cloud::is_specific_gpu_model(&g.model))
+                && cloud::is_specific_gpu_model(&info.model)
+            {
+                spec.gpus[0].model = info.raw_model.clone();
+            }
+            let formatted = info.format_machine_gpu();
+            if !formatted.is_empty() {
+                gpu_summary = Some(formatted);
+            }
+            gpu_util_pct = info.util_pct;
+            gpu_stale = info.stale;
+        }
+        let online = local.is_some()
+            || g.target.is_some_and(|t| t.status == "online")
+            || others.iter().any(|l| l.state == "online");
+        let beat = local.is_some() || g.target.is_some_and(|t| t.metrics_at.is_some());
+        if !spec.gpus.is_empty() {
+            if let Some(m) = local {
+                // Local sensor overrides cached `/v1/gpus` even when `0.0%`, provided a GPU
+                // metric was actually measured (never fabricate 0% when unmeasured).
+                let local_measured = m.metrics.gpu_util.is_finite()
+                    && (m.metrics.gpu_util > 0.0
+                        || m.metrics.gpu_temp.is_some()
+                        || m.metrics.gpu_power.is_some()
+                        || m.metrics.gpu_mem_used.is_some());
+                if local_measured {
+                    gpu_util_pct = Some((m.metrics.gpu_util * 100.0).clamp(0.0, 100.0));
+                    gpu_stale = false;
+                }
+            } else if online && beat && metrics.gpu_util.is_finite() {
+                // Fresh remote heartbeat `0.0%` MUST override a stale non-zero `/v1/gpus` reading!
+                gpu_util_pct = Some((metrics.gpu_util * 100.0).clamp(0.0, 100.0));
+                gpu_stale = false;
+            }
+        }
+        if !online && gpu_util_pct.is_some() {
+            gpu_stale = true;
+        }
+        if !local.is_some() && self.cloud() != Cloud::Ok && gpu_util_pct.is_some() {
+            gpu_stale = true;
+        }
+
         let key = if local.is_some() {
             "local".to_string()
         } else {
@@ -1000,9 +1468,7 @@ impl Board {
             record: record.map(|r| r.id.clone()),
             host: g.host.clone(),
             local: local.is_some(),
-            online: local.is_some()
-                || g.target.is_some_and(|t| t.status == "online")
-                || others.iter().any(|l| l.state == "online"),
+            online,
             at: if local.is_some() {
                 None
             } else {
@@ -1020,12 +1486,60 @@ impl Board {
             } else {
                 Gpus::default()
             },
+            gpu_summary,
+            gpu_util_pct,
+            gpu_stale,
             reason: None,
-            beat: local.is_some() || g.target.is_some_and(|t| t.metrics_at.is_some()),
+            beat,
             account: record
                 .and_then(|r| r.account.clone())
                 .or_else(|| g.target.and_then(|t| t.account.clone())),
         }
+    }
+
+    /// Updates the `/v1/gpus` inventory and read status merged onto `1 Machines` rows.
+    pub fn set_cloud_gpus_result(&mut self, gpus: Vec<CloudGpu>, ok: bool) {
+        if ok {
+            self.cloud_gpus = gpus;
+            self.gpus_state = Reading::Ok;
+        } else if self.gpus_state != Reading::Ok {
+            self.gpus_state = Reading::Failed("gpu telemetry unavailable".to_string());
+        } else {
+            // Preserve last-known GPUs while marking state Failed so UI flags them stale.
+            self.gpus_state = Reading::Failed("gpu telemetry stale".to_string());
+        }
+        self.refresh_top();
+    }
+
+    /// Returns separated GPU-less bot/agent targets & linked bot VMs (e.g. `Grokbot`)
+    /// for display in `9 Agents` while keeping `1 Machines` strictly compute-only.
+    pub(crate) fn bot_agent_sessions(&self) -> Vec<cloud::AgentSession> {
+        cloud::bot_agents_from_fleet(
+            self.linked.as_deref().unwrap_or(&[]),
+            &self.targets,
+            &self.cloud_gpus,
+        )
+    }
+
+    /// Records whether any sibling cloud endpoint (`/v1/gpus/runs`, `/v1/agent/sessions`, etc.)
+    /// answered cleanly so `Board::cloud()` never falsely reports `Unreachable` when cloud is live.
+    pub fn mark_cloud_reachable(&mut self, ok: bool) {
+        self.cloud_ok = ok;
+    }
+
+    /// Computes whole-fleet GPU usage summary for the `1 Machines` panel header/footer.
+    pub fn fleet_gpu_summary(&self) -> cloud::FleetGpuSummary {
+        let local_gpu = self
+            .local
+            .as_ref()
+            .and_then(cloud::local_gpu_info_from_machine);
+        let gpus_ok = !matches!(self.gpus_state, Reading::Failed(_)) && self.cloud() == Cloud::Ok;
+        cloud::summarize_fleet_gpus(
+            &self.cloud_gpus,
+            (!self.host.is_empty()).then_some(self.host.as_str()),
+            local_gpu.as_ref(),
+            gpus_ok,
+        )
     }
 
     /// `g`: flips this machine's GPU between available and offline on its own
@@ -1104,9 +1618,132 @@ impl Board {
 
     fn refresh_top(&mut self) {
         let now = self.now();
-        let mut combined = Vec::with_capacity(self.top_local.len() + self.top_cloud.len());
-        combined.extend(self.top_local.iter().cloned());
-        combined.extend(self.top_cloud.iter().cloned());
+        let gpu_info_index = cloud::build_gpu_info_index(&self.cloud_gpus);
+        let local_gpu = self
+            .local
+            .as_ref()
+            .and_then(cloud::local_gpu_info_from_machine);
+        let local_key = cloud::normalize_host_key(&self.host);
+        let gpus_stale = matches!(self.gpus_state, Reading::Failed(_));
+
+        let resolve_row_gpu = |host: &str, kind: &str| -> String {
+            // Only attribute GPU hardware to GPU jobs and inference workloads;
+            // non-GPU services/chains/databases stay `—`.
+            if !matches!(kind, "job" | "GPU Job" | "Inference") {
+                return "—".to_string();
+            }
+            let hk = cloud::normalize_host_key(host);
+            let is_local = !local_key.is_empty() && hk == local_key;
+            let cloud_hit = gpu_info_index.lookup(&[], &[host]).cloned();
+            let info = if is_local {
+                cloud::merge_host_gpu_info(local_gpu.clone(), cloud_hit)
+            } else {
+                cloud_hit
+            };
+            match info {
+                Some(mut copy) => {
+                    if !is_local && gpus_stale {
+                        copy.stale = true;
+                    }
+                    let formatted = copy.format_agent_gpu();
+                    if formatted.is_empty() {
+                        "—".to_string()
+                    } else {
+                        formatted
+                    }
+                }
+                None => "—".to_string(),
+            }
+        };
+
+        let mut combined = Vec::with_capacity(self.top_local.len() + self.top_cloud.len() + 8);
+        for mut row in self.top_local.iter().cloned() {
+            if row.gpu.is_empty() {
+                row.gpu = resolve_row_gpu(&row.host, &row.kind);
+            }
+            combined.push(row);
+        }
+        for mut row in self.top_cloud.iter().cloned() {
+            if row.gpu.is_empty() {
+                row.gpu = resolve_row_gpu(&row.host, &row.kind);
+            }
+            combined.push(row);
+        }
+
+        // Also surface loaded inference models from fleet targets & mesh peers
+        // so Screen 1 `workloads` shows active fleet compute across every machine.
+        let mut seen_host_model: HashSet<(String, String)> = HashSet::new();
+        for row in &combined {
+            seen_host_model.insert((
+                cloud::normalize_host_key(&row.host),
+                row.name.to_ascii_lowercase(),
+            ));
+        }
+        for t in &self.targets {
+            if !t.status.eq_ignore_ascii_case("online") {
+                continue;
+            }
+            let host = if !t.label.trim().is_empty() {
+                t.label.trim()
+            } else if !t.host.trim().is_empty() {
+                t.host.trim()
+            } else {
+                continue;
+            };
+            let hkey = cloud::normalize_host_key(host);
+            if !local_key.is_empty() && hkey == local_key {
+                continue;
+            }
+            if let Some(model) = t.metrics.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                let name = hanzo_gen::enso::format_model_id(
+                    hanzo_gen::enso::normalize_enso_model(model),
+                );
+                if seen_host_model.insert((hkey, name.to_ascii_lowercase())) {
+                    let status = t
+                        .metrics
+                        .decode
+                        .filter(|d| *d > 0.0)
+                        .map(|d| format!("{} tok/s", tokens(d)))
+                        .unwrap_or_else(|| "loaded".to_string());
+                    combined.push(TopRow {
+                        name,
+                        kind: "Inference".to_string(),
+                        host: host.to_string(),
+                        gpu: resolve_row_gpu(host, "Inference"),
+                        status,
+                        account: t.account.clone().unwrap_or_default(),
+                        stale: false,
+                        cpu: 0.0,
+                        mem: mem_pct(&t.spec, &t.metrics).unwrap_or(0.0) as f32,
+                        bad: false,
+                    });
+                }
+            }
+        }
+        for (peer_host, state) in &self.peers {
+            let hkey = cloud::normalize_host_key(peer_host);
+            if !state.reachable || (!local_key.is_empty() && hkey == local_key) {
+                continue;
+            }
+            if let Some(peer) = state.last.as_ref() {
+                for m in &peer.loaded {
+                    if seen_host_model.insert((hkey.clone(), m.id.to_ascii_lowercase())) {
+                        combined.push(TopRow {
+                            name: m.id.clone(),
+                            kind: "Inference".to_string(),
+                            host: peer_host.clone(),
+                            gpu: resolve_row_gpu(peer_host, "Inference"),
+                            status: "loaded".to_string(),
+                            account: String::new(),
+                            stale: false,
+                            cpu: 0.0,
+                            mem: 0.0,
+                            bad: false,
+                        });
+                    }
+                }
+            }
+        }
         self.top.observe(now, combined);
     }
 
@@ -1154,7 +1791,7 @@ impl Board {
             return Cloud::SignedOut;
         }
         // Surface an expired/refused session immediately even if another surface answered.
-        for r in [&self.fleet, &self.links] {
+        for r in [&self.fleet, &self.links, &self.gpus_state] {
             if let Reading::Failed(e) = r {
                 let state = Cloud::of_error(e);
                 if state.signs_in() {
@@ -1162,8 +1799,13 @@ impl Board {
                 }
             }
         }
-        // If at least one cloud read succeeded, cloud is reachable.
-        if matches!(self.fleet, Reading::Ok) || matches!(self.links, Reading::Ok) {
+        // If ANY cloud surface succeeded (devices, targets, gpus, gpu_runs, or agent sessions),
+        // the cloud is reachable — never falsely show `⚠ cloud not reachable`.
+        if self.cloud_ok
+            || matches!(self.fleet, Reading::Ok)
+            || matches!(self.links, Reading::Ok)
+            || matches!(self.gpus_state, Reading::Ok)
+        {
             return Cloud::Ok;
         }
         match (&self.fleet, &self.links) {
@@ -1177,6 +1819,30 @@ impl Board {
         self.units().into_iter().nth(self.selected)
     }
 
+    /// Updates the unified deduplicated agents list displayed in Screen 1's
+    /// Agents pane (synced from `9 Agents` so attribution matches 1:1).
+    pub fn set_agents(&mut self, rows: Vec<cloud::AgentRow>) {
+        let now = self.now();
+        self.agents.observe(now, rows);
+        let len = self.shown_agents().len();
+        self.agent = self.agent.min(len.saturating_sub(1));
+    }
+
+    /// Screen 1 `Agents` pane rows narrowed by `Pane::Agents`'s lens.
+    pub fn slice_agents(&self) -> (Vec<&cloud::AgentRow>, Slice) {
+        let entries: Vec<&Entry<cloud::AgentRow>> = self.agents.entries.iter().collect();
+        let s = narrow(
+            entries.iter().map(|e| (&e.row, e.done_since)),
+            &self.lens[Pane::Agents as usize],
+            self.now(),
+        );
+        (s.ids.iter().map(|&i| &entries[i].row).collect(), s)
+    }
+
+    pub fn shown_agents(&self) -> Vec<&cloud::AgentRow> {
+        self.slice_agents().0
+    }
+
     /// Keeps the cursors where the lists have rows: a filter that hides the
     /// machine in focus moves focus to the first one it shows.
     pub fn settle(&mut self) {
@@ -1186,8 +1852,8 @@ impl Board {
             self.select(i);
         }
         let u = units.get(self.selected);
-        let models = u.map_or(0, |u| self.shown_models(u).len());
-        self.model = self.model.min(models.saturating_sub(1));
+        let agents = self.shown_agents().len();
+        self.agent = self.agent.min(agents.saturating_sub(1));
         self.work = self.work.min(self.workloads(u).len().saturating_sub(1));
     }
 
@@ -1195,72 +1861,102 @@ impl Board {
     pub fn select(&mut self, i: usize) {
         if self.selected != i {
             self.selected = i;
-            self.model = 0;
+            self.agent = 0;
             self.work = 0;
         }
     }
 
-    /// What `u` serves and holds: this machine's catalog, with the model its
-    /// engine reports if the catalog lacks it; a sibling has only the model it
-    /// reports. Each row says whether it is loaded.
+    /// What `u` serves and holds: this machine's catalog (`hanzod` loaded + on-disk),
+    /// mesh peer reported loaded models (with port), and cloud target reported active
+    /// model(s). Never invents models; returns empty when no telemetry was reported.
     pub fn models_of(&self, u: &Unit) -> Vec<ModelRow> {
         let mut rows = if u.local {
             self.models.clone()
         } else {
             Vec::new()
         };
-        if let Some(id) = u.metrics.model.as_deref().map(canonical_model_id) {
-            if !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
-                rows.insert(
-                    0,
-                    ModelRow {
-                        id,
-                        loaded: true,
-                        port: None,
-                        size_gib: None,
-                    },
-                );
+        if !u.local {
+            let peer_state = if !u.host.is_empty() {
+                self.peers
+                    .get(&u.host.to_lowercase())
+                    .or_else(|| self.peers.get(&cloud::normalize_host_key(&u.host)))
+            } else {
+                self.peers
+                    .get(&u.label.to_lowercase())
+                    .or_else(|| self.peers.get(&cloud::normalize_host_key(&u.label)))
+            };
+            if let Some(peer) = peer_state.and_then(|s| s.last.as_ref()) {
+                for pm in &peer.loaded {
+                    if !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&pm.id)) {
+                        rows.push(pm.clone());
+                    }
+                }
+            }
+        }
+        if let Some(raw) = u.metrics.model.as_deref() {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let id = canonical_model_id(part);
+                if !id.is_empty() && !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
+                    rows.insert(
+                        0,
+                        ModelRow {
+                            id,
+                            loaded: true,
+                            port: None,
+                            size_gib: None,
+                        },
+                    );
+                }
             }
         }
         rows
     }
 
-    /// `models_of`, narrowed by the models list's lens, with what it left.
-    pub fn slice_models(&self, u: &Unit) -> (Vec<ModelRow>, Slice) {
-        let rows = self.models_of(u);
-        let s = narrow(
-            rows.iter().map(|r| (r, None)),
-            &self.lens[Pane::Models as usize],
-            self.now(),
-        );
-        (s.ids.iter().map(|&i| rows[i].clone()).collect(), s)
-    }
-
-    pub fn shown_models(&self, u: &Unit) -> Vec<ModelRow> {
-        self.slice_models(u).0
-    }
-
-    /// What runs on `u` (everything when no machine is in focus), narrowed by the
-    /// workloads list's lens; ranked by CPU unless it is sorted another way.
-    pub fn slice_work(&self, u: Option<&Unit>) -> (Vec<&TopRow>, Slice) {
-        fn short(s: &str) -> &str {
-            s.trim().split('.').next().unwrap_or("")
+    /// All loaded and available models across EVERY fleet machine (for `3 Models`),
+    /// sorted loaded (`●`) first then on-disk (`○`), returning
+    /// `(rows, machines_with_models, total_machines)`.
+    pub fn fleet_models(&self) -> (Vec<FleetModelRow>, usize, usize) {
+        let units = self.units();
+        let total_machines = units.len();
+        let mut machines_with_models = 0usize;
+        let mut rows = Vec::new();
+        for u in &units {
+            let ms = self.models_of(u);
+            if !ms.is_empty() {
+                machines_with_models += 1;
+            }
+            for m in ms {
+                let rate_tps = u.rate(&m.id);
+                rows.push(FleetModelRow {
+                    machine: u.label.clone(),
+                    machine_key: u.key.clone(),
+                    model: m,
+                    rate_tps,
+                });
+            }
         }
-        let mut entries: Vec<&Entry<TopRow>> = self
-            .top
-            .entries
-            .iter()
-            .filter(|e| {
-                u.is_none_or(|u| {
-                    u.runs(&e.row.host)
-                        || (matches!(e.row.kind.as_str(), "Agent" | "GPU Job")
-                            && !e.row.host.is_empty()
-                            && (e.row.host.eq_ignore_ascii_case(&u.label)
-                                || (!u.host.is_empty()
-                                    && short(&e.row.host).eq_ignore_ascii_case(short(&u.host)))))
-                })
-            })
-            .collect();
+        rows.sort_by(|a, b| {
+            (!a.model.loaded)
+                .cmp(&(!b.model.loaded))
+                .then_with(|| a.machine.cmp(&b.machine))
+                .then_with(|| a.model.id.cmp(&b.model.id))
+        });
+        (rows, machines_with_models, total_machines)
+    }
+
+    /// Fleet models narrowed by `lens`, plus `(machines_with_models, total_machines)`.
+    pub fn slice_fleet_models(&self, lens: &Lens) -> (Vec<FleetModelRow>, Slice, usize, usize) {
+        let (rows, with_models, total_machines) = self.fleet_models();
+        let s = narrow(rows.iter().map(|r| (r, None)), lens, self.now());
+        let shown = s.ids.iter().map(|&i| rows[i].clone()).collect();
+        (shown, s, with_models, total_machines)
+    }
+
+    /// Global fleet workloads across EVERY machine (local services/chains/agents +
+    /// cloud agents/GPU jobs + fleet inference), narrowed only by the user's
+    /// explicit workloads lens (`/` search or facets), ranked by CPU then name.
+    pub fn slice_work(&self, _u: Option<&Unit>) -> (Vec<&TopRow>, Slice) {
+        let mut entries: Vec<&Entry<TopRow>> = self.top.entries.iter().collect();
         entries.sort_by(|a, b| {
             b.row
                 .cpu
@@ -1288,10 +1984,7 @@ impl Board {
                 let vis = self.visible(units);
                 (vis.len(), vis.iter().position(|&i| i == self.selected))
             }
-            Pane::Models => (
-                u.map_or(0, |u| self.shown_models(u).len()),
-                Some(self.model),
-            ),
+            Pane::Agents => (self.shown_agents().len(), Some(self.agent)),
             Pane::Workloads => (self.workloads(u).len(), Some(self.work)),
         }
     }
@@ -1324,7 +2017,7 @@ impl Board {
                     self.select(i);
                 }
             }
-            Pane::Models => self.model = to,
+            Pane::Agents => self.agent = to,
             Pane::Workloads => self.work = to,
         }
     }
@@ -1361,7 +2054,7 @@ impl Board {
         let l = &mut self.panes.layout;
         let (cols, rows) = match self.pane {
             Pane::Machines => (dx, dy),
-            Pane::Models => (dx, -dy),
+            Pane::Agents => (dx, -dy),
             Pane::Workloads => (-dx, 0),
         };
         l.cols = (l.cols as i16 + cols * 5).max(0) as u16;
@@ -1388,7 +2081,7 @@ impl Board {
         let unit = units.get(self.selected);
         let vis = self.visible(&units);
         let pos = vis.iter().position(|&i| i == self.selected).unwrap_or(0);
-        let models: Vec<usize> = (0..unit.map_or(0, |u| self.shown_models(u).len())).collect();
+        let agents: Vec<usize> = (0..self.shown_agents().len()).collect();
         let work: Vec<usize> = (0..self.workloads(unit).len()).collect();
         let mut out: Vec<(Rect, Pane, Option<usize>)> = g
             .strip
@@ -1401,7 +2094,7 @@ impl Board {
             .unwrap_or_default();
         for (pane, panel, head, ids, at) in [
             (Pane::Machines, g.machines, 1, vis, pos),
-            (Pane::Models, g.models, 0, models, self.model),
+            (Pane::Agents, g.agents, 1, agents, self.agent),
             (Pane::Workloads, g.workloads, 1, work, self.work),
         ] {
             out.extend(
@@ -1413,7 +2106,7 @@ impl Board {
         out.extend(
             [
                 (g.machines, Pane::Machines, None),
-                (g.models, Pane::Models, None),
+                (g.agents, Pane::Agents, None),
                 (g.workloads, Pane::Workloads, None),
             ]
             .into_iter()
@@ -1451,7 +2144,7 @@ impl Board {
         self.pane = pane;
         match (pane, row) {
             (Pane::Machines, Some(i)) => self.select(i),
-            (Pane::Models, Some(i)) => self.model = i,
+            (Pane::Agents, Some(i)) => self.agent = i,
             (Pane::Workloads, Some(i)) => self.work = i,
             _ => {}
         }
@@ -1474,7 +2167,7 @@ impl Board {
             MouseEventKind::Down(MouseButton::Left) if g.strip.is_none() => {
                 let side = (g.workloads.x.saturating_sub(1)..=g.workloads.x).contains(&x)
                     && (rest.y..rest.bottom()).contains(&y);
-                let between = (g.models.y.saturating_sub(1)..=g.models.y).contains(&y)
+                let between = (g.agents.y.saturating_sub(1)..=g.agents.y).contains(&y)
                     && (g.machines.x..g.machines.right()).contains(&x);
                 self.panes.drag = if side {
                     Some(Handle::Cols)
@@ -1631,45 +2324,85 @@ pub(crate) fn is_not_found(err: &str) -> bool {
         || low.contains("not found")
 }
 
+/// TTL for remembering that a primary route (e.g. `/v1/machines`) answered 404
+/// on a given origin so subsequent refresh ticks skip straight to its fallback
+/// (`/v1/devices`) without burning 10+ seconds on repeated 404s.
+const ROUTE_404_TTL: Duration = Duration::from_secs(300);
+
+fn route_404_cache() -> &'static Mutex<HashMap<(String, String), std::time::Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), std::time::Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn is_route_not_found_cached(origin: &str, path: &str) -> bool {
+    let Ok(mut map) = route_404_cache().lock() else {
+        return false;
+    };
+    let key = (origin.to_string(), path.to_string());
+    if let Some(&at) = map.get(&key) {
+        if at.elapsed() < ROUTE_404_TTL {
+            return true;
+        }
+        map.remove(&key);
+    }
+    false
+}
+
+pub(crate) fn remember_route_not_found(origin: &str, path: &str) {
+    if let Ok(mut map) = route_404_cache().lock() {
+        map.insert((origin.to_string(), path.to_string()), std::time::Instant::now());
+    }
+}
+
+async fn read_once_with_timeout(
+    seam: &Seam,
+    path: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<Vec<serde_json::Value>, String> {
+    tokio::time::timeout(timeout, status::read(seam, path, key))
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer in {}s", timeout.as_secs())))
+}
+
 /// Reads `primary_path`, cleanly falling back to `fallback_path` when the
-/// primary route answers `404` / `not found`.
+/// primary route answers `404` / `not found`, with an INDEPENDENT timeout per
+/// attempt (so a slow `11.6s` 404 on `/v1/machines` never starves `/v1/devices`)
+/// and per-origin 404 caching (5-minute TTL).
+pub(crate) async fn read_with_fallback_on_seam_timeout(
+    seam: &Seam,
+    primary_path: &str,
+    fallback_path: Option<&str>,
+    key: &str,
+    per_attempt_timeout: Duration,
+) -> Result<Vec<serde_json::Value>, String> {
+    let origin = seam.origin_key();
+    if let Some(fb) = fallback_path {
+        if is_route_not_found_cached(&origin, primary_path) {
+            return read_once_with_timeout(seam, fb, key, per_attempt_timeout).await;
+        }
+    }
+    match read_once_with_timeout(seam, primary_path, key, per_attempt_timeout).await {
+        Ok(rows) => Ok(rows),
+        Err(err) if is_not_found(&err) => match fallback_path {
+            Some(fb) => {
+                remember_route_not_found(&origin, primary_path);
+                read_once_with_timeout(seam, fb, key, per_attempt_timeout).await
+            }
+            None => Err(err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// Reads `primary_path` with `PATIENCE` per attempt and 404 fallback caching.
 pub(crate) async fn read_with_fallback_on_seam(
     seam: &Seam,
     primary_path: &str,
     fallback_path: Option<&str>,
     key: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let call = async {
-        match status::read(seam, primary_path, key).await {
-            Ok(rows) => Ok(rows),
-            Err(err) if is_not_found(&err) => match fallback_path {
-                Some(fb) => status::read(seam, fb, key).await,
-                None => Err(err),
-            },
-            Err(err) => Err(err),
-        }
-    };
-    tokio::time::timeout(PATIENCE, call)
-        .await
-        .unwrap_or_else(|_| Err(format!("no answer in {}s", PATIENCE.as_secs())))
-}
-
-/// Reads a cloud list across ALL live signed-in accounts concurrently without
-/// mutating the active account. Secondary account errors never poison a live
-/// primary result.
-async fn read_multi_account(
-    cfg: &mut Config,
-    primary_path: &str,
-    fallback_path: Option<&str>,
-    key: &str,
-) -> Result<Vec<(String, serde_json::Value)>, String> {
-    let seams = match tokio::time::timeout(PATIENCE, Seam::open_all(cfg, paths::DEFAULT_BRAND)).await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(status::opened(&e)),
-        Err(_) => return Err(format!("no answer in {}s", PATIENCE.as_secs())),
-    };
-    read_across_seams(seams, primary_path, fallback_path, key).await
+    read_with_fallback_on_seam_timeout(seam, primary_path, fallback_path, key, PATIENCE).await
 }
 
 /// Pure multi-seam concurrent fan-out: primary seam is index 0; secondary errors
@@ -1789,8 +2522,14 @@ pub(crate) fn dedup_targets(rows: Vec<Target>) -> Vec<Target> {
     out
 }
 
-pub(crate) async fn fetch_linked_all(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    let rows = read_multi_account(cfg, "/v1/machines", Some("/v1/devices"), "devices").await?;
+pub(crate) async fn fetch_linked_from_seams(
+    seams: &[(String, Seam)],
+) -> Result<Vec<Linked>, String> {
+    let cloned: Vec<(String, Seam)> = seams
+        .iter()
+        .map(|(a, s)| (a.clone(), s.clone_for_read()))
+        .collect();
+    let rows = read_across_seams(cloned, "/v1/machines", Some("/v1/devices"), "devices").await?;
     let parsed: Vec<Linked> = rows
         .into_iter()
         .filter_map(|(account, v)| {
@@ -1804,9 +2543,15 @@ pub(crate) async fn fetch_linked_all(cfg: &mut Config) -> Result<Vec<Linked>, St
     Ok(dedup_linked(parsed))
 }
 
-pub(crate) async fn fetch_fleet_all(cfg: &mut Config) -> Result<Vec<Target>, String> {
-    let rows = read_multi_account(
-        cfg,
+pub(crate) async fn fetch_fleet_from_seams(
+    seams: &[(String, Seam)],
+) -> Result<Vec<Target>, String> {
+    let cloned: Vec<(String, Seam)> = seams
+        .iter()
+        .map(|(a, s)| (a.clone(), s.clone_for_read()))
+        .collect();
+    let rows = read_across_seams(
+        cloned,
         "/v1/agents/targets",
         Some("/v1/agent/targets"),
         "targets",
@@ -1825,16 +2570,8 @@ pub(crate) async fn fetch_fleet_all(cfg: &mut Config) -> Result<Vec<Target>, Str
     Ok(dedup_targets(parsed))
 }
 
-async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    fetch_linked_all(cfg).await
-}
-
-async fn fleet(cfg: &mut Config) -> Result<Vec<Target>, String> {
-    fetch_fleet_all(cfg).await
-}
-
-async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
-    let rows = read(cfg, "/v1/mesh", "networks").await?;
+async fn networks_from_seam(seam: &Seam) -> Result<Vec<Network>, String> {
+    let rows = read_once_with_timeout(seam, "/v1/mesh", "networks", PATIENCE).await?;
     Ok(rows
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
@@ -2078,7 +2815,11 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
                         os,
                         arch,
                         gpu_model,
+                        gpu_util_pct: None,
+                        gpu_stale: false,
                         last_seen,
+                        agent: None,
+                        origin: Some("mesh".into()),
                         account: None,
                     },
                 ),
@@ -2473,7 +3214,11 @@ pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
                 os,
                 arch,
                 gpu_model: None,
+                gpu_util_pct: None,
+                gpu_stale: false,
                 last_seen: None,
+                agent: None,
+                origin: Some("k3s".into()),
                 account: None,
             })
         })
@@ -2500,18 +3245,6 @@ async fn probe_cluster_nodes() -> Vec<Linked> {
 }
 
 /// One list off the cloud through the one authenticated seam `hanzo status` reads by.
-async fn read(cfg: &mut Config, path: &str, key: &str) -> Result<Vec<serde_json::Value>, String> {
-    let call = async {
-        let seam = Seam::open(cfg, paths::DEFAULT_BRAND)
-            .await
-            .map_err(|e| status::opened(&e))?;
-        status::read(&seam, path, key).await
-    };
-    tokio::time::timeout(PATIENCE, call)
-        .await
-        .unwrap_or_else(|_| Err(format!("no answer in {}s", PATIENCE.as_secs())))
-}
-
 // ---- values -----------------------------------------------------------------
 
 /// Memory in use as a percentage of the machine's RAM.
@@ -3562,9 +4295,9 @@ pub fn render(f: &mut Frame, area: Rect, board: &Board) {
     }
     render_machines(f, g.machines, board, &units);
     if g.top.height > 0 {
-        render_top(f, g.top, board, unit);
+        render_top(f, g.top, board, &units, unit);
     }
-    render_models(f, g.side, board, unit);
+    render_agents(f, g.side, board);
 }
 
 /// The machine's readings, or a line saying they are being read.
@@ -3616,11 +4349,11 @@ pub fn render_page(f: &mut Frame, area: Rect, board: &Board) {
     if g.machines.area() > 0 {
         render_machines(f, g.machines, board, &units);
     }
-    if g.models.area() > 0 {
-        render_models(f, g.models, board, unit);
+    if g.agents.area() > 0 {
+        render_agents(f, g.agents, board);
     }
     if g.workloads.area() > 0 {
-        render_top(f, g.workloads, board, unit);
+        render_top(f, g.workloads, board, &units, unit);
     }
 }
 
@@ -3661,8 +4394,10 @@ pub const TEXT_MUTED: Color = Color::Rgb(212, 212, 212);
 pub const TEXT_DIM: Color = Color::Rgb(138, 138, 138);
 /// Panel borders: a dim neutral grey (`#404040`), never white.
 pub const BORDER: Color = Color::Rgb(64, 64, 64);
-/// The border of the list that has the keys: a lighter neutral grey (`#8A8A8A`).
-pub const BORDER_FOCUS: Color = Color::Rgb(138, 138, 138);
+/// The border of the list that has the keys: a lighter neutral grey (`#8C8C8C`),
+/// kept distinct from `TEXT_DIM` (`#8A8A8A`) so ANSI-16 degradation keeps dim
+/// text `DarkGray` while focused borders stay `Gray`.
+pub const BORDER_FOCUS: Color = Color::Rgb(140, 140, 140);
 /// A popup or dropdown stands off the page: a lighter neutral border on its own background.
 pub const RAISED_BORDER: Color = Color::Rgb(102, 102, 102);
 pub const RAISED: Color = Color::Rgb(14, 14, 14);

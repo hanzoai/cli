@@ -86,6 +86,7 @@ fn workload(w: &mut UnifiedWorkload) {
 pub(super) fn census(c: &mut CensusSnapshot) {
     tidy(&mut c.hostname);
     c.workloads.iter_mut().for_each(workload);
+    c.agents.iter_mut().for_each(workload);
     for s in c
         .embedded_plugins
         .iter_mut()
@@ -115,16 +116,39 @@ pub(super) fn cloud(snap: &mut CloudSnapshot) {
     for a in &mut snap.agents {
         for s in [
             &mut a.id,
+            &mut a.parent_session_id,
+            &mut a.root_session_id,
             &mut a.account,
+            &mut a.actor,
             &mut a.agent,
             &mut a.host,
+            &mut a.gpu,
             &mut a.status,
             &mut a.title,
+            &mut a.repo,
+            &mut a.branch,
+            &mut a.pr,
+            &mut a.last_event,
+            &mut a.progress,
+            &mut a.error,
             &mut a.started_at,
             &mut a.updated_at,
             &mut a.kind,
             &mut a.mode,
             &mut a.sandbox,
+        ] {
+            tidy(s);
+        }
+    }
+    for g in &mut snap.gpus {
+        for s in [
+            &mut g.id,
+            &mut g.name,
+            &mut g.device_id,
+            &mut g.device_name,
+            &mut g.backend,
+            &mut g.status,
+            &mut g.last_seen,
         ] {
             tidy(s);
         }
@@ -266,12 +290,28 @@ mod tests {
         assert_eq!(r.detail, "http://x]0;t");
         let mut c = CensusSnapshot {
             hostname: "h\x1b".into(),
+            agents: vec![UnifiedWorkload {
+                name: "claude\x1b[31m".into(),
+                runtime: super::super::providers::workloads::WorkloadRuntime::Agent,
+                host: "ra\x07".into(),
+                pid: Some(42),
+                ppid: None,
+                status: "run\nning".into(),
+                cpu_pct: 0.0,
+                mem_pct: 0.0,
+                detail: "cmd\u{202e}arg".into(),
+                unhealthy: false,
+            }],
             embedded_plugins: vec!["p\x1b".into()],
             cloud_version: Some("v\x1b".into()),
             ..CensusSnapshot::default()
         };
         census(&mut c);
         assert!(!dirty(&c.hostname) && !dirty(&c.embedded_plugins[0]));
+        assert_eq!(c.agents[0].name, "claude[31m");
+        assert_eq!(c.agents[0].host, "ra");
+        assert_eq!(c.agents[0].status, "run ning");
+        assert_eq!(c.agents[0].detail, "cmdarg");
         assert_eq!(c.cloud_version.as_deref(), Some("v"));
         assert!(
             matches!(health(ClusterHealth::Offline("no\x1b".into())), ClusterHealth::Offline(s) if s == "no")

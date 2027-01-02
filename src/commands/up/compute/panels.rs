@@ -12,6 +12,7 @@ use super::{
 };
 use crate::commands::console::fuzzy::Query;
 use crate::commands::console::lens::{self, lit};
+use crate::commands::console::providers::cloud;
 
 /// The search words of a list that are fuzzy: what `gpu:5090` and `mem:unified`
 /// say is not text to light up.
@@ -84,50 +85,65 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         None => format!(" machines{tag} "),
     };
     let block = pane(title, board, Pane::Machines);
-    // Columns go as the panel narrows: the model first, then the capacity, then
-    // the temperature and token rate, the OS, the GPU, and the GPU name shrinks.
-    // A GPU the capacity policy holds back reads `off` in the GPU column.
-    // The name column fits the longest name, `unregistered <host>` included, up
-    // to 24; what it takes past 14 comes out of the room the other columns have.
+    // Columns go as the panel narrows: capacity first, then temp/tok/s, load,
+    // OS, disk, cpu/mem — keeping explicit MACHINE + GPU + GPU% visible even in
+    // narrow split panes down to `inner >= 36`. Models belong on `3 Models`.
+    let min_nw = if area.width < 52 { 10 } else { 14 };
     let nw = units
         .iter()
         .map(|u| u.label.chars().count() + 1)
         .max()
         .unwrap_or(0)
-        .clamp(14, 24);
-    let inner = (area.width.saturating_sub(2) as usize).saturating_sub(nw - 14);
-    let (os_on, gpu_on, temp_on) = (inner >= 68, inner >= 50, inner >= 84);
-    let capped = inner >= 110;
-    let wide = inner >= 134;
-    let gw = if inner >= 90 || wide { 18 } else { 12 };
+        .clamp(min_nw, 24);
+    let inner = (area.width.saturating_sub(2) as usize).saturating_sub(nw.saturating_sub(min_nw));
+    let gpu_on = inner >= 36;
+    let cpu_mem_on = inner >= 48;
+    let disk_on = inner >= 54;
+    let os_on = inner >= 76;
+    let load_on = inner >= 86;
+    let temp_on = inner >= 98;
+    let capped = inner >= 120;
+    let gw = if inner >= 94 {
+        18
+    } else if inner >= 56 {
+        13
+    } else {
+        11
+    };
     let row = |name: &str,
                os: &str,
-               load: &str,
+               cpu: &str,
                mem: &str,
+               disk: &str,
                gpu: &str,
-               util: &str,
+               gpu_pct: &str,
+               load: &str,
                temp: &str,
                tps: &str,
                cap: &str,
-               model: &str,
                when: &str| {
         let mut s = format!("{name:<nw$}");
         if os_on {
             s.push_str(&format!("{os:<14}"));
         }
-        s.push_str(&format!("{load:>6}{mem:>6}"));
+        if cpu_mem_on {
+            s.push_str(&format!("{cpu:>5}{mem:>6}"));
+        }
+        if disk_on {
+            s.push_str(&format!("{disk:>6}"));
+        }
         if gpu_on {
             s.push_str(&format!("  {gpu:<gw$}"));
         }
-        s.push_str(&format!("{util:>6}"));
+        s.push_str(&format!("{gpu_pct:>6}"));
+        if load_on {
+            s.push_str(&format!("{load:>6}"));
+        }
         if temp_on {
             s.push_str(&format!("{temp:>7}{tps:>9}"));
         }
         if capped {
             s.push_str(&format!("  {cap:<20}"));
-        }
-        if wide {
-            s.push_str(&format!("  {model:<22}"));
         }
         s.push_str(&format!("{when:>6}"));
         s
@@ -136,8 +152,8 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         format!(
             "  {}",
             row(
-                "MACHINE", "OS", "LOAD", "MEM", "GPU", "UTIL", "TEMP", "TOK/S", "CAP", "MODEL",
-                "SEEN"
+                "MACHINE", "OS", "CPU", "MEM", "DISK", "GPU", "GPU%", "LOAD", "TEMP", "TOK/S",
+                "CAP", "SEEN"
             )
         ),
         Style::default()
@@ -178,16 +194,36 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             (false, false) => format!("{norm_os}/{norm_arch}"),
         };
         let os: String = os.chars().take(13).collect();
-        // A reading carries a load; a linked machine without one reads `—`.
+        // Real metrics ONLY — never fabricate 0% when unmeasured (`—`).
+        let cpu = m
+            .cpu_util
+            .filter(|_| fresh && u.beat)
+            .and_then(super::normalize_cpu_pct)
+            .map(|p| format!("{p:.0}%"))
+            .unwrap_or_else(|| "—".into());
         let load = if fresh && u.beat {
             format!("{:.1}", m.load1)
         } else {
             "—".into()
         };
-        let util = if u.spec.gpus.is_empty() || !fresh || !u.beat {
+        let stale = !u.local && board.cloud() != super::Cloud::Ok;
+        let gpu_pct = if let Some(pct) = u.gpu_util_pct {
+            if u.gpu_stale || stale || !fresh {
+                format!("~{pct:.0}%")
+            } else {
+                format!("{pct:.0}%")
+            }
+        } else if u.spec.gpus.is_empty() || !fresh || !u.beat {
             "—".into()
-        } else {
+        } else if m.gpu_util > 0.0
+            || m.gpu_temp.is_some()
+            || m.gpu_power.is_some()
+            || m.gpu_mem_used.is_some()
+            || (!u.local && u.beat)
+        {
             format!("{:.0}%", m.gpu_util * 100.0)
+        } else {
+            "—".into()
         };
         let temp = m
             .gpu_temp
@@ -198,19 +234,15 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .filter(|_| fresh)
             .map(|p| format!("{p:.0}%"))
             .unwrap_or_else(|| "—".into());
+        let disk = super::disk_pct(m)
+            .filter(|_| fresh)
+            .map(|p| format!("{p:.0}%"))
+            .unwrap_or_else(|| "—".into());
         let tps = m
             .decode
             .filter(|_| fresh && u.beat)
             .map(tokens)
             .unwrap_or_else(|| "—".into());
-        let model: String = m
-            .model
-            .as_deref()
-            .map(|id| hanzo_gen::enso::format_model_id(hanzo_gen::enso::normalize_enso_model(id)))
-            .unwrap_or_else(|| "—".into())
-            .chars()
-            .take(21)
-            .collect();
         let when = if u.local {
             age(0)
         } else {
@@ -219,14 +251,58 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         let name: String = u.label.chars().take(nw - 1).collect();
         let caps = board.caps.get(&u.host.to_lowercase());
         let off = caps.is_some_and(|c| c.gpu_off());
-        let gpu: String = match (off, u.spec.gpus.is_empty()) {
-            (true, true) => "off".into(),
-            (true, false) => format!(
+        let gpu: String = match (off, u.spec.gpus.is_empty(), u.gpu_summary.as_deref()) {
+            (true, true, _) => "off".into(),
+            (true, false, _) => format!(
                 "off · {}",
                 super::gpu_display(&u.spec, gw.saturating_sub(7))
             ),
-            (false, true) => "—".into(),
-            (false, false) => super::gpu_display(&u.spec, gw - 1),
+            (false, _, Some(summary)) if !summary.is_empty() => {
+                if summary.chars().count() <= gw.saturating_sub(1) {
+                    summary.to_string()
+                } else {
+                    // In narrow split panes, drop VRAM first so compact model
+                    // (`M1 Max`, `GB10`, `8060S`, `8× RTX 5090`) stays legible.
+                    let short = u
+                        .spec
+                        .gpus
+                        .first()
+                        .map(|g| {
+                            let compact = cloud::compact_gpu_model(&g.model);
+                            if u.spec.gpus.len() > 1 && !compact.is_empty() {
+                                format!("{}× {}", u.spec.gpus.len(), compact)
+                            } else {
+                                compact
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| summary.to_string());
+                    short.chars().take(gw.saturating_sub(1)).collect()
+                }
+            }
+            (false, true, _) => "—".into(),
+            (false, false, _) => {
+                let display = super::gpu_display(&u.spec, gw.saturating_sub(1));
+                if gw <= 12 {
+                    let compact = u
+                        .spec
+                        .gpus
+                        .first()
+                        .map(|g| cloud::compact_gpu_model(&g.model))
+                        .filter(|s| !s.is_empty());
+                    if let Some(c) = compact {
+                        if c.chars().count() < display.chars().count() {
+                            c.chars().take(gw.saturating_sub(1)).collect()
+                        } else {
+                            display
+                        }
+                    } else {
+                        display
+                    }
+                } else {
+                    display
+                }
+            }
         };
         let cap: String = caps
             .map(|c| c.held())
@@ -235,10 +311,9 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
             .take(20)
             .collect();
         let text = row(
-            &name, &os, &load, &mem, &gpu, &util, &temp, &tps, &cap, &model, &when,
+            &name, &os, &cpu, &mem, &disk, &gpu, &gpu_pct, &load, &temp, &tps, &cap, &when,
         );
         // Rows the cloud last gave are grey while it is not answering.
-        let stale = !u.local && board.cloud() != super::Cloud::Ok;
         let mut style = Style::default().fg(if fresh && !stale {
             Color::Gray
         } else {
@@ -270,148 +345,240 @@ pub(super) fn render_machines(f: &mut Frame, area: Rect, board: &Board, units: &
         _ if cloud.signs_in() => {
             lines.push(warn(format!("  {}", cloud.message().unwrap_or_default())))
         }
-        (Reading::Pending, _) | (_, Reading::Pending) => {
+        (Reading::Pending, Reading::Pending)
+        | (Reading::Pending, Reading::Failed(_))
+        | (Reading::Failed(_), Reading::Pending)
+            if !board.cloud_ok && !matches!(board.gpus_state, Reading::Ok) =>
+        {
             lines.push(Line::from(dim("  reading the org's machines…")))
         }
-        (Reading::Failed(_), _) | (_, Reading::Failed(_)) => {
-            // The rows above are the last the cloud gave, greyed; say why they are not fresh.
+        (Reading::Failed(_), Reading::Failed(_))
+            if !board.cloud_ok && !matches!(board.gpus_state, Reading::Ok) =>
+        {
+            // All cloud reads failed: rows above are the last the cloud gave, greyed.
             lines.push(warn(format!(
                 "  {} - these are the last known values",
                 cloud.message().unwrap_or("cloud not reachable")
             )));
         }
-        (Reading::Ok, Reading::Ok)
+        (Reading::Ok, _) | (_, Reading::Ok)
             if board.targets.is_empty()
                 && board.linked.as_ref().is_none_or(Vec::is_empty)
-                && board.cluster_nodes.is_empty() =>
+                && board.cluster_nodes.is_empty()
+                && board.cloud_gpus.is_empty() =>
         {
             lines.push(Line::from(dim(
                 "  no other machines linked — `hanzo link` on one",
             )))
         }
-        (Reading::Ok, Reading::Ok) => {}
+        _ => {}
     }
+    let fleet_gpu = board.fleet_gpu_summary();
+    let gpu_line = format!("  {}", fleet_gpu.format_line());
+    lines.push(if fleet_gpu.stale {
+        warn(gpu_line)
+    } else {
+        Line::from(dim(gpu_line))
+    });
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// What the machine in focus serves and holds, one row per model: `●` loaded
-/// with its decode rate while it generates, else `idle`; `○` on disk with its
-/// size. The cursor row is the one a click or Enter opens.
-pub(super) fn render_models(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
-    let l = &board.lens[Pane::Models as usize];
+/// All detected local + cloud + bot (`Grokbot`, etc.) coding agents on Screen 1,
+/// sharing the exact unified deduplicated agent list from `9 Agents` so machine,
+/// status, and GPU attribution are 100% consistent.
+pub(super) fn render_agents(f: &mut Frame, area: Rect, board: &Board) {
+    let (rows, slice) = board.slice_agents();
+    let l = &board.lens[Pane::Agents as usize];
     let q = l.query.trim();
-    let (shown, slice) = unit.map(|u| board.slice_models(u)).unwrap_or_default();
-    let loaded = shown.iter().filter(|m| m.loaded).count();
-    let who = unit.map(|u| u.label.as_str()).unwrap_or("");
     let title = format!(
-        " models · {who}{}{} ",
-        if loaded > 0 && q.is_empty() {
-            format!(" · {loaded} loaded")
-        } else {
-            String::new()
-        },
+        " agents · all machines · {}{} ",
+        rows.len(),
         lens::tag(l, &slice)
     );
     let search = Query::new(q);
-    let block = pane(title, board, Pane::Models);
-    let room = area.height.saturating_sub(2) as usize;
-    let mut lines = Vec::new();
-    match (&board.models_state, shown.is_empty()) {
-        (Reading::Pending, true) if unit.is_some_and(|u| u.local) => {
-            lines.push(Line::from(dim(" scanning local models…")));
+    let block = pane(title, board, Pane::Agents);
+    let inner = area.width.saturating_sub(2) as usize;
+    let gpu_on = inner >= 46;
+    let gpu_w = if inner >= 66 { 16 } else { 12 };
+    let mach_w = 12usize;
+    let stat_w = 10usize;
+    let fixed = 2 + mach_w + stat_w + if gpu_on { gpu_w } else { 0 };
+    let name_w = inner.saturating_sub(fixed).clamp(12, 30);
+    let line = |agent: &str, machine: &str, status: &str, gpu: &str| {
+        let mut s = format!("{agent:<name_w$}{machine:<mach_w$}{status:<stat_w$}");
+        if gpu_on {
+            s.push_str(&format!("{gpu:<gpu_w$}"));
         }
-        (_, true) if !q.is_empty() => {
-            lines.push(Line::from(dim(" no match — Esc clears the filter")))
-        }
-        (_, true) if unit.is_some_and(|u| u.local) => {
-            lines.push(Line::from(dim(" nothing loaded")));
-        }
-        (_, true) => lines.push(Line::from(dim(" no model reported"))),
-        _ => {
-            let (first, fit) = window(shown.len(), board.model, room);
-            if first > 0 {
-                lines.push(Line::from(dim(format!("   ↑ {first} more"))));
-            }
-            let idw = (area.width as usize).saturating_sub(2 + 3 + 13).max(8);
-            for (i, m) in shown.iter().enumerate().skip(first).take(fit) {
-                let at = i == board.model && board.pane == Pane::Models;
-                let dot = if at {
-                    Span::styled(" ▶ ", Style::default().fg(Color::White))
-                } else if m.loaded {
-                    Span::styled(" ● ", Style::default().fg(Color::Green))
+        s
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        format!("  {}", line("AGENT", "MACHINE", "STATUS", "GPU")),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let room = area.height.saturating_sub(3) as usize;
+    let (first, fit) = window(rows.len(), board.agent, room);
+    if rows.is_empty() {
+        lines.push(Line::from(dim(if !q.is_empty() {
+            "  no match — Esc clears the filter"
+        } else {
+            "  no coding agents detected"
+        })));
+    }
+    if first > 0 {
+        lines.push(Line::from(dim(format!("  ↑ {first} more"))));
+    }
+    for (i, row) in rows.iter().enumerate().skip(first).take(fit) {
+        let at = i == board.agent && board.pane == Pane::Agents;
+        let done = slice.done.get(i).copied().unwrap_or(false);
+        let st_low = row.status_display().trim().to_ascii_lowercase();
+        let is_stale = matches!(row, cloud::AgentRow::Agent(s) if s.stale)
+            || matches!(row, cloud::AgentRow::GpuRun(r) if r.stale);
+        let color = if at {
+            Color::White
+        } else if done {
+            DIM
+        } else if row.is_unhealthy() {
+            Color::Red
+        } else if is_stale {
+            Color::Yellow
+        } else if matches!(st_low.as_str(), "running" | "active") {
+            Color::Green
+        } else if matches!(
+            st_low.as_str(),
+            "waiting" | "paused" | "queued" | "pending" | "starting" | "stale"
+        ) {
+            Color::Yellow
+        } else {
+            Color::Gray
+        };
+        let style = Style::default().fg(color).add_modifier(if at {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
+        let (raw_name, raw_machine, raw_status, raw_gpu) = match row {
+            cloud::AgentRow::Agent(s) => (
+                format!("{} {}{}", s.status_glyph(), s.tree_prefix, s.agent),
+                if s.host.is_empty() { "—" } else { s.host.as_str() },
+                if done {
+                    "done"
+                } else if s.stale {
+                    "stale"
+                } else if s.status.is_empty() {
+                    "unknown"
                 } else {
-                    dim(" ○ ")
-                };
-                let rate = unit.and_then(|u| u.rate(&m.id));
-                // A model is held to one GPU's VRAM, not to the sum of them.
-                let vram = unit
-                    .and_then(|u| u.vram_per_gpu())
-                    .map(|b| b as f64 / (1u64 << 30) as f64);
-                let state = match (m.loaded, rate, m.size_gib) {
-                    (true, Some(d), _) => format!("{} tok/s", tokens(d)),
-                    (true, None, _) => "idle".into(),
-                    (false, _, Some(g)) if vram.is_some_and(|v| g > v) => {
-                        format!("{g:.0}G > {:.0}G/GPU", vram.unwrap_or_default())
-                    }
-                    (false, _, Some(g)) if g >= 0.1 => format!("{g:.1}G"),
-                    (false, _, _) => String::new(),
-                };
-                let id: String = m.id.chars().take(idw).collect();
-                let color = if at {
-                    Color::White
-                } else if m.loaded {
-                    Color::Gray
+                    s.status.as_str()
+                },
+                if s.gpu.is_empty() { "—" } else { s.gpu.as_str() },
+            ),
+            cloud::AgentRow::GpuRun(r) => (
+                r.short_name(),
+                if r.host.is_empty() { "—" } else { r.host.as_str() },
+                if done {
+                    "done"
+                } else if r.stale {
+                    "stale"
                 } else {
-                    DIM
-                };
-                let id_style = Style::default().fg(color).add_modifier(if at {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                });
-                let pad = idw.saturating_sub(id.chars().count());
-                let mut spans = vec![dot];
-                spans.extend(lit(&id, &search.marks(&id), id_style));
-                spans.push(Span::styled(" ".repeat(pad), id_style));
-                spans.push(dim(format!("{state:>13}")));
-                let mut line = Line::from(spans);
-                if at {
-                    line = line.style(Style::default().bg(SOFT));
-                }
-                lines.push(line);
-            }
-            if shown.len() > first + fit {
-                lines.push(Line::from(dim(format!(
-                    "   ↓ {} more",
-                    shown.len() - first - fit
-                ))));
-            }
+                    r.status.as_str()
+                },
+                if r.gpu.is_empty() { "—" } else { r.gpu.as_str() },
+            ),
+        };
+        let name: String = raw_name.chars().take(name_w.saturating_sub(1)).collect();
+        let rest = line(
+            "",
+            &raw_machine.chars().take(mach_w - 1).collect::<String>(),
+            &raw_status.chars().take(stat_w - 1).collect::<String>(),
+            &raw_gpu.chars().take(gpu_w.saturating_sub(1)).collect::<String>(),
+        );
+        let pad = name_w.saturating_sub(name.chars().count());
+        let mark = if at {
+            "▶ "
+        } else if done {
+            "✓ "
+        } else {
+            "  "
+        };
+        let mut spans = vec![Span::styled(
+            mark,
+            Style::default().fg(if at {
+                Color::White
+            } else if done {
+                DIM
+            } else {
+                color
+            }),
+        )];
+        spans.extend(lit(&name, &search.marks(&name), style));
+        spans.push(Span::styled(
+            format!("{}{}", " ".repeat(pad), &rest[name_w..]),
+            style,
+        ));
+        let mut out_line = Line::from(spans);
+        if at {
+            out_line = out_line.style(Style::default().bg(SOFT));
         }
+        lines.push(out_line);
+    }
+    if rows.len() > first + fit {
+        lines.push(Line::from(dim(format!(
+            "  ↓ {} more",
+            rows.len() - first - fit
+        ))));
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// What runs on the machine in focus, ranked by CPU, narrowed by the
-/// workloads filter.
-pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<&Unit>) {
+/// All fleet workloads AND managed GPU jobs globally across every machine,
+/// ranked by CPU and narrowed only by the user's explicit workloads filter.
+/// Agents are strictly separated into the Agents pane and `9 Agents`.
+pub(super) fn render_top(
+    f: &mut Frame,
+    area: Rect,
+    board: &Board,
+    units: &[Unit],
+    unit: Option<&Unit>,
+) {
     let (rows, slice) = board.slice_work(unit);
     let l = &board.lens[Pane::Workloads as usize];
     let q = l.query.trim();
-    let who = unit.map(|u| u.label.as_str()).unwrap_or("");
-    let by = if l.sort == lens::Sort::Natural && q.is_empty() {
-        format!(" · {} by cpu", rows.len())
-    } else {
-        String::new()
-    };
-    let title = format!(" workloads · {who}{by}{} ", lens::tag(l, &slice));
+    let title = format!(
+        " workloads & jobs · all machines · {}{} ",
+        rows.len(),
+        lens::tag(l, &slice)
+    );
     let search = Query::new(q);
     let inner = area.width.saturating_sub(2) as usize;
-    let name_w = inner.saturating_sub(2 + 10 + 14 + 6 + 6).clamp(12, 40);
-    let line = |name: &str, kind: &str, status: &str, cpu: &str, mem: &str| {
-        format!("{name:<name_w$}{kind:<10}{status:<14}{cpu:>6}{mem:>6}")
+    // Drop CPU/MEM first, then ACCOUNT on narrow panes — ALWAYS preserving MACHINE & GPU.
+    let acct_on = inner >= 72;
+    let cpu_mem_on = inner >= 86;
+    let gpu_w = if inner >= 80 { 16 } else { 12 };
+    let acct_w = if acct_on { 12 } else { 0 };
+    let fixed = 2 + 10 + gpu_w + 13 + acct_w + if cpu_mem_on { 12 } else { 0 };
+    let name_w = inner.saturating_sub(fixed).clamp(12, 36);
+    let line = |name: &str,
+                machine: &str,
+                gpu: &str,
+                status: &str,
+                acct: &str,
+                cpu: &str,
+                mem: &str| {
+        let mut s = format!("{name:<name_w$}{machine:<10}{gpu:<gpu_w$}{status:<13}");
+        if acct_on {
+            s.push_str(&format!("{acct:<12}"));
+        }
+        if cpu_mem_on {
+            s.push_str(&format!("{cpu:>6}{mem:>6}"));
+        }
+        s
     };
     let mut lines = vec![Line::from(Span::styled(
-        format!("  {}", line("WORKLOAD", "KIND", "STATUS", "CPU", "MEM")),
+        format!(
+            "  {}",
+            line("WORKLOAD", "MACHINE", "GPU", "STATUS", "ACCOUNT", "CPU", "MEM")
+        ),
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),
@@ -437,7 +604,7 @@ pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<
             Color::White
         } else if done {
             DIM
-        } else if w.bad {
+        } else if w.bad || w.stale {
             Color::Yellow
         } else {
             Color::Gray
@@ -447,17 +614,52 @@ pub(super) fn render_top(f: &mut Frame, area: Rect, board: &Board, unit: Option<
         } else {
             Modifier::empty()
         });
-        let name: String = w.name.chars().take(name_w - 1).collect();
+        let is_job = matches!(w.kind.as_str(), "job" | "GPU Job");
+        let display_name = if is_job {
+            format!("job · {}", w.name)
+        } else {
+            w.name.clone()
+        };
+        let name: String = display_name.chars().take(name_w - 1).collect();
         let cpu = format!("{:.1}", w.cpu);
         let mem = format!("{:.1}", w.mem);
+        let machine_label = if !w.host.is_empty() {
+            let key = cloud::normalize_host_key(&w.host);
+            units
+                .iter()
+                .find(|u| {
+                    !u.label.is_empty()
+                        && (u.host.eq_ignore_ascii_case(&w.host)
+                            || (!key.is_empty() && cloud::normalize_host_key(&u.host) == key))
+                })
+                .map(|u| u.label.as_str())
+                .unwrap_or(w.host.as_str())
+        } else {
+            "—"
+        };
+        let gpu_label = if !w.gpu.is_empty() {
+            w.gpu.as_str()
+        } else {
+            "—"
+        };
+        let acct_label = if !w.account.is_empty() {
+            w.account.as_str()
+        } else {
+            "—"
+        };
+        let status_label = if done {
+            "done".to_string()
+        } else if w.stale {
+            format!("{} (stale)", w.status)
+        } else {
+            w.status.clone()
+        };
         let rest = line(
             "",
-            &w.kind.chars().take(9).collect::<String>(),
-            &if done {
-                "done".to_string()
-            } else {
-                w.status.chars().take(13).collect::<String>()
-            },
+            &machine_label.chars().take(9).collect::<String>(),
+            &gpu_label.chars().take(gpu_w.saturating_sub(1)).collect::<String>(),
+            &status_label.chars().take(12).collect::<String>(),
+            &acct_label.chars().take(11).collect::<String>(),
             &cpu,
             &mem,
         );

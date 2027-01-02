@@ -187,7 +187,15 @@ fn parse_surface(body: &Value, key: &str) -> SurfaceReading {
     // answers its payload directly is read directly. Same rule the product tree
     // prints by, so both surface the same thing.
     let payload = body.get("data").unwrap_or(body);
-    let Some(rows) = payload.get(key).and_then(Value::as_array) else {
+    let rows = payload
+        .get(key)
+        .and_then(Value::as_array)
+        .or_else(|| match key {
+            "devices" => payload.get("machines").and_then(Value::as_array),
+            "machines" => payload.get("devices").and_then(Value::as_array),
+            _ => None,
+        });
+    let Some(rows) = rows else {
         return Err(format!("unreadable — the answer carried no `{key}` list"));
     };
     let degraded = parse_degraded(payload);
@@ -888,5 +896,20 @@ mod tests {
                 "must not contain sample fixture {demo}"
             );
         }
+    }
+
+    #[test]
+    fn parse_surface_accepts_both_machines_and_devices_keys() {
+        let from_machines =
+            parse_surface(&json!({ "machines": [{ "id": "m_1", "name": "dgx" }] }), "devices")
+                .expect("devices lookup should accept machines array");
+        assert_eq!(from_machines.rows.len(), 1);
+        assert_eq!(from_machines.rows[0]["id"], "m_1");
+
+        let from_devices =
+            parse_surface(&json!({ "devices": [{ "id": "dev_2", "name": "isi" }] }), "machines")
+                .expect("machines lookup should accept devices array");
+        assert_eq!(from_devices.rows.len(), 1);
+        assert_eq!(from_devices.rows[0]["id"], "dev_2");
     }
 }

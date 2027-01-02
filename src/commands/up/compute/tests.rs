@@ -402,8 +402,6 @@ fn renders_the_home_page() {
         "dgx · NVIDIA GB10",
         "unified",
         "gpu 71.4 · cpu",
-        "qwen3.8-flash-next",
-        "41.2 tok/s",
         "evo",
         "RTX 4090",
         "SWAP",
@@ -411,17 +409,34 @@ fn renders_the_home_page() {
         "linux/amd64",
         "isis",
         "darwin/arm64",
-        "LOAD",
+        "CPU",
+        "MEM",
+        "DISK",
+        "GPU%",
         "machines · hanzo/z",
-        "models · dgx · 4 loaded",
-        "zen-7",
-        "kai-2",
-        "enso-1",
+        "agents · all machines",
         "hanzo/z",
         "cores · 20",
         "19[",
     ] {
         assert!(text.contains(want), "missing {want:?}");
+    }
+    assert!(
+        !text.contains("models · "),
+        "Screen 1 must not render a models list pane:\n{text}"
+    );
+    let (fleet_models, _, _) = b.fleet_models();
+    assert!(
+        fleet_models
+            .iter()
+            .any(|fm| fm.model.id == "qwen3.8-flash-next" && fm.rate_tps == Some(41.2)),
+        "3 Models fleet_models must preserve active model + decode rate: {fleet_models:?}"
+    );
+    for id in ["zen-7", "kai-2", "enso-1"] {
+        assert!(
+            fleet_models.iter().any(|fm| fm.model.id == id),
+            "3 Models fleet_models missing {id}: {fleet_models:?}"
+        );
     }
 }
 
@@ -2339,34 +2354,688 @@ async fn linked_falls_back_from_v1_machines_404_to_v1_devices_and_aggregates_mul
 #[test]
 fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
     let mut b = Board {
-        host: "dgx".into(),
-        device: Some("dev_dgx".into()),
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
         ..Default::default()
     };
     b.apply(Update::Local(Box::new(spark_machine())));
-    b.apply(registry(&["dgx", "evo"]));
-    b.set_top(vec![TopRow {
-        name: "agy".into(),
-        kind: "Agent".into(),
-        host: "dgx".into(),
-        status: "Running".into(),
-        cpu: 3.0,
-        mem: 1.0,
-        bad: false,
-    }]);
-    b.set_cloud_workloads(vec![TopRow {
-        name: "zen7/qual (run_1)".into(),
-        kind: "GPU Job".into(),
-        host: "dgx".into(),
-        status: "running".into(),
-        cpu: 0.0,
-        mem: 0.0,
-        bad: false,
-    }]);
+    b.apply(registry(&["ra", "dgx", "evo"]));
+    b.set_top(vec![
+        TopRow {
+            name: "hanzo-engine".into(),
+            kind: "Inference".into(),
+            host: "ra".into(),
+            gpu: String::new(),
+            status: "Running".into(),
+            account: String::new(),
+            stale: false,
+            cpu: 3.0,
+            mem: 1.0,
+            bad: false,
+        },
+        TopRow {
+            name: "chains (Lux/Hanzo/Zoo)".into(),
+            kind: "Chain".into(),
+            host: "ra".into(),
+            gpu: String::new(),
+            status: "Listening".into(),
+            account: String::new(),
+            stale: false,
+            cpu: 0.0,
+            mem: 0.0,
+            bad: false,
+        },
+    ]);
+    b.set_cloud_workloads(vec![
+        TopRow {
+            name: "zen7/qual (run_1)".into(),
+            kind: "job".into(),
+            host: "dgx".into(),
+            gpu: "GB10 122G 4%".into(),
+            status: "running".into(),
+            account: "hanzo/z".into(),
+            stale: false,
+            cpu: 0.0,
+            mem: 0.0,
+            bad: false,
+        },
+        TopRow {
+            name: "zen7/bench (run_2)".into(),
+            kind: "job".into(),
+            host: "evo".into(),
+            gpu: "8060S 122G 0%".into(),
+            status: "queued".into(),
+            account: "hanzo/z".into(),
+            stale: false,
+            cpu: 0.0,
+            mem: 0.0,
+            bad: false,
+        },
+    ]);
+    // Global workloads pane shows ALL machines' running jobs/services regardless of selected machine!
+    let units = b.units();
+    let ra = units.iter().find(|u| u.label == "ra").unwrap();
+    let work = b.workloads(Some(ra));
+    let names: Vec<&str> = work.iter().map(|w| w.name.as_str()).collect();
+    assert!(names.contains(&"hanzo-engine"), "{names:?}");
+    assert!(names.contains(&"chains (Lux/Hanzo/Zoo)"), "{names:?}");
+    assert!(names.contains(&"zen7/qual (run_1)"), "{names:?}");
+    assert!(names.contains(&"zen7/bench (run_2)"), "{names:?}");
+
+    let mut term = Terminal::new(TestBackend::new(92, 14)).unwrap();
+    term.draw(|f| panels::render_top(f, f.area(), &b, &units, Some(ra)))
+        .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    for want in [
+        "workloads & jobs · all machines · 4",
+        "WORKLOAD",
+        "MACHINE",
+        "GPU",
+        "ACCOUNT",
+        "hanzo/z",
+        "job · zen7/qual",
+        "ra",
+        "dgx",
+        "evo",
+        "GB10 122G 4%",
+        "chains (Lux/Hanzo/Zoo)",
+    ] {
+        assert!(rendered.contains(want), "missing {want:?} in workloads pane:\n{rendered}");
+    }
+}
+
+#[test]
+fn board_merges_cloud_gpus_keeps_gpu_column_in_narrow_panes_and_suppresses_false_unreachable() {
+    let mut b = Board {
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(Machine {
+        spec: Spec {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpus: 10,
+            memory: (64 * GIB) as i64,
+            gpus: vec![Gpu {
+                vendor: "apple".into(),
+                model: "Apple M1 Max".into(),
+                memory: 0,
+            }],
+            ..Default::default()
+        },
+        metrics: Metrics {
+            gpu_util: 0.0,
+            ..Default::default()
+        },
+    })));
+    b.apply(Update::Linked(Ok(vec![
+        linked("dev_ra", "ra", "online", "darwin", "arm64", "2027-01-02T00:00:00Z"),
+        linked("dev_dgx", "dgx", "online", "linux", "arm64", "2027-01-02T00:00:00Z"),
+        linked("dev_evo", "evo", "online", "linux", "amd64", "2027-01-02T00:00:00Z"),
+        linked("dev_isis", "isis", "online", "darwin", "arm64", "2027-01-02T00:00:00Z"),
+    ])));
+    // Even if `/v1/agents/targets` fails, `/v1/machines` succeeded so cloud is reachable!
+    b.apply(Update::Fleet(Err("no answer in 15s".into())));
+    b.apply(Update::CloudGpus(Ok(
+        crate::commands::gpu::decode_gpus(&serde_json::json!({
+            "gpus": [
+                {"id": "dev_dgx:0", "device_id": "dev_dgx", "hostname": "dgx", "name": "NVIDIA GB10", "memory_gb": 122, "utilization_pct": 4.0},
+                {"id": "dev_evo:0", "device_id": "dev_evo", "hostname": "evo", "name": "Radeon 8060S Graphics", "memory_gb": 122, "utilization_pct": 0.0},
+                {"id": "dev_isis:0", "device_id": "dev_isis", "hostname": "isis", "name": "Apple M4 Max", "memory_gb": 128, "utilization_pct": 3.0},
+                {"id": "dev_solo:0", "device_id": "dev_solo", "hostname": "b200-box", "name": "NVIDIA B200", "memory_gb": 192, "utilization_pct": 12.0}
+            ]
+        }))
+        .unwrap(),
+    )));
+    assert_eq!(b.cloud(), Cloud::Ok);
+
+    let units = b.units();
+    let by_name: HashMap<&str, &Unit> = units.iter().map(|u| (u.label.as_str(), u)).collect();
+    assert_eq!(by_name["ra"].gpu_summary.as_deref(), Some("M1 Max 64G"));
+    assert_eq!(by_name["ra"].gpu_util_pct, None); // Unmeasured local GPU never fabricates 0%!
+    assert_eq!(by_name["dgx"].gpu_summary.as_deref(), Some("GB10 122G"));
+    assert_eq!(by_name["dgx"].gpu_util_pct, Some(4.0));
+    assert_eq!(by_name["evo"].gpu_summary.as_deref(), Some("8060S 122G"));
+    assert_eq!(by_name["evo"].gpu_util_pct, Some(0.0));
+    assert_eq!(by_name["isis"].gpu_summary.as_deref(), Some("M4 Max 128G"));
+    assert_eq!(by_name["isis"].gpu_util_pct, Some(3.0));
+    // GPU-only fleet host is surfaced rather than hidden!
+    assert_eq!(by_name["b200-box"].gpu_summary.as_deref(), Some("B200 192G"));
+    assert_eq!(by_name["b200-box"].gpu_util_pct, Some(12.0));
+
+    // Wide render: shows hardware + VRAM + util + fleet GPU summary, NEVER "cloud not reachable".
+    let wide = page_text(&b, 136, 32);
+    for want in ["M1 Max 64G", "GB10 122G", "8060S 122G", "M4 Max 128G", "4%", "3%", "fleet GPU: 5 GPUs"] {
+        assert!(wide.contains(want), "missing {want:?} in wide machines view:\n{wide}");
+    }
+    assert!(
+        !wide.contains("cloud not reachable"),
+        "partial cloud success must not print unreachable warning:\n{wide}"
+    );
+
+    // Narrow split pane (width=42 -> inner=40): drops OS before GPU and keeps compact GPU + UTIL visible!
+    let mut narrow_term = Terminal::new(TestBackend::new(42, 16)).unwrap();
+    narrow_term
+        .draw(|f| panels::render_machines(f, f.area(), &b, &units))
+        .unwrap();
+    let narrow: String = narrow_term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(!narrow.contains("darwin/arm64"), "OS should drop before GPU in narrow pane:\n{narrow}");
+    for want in ["GPU", "GPU%", "GB10", "8060S", "M1 Max", "4%"] {
+        assert!(narrow.contains(want), "missing {want:?} in narrow 42-col pane:\n{narrow}");
+    }
+}
+
+#[test]
+fn fresh_zero_util_overrides_stale_cached_gpu_util_and_outage_marks_stale() {
+    let mut b = Board {
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    let mut dgx_target = target("tgt_dgx", "dgx", "online", "2027-01-02T06:00:00Z");
+    dgx_target.device_id = Some("dev_dgx".into());
+    dgx_target.spec.gpus = vec![Gpu {
+        vendor: "nvidia".into(),
+        model: "NVIDIA GB10".into(),
+        memory: (122 * GIB) as i64,
+    }];
+    dgx_target.metrics.gpu_util = 0.0; // Fresh live 0.0% heartbeat!
+    b.apply(Update::Fleet(Ok(vec![dgx_target])));
+    b.apply(Update::Linked(Ok(vec![
+        linked("dev_ra", "ra", "online", "darwin", "arm64", "2027-01-02T06:00:00Z"),
+        linked("dev_dgx", "dgx", "online", "linux", "arm64", "2027-01-02T06:00:00Z"),
+    ])));
+    // Cached `/v1/gpus` says stale 88%, but live online heartbeat says 0.0%!
+    b.apply(Update::CloudGpus(Ok(
+        crate::commands::gpu::decode_gpus(&serde_json::json!({
+            "gpus": [
+                {"id": "dev_dgx:0", "device_id": "dev_dgx", "hostname": "dgx", "name": "NVIDIA GB10", "memory_gb": 122, "utilization_pct": 88.0, "status": "stale"}
+            ]
+        }))
+        .unwrap(),
+    )));
     let units = b.units();
     let dgx = units.iter().find(|u| u.label == "dgx").unwrap();
-    let work = b.workloads(Some(dgx));
-    let names: Vec<&str> = work.iter().map(|w| w.name.as_str()).collect();
-    assert!(names.contains(&"agy"), "{names:?}");
-    assert!(names.contains(&"zen7/qual (run_1)"), "{names:?}");
+    assert_eq!(dgx.gpu_util_pct, Some(0.0), "fresh 0.0% heartbeat must override stale 88%");
+    assert!(!dgx.gpu_stale);
+
+    // Partial reachability: if fleet & linked fail while another cloud surface (`cloud_ok`) succeeded,
+    // `Board::cloud()` remains `Cloud::Ok`.
+    b.apply(Update::Fleet(Err("no answer in 15s".into())));
+    b.apply(Update::Linked(Err("no answer in 15s".into())));
+    b.apply(Update::CloudGpus(Err("no answer in 15s".into())));
+    b.mark_cloud_reachable(true);
+    assert_eq!(b.cloud(), Cloud::Ok);
+
+    // Full outage (`cloud_ok = false` + all reads failed): `Cloud::Unreachable` and remote GPUs marked stale!
+    b.mark_cloud_reachable(false);
+    assert_eq!(b.cloud(), Cloud::Unreachable);
+    let outage_units = b.units();
+    let dgx_outage = outage_units.iter().find(|u| u.label == "dgx").unwrap();
+    assert!(dgx_outage.gpu_stale, "full outage must mark cached remote GPU telemetry stale");
+}
+
+#[tokio::test]
+async fn fallback_read_gives_independent_timeouts_and_caches_404_primary() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            seen.push(path.clone());
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).await.unwrap() == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            // Simulate slow 404 on `/v1/machines` (120ms) + slow 200 on `/v1/devices` (120ms):
+            // combined 240ms > 180ms single timeout, so only independent per-attempt timeouts pass!
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let (status, body) = if path == "/v1/machines" {
+                ("404 Not Found", "{\"error\":\"not found\"}")
+            } else {
+                ("200 OK", "{\"devices\":[{\"id\":\"dev_1\",\"name\":\"dgx\"}]}")
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+        }
+        seen
+    });
+
+    let seam = Seam::for_http_test(url, "tok", None);
+    let per_attempt = Duration::from_millis(250);
+    // Call 1: hits `/v1/machines` (120ms 404), then `/v1/devices` (120ms 200) -> succeeds!
+    let rows1 = read_with_fallback_on_seam_timeout(
+        &seam,
+        "/v1/machines",
+        Some("/v1/devices"),
+        "devices",
+        per_attempt,
+    )
+    .await
+    .expect("independent per-attempt timeout must allow slow 404 + slow 200 fallback");
+    assert_eq!(rows1.len(), 1);
+
+    // Call 2: 404 cache skips `/v1/machines` and hits `/v1/devices` directly!
+    let rows2 = read_with_fallback_on_seam_timeout(
+        &seam,
+        "/v1/machines",
+        Some("/v1/devices"),
+        "devices",
+        per_attempt,
+    )
+    .await
+    .expect("cached 404 must go straight to /v1/devices");
+    assert_eq!(rows2.len(), 1);
+
+    let reqs = srv.await.unwrap();
+    assert_eq!(reqs, vec!["/v1/machines", "/v1/devices", "/v1/devices"]);
+}
+
+#[test]
+fn rendered_machines_warning_matches_partial_success_full_failure_recovery_and_auth_expiry() {
+    let mut b = Board {
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
+        account: Some("hanzo/z".into()),
+        api: "https://api.hanzo.ai".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Local(Box::new(spark_machine())));
+    b.apply(Update::Linked(Ok(vec![
+        linked("dev_ra", "ra", "online", "darwin", "arm64", "2027-01-02T06:00:00Z"),
+        linked("dev_dgx", "dgx", "online", "linux", "arm64", "2027-01-02T06:00:00Z"),
+    ])));
+
+    // 1a. Partial success: links=Ok, fleet=Failed -> NO "cloud not reachable" in rendered frame!
+    b.apply(Update::Fleet(Err("no answer in 15s".into())));
+    assert_eq!(b.cloud(), Cloud::Ok);
+    let t1 = page_text(&b, 136, 32);
+    assert!(!t1.contains("cloud not reachable"), "links=Ok must not render unreachable:\n{t1}");
+
+    // 1b. Partial success: fleet=Ok, links=Failed -> NO "cloud not reachable" in rendered frame!
+    b.apply(Update::Fleet(Ok(vec![target("tgt_dgx", "dgx", "online", "2027-01-02T06:00:00Z")])));
+    b.apply(Update::Linked(Err("no answer in 15s".into())));
+    assert_eq!(b.cloud(), Cloud::Ok);
+    let t2 = page_text(&b, 136, 32);
+    assert!(!t2.contains("cloud not reachable"), "fleet=Ok must not render unreachable:\n{t2}");
+
+    // 1c. Partial success: fleet=Failed, links=Failed, gpus_state=Ok -> NO "cloud not reachable"!
+    b.apply(Update::Fleet(Err("no answer in 15s".into())));
+    b.apply(Update::CloudGpus(Ok(
+        crate::commands::gpu::decode_gpus(&serde_json::json!({
+            "gpus": [{"id": "dev_dgx:0", "device_id": "dev_dgx", "hostname": "dgx", "name": "NVIDIA GB10", "memory_gb": 122, "utilization_pct": 4.0}]
+        }))
+        .unwrap(),
+    )));
+    assert_eq!(b.cloud(), Cloud::Ok);
+    let t3 = page_text(&b, 136, 32);
+    assert!(!t3.contains("cloud not reachable"), "gpus_state=Ok must not render unreachable:\n{t3}");
+
+    // 2. Full failure AFTER a prior successful tick: cloud_ok must NOT stick -> MUST render warning!
+    b.mark_cloud_reachable(true);
+    b.apply(Update::CloudGpus(Err("connection refused".into())));
+    assert_eq!(b.cloud(), Cloud::Unreachable);
+    let t4 = page_text(&b, 136, 32);
+    assert!(
+        t4.contains("cloud not reachable - these are the last known values"),
+        "full failure after prior success must render unreachable warning:\n{t4}"
+    );
+
+    // 3. Recovery: next tick succeeds partially -> warning immediately disappears!
+    b.apply(Update::Linked(Ok(vec![
+        linked("dev_ra", "ra", "online", "darwin", "arm64", "2027-01-02T06:01:00Z"),
+        linked("dev_dgx", "dgx", "online", "linux", "arm64", "2027-01-02T06:01:00Z"),
+    ])));
+    assert_eq!(b.cloud(), Cloud::Ok);
+    let t5 = page_text(&b, 136, 32);
+    assert!(
+        !t5.contains("cloud not reachable"),
+        "recovery must clear unreachable warning immediately:\n{t5}"
+    );
+
+    // 4. Auth expiry (401) even with partial Ok -> MUST prompt sign-in!
+    b.apply(Update::Fleet(Err("401 unauthorized".into())));
+    assert_eq!(b.cloud(), Cloud::Expired);
+    let t6 = page_text(&b, 136, 32);
+    assert!(
+        t6.contains("signed out — sign in"),
+        "401 auth expiry must prompt sign-in even on partial success:\n{t6}"
+    );
+}
+
+#[test]
+fn ra_local_m1_max_never_clobbered_by_null_model_cloud_gpu_and_zero_util_stays_stable() {
+    let mut b = Board {
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
+        ..Default::default()
+    };
+    let ra_local = Machine {
+        spec: Spec {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpus: 10,
+            memory: (64 * GIB) as i64,
+            gpus: vec![Gpu {
+                vendor: "apple".into(),
+                model: "Apple M1 Max".into(),
+                memory: 0,
+            }],
+            ..Default::default()
+        },
+        metrics: Metrics {
+            gpu_util: 0.0,
+            gpu_temp: Some(42.0), // Measured idle 0.0% sensor!
+            ..Default::default()
+        },
+    };
+    b.apply(Update::Local(Box::new(ra_local.clone())));
+    b.apply(Update::Linked(Ok(vec![linked(
+        "dev_ra",
+        "ra",
+        "online",
+        "darwin",
+        "arm64",
+        "2027-01-02T06:00:00Z",
+    )])));
+
+    // Tick 1: Cloud `/v1/gpus` returns a row for `ra` with `model: null` + `memory_gb: 64` + `utilization_pct: 0`.
+    b.apply(Update::CloudGpus(Ok(
+        crate::commands::gpu::decode_gpus(&serde_json::json!({
+            "gpus": [{
+                "id": "dev_ra:0",
+                "device_id": "dev_ra",
+                "hostname": "ra",
+                "name": null,
+                "memory_gb": 64,
+                "utilization_pct": 0.0,
+                "status": "idle"
+            }]
+        }))
+        .unwrap(),
+    )));
+    let u1 = b.units();
+    let ra1 = u1.iter().find(|u| u.label == "ra").unwrap();
+    assert_eq!(ra1.gpu_summary.as_deref(), Some("M1 Max 64G"));
+    assert_eq!(ra1.gpu_util_pct, Some(0.0));
+    assert!(!ra1.gpu_stale);
+    let frame1 = page_text(&b, 136, 24);
+    assert!(frame1.contains("M1 Max 64G"), "ra must show M1 Max 64G, never generic GPU:\n{frame1}");
+    assert!(!frame1.contains("GPU 64G"), "generic GPU fallback must never clobber M1 Max:\n{frame1}");
+
+    // Tick 2: `/v1/gpus` times out / fails -> `ra` keeps `M1 Max 64G` and stable `0%` (no flapping!).
+    b.apply(Update::CloudGpus(Err("no answer in 15s".into())));
+    let u2 = b.units();
+    let ra2 = u2.iter().find(|u| u.label == "ra").unwrap();
+    assert_eq!(ra2.gpu_summary.as_deref(), Some("M1 Max 64G"));
+    assert_eq!(ra2.gpu_util_pct, Some(0.0));
+    assert!(!ra2.gpu_stale);
+
+    // Tick 3: `/v1/gpus` returns empty list -> `ra` STILL keeps `M1 Max 64G` and `0%` identically!
+    b.apply(Update::CloudGpus(Ok(Vec::new())));
+    let u3 = b.units();
+    let ra3 = u3.iter().find(|u| u.label == "ra").unwrap();
+    assert_eq!(ra3.gpu_summary.as_deref(), Some("M1 Max 64G"));
+    assert_eq!(ra3.gpu_util_pct, Some(0.0));
+    assert!(!ra3.gpu_stale);
+}
+
+#[test]
+fn grokbot_separated_from_machines_into_agents_while_real_gpu_hosts_stay() {
+    let mut b = Board {
+        host: "ra".into(),
+        device: Some("dev_ra".into()),
+        ..Default::default()
+    };
+    // Linked records:
+    // - `dev_dgx`: real GPU host (deserialized via `gpu` alias + `origin` field!)
+    // - `dev_grok_gpu`: a machine with an `agent` binding AND a real GPU -> MUST stay in Machines!
+    // - `mch_grok_vm`: GPU-less bot VM with `agent: "grok-bot"` -> MUST leave Machines into Agents!
+    let linked_rows: Vec<Linked> = serde_json::from_value(serde_json::json!([
+        {
+            "id": "dev_dgx",
+            "name": "dgx",
+            "kind": "byo",
+            "state": "online",
+            "os": "linux",
+            "arch": "arm64",
+            "gpu": "NVIDIA GB10",
+            "origin": "byo"
+        },
+        {
+            "id": "dev_grok_gpu",
+            "name": "grok-gpu-box",
+            "kind": "bot",
+            "state": "online",
+            "gpu": "NVIDIA RTX 4090",
+            "agent": "grok-bot"
+        },
+        {
+            "id": "mch_grok_vm",
+            "name": "grok-bot-vm-99",
+            "kind": "vm",
+            "state": "online",
+            "agent": "grok-bot",
+            "origin": "visor"
+        },
+        {
+            "id": "dev_cloud_gpu_bot",
+            "name": "dgx-bot",
+            "kind": "byo",
+            "state": "online",
+            "agent": "grok-bot"
+        }
+    ]))
+    .unwrap();
+    assert_eq!(linked_rows[0].gpu_model.as_deref(), Some("NVIDIA GB10"));
+    assert_eq!(linked_rows[0].origin.as_deref(), Some("byo"));
+    assert_eq!(linked_rows[2].agent.as_deref(), Some("grok-bot"));
+
+    // Fleet target: GPU-less `grok-bot-vm-420529443` with stable ID `tgt_a20501202b3d665cb9d44f0e3d00614b`.
+    let grok_target = Target {
+        id: "tgt_a20501202b3d665cb9d44f0e3d00614b".into(),
+        label: "grok-bot-vm-420529443".into(),
+        kind: "bot".into(),
+        status: "online".into(),
+        host: "grok-bot-vm-420529443".into(),
+        account: Some("hanzo/z".into()),
+        ..Default::default()
+    };
+    b.apply(Update::CloudGpus(Ok(
+        crate::commands::gpu::decode_gpus(&serde_json::json!({
+            "gpus": [{
+                "id": "dev_cloud_gpu_bot:0",
+                "device_id": "dev_cloud_gpu_bot",
+                "hostname": "dgx-bot",
+                "name": "NVIDIA GB10",
+                "memory_gb": 122,
+                "utilization_pct": 5.0,
+                "status": "busy"
+            }]
+        }))
+        .unwrap(),
+    )));
+    b.apply(Update::Linked(Ok(linked_rows)));
+    b.apply(Update::Fleet(Ok(vec![grok_target])));
+
+    // 1. Machines keeps real GPU compute (`dgx`, `grok-gpu-box`, AND `dgx-bot` whose GPU comes from `/v1/gpus`)
+    //    and excludes GPU-less bots!
+    let units = b.units();
+    let labels: Vec<&str> = units.iter().map(|u| u.label.as_str()).collect();
+    assert!(labels.contains(&"dgx"), "{labels:?}");
+    assert!(
+        labels.contains(&"grok-gpu-box"),
+        "real GPU hosts must NEVER be hidden from Machines: {labels:?}"
+    );
+    assert!(
+        labels.contains(&"dgx-bot"),
+        "agent-bound host with a GPU in /v1/gpus must NEVER be hidden from Machines: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("grok-bot-vm")),
+        "GPU-less grok-bot VMs must not appear in 1 Machines: {labels:?}"
+    );
+    // Stable machine IDs preserved on Machines rows.
+    let dgx = units.iter().find(|u| u.label == "dgx").unwrap();
+    assert_eq!(dgx.record.as_deref(), Some("dev_dgx"));
+
+    // 2. Agents surfaces `Grokbot` with its exact stable ID and underlying VM in `host` (MACHINE).
+    let bots = b.bot_agent_sessions();
+    assert!(
+        !bots.iter().any(|s| s.id == "dev_cloud_gpu_bot"),
+        "GPU host `dgx-bot` must not be emitted as a GPU-less bot: {bots:?}"
+    );
+    let tgt_bot = bots
+        .iter()
+        .find(|s| s.id == "tgt_a20501202b3d665cb9d44f0e3d00614b")
+        .expect("Grokbot target must appear in bot_agent_sessions");
+    assert_eq!(tgt_bot.agent, "Grokbot");
+    assert_eq!(tgt_bot.host, "grok-bot-vm-420529443");
+    assert_eq!(tgt_bot.status, "running");
+
+    let vm_bot = bots
+        .iter()
+        .find(|s| s.id == "mch_grok_vm")
+        .expect("GPU-less linked bot VM must appear in bot_agent_sessions");
+    assert_eq!(vm_bot.agent, "Grokbot");
+    assert_eq!(vm_bot.host, "grok-bot-vm-99");
+}
+
+#[test]
+fn unjoined_linked_records_van_and_isi_join_local_hanzod_peers_without_losing_isolation() {
+    let mut b = Board {
+        host: "ra".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Linked(Ok(vec![
+        linked("dev_van", "van", "offline", "linux", "amd64", "2027-01-01T00:00:00Z"),
+        linked("dev_isi", "ISI", "offline", "darwin", "arm64", "2027-01-01T00:00:00Z"),
+    ])));
+    b.peers.insert(
+        "van".into(),
+        PeerState {
+            reachable: true,
+            last: Some(Peer {
+                ram_used: Some(16 * GIGA),
+                ram_total: Some(64 * GIGA),
+                loaded: vec![ModelRow {
+                    id: "zen-7".into(),
+                    loaded: true,
+                    port: Some(36900),
+                    size_gib: Some(22.0),
+                }],
+                at: 1_800_000_000,
+            }),
+        },
+    );
+    b.peers.insert(
+        "isi".into(),
+        PeerState {
+            reachable: true,
+            last: Some(Peer {
+                ram_used: Some(32 * GIGA),
+                ram_total: Some(128 * GIGA),
+                loaded: vec![ModelRow {
+                    id: "kai-2".into(),
+                    loaded: true,
+                    port: Some(36900),
+                    size_gib: Some(4.0),
+                }],
+                at: 1_800_000_010,
+            }),
+        },
+    );
+
+    let units = b.units();
+    let van = units.iter().find(|u| u.label == "van").expect("van");
+    let isi = units.iter().find(|u| u.label == "ISI").expect("ISI");
+    // Identity isolation preserved (`host` stays empty for bare records), while peer telemetry fills!
+    assert!(van.host.is_empty());
+    assert!(van.online);
+    assert_eq!(van.metrics.mem_used, 16 * GIGA);
+    assert_eq!(van.spec.memory, 64 * GIGA);
+    assert_eq!(van.metrics.model.as_deref(), Some("zen-7"));
+
+    assert!(isi.host.is_empty());
+    assert!(isi.online);
+    assert_eq!(isi.metrics.mem_used, 32 * GIGA);
+    assert_eq!(isi.spec.memory, 128 * GIGA);
+    assert_eq!(isi.metrics.model.as_deref(), Some("kai-2"));
+}
+
+#[test]
+fn cpu_and_disk_metrics_normalize_ratios_and_render_dash_when_unmeasured() {
+    assert_eq!(normalize_cpu_pct(0.874), Some(87.4));
+    assert_eq!(normalize_cpu_pct(42.5), Some(42.5));
+    assert_eq!(normalize_cpu_pct(0.0), Some(0.0));
+    assert_eq!(normalize_cpu_pct(-1.0), None);
+    assert_eq!(normalize_cpu_pct(f64::NAN), None);
+
+    let m_ok = Metrics {
+        disk_used: Some(400 * GIGA),
+        disk_total: Some(1000 * GIGA),
+        ..Default::default()
+    };
+    assert_eq!(disk_pct(&m_ok), Some(40.0));
+    assert_eq!(disk_pct(&Metrics::default()), None);
+    assert_eq!(
+        disk_pct(&Metrics {
+            disk_used: Some(0),
+            disk_total: Some(0),
+            ..Default::default()
+        }),
+        None
+    );
+
+    // Unmeasured metrics on an offline/bare machine MUST render `—`, never fabricated `0%`!
+    let mut b = Board {
+        host: "ra".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Linked(Ok(vec![linked(
+        "dev_bare",
+        "bare-node",
+        "online",
+        "linux",
+        "amd64",
+        "2027-01-02T00:00:00Z",
+    )])));
+    let units = b.units();
+    let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+    term.draw(|f| panels::render_machines(f, f.area(), &b, &units))
+        .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(rendered.contains("CPU") && rendered.contains("MEM") && rendered.contains("DISK") && rendered.contains("GPU%"), "{rendered}");
+    assert!(!rendered.contains("0%"), "unmeasured machine must never fabricate 0%:\n{rendered}");
 }

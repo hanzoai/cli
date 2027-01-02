@@ -771,10 +771,11 @@ fn run_parsed(raw_args: Vec<String>) -> Result<()> {
                 outcome
             }
             None => {
-                let mut code = cli.code;
-                code.link = true;
+                // Honor persisted `config.code.link` (defaults to `true`),
+                // explicit `--link`, and `--no-link` identically to `hanzo dev`
+                // without forcing `LinkPolicy::Strict` on bare `hanzo`.
                 let started = std::time::Instant::now();
-                let outcome = commands::dev::session(&mut config, code).await;
+                let outcome = commands::dev::session(&mut config, cli.code).await;
                 if let Err(ref err) = outcome {
                     if telemetry::should_capture_error(err) {
                         telemetry.capture_error(

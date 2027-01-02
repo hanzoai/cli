@@ -22,6 +22,7 @@ pub enum WorkloadRuntime {
     EmbeddedPlugin,
     ExternalPlugin,
     Systemd,
+    Chain,
     Inference,
     Agent,
     Database,
@@ -36,6 +37,7 @@ impl WorkloadRuntime {
             Self::EmbeddedPlugin => "Embedded",
             Self::ExternalPlugin => "ExtPlugin",
             Self::Systemd => "Systemd",
+            Self::Chain => "Chain",
             Self::Inference => "Inference",
             Self::Agent => "Agent",
             Self::Database => "Database",
@@ -71,7 +73,12 @@ pub struct Anomaly {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CensusSnapshot {
     pub hostname: String,
+    /// Running jobs, services, chains, inference engines, databases, VMs, and K8s pods
+    /// (coding agents are strictly separated into `agents`).
     pub workloads: Vec<UnifiedWorkload>,
+    /// Detected local coding agent CLI processes (`agy`, `claude`, `codex`, `opencode`, etc.).
+    #[serde(default)]
+    pub agents: Vec<UnifiedWorkload>,
     pub embedded_plugins: Vec<String>,
     pub standalone_legacy_plugins: Vec<String>,
     pub postgres_backends: usize,
@@ -191,6 +198,15 @@ const KNOWN_AGENT_BINS: &[&str] = &[
     "gen",
 ];
 
+/// Script/package runtimes whose first entry/script token may name a coding agent.
+const AGENT_RUNTIMES: &[&str] = &["node", "bun", "deno", "python", "python3", "uv", "npx"];
+
+/// Interactive shells that must never be classified as coding agents even when
+/// their arguments reference `.claude/` or `.codex/` snapshots/configs.
+const SHELL_BINS: &[&str] = &[
+    "zsh", "bash", "sh", "fish", "dash", "csh", "tcsh", "ksh",
+];
+
 /// Subcommands of `hanzo` that run a coding agent session.
 const HANZO_AGENT_SUBCOMMANDS: &[&str] = &[
     "dev",
@@ -213,47 +229,189 @@ fn basename_lower(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Detects whether `(comm, args)` is a local coding agent process and returns
-/// its canonical agent name (e.g. `"agy"`, `"claude"`, `"codex"`, `"cursor-agent"`,
-/// `"hanzo dev"`). Never matches `hanzo console`, `hanzod`, or `hanzo-engine*`.
-pub(crate) fn detect_agent_name(comm: &str, args: &str) -> Option<String> {
-    let comm_base = basename_lower(comm);
-    let tokens: Vec<&str> = args.split_whitespace().collect();
-    let arg0_base = tokens.first().map(|s| basename_lower(s)).unwrap_or_default();
-
-    for cand in [&comm_base, &arg0_base] {
-        if KNOWN_AGENT_BINS.contains(&cand.as_str()) {
-            return Some(cand.clone());
-        }
+/// Extracts the real executable basename and trailing argument tokens from
+/// `args`, preserving macOS `.app/Contents/MacOS/<binary>` paths that contain
+/// spaces (e.g. `Codex Computer Use.app/Contents/MacOS/SkyComputerUseService`)
+/// so a directory word like `Codex` is never mistaken for `argv[0]`.
+fn split_argv0<'a>(args: &'a str) -> (String, Vec<&'a str>) {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return (String::new(), Vec::new());
     }
-
-    // Script runtimes (`node /opt/homebrew/bin/codex ...`, `bun .../claude ...`).
-    if matches!(
-        comm_base.as_str(),
-        "node" | "bun" | "deno" | "python" | "python3"
-    ) || matches!(
-        arg0_base.as_str(),
-        "node" | "bun" | "deno" | "python" | "python3"
-    ) {
-        if let Some(script) = tokens.get(1) {
-            let script_base = basename_lower(script);
-            let script_stem = script_base
-                .strip_suffix(".js")
-                .or_else(|| script_base.strip_suffix(".mjs"))
-                .or_else(|| script_base.strip_suffix(".cjs"))
-                .or_else(|| script_base.strip_suffix(".ts"))
-                .unwrap_or(&script_base);
-            if KNOWN_AGENT_BINS.contains(&script_stem) {
-                return Some(script_stem.to_string());
+    if trimmed.starts_with('/') {
+        // Locate `/Contents/MacOS/` before any CLI flag token (` -`).
+        let search_end = trimmed.find(" -").unwrap_or(trimmed.len());
+        if let Some(pos) = trimmed[..search_end].find("/Contents/MacOS/") {
+            let after = &trimmed[pos + "/Contents/MacOS/".len()..];
+            let mut rest_tokens: Vec<&str> = after.split_whitespace().collect();
+            if let Some(bin) = rest_tokens.first().copied() {
+                // Handle bundle names with parenthesized suffixes like `Codex (Aperitif)`.
+                let mut bin_end = 1usize;
+                if rest_tokens.get(1).is_some_and(|t| t.starts_with('(')) {
+                    while bin_end < rest_tokens.len() {
+                        let tok = rest_tokens[bin_end];
+                        bin_end += 1;
+                        if tok.ends_with(')') {
+                            break;
+                        }
+                    }
+                    let full_bin = rest_tokens[..bin_end].join(" ").to_ascii_lowercase();
+                    rest_tokens.drain(..bin_end);
+                    return (full_bin, rest_tokens);
+                }
+                let base = basename_lower(bin);
+                rest_tokens.remove(0);
+                return (base, rest_tokens);
             }
         }
     }
+    let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let arg0 = tokens.first().map(|s| basename_lower(s)).unwrap_or_default();
+    if !tokens.is_empty() {
+        tokens.remove(0);
+    }
+    (arg0, tokens)
+}
 
-    // `hanzo dev ...`, `hanzo agy ...`, `hanzo claude ...`, `hanzo codex ...`
-    if comm_base == "hanzo" || arg0_base == "hanzo" {
-        let mut i = 1;
-        while i < tokens.len() {
-            let tok = tokens[i];
+/// Extracts the script/entry token for a supported runtime (`node`, `bun`,
+/// `deno`, `python`, `python3`, `uv`, `npx`), skipping only safe runtime flags
+/// and returning `None` for inline evaluation (`-c`, `-e`, `--eval`).
+fn runtime_entry_agent(runtime: &str, rest: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = rest[i];
+        if tok == "--" {
+            return rest.get(i + 1).and_then(|next| {
+                let base = basename_lower(next);
+                let stem = base
+                    .strip_suffix(".js")
+                    .or_else(|| base.strip_suffix(".mjs"))
+                    .or_else(|| base.strip_suffix(".cjs"))
+                    .or_else(|| base.strip_suffix(".ts"))
+                    .or_else(|| base.strip_suffix(".py"))
+                    .unwrap_or(&base);
+                KNOWN_AGENT_BINS
+                    .contains(&stem)
+                    .then(|| stem.to_string())
+            });
+        }
+        // Inline code flags are never coding-agent scripts.
+        if matches!(tok, "-c" | "-e" | "--eval" | "-p" | "--print") {
+            return None;
+        }
+        if tok.starts_with('-') {
+            // Skip known value-bearing runtime flags.
+            if matches!(
+                tok,
+                "-r" | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--conditions"
+                    | "-C"
+                    | "--directory"
+                    | "--package"
+                    | "-W"
+                    | "-X"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // For `uv run <bin>` / `uv tool run <bin>` / `uvx <bin>`, step past wrapper subcommands.
+        if runtime == "uv" && matches!(tok, "run" | "tool" | "x") {
+            i += 1;
+            continue;
+        }
+        let base = basename_lower(tok);
+        let stem = base
+            .strip_suffix(".js")
+            .or_else(|| base.strip_suffix(".mjs"))
+            .or_else(|| base.strip_suffix(".cjs"))
+            .or_else(|| base.strip_suffix(".ts"))
+            .or_else(|| base.strip_suffix(".py"))
+            .unwrap_or(&base);
+        if KNOWN_AGENT_BINS.contains(&stem) {
+            return Some(stem.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+/// Detects whether `(comm, args)` is a local coding agent process and returns
+/// its canonical agent name (e.g. `"agy"`, `"claude"`, `"codex"`, `"cursor-agent"`,
+/// `"hanzo dev"`). Never matches `hanzo console`, `hanzod`, `hanzo-engine*`,
+/// Electron/ChatGPT desktop helpers, Crashpad handlers, or interactive shells.
+pub(crate) fn detect_agent_name(comm: &str, args: &str) -> Option<String> {
+    let combined_low = format!("{comm} {args}").to_ascii_lowercase();
+
+    // 1. Explicitly reject framework/helper/crashpad/UI-service processes.
+    if combined_low.contains(".framework/")
+        || combined_low.contains("/helpers/")
+        || combined_low.contains("crashpad")
+        || combined_low.contains("cursoruiviewservice")
+        || combined_low.contains("skycomputeruseservice")
+    {
+        return None;
+    }
+
+    let raw_tokens: Vec<&str> = args.split_whitespace().collect();
+
+    // 2. Explicitly reject Chromium/Electron helper flags.
+    if raw_tokens.iter().any(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "--type=renderer"
+                | "--type=gpu-process"
+                | "--type=utility"
+                | "--type=zygote"
+                | "--type=broker"
+                | "--type=ppapi"
+                | "--monitor-self"
+        )
+    }) {
+        return None;
+    }
+
+    // 3. Explicitly reject ChatGPT desktop bundled background daemons.
+    if combined_low.contains(".app/contents/resources/codex-cli/")
+        && raw_tokens
+            .iter()
+            .any(|t| matches!(t.to_ascii_lowercase().as_str(), "app-server" | "exec-server"))
+    {
+        return None;
+    }
+
+    let (arg0_base, rest) = split_argv0(args);
+    let exe_base = if !arg0_base.is_empty() {
+        arg0_base
+    } else {
+        basename_lower(comm)
+    };
+
+    // 4. Reject interactive shells that merely reference `.claude/` or `.codex/` in arguments.
+    let shell_name = exe_base.trim_start_matches('-');
+    if SHELL_BINS.contains(&shell_name) {
+        return None;
+    }
+
+    // 5. Direct executable basename match.
+    if KNOWN_AGENT_BINS.contains(&exe_base.as_str()) {
+        return Some(exe_base);
+    }
+
+    // 6. Supported script/package runtimes (`node`, `bun`, `deno`, `python`, `python3`, `uv`, `npx`).
+    if AGENT_RUNTIMES.contains(&exe_base.as_str()) {
+        return runtime_entry_agent(&exe_base, &rest);
+    }
+
+    // 7. `hanzo dev ...`, `hanzo agy ...`, `hanzo claude ...`, `hanzo codex ...`
+    if exe_base == "hanzo" {
+        let mut i = 0;
+        while i < rest.len() {
+            let tok = rest[i];
             if tok.starts_with('-') {
                 // Skip `--flag value` pairs for known global value flags.
                 if matches!(tok, "--as" | "--config" | "-c" | "--org" | "--network") {
@@ -478,6 +636,7 @@ fn truncate_safe(s: &str, max_chars: usize) -> String {
 #[derive(Default)]
 struct Tally {
     workloads: Vec<UnifiedWorkload>,
+    agents: Vec<UnifiedWorkload>,
     standalone_legacy_plugins: Vec<String>,
     postgres_backends: usize,
     cloud_pids: Vec<(u32, String)>,
@@ -510,13 +669,25 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
         }
         let (pid, ppid, cpu, mem) = (p.pid, p.ppid, p.cpu, p.mem);
         let (comm, args) = (p.comm.as_str(), p.args.as_str());
+        let (arg0_base, arg_rest) = split_argv0(args);
+        let comm_base = basename_lower(comm);
+        let exe_base = if !arg0_base.is_empty() {
+            arg0_base.as_str()
+        } else {
+            comm_base.as_str()
+        };
 
-        if comm == "postgres" || comm == "sqld" {
+        if comm == "postgres" || comm == "sqld" || matches!(exe_base, "postgres" | "sqld") {
             t.postgres_backends += 1;
             continue;
         }
 
-        if comm == "cloud" || args.starts_with("/cloud ") || args == "/cloud" {
+        if comm == "cloud"
+            || exe_base == "cloud"
+            || exe_base == "hanzo-cloud"
+            || args.starts_with("/cloud ")
+            || args == "/cloud"
+        {
             if let Some(p) = pid {
                 t.cloud_pids.push((p, comm.to_string()));
             }
@@ -529,7 +700,7 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
                 status: "Running".to_string(),
                 cpu_pct: cpu,
                 mem_pct: mem,
-                detail: format!("process={comm}"),
+                detail: format!("process={exe_base}"),
                 unhealthy: false,
             });
             continue;
@@ -562,9 +733,29 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
             continue;
         }
 
-        if matches!(comm, "hanzod" | "k3s-server" | "k3s" | "hanzo-ha-proxy") {
+        if matches!(
+            exe_base,
+            "hanzod"
+                | "k3s-server"
+                | "k3s"
+                | "hanzo-ha-proxy"
+                | "hanzo-gateway"
+                | "hanzo-router"
+                | "hanzo-bot"
+                | "luxd"
+                | "zood"
+        ) || matches!(comm, "hanzod" | "k3s-server" | "k3s" | "hanzo-ha-proxy")
+        {
+            let svc_name = if matches!(
+                comm,
+                "hanzod" | "k3s-server" | "k3s" | "hanzo-ha-proxy"
+            ) {
+                comm.to_string()
+            } else {
+                exe_base.to_string()
+            };
             t.workloads.push(UnifiedWorkload {
-                name: comm.to_string(),
+                name: svc_name.clone(),
                 runtime: WorkloadRuntime::Systemd,
                 host: hostname.to_string(),
                 pid,
@@ -572,13 +763,46 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
                 status: "Running".to_string(),
                 cpu_pct: cpu,
                 mem_pct: mem,
-                detail: format!("process={comm}"),
+                detail: format!("process={svc_name}"),
                 unhealthy: cpu > 250.0,
             });
             continue;
         }
 
-        if is_vm_monitor(comm) {
+        // Local MCP servers & Hanzo software/apps (`hanzo-mcp`, `node .../hanzo-mcp`, `hanzo-edge`, `ollama`).
+        let is_hanzo_mcp = exe_base == "hanzo-mcp"
+            || (AGENT_RUNTIMES.contains(&exe_base)
+                && arg_rest
+                    .iter()
+                    .take(4)
+                    .any(|tok| basename_lower(tok).starts_with("hanzo-mcp")));
+        if is_hanzo_mcp
+            || matches!(
+                exe_base,
+                "hanzo-edge" | "hanzo-studio" | "hanzo-desktop" | "ollama"
+            )
+        {
+            let app_name = if is_hanzo_mcp {
+                "hanzo-mcp".to_string()
+            } else {
+                exe_base.to_string()
+            };
+            t.workloads.push(UnifiedWorkload {
+                name: app_name.clone(),
+                runtime: WorkloadRuntime::Process,
+                host: hostname.to_string(),
+                pid,
+                ppid,
+                status: "Running".to_string(),
+                cpu_pct: cpu,
+                mem_pct: mem,
+                detail: format!("process={app_name}"),
+                unhealthy: false,
+            });
+            continue;
+        }
+
+        if is_vm_monitor(comm) || is_vm_monitor(exe_base) {
             t.workloads.push(UnifiedWorkload {
                 name: comm.to_string(),
                 runtime: WorkloadRuntime::Vm,
@@ -645,7 +869,7 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
 
         if let Some(agent_name) = detect_agent_name(comm, args) {
             let detail = safe_agent_detail(&agent_name, args);
-            t.workloads.push(UnifiedWorkload {
+            t.agents.push(UnifiedWorkload {
                 name: agent_name,
                 runtime: WorkloadRuntime::Agent,
                 host: hostname.to_string(),
@@ -666,6 +890,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
     let hostname = hostname_local();
     let Tally {
         mut workloads,
+        agents,
         standalone_legacy_plugins,
         postgres_backends,
         cloud_pids,
@@ -739,6 +964,18 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
     }
 
     let quasar_port_2380_open = tcp_open(2380);
+
+    // 4b. Surface local hanzod control API, embedded etcd, MCP server, and
+    // embedded consensus chains (Lux / Hanzo / Zoo / Pars / SPC) on Screen 1 & 4 Services.
+    let probe_ports: [u16; 14] = [
+        3690, 2379, 21549, 9630, 19630, 19640, 19641, 19642, 19643, 19644, 19645, 19646, 19647,
+        19648,
+    ];
+    let open_ports: Vec<u16> = probe_ports
+        .into_iter()
+        .filter(|&port| tcp_open(port))
+        .collect();
+    enrich_local_stack_workloads(&hostname, &open_ports, &mut workloads);
 
     // 5. Correlated Incident & Anomaly Detection
     let mut anomalies = Vec::new();
@@ -830,6 +1067,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
     CensusSnapshot {
         hostname,
         workloads,
+        agents,
         embedded_plugins,
         standalone_legacy_plugins,
         postgres_backends,
@@ -840,7 +1078,7 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
     }
 }
 
-fn hostname_local() -> String {
+pub(crate) fn hostname_local() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
@@ -857,9 +1095,134 @@ fn hostname_local() -> String {
 fn tcp_open(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(120),
+        std::time::Duration::from_millis(60),
     )
     .is_ok()
+}
+
+/// Surfaces detected local embedded consensus chains (`Lux / Hanzo / Zoo / Pars / SPC`),
+/// embedded `etcd` (`:2379`), `hanzod` control API (`:3690`), and `hanzo-mcp` (`:21549`)
+/// into the unified workload list so Screen 1 and `4 Services` immediately reflect the
+/// running software stack on this machine.
+pub(crate) fn enrich_local_stack_workloads(
+    hostname: &str,
+    open_ports: &[u16],
+    workloads: &mut Vec<UnifiedWorkload>,
+) {
+    let has = |p: u16| open_ports.contains(&p);
+
+    // Enrich or add `hanzod` when its control API (:3690) is listening.
+    if has(3690) {
+        if let Some(h) = workloads.iter_mut().find(|w| w.name == "hanzod") {
+            let mut tags = vec!["api=:3690".to_string()];
+            if has(2379) {
+                tags.push("etcd=:2379".to_string());
+            }
+            if has(19630) || has(9630) {
+                let rpc = if has(19630) { 19630 } else { 9630 };
+                tags.push(format!("rpc=:{rpc}"));
+            }
+            h.detail = tags.join(" ");
+        } else {
+            workloads.push(UnifiedWorkload {
+                name: "hanzod".to_string(),
+                runtime: WorkloadRuntime::Systemd,
+                host: hostname.to_string(),
+                pid: None,
+                ppid: None,
+                status: "Listening :3690".to_string(),
+                cpu_pct: 0.0,
+                mem_pct: 0.0,
+                detail: if has(2379) {
+                    "api=:3690 etcd=:2379".to_string()
+                } else {
+                    "api=:3690".to_string()
+                },
+                unhealthy: false,
+            });
+        }
+    }
+
+    // Embedded consensus chains: :19630 / :9630 JSON-RPC + :19640..=19648 chain ports.
+    let mut chain_names: Vec<&'static str> = Vec::new();
+    let mut chain_ports: Vec<String> = Vec::new();
+    if has(19630) {
+        chain_ports.push(":19630".to_string());
+    } else if has(9630) {
+        chain_ports.push(":9630".to_string());
+    }
+    for (port, label) in [
+        (19640u16, "Lux"),
+        (19642u16, "Hanzo"),
+        (19644u16, "Zoo"),
+        (19646u16, "Pars"),
+        (19648u16, "SPC"),
+    ] {
+        if has(port) {
+            chain_names.push(label);
+            chain_ports.push(format!(":{port}"));
+        }
+    }
+    for extra in [19641u16, 19643, 19645, 19647] {
+        if has(extra) {
+            chain_ports.push(format!(":{extra}"));
+        }
+    }
+    if !chain_ports.is_empty() {
+        let name = if chain_names.is_empty() {
+            "chains (Lux/Hanzo/Zoo)".to_string()
+        } else {
+            format!("chains ({})", chain_names.join("/"))
+        };
+        workloads.push(UnifiedWorkload {
+            name,
+            runtime: WorkloadRuntime::Chain,
+            host: hostname.to_string(),
+            pid: None,
+            ppid: None,
+            status: "Listening".to_string(),
+            cpu_pct: 0.0,
+            mem_pct: 0.0,
+            detail: format!("ports={}", chain_ports.join(",")),
+            unhealthy: false,
+        });
+    }
+
+    // Embedded etcd (:2379)
+    if has(2379) && !workloads.iter().any(|w| w.name.contains("etcd")) {
+        workloads.push(UnifiedWorkload {
+            name: "etcd (embedded)".to_string(),
+            runtime: WorkloadRuntime::Database,
+            host: hostname.to_string(),
+            pid: None,
+            ppid: None,
+            status: "Listening :2379".to_string(),
+            cpu_pct: 0.0,
+            mem_pct: 0.0,
+            detail: "hanzod embedded kv".to_string(),
+            unhealthy: false,
+        });
+    }
+
+    // Local hanzo-mcp (:21549)
+    if has(21549) {
+        if let Some(m) = workloads.iter_mut().find(|w| w.name == "hanzo-mcp") {
+            m.detail = "mcp=:21549".to_string();
+        } else {
+            workloads.push(UnifiedWorkload {
+                name: "hanzo-mcp".to_string(),
+                runtime: WorkloadRuntime::Process,
+                host: hostname.to_string(),
+                pid: None,
+                ppid: None,
+                status: "Listening :21549".to_string(),
+                cpu_pct: 0.0,
+                mem_pct: 0.0,
+                detail: "mcp=:21549".to_string(),
+                unhealthy: false,
+            });
+        }
+    }
 }
 
 fn probe_local_cloud_health() -> (Option<String>, Option<String>) {
@@ -1194,11 +1557,13 @@ mod tests {
             },
         ];
         let t = tally_processes("ra", &procs, &[]);
-        let agents: Vec<_> = t
-            .workloads
-            .iter()
-            .filter(|w| w.runtime == WorkloadRuntime::Agent)
-            .collect();
+        // Coding agents must be strictly separated from running workloads/services!
+        assert!(
+            t.workloads.iter().all(|w| w.runtime != WorkloadRuntime::Agent),
+            "coding agents must not appear in workloads: {:?}",
+            t.workloads
+        );
+        let agents: Vec<_> = t.agents.iter().collect();
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1276,5 +1641,135 @@ mod tests {
         let wrong_agent =
             verify_pid_is_agent_output("codex codex --mode build\n", "claude").unwrap_err();
         assert!(wrong_agent.contains("expected `claude`"), "{wrong_agent}");
+    }
+
+    #[test]
+    fn false_positive_desktop_helpers_crashpad_daemons_and_shells_are_rejected() {
+        let false_positives = [
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/A/Helpers/browser_crashpad_handler --database=/Users/z/Library/Application Support/Codex/Crashpad",
+            ),
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/A/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) --type=gpu-process",
+            ),
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/A/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) --type=utility",
+            ),
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/A/Helpers/Codex (Aperitif Renderer).app/Contents/MacOS/Codex (Aperitif Renderer) --type=renderer",
+            ),
+            (
+                "/Users/z/.codex/",
+                "/Users/z/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService",
+            ),
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex --sandbox workspace-write app-server --listen stdio://",
+            ),
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex --sandbox workspace-write exec-server --listen stdio://",
+            ),
+            (
+                "/System/Library/",
+                "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService",
+            ),
+            (
+                "/bin/zsh",
+                "zsh -c source /Users/z/.claude/shell-snapshots/snapshot-zsh-1234.sh && eval 'codex --help'",
+            ),
+            (
+                "-bash",
+                "-bash -c cat /Users/z/.codex/config.toml",
+            ),
+            (
+                "python3",
+                "python3 -c import codex; print('ok')",
+            ),
+            (
+                "/Applications/Ch",
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --monitor-self",
+            ),
+        ];
+
+        for (comm, args) in false_positives {
+            assert_eq!(
+                detect_agent_name(comm, args),
+                None,
+                "false positive matched for comm={comm:?} args={args:?}"
+            );
+        }
+
+        // Positive cases: real coding agent CLI sessions still match cleanly.
+        let positives = [
+            ("/opt/homebrew/bin/codex", "/opt/homebrew/bin/codex --mode build", "codex"),
+            ("node", "node /opt/homebrew/bin/claude --model claude-opus", "claude"),
+            ("/Applications/An", "/Applications/Antigravity.app/Contents/MacOS/agy --model gemini-3", "agy"),
+            ("/Users/z/.local/", "/Users/z/.local/bin/opencode --cwd /Users/z/work", "opencode"),
+            ("/opt/homebrew/bi", "/opt/homebrew/bin/gemini --model gemini-3", "gemini"),
+            ("hanzo", "hanzo --as hanzo dev --model zen-7", "hanzo dev"),
+            ("uv", "uv run codex --mode build", "codex"),
+            ("npx", "npx -y @openai/codex --mode build", "codex"),
+        ];
+
+        for (comm, args, expected) in positives {
+            assert_eq!(
+                detect_agent_name(comm, args).as_deref(),
+                Some(expected),
+                "real agent failed to match for comm={comm:?} args={args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_hanzod_mcp_and_embedded_consensus_chains_are_surfaced() {
+        let procs = vec![
+            Proc {
+                pid: Some(501),
+                ppid: Some(1),
+                comm: "/Users/z/.local/".into(),
+                args: "/Users/z/.local/bin/hanzod --daemon".into(),
+                cpu: 1.2,
+                mem: 0.5,
+                place: Place::Host,
+            },
+            Proc {
+                pid: Some(502),
+                ppid: Some(1),
+                comm: "node".into(),
+                args: "node /opt/homebrew/bin/hanzo-mcp --port 21549".into(),
+                cpu: 0.4,
+                mem: 0.2,
+                place: Place::Host,
+            },
+        ];
+        let mut t = tally_processes("ra", &procs, &[]);
+        enrich_local_stack_workloads(
+            "ra",
+            &[3690, 2379, 21549, 19630, 19640, 19642, 19644],
+            &mut t.workloads,
+        );
+        let names: Vec<(&str, WorkloadRuntime)> = t
+            .workloads
+            .iter()
+            .map(|w| (w.name.as_str(), w.runtime))
+            .collect();
+        assert!(names.contains(&("hanzod", WorkloadRuntime::Systemd)), "{names:?}");
+        assert!(names.contains(&("hanzo-mcp", WorkloadRuntime::Process)), "{names:?}");
+        assert!(
+            names.contains(&("chains (Lux/Hanzo/Zoo)", WorkloadRuntime::Chain)),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("etcd (embedded)", WorkloadRuntime::Database)),
+            "{names:?}"
+        );
+        let hanzod = t.workloads.iter().find(|w| w.name == "hanzod").unwrap();
+        assert!(hanzod.detail.contains("api=:3690"), "{}", hanzod.detail);
+        assert!(hanzod.detail.contains("etcd=:2379"), "{}", hanzod.detail);
     }
 }

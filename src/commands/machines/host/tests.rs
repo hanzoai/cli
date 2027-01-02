@@ -83,7 +83,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                                 .collect::<Vec<_>>()
                         }),
                     ),
-                    ("POST", "/v1/machines") => {
+                    ("POST", "/v1/devices") => {
                         let key = body["key"].as_str().unwrap().to_string();
                         let name = body["name"].as_str().unwrap().to_string();
                         match held.iter_mut().find(|h| h.key == key) {
@@ -111,9 +111,9 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                     }
                     ("PATCH", path) => {
                         let id = path
-                            .strip_prefix("/v1/machines/")
+                            .strip_prefix("/v1/devices/")
                             .and_then(|p| p.strip_suffix("/share"))
-                            .expect("PATCH must target /v1/machines/{id}/share");
+                            .expect("PATCH must target /v1/devices/{id}/share");
                         let scope = body["share_scope"].as_str().unwrap_or("").to_string();
                         match held.iter_mut().find(|h| h.id == id) {
                             Some(h) => {
@@ -125,7 +125,7 @@ async fn fake_registry(held: Vec<Held>) -> (String, Shared<Vec<Held>>, Shared<Ve
                     }
                     ("POST", path) => {
                         let id = path
-                            .strip_prefix("/v1/machines/")
+                            .strip_prefix("/v1/devices/")
                             .and_then(|p| p.strip_suffix("/heartbeat"))
                             .unwrap();
                         match held.iter().find(|h| h.id == id) {
@@ -299,8 +299,8 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
         log.lock().unwrap().as_slice(),
         [
             "GET /v1/machines",
-            "POST /v1/machines/dev_dgx/heartbeat",
-            "POST /v1/machines/dev_isis/heartbeat",
+            "POST /v1/devices/dev_dgx/heartbeat",
+            "POST /v1/devices/dev_isis/heartbeat",
         ],
         "the record is found by the beat only its key signs; no link sends a name"
     );
@@ -326,7 +326,7 @@ async fn the_start_up_link_keeps_the_name_of_the_record_holding_this_key() {
     .unwrap();
     assert_eq!(
         log.lock().unwrap().as_slice(),
-        ["GET /v1/machines", "POST /v1/machines/dev_isis/heartbeat"],
+        ["GET /v1/machines", "POST /v1/devices/dev_isis/heartbeat"],
         "the recorded id is tried first"
     );
     assert_eq!(records.lock().unwrap()[1].name, "isis");
@@ -370,7 +370,7 @@ async fn a_beat_refused_as_too_soon_or_not_newer_still_names_the_holder() {
         assert_eq!(got.interval_secs, 30, "{status}");
         assert_eq!(records.lock().unwrap()[1].name, "isis", "{status}");
         assert!(
-            !log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"),
+            !log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"),
             "{status}: no link"
         );
         assert_eq!(
@@ -439,7 +439,7 @@ async fn a_gateway_429_proves_nothing_and_never_leads_to_a_link() {
         "{err:#}"
     );
     assert_eq!(records.lock().unwrap()[0].name, "isis");
-    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"));
+    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
     assert_eq!(cfg.device.id, None);
 }
 
@@ -470,7 +470,7 @@ async fn a_link_names_a_record_only_when_creating_it_or_when_asked() {
     assert_eq!(got.id, "dev_new");
     assert_eq!(records.lock().unwrap()[1].name, default_hostname());
     assert_eq!(records.lock().unwrap()[0].name, "dgx");
-    assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/machines"));
+    assert!(log.lock().unwrap().iter().any(|l| l == "POST /v1/devices"));
 
     // `hanzo link --name isis` renames it, as asked.
     let got = register(
@@ -552,14 +552,14 @@ async fn revoked_device_key_auto_rotates_and_retries_once() {
             assert_eq!(mode, 0o600, "status {status}: rotated key must be 0600");
         }
 
-        // Two POST /v1/machines calls (revoked + retried), then PATCH share, then heartbeat.
+        // Two POST /v1/devices calls (revoked + retried), then PATCH share, then heartbeat.
         assert_eq!(
             log.lock().unwrap().as_slice(),
             [
-                "POST /v1/machines",
-                "POST /v1/machines",
-                "PATCH /v1/machines/dev_new/share",
-                "POST /v1/machines/dev_new/heartbeat",
+                "POST /v1/devices",
+                "POST /v1/devices",
+                "PATCH /v1/devices/dev_new/share",
+                "POST /v1/devices/dev_new/heartbeat",
             ],
             "status {status}"
         );
@@ -601,13 +601,13 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(
         log.lock().unwrap().as_slice(),
         [
-            "POST /v1/machines",
-            "PATCH /v1/machines/dev_new/share",
-            "POST /v1/machines/dev_new/heartbeat",
+            "POST /v1/devices",
+            "PATCH /v1/devices/dev_new/share",
+            "POST /v1/devices/dev_new/heartbeat",
         ]
     );
 
-    // `--private` skips PATCH /v1/machines/{id}/share.
+    // `--private` skips PATCH /v1/devices/{id}/share.
     let tmp2 = tempfile::tempdir().unwrap();
     let (key_path2, _) = write_keypair(tmp2.path());
     let (base2, records2, log2) = fake_registry(vec![]).await;
@@ -633,10 +633,10 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(records2.lock().unwrap()[0].share_scope, "personal");
     assert_eq!(
         log2.lock().unwrap().as_slice(),
-        ["POST /v1/machines", "POST /v1/machines/dev_new/heartbeat"]
+        ["POST /v1/devices", "POST /v1/devices/dev_new/heartbeat"]
     );
 
-    // Network share scope (`share_scope: "network"`, used by `hanzo contribute`) sets via PATCH /v1/machines/{id}/share.
+    // Network share scope (`share_scope: "network"`, used by `hanzo contribute`) sets via PATCH /v1/devices/{id}/share.
     let tmp3 = tempfile::tempdir().unwrap();
     let (key_path3, _) = write_keypair(tmp3.path());
     let (base3, records3, log3) = fake_registry(vec![]).await;
@@ -663,9 +663,9 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
     assert_eq!(
         log3.lock().unwrap().as_slice(),
         [
-            "POST /v1/machines",
-            "PATCH /v1/machines/dev_new/share",
-            "POST /v1/machines/dev_new/heartbeat",
+            "POST /v1/devices",
+            "PATCH /v1/devices/dev_new/share",
+            "POST /v1/devices/dev_new/heartbeat",
         ]
     );
 }
@@ -955,4 +955,231 @@ fn a_failed_auto_link_does_not_read_as_a_failed_sign_in() {
     assert!(said.contains("hanzod on this machine"), "{said}");
     assert!(said.contains("git push do not need it"), "{said}");
     assert!(super::unlinked("timed out reaching cloud").contains("registering it failed"));
+}
+
+/// Strictly local mock HTTP server for `revoke_on_seam` regression tests.
+/// Records every `METHOD /path` and returns `(status, json)` from `responder`.
+async fn mock_revoke_server(
+    responder: impl Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, Shared<Vec<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let log: Shared<Vec<String>> = Default::default();
+    let seen = log.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let line = head
+                .lines()
+                .next()
+                .and_then(|l| l.rsplit_once(' '))
+                .map(|(lhs, _)| lhs)
+                .unwrap_or("");
+            seen.lock().unwrap().push(line.to_string());
+            let (method, path) = line.split_once(' ').unwrap_or(("", ""));
+            let (status, reply) = responder(method, path);
+            let out = reply.to_string();
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    (base, log)
+}
+
+#[tokio::test]
+async fn revoke_calls_delete_v1_devices_and_never_v1_machines() {
+    let (base, log) = mock_revoke_server(|method, path| {
+        assert!(
+            !path.starts_with("/v1/machines"),
+            "RELEASE BLOCKER: revoke must NEVER hit VM-termination route {method} {path}"
+        );
+        if method == "DELETE" && path == "/v1/devices/dev_5dcb6150abcd" {
+            (200, json!({ "revoked": true, "id": "dev_5dcb6150abcd" }))
+        } else {
+            (500, problem(500, &format!("unexpected route {method} {path}")))
+        }
+    })
+    .await;
+
+    let seam = Seam::for_http_test(&base, "mock-token", Some("hanzo".into()));
+    revoke_on_seam(&seam, "  dev_5dcb6150abcd  ").await.unwrap();
+
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen, vec!["DELETE /v1/devices/dev_5dcb6150abcd"]);
+    assert!(
+        !seen.iter().any(|entry| entry.contains("/v1/machines")),
+        "revoke must never call /v1/machines: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn revoke_404_returns_actionable_hint_and_stays_on_v1_devices() {
+    let (base, log) = mock_revoke_server(|method, path| {
+        assert!(
+            !path.starts_with("/v1/machines"),
+            "revoke must NEVER hit {method} {path}"
+        );
+        (404, problem(404, "device not found"))
+    })
+    .await;
+
+    let seam = Seam::for_http_test(&base, "mock-token", Some("hanzo".into()));
+    let by_name = revoke_on_seam(&seam, "my-laptop").await.unwrap_err().to_string();
+    assert!(by_name.contains("revoke machine failed (404): device not found"), "{by_name}");
+    assert!(by_name.contains("not a hostname"), "{by_name}");
+    assert!(by_name.contains("`hanzo machines`"), "{by_name}");
+
+    let by_id = revoke_on_seam(&seam, "dev_missing01").await.unwrap_err().to_string();
+    assert!(by_id.contains("revoke machine failed (404): device not found"), "{by_id}");
+    assert!(by_id.contains("already be revoked"), "{by_id}");
+    assert!(by_id.contains("`hanzo machines`"), "{by_id}");
+
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            "DELETE /v1/devices/my-laptop",
+            "DELETE /v1/devices/dev_missing01",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn revoke_rejects_empty_and_path_traversal_ids_fail_closed() {
+    let (base, log) = mock_revoke_server(|method, path| {
+        panic!("invalid device id must fail closed before sending HTTP: {method} {path}")
+    })
+    .await;
+    let seam = Seam::for_http_test(&base, "mock-token", Some("hanzo".into()));
+
+    let bad_ids = [
+        "",
+        "   ",
+        ".",
+        "..",
+        ".hidden",
+        "../machines/vm-prod-1",
+        "dev_1/../../machines/vm-prod-1",
+        "dev_1/subpath",
+        "dev_1\\machines",
+        "dev_1?force=true",
+        "dev_1#frag",
+        "dev_1%2f..%2fmachines%2fvm-1",
+        "dev 1",
+        "dev_1\nX-Injected: true",
+    ];
+    for bad in bad_ids {
+        let err = revoke_on_seam(&seam, bad)
+            .await
+            .expect_err(&format!("expected `{bad}` to be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid device id") || msg.contains("must not be empty"),
+            "unexpected error for `{bad}`: {msg}"
+        );
+    }
+    // Also verify the top-level `revoke()` rejects invalid IDs before opening a Seam.
+    let mut cfg = Config::default();
+    assert!(revoke(&mut cfg, "../machines/vm-prod-1").await.is_err());
+    assert!(revoke(&mut cfg, "   ").await.is_err());
+
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "no HTTP requests may be sent for invalid IDs: {:?}",
+        *log.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn delete_account_calls_v1_devices_accounts_and_rejects_traversal() {
+    let (base, log) = mock_revoke_server(|method, path| {
+        assert!(
+            !path.starts_with("/v1/machines"),
+            "delete_account must NEVER hit {method} {path}"
+        );
+        if method == "DELETE" && path == "/v1/devices/accounts/acc_12345" {
+            (200, json!({ "deleted": true }))
+        } else {
+            (500, problem(500, &format!("unexpected route {method} {path}")))
+        }
+    })
+    .await;
+    let seam = Seam::for_http_test(&base, "mock-token", Some("hanzo".into()));
+
+    for bad in [
+        "",
+        "   ",
+        "../vm-123",
+        "../../machines/vm-123",
+        "acc_1/extra",
+        "acc_1?force=1",
+        "acc_1%2f..",
+    ] {
+        assert!(
+            delete_account_on_seam(&seam, bad).await.is_err(),
+            "expected invalid account id `{bad}` to fail closed"
+        );
+    }
+    let mut cfg = Config::default();
+    assert!(delete_account(&mut cfg, "../vm-123").await.is_err());
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "invalid account IDs must send 0 HTTP requests"
+    );
+
+    delete_account_on_seam(&seam, "  acc_12345  ").await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        ["DELETE /v1/devices/accounts/acc_12345"]
+    );
+}
+
+#[tokio::test]
+async fn share_scope_calls_v1_devices_share_and_rejects_traversal() {
+    let (base, log) = mock_revoke_server(|method, path| {
+        assert!(
+            !path.starts_with("/v1/machines"),
+            "share_scope must NEVER hit {method} {path}"
+        );
+        if method == "PATCH" && path == "/v1/devices/dev_abc99/share" {
+            (200, json!({ "id": "dev_abc99", "share_scope": "org" }))
+        } else {
+            (500, problem(500, &format!("unexpected route {method} {path}")))
+        }
+    })
+    .await;
+    let seam = Seam::for_http_test(&base, "mock-token", Some("hanzo".into()));
+
+    for bad in ["", "../vm-123", "dev_1/../../machines/vm-123", "dev_1?x=1"] {
+        assert!(
+            !set_machine_share_scope(&seam, bad, "org").await,
+            "expected traversal id `{bad}` to fail closed"
+        );
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "invalid device IDs must send 0 HTTP requests"
+    );
+
+    assert!(set_machine_share_scope(&seam, "dev_abc99", "org").await);
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        ["PATCH /v1/devices/dev_abc99/share"]
+    );
 }
