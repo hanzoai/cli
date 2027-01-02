@@ -241,6 +241,10 @@ pub fn run_git_passthrough(args: &[String]) -> Result<std::process::ExitCode> {
 const STREAM: &str = "1";
 const CHUNK: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest a stream may move no bytes either way. git's server sends keepalives
+/// every 5s while it works (`uploadpack.keepAlive`, `receive.keepAlive`), so a
+/// silence this long is a dead ZT circuit.
+const IDLE: Duration = Duration::from_secs(60);
 
 /// `git-remote-zap <remote> <url>`; returns the exit status.
 pub async fn run(args: &[String]) -> i32 {
@@ -278,7 +282,7 @@ async fn serve(args: &[String]) -> Result<()> {
                 let conn = open(&repo, op).await?;
                 out.write_all(b"\n")?;
                 out.flush()?;
-                let stream = pump(conn, tokio::io::stdin(), tokio::io::stdout());
+                let stream = pump(conn, tokio::io::stdin(), tokio::io::stdout(), IDLE);
                 return tokio::time::timeout(LIMIT, stream)
                     .await
                     .with_context(|| format!("{op}: no end from {HOST} in {LIMIT:?}"))?;
@@ -341,13 +345,15 @@ async fn open(
 }
 
 /// Carry `input` to the server and its frames to `output` until it ends the stream.
-async fn pump<S, I, O>(conn: S, mut input: I, mut output: O) -> Result<()>
+/// Fails once no bytes move either way for `idle`.
+async fn pump<S, I, O>(conn: S, mut input: I, mut output: O, idle: Duration) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     I: AsyncRead + Unpin,
     O: AsyncWrite + Unpin,
 {
     let (mut read, mut write) = tokio::io::split(conn);
+    let sent = std::sync::atomic::AtomicBool::new(false);
     let up = async {
         let mut buf = vec![0u8; CHUNK];
         for seq in 1u64.. {
@@ -362,14 +368,25 @@ where
             if zap::write_frame(&mut write, &frame).await.is_err() || n == 0 {
                 break;
             }
+            sent.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         std::future::pending::<Result<()>>().await
     };
     let down = async {
         loop {
-            let frame = zap::read_frame(&mut read)
-                .await
-                .context("the Factory closed the stream early")?;
+            // One read per frame, never cancelled: a dropped read would lose bytes.
+            let next = zap::read_frame(&mut read);
+            tokio::pin!(next);
+            let frame = loop {
+                tokio::select! {
+                    r = &mut next => break r.context("the Factory closed the stream early")?,
+                    _ = tokio::time::sleep(idle) => {
+                        if !sent.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            bail!("no bytes from {HOST} in {idle:?}: the ZT circuit is dead");
+                        }
+                    }
+                }
+            };
             let (flags, data) = zap::decode_stream_frame(&frame)?;
             if flags & zap::STREAM_FLAG_CANCEL != 0 {
                 bail!("the Factory aborted the stream");
@@ -499,8 +516,56 @@ mod tests {
             zap::write_frame(&mut server, &f).await.unwrap();
         }
         let mut out = Vec::new();
-        let r = pump(client, &b"0000"[..], &mut out).await;
+        let r = pump(client, &b"0000"[..], &mut out, IDLE).await;
         (r, out)
+    }
+
+    #[tokio::test]
+    async fn pump_ends_a_silent_stream_after_idle() {
+        // A circuit that accepted and then went dead: no frames, git waiting.
+        let (client, _server) = tokio::io::duplex(1 << 16);
+        let (_git, input) = tokio::io::duplex(1 << 16);
+        let idle = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump(client, input, tokio::io::sink(), idle),
+        )
+        .await
+        .expect("pump hung on a dead circuit");
+        assert!(r.unwrap_err().to_string().contains("circuit is dead"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn pump_outlives_idle_while_git_uploads() {
+        // A push: the server is quiet while the pack goes up, then ends the stream.
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let (mut git, input) = tokio::io::duplex(1 << 16);
+        let idle = Duration::from_millis(60);
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                git.write_all(b"pack").await.unwrap();
+            }
+            drop(git);
+        });
+        tokio::spawn(async move {
+            let mut up = 0;
+            loop {
+                let f = zap::read_frame(&mut server).await.unwrap();
+                let (flags, data) = zap::decode_stream_frame(&f).unwrap();
+                up += data.len();
+                if flags & zap::STREAM_FLAG_END != 0 {
+                    break;
+                }
+            }
+            assert_eq!(up, 32);
+            let end = zap::encode_stream_frame(STREAM, 0, zap::STREAM_FLAG_END, b"");
+            zap::write_frame(&mut server, &end).await.unwrap();
+            std::future::pending::<()>().await
+        });
+        pump(client, input, tokio::io::sink(), idle).await.unwrap();
     }
 
     #[tokio::test]

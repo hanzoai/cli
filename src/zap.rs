@@ -668,7 +668,7 @@ pub(crate) async fn send_pure_pq_frame(
 
 /// Send one Pure Native Binary ZAP `OpRequest (0x82)` frame over a Strict Pure-PQ
 /// mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65`, empty ALPN) TCP connection to `addr`
-/// (e.g. `iam.zt:9653` or `cloud.zt:9653`) and return `(status, response_bytes)`.
+/// (e.g. `iam.zt:9999` or `cloud.zt:9999`) and return `(status, response_bytes)`.
 pub(crate) async fn send_pure_pq_raw(
     addr: &str,
     bundle: &pq_tls::PurePqTlsBundle,

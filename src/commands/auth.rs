@@ -235,8 +235,8 @@ const SSH_CONFIG_BEGIN: &str = "# BEGIN HANZO SSH CERT";
 const SSH_CONFIG_END: &str = "# END HANZO SSH CERT";
 const PQ_KEX_ALGORITHM: &str = "mlkem768x25519-sha256";
 /// Default private `.zt` Pure-PQ ZAP IAM endpoints tried before any public HTTPS fallback.
-const DEFAULT_IAM_ZAP_ADDRS: &[&str] = &["iam.zt:9653", "cloud.zt:9653"];
-const DEFAULT_IAM_ZAP_PORT: u16 = 9653;
+const DEFAULT_IAM_ZAP_ADDRS: &[&str] = &["iam.zt:9999", "cloud.zt:9999"];
+const DEFAULT_IAM_ZAP_PORT: u16 = crate::zap::DEFAULT_ZAP_PORT;
 const IAM_ZAP_TIMEOUT: Duration = Duration::from_secs(10);
 const CANONICAL_HANZO_API_ORIGIN: &str = "https://api.hanzo.ai";
 const SSH_CA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -311,7 +311,7 @@ pub(crate) async fn mint_ssh_cert(
         if is_zap_only_enabled() && !is_loopback_origin(&origin) {
             bail!(
                 "HANZO_ZAP_ONLY is enabled: refusing public HTTPS fallback to {origin} \
-                 (configure Pure-PQ certs in HANZO_PQ_TLS_DIR / /etc/hanzo/pq-zap-tls and reach iam.zt:9653)"
+                 (configure Pure-PQ certs in HANZO_PQ_TLS_DIR / /etc/hanzo/pq-zap-tls and reach iam.zt:9999)"
             );
         }
         let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
@@ -489,7 +489,7 @@ fn is_native_zap_scheme(raw: &str) -> bool {
     .any(|p| lower.starts_with(p))
 }
 
-/// Normalize a Pure-PQ ZAP IAM endpoint (`iam.zt:9653`, `zap+native+pq://iam.zt:9653`,
+/// Normalize a Pure-PQ ZAP IAM endpoint (`iam.zt:9999`, `zap+native+pq://iam.zt:9999`,
 /// `cloud.zt`) into `host:port`, rejecting legacy `zap-http://` and HTTP(S) schemes fail-closed.
 fn normalize_iam_zap_addr(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -528,7 +528,7 @@ fn normalize_iam_zap_addr(raw: &str) -> Result<String> {
 }
 
 /// Resolve ordered IAM Pure-PQ ZAP addresses from `HANZO_IAM_ZAP_ADDR` (comma-separated)
-/// or the canonical `.zt` fabric defaults (`iam.zt:9653`, fallback `cloud.zt:9653`).
+/// or the canonical `.zt` fabric defaults (`iam.zt:9999`, fallback `cloud.zt:9999`).
 fn discover_iam_zap_addrs_from<F>(env_lookup: F) -> Result<(Vec<String>, bool)>
 where
     F: Fn(&str) -> Option<String>,
@@ -1464,22 +1464,22 @@ mod tests {
 
     #[test]
     fn discover_iam_zap_addrs_defaults_and_env_override_and_rejects_zap_http() {
-        // Default: iam.zt:9653 first, cloud.zt:9653 fallback.
+        // Default: iam.zt:9999 first, cloud.zt:9999 fallback.
         let (defaults, configured) = discover_iam_zap_addrs_from(|_| None).unwrap();
         assert!(!configured);
-        assert_eq!(defaults, vec!["iam.zt:9653", "cloud.zt:9653"]);
+        assert_eq!(defaults, vec!["iam.zt:9999", "cloud.zt:9999"]);
 
         // Explicit HANZO_IAM_ZAP_ADDR supports zap+native+pq:// and bare hostnames.
         let (custom, configured) = discover_iam_zap_addrs_from(|k| {
-            (k == "HANZO_IAM_ZAP_ADDR").then(|| "zap+native+pq://iam.zt:9653, cloud.zt".to_string())
+            (k == "HANZO_IAM_ZAP_ADDR").then(|| "zap+native+pq://iam.zt:9999, cloud.zt".to_string())
         })
         .unwrap();
         assert!(configured);
-        assert_eq!(custom, vec!["iam.zt:9653", "cloud.zt:9653"]);
+        assert_eq!(custom, vec!["iam.zt:9999", "cloud.zt:9999"]);
 
         // Legacy zap-http:// MUST be rejected fail-closed.
         let err = discover_iam_zap_addrs_from(|k| {
-            (k == "HANZO_IAM_ZAP_ADDR").then(|| "zap-http://iam.zt:9653".to_string())
+            (k == "HANZO_IAM_ZAP_ADDR").then(|| "zap-http://iam.zt:9999".to_string())
         })
         .unwrap_err();
         assert!(err.to_string().contains("zap-http"), "{err}");
@@ -1531,7 +1531,7 @@ mod tests {
         let err = try_iam_over_native_pq_zap_plan(
             None,
             None,
-            vec!["iam.zt:9653".to_string(), "cloud.zt:9653".to_string()],
+            vec!["iam.zt:9999".to_string(), "cloud.zt:9999".to_string()],
             false,
             true,
             "tok",
@@ -1552,7 +1552,7 @@ mod tests {
         let err_https = try_iam_over_native_pq_zap_plan(
             Some("https://hanzo.ai"),
             None,
-            vec!["iam.zt:9653".to_string()],
+            vec!["iam.zt:9999".to_string()],
             false,
             true,
             "tok",
@@ -1572,7 +1572,7 @@ mod tests {
         let fallback = try_iam_over_native_pq_zap_plan(
             None,
             None,
-            vec!["iam.zt:9653".to_string(), "cloud.zt:9653".to_string()],
+            vec!["iam.zt:9999".to_string(), "cloud.zt:9999".to_string()],
             false,
             false,
             "tok",
