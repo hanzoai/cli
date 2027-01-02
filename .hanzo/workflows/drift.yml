@@ -40,7 +40,7 @@ permissions:
 
 jobs:
   drift:
-    runs-on: [linux-amd64]
+    runs-on: [linux]
     steps:
       - uses: actions/checkout@v4
         with:

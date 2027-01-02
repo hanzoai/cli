@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   publish:
-    runs-on: [linux-amd64]
+    runs-on: [light-linux]
     steps:
       - uses: actions/checkout@v4
 

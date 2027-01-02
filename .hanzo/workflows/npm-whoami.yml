@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   whoami:
-    runs-on: [linux-amd64]
+    runs-on: [light-linux]
     steps:
       - uses: actions/setup-node@v4
         with:
