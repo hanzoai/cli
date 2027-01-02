@@ -40,10 +40,14 @@ permissions:
 
 jobs:
   drift:
-    runs-on: [linux, cpu=4, mem=8Gi, disk-req=4Gi]
+    runs-on: [ramfs, mem=16Gi]
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'thin'
       RUSTC_WRAPPER: ''
       CARGO_BUILD_RUSTC_WRAPPER: ''
     steps:

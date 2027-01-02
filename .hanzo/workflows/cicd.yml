@@ -55,17 +55,18 @@ on:
 
 concurrency:
   group: cicd-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref_type == 'branch' && github.ref_name != 'main' && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   cicd:
-    uses: hanzoai/ci/.github/workflows/build.yml@7b62029b1f2e3557a4499e4c3b9c85589995d48a
+    uses: hanzoai/ci/.github/workflows/build.yml@ebb5dae46e34974eaf38686fb8c83c649a60736c
     permissions:
       contents: write
       packages: write
       id-token: write
     with:
-      class: heavy
+      class: ramfs
+      runner: '["ramfs", "mem=16Gi"]'
       spec-ref: ${{ github.event.inputs.spec-ref || '' }}
       spec-version: ${{ github.event.inputs.spec-version || '' }}
       spec-sha256: ${{ github.event.inputs.spec-sha256 || '' }}
