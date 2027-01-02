@@ -10,15 +10,25 @@ use super::{run_command, sha256_file, BuildArgs, NativeRunReceipt, TargetKind, T
 use crate::commands::project::read_children_peak_rss_kib;
 use crate::commands::serve;
 
-/// Legacy JS/Node test and browser frameworks rejected under `--strict-native`.
+/// Legacy JS/Node test and competing browser frameworks rejected under `--strict-native`.
+/// Native browser automation uses `@hanzo/browser` / `hanzo-browser`.
 const BANNED_LEGACY_JS_DEPS: &[&str] = &[
     "jest",
     "ts-jest",
     "@swc/jest",
     "playwright",
     "@playwright/test",
+    "playwright-core",
     "puppeteer",
     "puppeteer-core",
+    "selenium-webdriver",
+    "webdriverio",
+    "@wdio/cli",
+    "cypress",
+    "browser-use",
+    "@browserbasehq/stagehand",
+    "chromedriver",
+    "geckodriver",
 ];
 
 // ── Rust Toolchain ───────────────────────────────────────────────────────────
@@ -369,7 +379,17 @@ pub fn check_strict_native_deps(package_json: &Path) -> Result<Vec<String>> {
             if let Some(s) = cmd.as_str() {
                 for tok in s.split(|c: char| c.is_whitespace() || c == '&' || c == '|' || c == ';')
                 {
-                    if matches!(tok, "jest" | "playwright" | "puppeteer") {
+                    if matches!(
+                        tok,
+                        "jest"
+                            | "playwright"
+                            | "puppeteer"
+                            | "cypress"
+                            | "wdio"
+                            | "selenium-standalone"
+                            | "chromedriver"
+                            | "geckodriver"
+                    ) {
                         found.insert(format!("scripts.{name} ({tok})"));
                     }
                 }

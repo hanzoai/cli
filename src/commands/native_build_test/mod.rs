@@ -201,7 +201,7 @@ pub struct TestArgs {
     #[arg(long, conflicts_with = "race")]
     pub no_race: bool,
 
-    /// Reject legacy JS/Node frameworks (`jest`, `ts-jest`, `@swc/jest`, `playwright`, `puppeteer`)
+    /// Reject legacy JS/Node & competing browser frameworks (use `bun test` and `@hanzo/browser` / `hanzo-browser`)
     #[arg(long)]
     pub strict_native: bool,
 

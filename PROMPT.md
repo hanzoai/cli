@@ -47,7 +47,7 @@ One tool per domain. Discover actions and schemas at runtime. Use these canonica
 | 4 | `git` | Git, version control, worktrees |
 | 5 | `fetch` | HTTP, web search/reader, vision; absorbs `web_search`, `web_read`, `vision`, `curl` |
 | 6 | `workspace` | Roots, discovery, config, mode, host; absorbs `config`, `system`, `mode`, `repo`, `version` |
-| 7 | `browser` | Browser/CDP automation; absorbs `cdp`, `playwright` |
+| 7 | `browser` | Browser/CDP automation (`@hanzo/browser` / `hanzo-browser`); absorbs `cdp` |
 | 8 | `computer` | Native desktop screen, mouse, keyboard; absorbs `gimp` |
 | 9 | `ui` | `@hanzo/ui`, `@hanzo/gui` design-system registry |
 | 10 | `kai` | Unified controller/decision engine; all 13 `kai_*` tools. Actions: `decide`, `choice`, `score`, `noul`, `run`, `plan`, `list`, `triggers`, `compact`, `tool_select`, `next_action`, `command_guard`, `injection_screen`, `extract`, `log_triage`, `recover`, `agent_step` |
@@ -118,7 +118,7 @@ All agents (Claude, Codex, Antigravity, Hanzo) coordinate via **`hanzo-mcp`** (`
 Browser MCP extension: `hanzoai/extension` canonical. Inspect source and published version; patch releases only for existing 1.x line; never assume publication is current.
 
 ## Validation
-Code: format, lint, types, unit/integration tests. API: actual behavior, shape, auth, error paths. UI: browser/Playwright interaction, screenshots, responsiveness, accessibility, persistence. Desktop: native permissions, shortcuts, sign-in, restart/recovery. MCP: initialize, tools/list, real tools/call, errors and permissions. Deployment: revision, dependencies, real requests, logs, rollback.
+Code: format, lint, types, unit/integration tests. API: actual behavior, shape, auth, error paths. UI: `hanzo-browser` / `@hanzo/browser` interaction, screenshots, responsiveness, accessibility, persistence. Desktop: native permissions, shortcuts, sign-in, restart/recovery. MCP: initialize, tools/list, real tools/call, errors and permissions. Deployment: revision, dependencies, real requests, logs, rollback.
 
 Never mistake HTTP 200 for working software. Test Windows PowerShell, macOS ARM/Intel, Linux supported targets as relevant; clean/existing installs, paths with spaces, restricted permissions, missing tools, signed-in/out, hosted/local. Claim only environments actually tested.
 

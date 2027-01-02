@@ -41,13 +41,13 @@ fn detects_single_and_polyglot_targets_without_container() {
 }
 
 #[test]
-fn strict_native_rejects_jest_and_playwright_and_allows_bun() {
+fn strict_native_rejects_legacy_test_and_competing_browser_frameworks_and_allows_bun() {
     let dir = tempfile::tempdir().unwrap();
     let pkg = dir.path().join("package.json");
 
     std::fs::write(
         &pkg,
-        r#"{"name":"clean","scripts":{"test":"bun test"},"devDependencies":{"typescript":"^5.6.0"}}"#,
+        r#"{"name":"clean","scripts":{"test":"bun test"},"devDependencies":{"typescript":"^5.6.0","@hanzo/browser":"^0.1.0"}}"#,
     )
     .unwrap();
     assert!(check_strict_native_deps(&pkg).unwrap().is_empty());
@@ -56,20 +56,89 @@ fn strict_native_rejects_jest_and_playwright_and_allows_bun() {
         &pkg,
         r#"{
             "name":"legacy",
-            "scripts":{"test":"jest --runInBand"},
+            "scripts":{"test":"jest --runInBand", "e2e":"cypress run"},
             "devDependencies":{
                 "jest":"^29.0.0",
                 "ts-jest":"^29.0.0",
                 "@swc/jest":"^0.2.0",
                 "playwright":"^1.45.0",
-                "puppeteer":"^22.0.0"
+                "@playwright/test":"^1.45.0",
+                "playwright-core":"^1.45.0",
+                "puppeteer":"^22.0.0",
+                "selenium-webdriver":"^4.20.0",
+                "webdriverio":"^9.0.0",
+                "cypress":"^13.0.0",
+                "browser-use":"^0.1.0",
+                "@browserbasehq/stagehand":"^1.0.0",
+                "chromedriver":"^125.0.0",
+                "geckodriver":"^4.4.0"
             }
         }"#,
     )
     .unwrap();
     let found = check_strict_native_deps(&pkg).unwrap();
-    for dep in ["jest", "ts-jest", "@swc/jest", "playwright", "puppeteer"] {
+    for dep in [
+        "jest",
+        "ts-jest",
+        "@swc/jest",
+        "playwright",
+        "@playwright/test",
+        "playwright-core",
+        "puppeteer",
+        "selenium-webdriver",
+        "webdriverio",
+        "cypress",
+        "browser-use",
+        "@browserbasehq/stagehand",
+        "chromedriver",
+        "geckodriver",
+        "scripts.e2e (cypress)",
+    ] {
         assert!(found.iter().any(|v| v == dep), "missing {dep} in {found:?}");
+    }
+}
+
+#[test]
+fn repo_has_zero_competing_browser_dependencies() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let banned = [
+        "playwright",
+        "puppeteer",
+        "selenium",
+        "webdriverio",
+        "cypress",
+        "browser-use",
+        "browser_use",
+        "stagehand",
+        "chromedriver",
+        "geckodriver",
+        "mcr.microsoft.com/playwright",
+    ];
+    let checked_files = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "Dockerfile.e2e",
+        "E2E.md",
+        "PROMPT.md",
+        "README.md",
+        "hanzo.yml",
+        "npm/package.json",
+        "npm/hanzo/package.json",
+    ];
+    for rel in checked_files {
+        let p = root.join(rel);
+        if !p.exists() {
+            continue;
+        }
+        let body = std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", p.display()))
+            .to_lowercase();
+        for needle in banned {
+            assert!(
+                !body.contains(needle),
+                "{rel} must not contain competing browser reference {needle:?}"
+            );
+        }
     }
 }
 
