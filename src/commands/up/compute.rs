@@ -58,8 +58,8 @@ const POINTS: usize = 600;
 /// Points an inline sparkline draws.
 const TAIL: usize = 16;
 
-/// A run-target as `GET /v1/agent/targets` answers it.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// A run-target as `GET /v1/agents/targets` (or `/v1/agent/targets`) answers it.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Target {
     pub id: String,
@@ -73,6 +73,9 @@ pub struct Target {
     /// The `/v1/machines` record this target beats for, when the cloud states it
     /// (`deviceId`); the only way a heartbeat joins a registry record.
     pub device_id: Option<String>,
+    /// Source signed-in account (`owner/name`) that returned this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// One zero-trust network as `GET /v1/mesh` answers it.
@@ -85,10 +88,10 @@ pub struct Network {
     pub nodes: i64,
 }
 
-/// One linked machine as `GET /v1/machines` answers it (a device the person
-/// linked, whether or not it beats as a run-target), or a hanzod mesh card or
-/// k3s node in the same shape.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// One linked machine as `GET /v1/machines` (fallback `/v1/devices`) answers it
+/// (a device the person linked, whether or not it beats as a run-target), or a
+/// hanzod mesh card or k3s node in the same shape.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Linked {
     pub id: String,
@@ -100,6 +103,9 @@ pub struct Linked {
     #[serde(alias = "accelerator")]
     pub gpu_model: Option<String>,
     pub last_seen: Option<String>,
+    /// Source signed-in account (`owner/name`) that returned this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Normalizes `(os, arch)` deterministically into canonical OCI/Go labels so
@@ -233,6 +239,8 @@ pub struct Unit {
     /// It sent a full reading (this machine's own, or a heartbeat): load, CPU and
     /// GPU figures are known. Without one they are unknown, never zero.
     pub beat: bool,
+    /// Source signed-in account (`owner/name`) when known from cloud discovery.
+    pub account: Option<String>,
 }
 
 /// The series sparkDash draws, newest last.
@@ -390,6 +398,8 @@ pub struct Board {
     /// What runs on this host, pods first among equals; the page ranks it by CPU.
     /// What stopped running stays here, marked done, until the history lets it go.
     pub top: Ledger<TopRow>,
+    top_local: Vec<TopRow>,
+    top_cloud: Vec<TopRow>,
     /// The moment the page reads at; `None` is now. A test sets it.
     pub at: Option<std::time::Instant>,
     rx: Option<Receiver<Update>>,
@@ -1012,6 +1022,9 @@ impl Board {
             },
             reason: None,
             beat: local.is_some() || g.target.is_some_and(|t| t.metrics_at.is_some()),
+            account: record
+                .and_then(|r| r.account.clone())
+                .or_else(|| g.target.and_then(|t| t.account.clone())),
         }
     }
 
@@ -1076,10 +1089,25 @@ impl Board {
         self.at.unwrap_or_else(std::time::Instant::now)
     }
 
-    /// Takes what runs now; what stopped stays as done.
+    /// Takes what runs locally now; merges with cloud workloads and keeps stopped rows as done.
     pub fn set_top(&mut self, rows: Vec<TopRow>) {
+        self.top_local = rows;
+        self.refresh_top();
+    }
+
+    /// Takes live cloud agent sessions and managed GPU jobs; merges with local
+    /// workloads onto the `1 Machines` workloads pane without clobbering local rows.
+    pub fn set_cloud_workloads(&mut self, rows: Vec<TopRow>) {
+        self.top_cloud = rows;
+        self.refresh_top();
+    }
+
+    fn refresh_top(&mut self) {
         let now = self.now();
-        self.top.observe(now, rows);
+        let mut combined = Vec::with_capacity(self.top_local.len() + self.top_cloud.len());
+        combined.extend(self.top_local.iter().cloned());
+        combined.extend(self.top_cloud.iter().cloned());
+        self.top.observe(now, combined);
     }
 
     /// The machines the machines list's lens leaves, best first. The words of its
@@ -1124,6 +1152,19 @@ impl Board {
         // The accounts are read once at the start; until then there is nothing to say.
         if !self.api.is_empty() && self.account.is_none() {
             return Cloud::SignedOut;
+        }
+        // Surface an expired/refused session immediately even if another surface answered.
+        for r in [&self.fleet, &self.links] {
+            if let Reading::Failed(e) = r {
+                let state = Cloud::of_error(e);
+                if state.signs_in() {
+                    return state;
+                }
+            }
+        }
+        // If at least one cloud read succeeded, cloud is reachable.
+        if matches!(self.fleet, Reading::Ok) || matches!(self.links, Reading::Ok) {
+            return Cloud::Ok;
         }
         match (&self.fleet, &self.links) {
             (Reading::Failed(e), _) | (_, Reading::Failed(e)) => Cloud::of_error(e),
@@ -1202,11 +1243,23 @@ impl Board {
     /// What runs on `u` (everything when no machine is in focus), narrowed by the
     /// workloads list's lens; ranked by CPU unless it is sorted another way.
     pub fn slice_work(&self, u: Option<&Unit>) -> (Vec<&TopRow>, Slice) {
+        fn short(s: &str) -> &str {
+            s.trim().split('.').next().unwrap_or("")
+        }
         let mut entries: Vec<&Entry<TopRow>> = self
             .top
             .entries
             .iter()
-            .filter(|e| u.is_none_or(|u| u.runs(&e.row.host)))
+            .filter(|e| {
+                u.is_none_or(|u| {
+                    u.runs(&e.row.host)
+                        || (matches!(e.row.kind.as_str(), "Agent" | "GPU Job")
+                            && !e.row.host.is_empty()
+                            && (e.row.host.eq_ignore_ascii_case(&u.label)
+                                || (!u.host.is_empty()
+                                    && short(&e.row.host).eq_ignore_ascii_case(short(&u.host)))))
+                })
+            })
             .collect();
         entries.sort_by(|a, b| {
             b.row
@@ -1570,20 +1623,214 @@ fn linked_at(l: &Linked) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
-    let rows = read(cfg, "/v1/machines", "devices").await?;
-    Ok(rows
+pub(crate) fn is_not_found(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.starts_with("404 ")
+        || low == "404"
+        || low.contains("404 not found")
+        || low.contains("not found")
+}
+
+/// Reads `primary_path`, cleanly falling back to `fallback_path` when the
+/// primary route answers `404` / `not found`.
+pub(crate) async fn read_with_fallback_on_seam(
+    seam: &Seam,
+    primary_path: &str,
+    fallback_path: Option<&str>,
+    key: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let call = async {
+        match status::read(seam, primary_path, key).await {
+            Ok(rows) => Ok(rows),
+            Err(err) if is_not_found(&err) => match fallback_path {
+                Some(fb) => status::read(seam, fb, key).await,
+                None => Err(err),
+            },
+            Err(err) => Err(err),
+        }
+    };
+    tokio::time::timeout(PATIENCE, call)
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer in {}s", PATIENCE.as_secs())))
+}
+
+/// Reads a cloud list across ALL live signed-in accounts concurrently without
+/// mutating the active account. Secondary account errors never poison a live
+/// primary result.
+async fn read_multi_account(
+    cfg: &mut Config,
+    primary_path: &str,
+    fallback_path: Option<&str>,
+    key: &str,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let seams = match tokio::time::timeout(PATIENCE, Seam::open_all(cfg, paths::DEFAULT_BRAND)).await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(status::opened(&e)),
+        Err(_) => return Err(format!("no answer in {}s", PATIENCE.as_secs())),
+    };
+    read_across_seams(seams, primary_path, fallback_path, key).await
+}
+
+/// Pure multi-seam concurrent fan-out: primary seam is index 0; secondary errors
+/// are isolated so they never poison a successful primary read.
+pub(crate) async fn read_across_seams(
+    seams: Vec<(String, Seam)>,
+    primary_path: &str,
+    fallback_path: Option<&str>,
+    key: &str,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
+    if seams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let p_path = primary_path.to_string();
+    let f_path = fallback_path.map(str::to_string);
+    let key_owned = key.to_string();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (account, seam)) in seams.into_iter().enumerate() {
+        let p = p_path.clone();
+        let f = f_path.clone();
+        let k = key_owned.clone();
+        set.spawn(async move {
+            let res = read_with_fallback_on_seam(&seam, &p, f.as_deref(), &k).await;
+            (idx, account, res)
+        });
+    }
+    let mut results: Vec<(usize, String, Result<Vec<serde_json::Value>, String>)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+    results.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut primary_err: Option<String> = None;
+    let mut any_ok = false;
+    let mut out = Vec::new();
+    for (idx, account, res) in results {
+        match res {
+            Ok(rows) => {
+                any_ok = true;
+                for v in rows {
+                    out.push((account.clone(), v));
+                }
+            }
+            Err(e) if idx == 0 => {
+                primary_err = Some(e);
+            }
+            Err(_) => {
+                // Secondary account error or 401/403 must never poison primary Ok.
+            }
+        }
+    }
+    if any_ok {
+        if let Some(ref e) = primary_err {
+            if Cloud::of_error(e).signs_in() {
+                return Err(e.clone());
+            }
+        }
+        return Ok(out);
+    }
+    Err(primary_err.unwrap_or_else(|| "cloud not reachable".to_string()))
+}
+
+/// Deduplicates linked machines across accounts by `id` (preferring online then
+/// fresher `last_seen`, preserving primary account order on ties).
+pub(crate) fn dedup_linked(rows: Vec<Linked>) -> Vec<Linked> {
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Linked> = Vec::new();
+    for r in rows {
+        let key = if !r.id.trim().is_empty() {
+            r.id.trim().to_string()
+        } else {
+            format!("name:{}", r.name.trim().to_ascii_lowercase())
+        };
+        if let Some(&pos) = by_key.get(&key) {
+            let prev = &out[pos];
+            let prev_rank = (
+                prev.state.eq_ignore_ascii_case("online"),
+                linked_at(prev),
+            );
+            let next_rank = (r.state.eq_ignore_ascii_case("online"), linked_at(&r));
+            if next_rank > prev_rank {
+                out[pos] = r;
+            }
+        } else {
+            by_key.insert(key, out.len());
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Deduplicates targets across accounts by `id` (preferring online then fresher
+/// `metrics_at`).
+pub(crate) fn dedup_targets(rows: Vec<Target>) -> Vec<Target> {
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Target> = Vec::new();
+    for t in rows {
+        let key = if !t.id.trim().is_empty() {
+            t.id.trim().to_string()
+        } else {
+            format!("host:{}", t.host.trim().to_ascii_lowercase())
+        };
+        if let Some(&pos) = by_key.get(&key) {
+            let prev = &out[pos];
+            let prev_rank = (prev.status.eq_ignore_ascii_case("online"), seen(prev));
+            let next_rank = (t.status.eq_ignore_ascii_case("online"), seen(&t));
+            if next_rank > prev_rank {
+                out[pos] = t;
+            }
+        } else {
+            by_key.insert(key, out.len());
+            out.push(t);
+        }
+    }
+    out
+}
+
+pub(crate) async fn fetch_linked_all(cfg: &mut Config) -> Result<Vec<Linked>, String> {
+    let rows = read_multi_account(cfg, "/v1/machines", Some("/v1/devices"), "devices").await?;
+    let parsed: Vec<Linked> = rows
         .into_iter()
-        .filter_map(|v| serde_json::from_value(v).ok())
-        .collect())
+        .filter_map(|(account, v)| {
+            let mut l: Linked = serde_json::from_value(v).ok()?;
+            if !account.is_empty() && l.account.is_none() {
+                l.account = Some(account);
+            }
+            Some(l)
+        })
+        .collect();
+    Ok(dedup_linked(parsed))
+}
+
+pub(crate) async fn fetch_fleet_all(cfg: &mut Config) -> Result<Vec<Target>, String> {
+    let rows = read_multi_account(
+        cfg,
+        "/v1/agents/targets",
+        Some("/v1/agent/targets"),
+        "targets",
+    )
+    .await?;
+    let parsed: Vec<Target> = rows
+        .into_iter()
+        .filter_map(|(account, v)| {
+            let mut t: Target = serde_json::from_value(v).ok()?;
+            if !account.is_empty() && t.account.is_none() {
+                t.account = Some(account);
+            }
+            Some(t)
+        })
+        .collect();
+    Ok(dedup_targets(parsed))
+}
+
+async fn linked(cfg: &mut Config) -> Result<Vec<Linked>, String> {
+    fetch_linked_all(cfg).await
 }
 
 async fn fleet(cfg: &mut Config) -> Result<Vec<Target>, String> {
-    let rows = read(cfg, "/v1/agent/targets", "targets").await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|v| serde_json::from_value(v).ok())
-        .collect())
+    fetch_fleet_all(cfg).await
 }
 
 async fn networks(cfg: &mut Config) -> Result<Vec<Network>, String> {
@@ -1832,6 +2079,7 @@ pub(super) fn parse_mesh_peers(val: &serde_json::Value) -> Vec<Linked> {
                         arch,
                         gpu_model,
                         last_seen,
+                        account: None,
                     },
                 ),
             );
@@ -2226,6 +2474,7 @@ pub(super) fn parse_k3s_nodes(val: &serde_json::Value) -> Vec<Linked> {
                 arch,
                 gpu_model: None,
                 last_seen: None,
+                account: None,
             })
         })
         .collect()

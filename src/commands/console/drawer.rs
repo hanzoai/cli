@@ -4,6 +4,7 @@
 //! says why.
 
 use super::app::Subject;
+use super::providers::cloud::AgentRow;
 use crate::commands::up::compute::{self, Board, Unit, BORDER_FOCUS, RAISED, RAISED_BORDER};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -141,6 +142,7 @@ fn machine(u: &Unit, board: &Board) -> Vec<(&'static str, Option<String>)> {
             board.caps.get(&u.host.to_lowercase()).map(|c| c.held()),
         ),
         field("record", u.record.clone()),
+        field("account", u.account.clone()),
     ];
     if let Some(h) = host {
         rows.insert(1, h);
@@ -259,6 +261,76 @@ pub(super) fn detail(
                 field("owner", Some(r.owner.clone())),
             ],
             body,
+        },
+        Subject::Agent(AgentRow::Agent(s)) => Detail {
+            kind: if s.local { "local agent" } else { "agent" },
+            title: if s.title.is_empty() {
+                s.agent.clone()
+            } else {
+                s.title.clone()
+            },
+            stamp: if s.local {
+                "local process".to_string()
+            } else {
+                read(read_at)
+            },
+            fields: vec![
+                field("id", Some(s.id.clone())),
+                field("agent", Some(s.agent.clone())),
+                field("account", Some(s.account.clone())),
+                field("host", Some(s.host.clone())),
+                field("status", Some(s.status.clone())),
+                field("kind", Some(s.kind.clone())),
+                field("mode", Some(s.mode.clone())),
+                field("sandbox", Some(s.sandbox.clone())),
+                field("pid", s.pid),
+                field("cpu", s.cpu_pct.map(|c| format!("{c:.1}%"))),
+                field("memory", s.mem_pct.map(|m| format!("{m:.1}%"))),
+                field("started", Some(s.started_at.clone())),
+                field("updated", Some(s.updated_at.clone())),
+                field("title", Some(s.title.clone())),
+            ],
+            body: Body::None,
+        },
+        Subject::Agent(AgentRow::GpuRun(r)) => Detail {
+            kind: "gpu job",
+            title: r.id.clone(),
+            stamp: read(read_at),
+            fields: vec![
+                field("id", Some(r.id.clone())),
+                field("status", Some(r.status.clone())),
+                field("host", Some(r.host.clone())),
+                field("gpu", Some(r.gpu.clone())),
+                field("gpu id", Some(r.gpu_id.clone())),
+                field("account", Some(r.account.clone())),
+                field("type", Some(r.run_type.clone())),
+                field("attempt", (r.attempt > 0).then_some(r.attempt)),
+                field("zoo family", Some(r.zoo_family.clone())),
+                field("study", Some(r.study_id.clone())),
+                field("created", Some(r.created_at.clone())),
+            ],
+            body: Body::None,
+        },
+        Subject::Factory(r) => Detail {
+            kind: "ci run",
+            title: format!("{} #{}", r.repo_slug(), r.id),
+            stamp: read(read_at),
+            fields: vec![
+                field("repo", Some(r.repo_slug())),
+                field("run", Some(format!("#{}", r.id))),
+                field("verdict", Some(r.verdict.clone())),
+                field("status", Some(r.status.clone())),
+                field("conclusion", Some(r.conclusion.clone())),
+                field("workflow", Some(r.workflow.clone())),
+                field("branch", Some(r.branch.clone())),
+                field("sha", Some(r.sha.clone())),
+                field("actor", Some(r.actor.clone())),
+                field("started", Some(r.started_at.clone())),
+                field("ended", Some(r.ended_at.clone())),
+                field("title", Some(r.title.clone())),
+                field("url", Some(r.url.clone())),
+            ],
+            body: Body::None,
         },
     }
 }

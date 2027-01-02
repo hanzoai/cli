@@ -272,7 +272,7 @@ pub(super) struct Ui {
     pub table: TableState,
     /// How each table view is narrowed, by `ViewTab`. The lists of the machines
     /// page and the models view are narrowed by the board's own.
-    pub lens: [Lens; 8],
+    pub lens: [Lens; ViewTab::ALL.len()],
     pub status: String,
     /// The detail drawer; it follows the row under the cursor.
     pub drawer: Option<Drawer>,
@@ -914,10 +914,14 @@ mod tests {
             type_keys(&mut ui, &mut b, 5, &[ch('3')]),
             Some(Intent::Tab(ViewTab::Models))
         ));
-        assert!(
-            type_keys(&mut ui, &mut b, 5, &[ch('9')]).is_none(),
-            "there is no ninth view"
-        );
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('9')]),
+            Some(Intent::Tab(ViewTab::Agents))
+        ));
+        assert!(matches!(
+            type_keys(&mut ui, &mut b, 5, &[ch('0')]),
+            Some(Intent::Tab(ViewTab::Factory))
+        ));
         assert!(matches!(
             type_keys(&mut ui, &mut b, 5, &[ch(']')]),
             Some(Intent::Tab(ViewTab::Network))
@@ -939,7 +943,7 @@ mod tests {
             Some(Intent::Open(Of::Account))
         ));
         assert!(matches!(
-            type_keys(&mut ui, &mut b, 5, &[ch('0')]),
+            type_keys(&mut ui, &mut b, 5, &[ch('g'), ch('a')]),
             Some(Intent::AllNamespaces)
         ));
         assert!(matches!(

@@ -31,8 +31,8 @@ use crate::commands::status::{opened, reason};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
-const RUNNERS_ROUTE: &str = "/v1/git/runners";
-const RUNS_ROUTE: &str = "/v1/ci/runs";
+pub(crate) const RUNNERS_ROUTE: &str = "/v1/git/runners";
+pub(crate) const RUNS_ROUTE: &str = "/v1/ci/runs";
 const BUILD_ROUTE: &str = "/v1/build";
 
 /// How often a build is asked how it is doing.
@@ -110,7 +110,7 @@ async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<V
 // ---- status -----------------------------------------------------------------
 // Retain enough information to identify a stale answer without printing upstream
 // response bodies, which may include internal routing or authentication details.
-fn snapshot(body: &Value) -> Value {
+pub(crate) fn snapshot(body: &Value) -> Value {
     let p = payload(body);
     let err = p["sourceErr"].as_str().unwrap_or("");
     let stale = p["stale"].as_bool().unwrap_or(false) || !err.is_empty();
@@ -149,7 +149,7 @@ async fn status(cfg: &mut Config, json: bool) -> Result<()> {
 
 /// The payload of an answer: the `/v1` envelope's `data` when it is an object,
 /// else the answer itself. `/v1/git/runners` carries its own `data` list.
-fn payload(body: &Value) -> &Value {
+pub(crate) fn payload(body: &Value) -> &Value {
     match body.get("data") {
         Some(d) if d.is_object() => d,
         _ => body,
@@ -158,7 +158,7 @@ fn payload(body: &Value) -> &Value {
 
 /// What Factory's runners answered: each pool, and a fault when Factory
 /// could not be read.
-fn pools(body: &Value) -> std::result::Result<Value, String> {
+pub(crate) fn pools(body: &Value) -> std::result::Result<Value, String> {
     let p = payload(body);
     let list = p
         .get("pools")
@@ -188,7 +188,7 @@ fn pools(body: &Value) -> std::result::Result<Value, String> {
 }
 
 /// The runs an answer carried.
-fn rows(body: &Value) -> std::result::Result<Value, String> {
+pub(crate) fn rows(body: &Value) -> std::result::Result<Value, String> {
     payload(body)
         .get("runs")
         .filter(|r| r.is_array())
@@ -197,13 +197,13 @@ fn rows(body: &Value) -> std::result::Result<Value, String> {
 }
 
 /// `org/repo` of a run row.
-fn repo_of(run: &Value) -> String {
+pub(crate) fn repo_of(run: &Value) -> String {
     let s = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("");
     format!("{}/{}", s("org"), s("repo"))
 }
 
 /// How a run ended, or where it is: its conclusion once finished, its status before.
-fn verdict_of(run: &Value) -> &str {
+pub(crate) fn verdict_of(run: &Value) -> &str {
     let s = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("");
     match (s("status"), s("conclusion")) {
         ("completed", c) if !c.is_empty() => c,
@@ -214,7 +214,7 @@ fn verdict_of(run: &Value) -> &str {
 }
 
 // Start times are unset for queued runs and can be out of order after a long wait.
-fn stamp(r: &Value) -> (i64, &str) {
+pub(crate) fn stamp(r: &Value) -> (i64, &str) {
     (
         r["id"].as_i64().unwrap_or(0),
         r["startedAt"].as_str().unwrap_or(""),

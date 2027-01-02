@@ -23,6 +23,7 @@ pub enum WorkloadRuntime {
     ExternalPlugin,
     Systemd,
     Inference,
+    Agent,
     Database,
     Vm,
     Process,
@@ -36,6 +37,7 @@ impl WorkloadRuntime {
             Self::ExternalPlugin => "ExtPlugin",
             Self::Systemd => "Systemd",
             Self::Inference => "Inference",
+            Self::Agent => "Agent",
             Self::Database => "Database",
             Self::Vm => "VM",
             Self::Process => "Process",
@@ -174,6 +176,302 @@ fn is_vm_monitor(comm: &str) -> bool {
             comm,
             "cloud-hypervisor" | "firecracker" | "vfkit" | "krunkit"
         )
+}
+
+/// Known local coding agent binary names (lowercase basenames).
+const KNOWN_AGENT_BINS: &[&str] = &[
+    "agy",
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor-agent",
+    "gemini",
+    "opencode",
+    "hanzo-gen",
+    "gen",
+];
+
+/// Subcommands of `hanzo` that run a coding agent session.
+const HANZO_AGENT_SUBCOMMANDS: &[&str] = &[
+    "dev",
+    "agy",
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "cursor-agent",
+    "gemini",
+    "opencode",
+];
+
+fn basename_lower(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Detects whether `(comm, args)` is a local coding agent process and returns
+/// its canonical agent name (e.g. `"agy"`, `"claude"`, `"codex"`, `"cursor-agent"`,
+/// `"hanzo dev"`). Never matches `hanzo console`, `hanzod`, or `hanzo-engine*`.
+pub(crate) fn detect_agent_name(comm: &str, args: &str) -> Option<String> {
+    let comm_base = basename_lower(comm);
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let arg0_base = tokens.first().map(|s| basename_lower(s)).unwrap_or_default();
+
+    for cand in [&comm_base, &arg0_base] {
+        if KNOWN_AGENT_BINS.contains(&cand.as_str()) {
+            return Some(cand.clone());
+        }
+    }
+
+    // Script runtimes (`node /opt/homebrew/bin/codex ...`, `bun .../claude ...`).
+    if matches!(
+        comm_base.as_str(),
+        "node" | "bun" | "deno" | "python" | "python3"
+    ) || matches!(
+        arg0_base.as_str(),
+        "node" | "bun" | "deno" | "python" | "python3"
+    ) {
+        if let Some(script) = tokens.get(1) {
+            let script_base = basename_lower(script);
+            let script_stem = script_base
+                .strip_suffix(".js")
+                .or_else(|| script_base.strip_suffix(".mjs"))
+                .or_else(|| script_base.strip_suffix(".cjs"))
+                .or_else(|| script_base.strip_suffix(".ts"))
+                .unwrap_or(&script_base);
+            if KNOWN_AGENT_BINS.contains(&script_stem) {
+                return Some(script_stem.to_string());
+            }
+        }
+    }
+
+    // `hanzo dev ...`, `hanzo agy ...`, `hanzo claude ...`, `hanzo codex ...`
+    if comm_base == "hanzo" || arg0_base == "hanzo" {
+        let mut i = 1;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok.starts_with('-') {
+                // Skip `--flag value` pairs for known global value flags.
+                if matches!(tok, "--as" | "--config" | "-c" | "--org" | "--network") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let sub = tok.to_ascii_lowercase();
+            if HANZO_AGENT_SUBCOMMANDS.contains(&sub.as_str()) {
+                return Some(format!("hanzo {sub}"));
+            }
+            break;
+        }
+    }
+
+    None
+}
+
+/// Returns true if a token looks like a secret, credential, or opaque token
+/// that must never appear in process detail strings.
+fn looks_like_secret(val: &str) -> bool {
+    let low = val.to_ascii_lowercase();
+    if low.starts_with("sk-")
+        || low.starts_with("hk-")
+        || low.starts_with("aiza")
+        || low.starts_with("ghp_")
+        || low.starts_with("gho_")
+        || low.starts_with("xox")
+        || low.starts_with("eyj")
+        || low.starts_with("bearer")
+        || low.contains("api_key")
+        || low.contains("api-key")
+        || low.contains("secret")
+        || low.contains("token")
+        || low.contains("password")
+    {
+        return true;
+    }
+    // Reject long opaque strings with no spaces (likely keys/JWTs).
+    val.len() > 48
+}
+
+/// Builds a strictly allowlisted, non-secret summary detail for a detected
+/// local coding agent process. Stops scanning immediately at `--`, any prompt
+/// flag (`-p`, `--prompt`, `--append-system-prompt`, `--system-prompt`, or `=`
+/// forms), or any unexpected positional argument. Only long operational flags
+/// (`--model`, `--mode`, `--resume`, `--dir`, `--cwd`, `--effort`) are read —
+/// never short `-m`/`-C` that could collide with shell/git flags inside prompts.
+fn safe_agent_detail(agent: &str, args: &str) -> String {
+    let mut parts = vec![format!("agent={agent}")];
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    // Skip argv[0] (and script path for `node <script>` or subcommand for `hanzo <subcmd>`).
+    let mut i = 1;
+    if let Some(arg0) = tokens.first() {
+        let b0 = basename_lower(arg0);
+        if matches!(b0.as_str(), "node" | "bun" | "deno" | "python" | "python3") {
+            i = 2;
+        } else if b0 == "hanzo" {
+            // Advance past leading global flags and the matched agent subcommand.
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if tok.starts_with('-') {
+                    if matches!(tok, "--as" | "--config" | "-c" | "--org" | "--network") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // Stop completely at end-of-options or any prompt flag: everything after
+        // may contain arbitrary multi-word prompt text.
+        if tok == "--"
+            || matches!(
+                tok,
+                "-p" | "--prompt" | "--append-system-prompt" | "--system-prompt"
+            )
+            || tok.starts_with("--append-system-prompt=")
+            || tok.starts_with("--system-prompt=")
+            || tok.starts_with("--prompt=")
+            || tok.starts_with("-p=")
+        {
+            break;
+        }
+        // Skip secret/credential flags and their values.
+        if matches!(
+            tok,
+            "--api-key" | "--token" | "--secret" | "--key" | "--bearer" | "--auth" | "--header" | "-H"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--api-key=")
+            || tok.starts_with("--token=")
+            || tok.starts_with("--secret=")
+            || tok.starts_with("--key=")
+            || tok.starts_with("--bearer=")
+            || tok.starts_with("--auth=")
+            || tok.starts_with("--header=")
+        {
+            i += 1;
+            continue;
+        }
+        // A bare positional token starts prompt/task text: stop scanning.
+        if !tok.starts_with('-') {
+            break;
+        }
+        // Allowlist only benign long operational flags.
+        let (flag, val_opt, step) = if let Some((f, v)) = tok.split_once('=') {
+            (f, Some(v), 1)
+        } else {
+            (tok, tokens.get(i + 1).copied(), 2)
+        };
+        if let Some(val) = val_opt {
+            if !val.starts_with('-') && !looks_like_secret(val) {
+                match flag {
+                    "--model" => {
+                        parts.push(format!("model={}", truncate_safe(val, 28)));
+                        i += step;
+                        continue;
+                    }
+                    "--mode" => {
+                        parts.push(format!("mode={}", truncate_safe(val, 16)));
+                        i += step;
+                        continue;
+                    }
+                    "--effort" => {
+                        parts.push(format!("effort={}", truncate_safe(val, 16)));
+                        i += step;
+                        continue;
+                    }
+                    "--resume" => {
+                        parts.push(format!("resume={}", truncate_safe(val, 20)));
+                        i += step;
+                        continue;
+                    }
+                    "--dir" | "--cwd" => {
+                        let base = std::path::Path::new(val)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(val);
+                        if !base.is_empty() && !looks_like_secret(base) {
+                            parts.push(format!("dir={}", truncate_safe(base, 24)));
+                        }
+                        i += step;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    truncate_safe(&parts.join(" "), 80)
+}
+
+/// Verifies `ps -p <pid> -o comm=,args=` output to guard against PID reuse
+/// before sending `SIGTERM` to a local coding agent process.
+pub(crate) fn verify_pid_is_agent_output(
+    ps_output: &str,
+    expected_agent: &str,
+) -> Result<String, String> {
+    let line = ps_output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .ok_or_else(|| "process has already exited".to_string())?;
+    let mut parts = line.split_whitespace();
+    let comm = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    let args = if rest.is_empty() {
+        comm.to_string()
+    } else {
+        rest.join(" ")
+    };
+    let detected = detect_agent_name(comm, &args).ok_or_else(|| {
+        format!(
+            "refusing to signal PID: live process `{}` is not a coding agent (possible PID reuse)",
+            basename_lower(comm)
+        )
+    })?;
+    if !expected_agent.trim().is_empty() && !detected.eq_ignore_ascii_case(expected_agent.trim()) {
+        return Err(format!(
+            "refusing to signal PID: expected `{expected_agent}` but found `{detected}` (possible PID reuse)"
+        ));
+    }
+    Ok(detected)
+}
+
+/// Re-checks the live process table right before signaling a local agent PID.
+pub(crate) fn verify_live_agent_pid(pid: u32, expected_agent: &str) -> Result<String, String> {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm=,args="])
+        .output()
+        .map_err(|e| format!("failed to inspect pid {pid}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("pid {pid} is no longer running"));
+    }
+    verify_pid_is_agent_output(&String::from_utf8_lossy(&out.stdout), expected_agent)
+}
+
+fn truncate_safe(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
 }
 
 /// What the host processes add up to.
@@ -337,6 +635,23 @@ fn tally_processes(hostname: &str, procs: &[Proc], pods: &[ResourceRow]) -> Tall
                 pid,
                 ppid,
                 status: "Process present; serving unverified".to_string(),
+                cpu_pct: cpu,
+                mem_pct: mem,
+                detail,
+                unhealthy: false,
+            });
+            continue;
+        }
+
+        if let Some(agent_name) = detect_agent_name(comm, args) {
+            let detail = safe_agent_detail(&agent_name, args);
+            t.workloads.push(UnifiedWorkload {
+                name: agent_name,
+                runtime: WorkloadRuntime::Agent,
+                host: hostname.to_string(),
+                pid,
+                ppid,
+                status: "Running".to_string(),
                 cpu_pct: cpu,
                 mem_pct: mem,
                 detail,
@@ -817,5 +1132,149 @@ mod tests {
         assert_eq!(inf.len(), 1);
         assert_eq!(inf[0].name, "hanzo-engine-1.7.122-e23afe035-rocm");
         assert!(inf[0].detail.contains("file=/home/z/.config/hanzo/zen7-4model-evo.toml"));
+    }
+
+    #[test]
+    fn coding_agents_are_detected_and_prompts_or_secrets_are_redacted() {
+        let procs = vec![
+            Proc {
+                pid: Some(1001),
+                ppid: Some(1),
+                comm: "/Applications/Antigravity.app/Contents/MacOS/agy".into(),
+                args: "/Applications/Antigravity.app/Contents/MacOS/agy --model gemini-3 --append-system-prompt SECRET_WALL_OF_TEXT --api-key sk-secret123456".into(),
+                cpu: 4.2,
+                mem: 1.8,
+                place: Place::Host,
+            },
+            Proc {
+                pid: Some(1002),
+                ppid: Some(1),
+                comm: "node".into(),
+                args: "node /opt/homebrew/bin/claude --model claude-opus -p SuperPrivatePrompt --token hk-live-secret999".into(),
+                cpu: 2.1,
+                mem: 0.9,
+                place: Place::Host,
+            },
+            Proc {
+                pid: Some(1003),
+                ppid: Some(1),
+                comm: "codex".into(),
+                args: "codex --mode build --cwd /Users/z/work/hanzo/cli --prompt=DoNotLeakMe".into(),
+                cpu: 1.5,
+                mem: 0.6,
+                place: Place::Host,
+            },
+            Proc {
+                pid: Some(1004),
+                ppid: Some(1),
+                comm: "cursor-agent".into(),
+                args: "cursor-agent --resume sess_42 --bearer eyJhbGciOiJIUzI1NiJ9.payload.sig".into(),
+                cpu: 0.8,
+                mem: 0.4,
+                place: Place::Host,
+            },
+            Proc {
+                pid: Some(1005),
+                ppid: Some(1),
+                comm: "hanzo".into(),
+                args: "hanzo --as hanzo dev --model zen-7 -p private".into(),
+                cpu: 0.5,
+                mem: 0.3,
+                place: Place::Host,
+            },
+            // `hanzo console` must NOT be misclassified as a coding agent!
+            Proc {
+                pid: Some(1006),
+                ppid: Some(1),
+                comm: "hanzo".into(),
+                args: "hanzo console --all-namespaces".into(),
+                cpu: 0.2,
+                mem: 0.1,
+                place: Place::Host,
+            },
+        ];
+        let t = tally_processes("ra", &procs, &[]);
+        let agents: Vec<_> = t
+            .workloads
+            .iter()
+            .filter(|w| w.runtime == WorkloadRuntime::Agent)
+            .collect();
+        let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["agy", "claude", "codex", "cursor-agent", "hanzo dev"]
+        );
+        for a in &agents {
+            assert_eq!(a.status, "Running");
+            assert_eq!(a.host, "ra");
+            assert!(a.pid.is_some());
+            for forbidden in [
+                "SECRET_WALL_OF_TEXT",
+                "sk-secret123456",
+                "SuperPrivatePrompt",
+                "hk-live-secret999",
+                "DoNotLeakMe",
+                "eyJhbGci",
+                "private",
+            ] {
+                assert!(
+                    !a.detail.contains(forbidden),
+                    "secret/prompt {forbidden:?} leaked into detail: {:?}",
+                    a.detail
+                );
+            }
+        }
+        assert!(agents[0].detail.contains("model=gemini-3"), "{}", agents[0].detail);
+        assert!(agents[2].detail.contains("mode=build"), "{}", agents[2].detail);
+        assert!(agents[2].detail.contains("dir=cli"), "{}", agents[2].detail);
+        assert!(agents[3].detail.contains("resume=sess_42"), "{}", agents[3].detail);
+    }
+
+    #[test]
+    fn safe_agent_detail_stops_at_prompt_flags_and_double_dash_never_leaking_embedded_flags() {
+        let detail = safe_agent_detail(
+            "claude",
+            "claude -p Fix git -C /Users/z/work/nda-client and git commit -m acme_cve --dir /secret/path",
+        );
+        assert_eq!(detail, "agent=claude");
+        assert!(!detail.contains("nda-client"), "{detail}");
+        assert!(!detail.contains("acme_cve"), "{detail}");
+        assert!(!detail.contains("secret"), "{detail}");
+
+        let after_dash = safe_agent_detail(
+            "codex",
+            "codex --model zen-7 -- --dir /Users/z/work/nda-client --model secret-model",
+        );
+        assert_eq!(after_dash, "agent=codex model=zen-7");
+        assert!(!after_dash.contains("nda-client"), "{after_dash}");
+        assert!(!after_dash.contains("secret-model"), "{after_dash}");
+
+        let positional = safe_agent_detail(
+            "claude",
+            "claude Fix bug in --cwd /Users/z/work/private-repo",
+        );
+        assert_eq!(positional, "agent=claude");
+        assert!(!positional.contains("private-repo"), "{positional}");
+    }
+
+    #[test]
+    fn verify_pid_is_agent_output_guards_against_pid_reuse_and_exit() {
+        assert_eq!(
+            verify_pid_is_agent_output("claude claude --model zen-7\n", "claude"),
+            Ok("claude".to_string())
+        );
+        assert_eq!(
+            verify_pid_is_agent_output(
+                "/Applications/Antigravity.app/Contents/MacOS/agy /Applications/Antigravity.app/Contents/MacOS/agy\n",
+                "agy"
+            ),
+            Ok("agy".to_string())
+        );
+        assert!(verify_pid_is_agent_output("", "claude").is_err());
+        let reused = verify_pid_is_agent_output("vim vim /etc/hosts\n", "claude").unwrap_err();
+        assert!(reused.contains("not a coding agent"), "{reused}");
+        let wrong_agent =
+            verify_pid_is_agent_output("codex codex --mode build\n", "claude").unwrap_err();
+        assert!(wrong_agent.contains("expected `claude`"), "{wrong_agent}");
     }
 }

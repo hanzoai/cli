@@ -689,6 +689,99 @@ impl Seam {
         Ok(seam)
     }
 
+    /// Open read-only seams for ALL live signed-in accounts held in the local
+    /// store WITHOUT mutating the user's active default account. The primary
+    /// (active) account is always first (and refreshed via `Seam::open`). When
+    /// a run-scoped credential file or `HANZO_API_KEY` is active, returns only
+    /// that single machine seam so personal vault accounts are never mixed in.
+    pub(crate) async fn open_all(cfg: &mut Config, brand: &str) -> Result<Vec<(String, Self)>> {
+        let primary = Self::open(cfg, brand).await?;
+        let machine_scoped = primary.credential_file.is_some()
+            || machine_key(std::env::var_os("HANZO_API_KEY")).is_some();
+        if machine_scoped {
+            let label = primary
+                .org
+                .clone()
+                .unwrap_or_else(|| "api-key".to_string());
+            return Ok(vec![(label, primary)]);
+        }
+        let active_label = store::acting(cfg, brand)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let origin = primary.origin.clone();
+        let mut out = vec![(active_label.clone(), primary)];
+        for id in store::live(cfg, brand) {
+            let label = id.to_string();
+            if label == active_label {
+                continue;
+            }
+            if let Ok(Some(tok)) = store::token_for(cfg, brand, &id) {
+                if !tok.access_token.is_empty() && !store::spent(&tok.access_token) {
+                    out.push((
+                        label,
+                        Self {
+                            origin: origin.clone(),
+                            token: tok.access_token,
+                            credential_file: None,
+                            org: None,
+                            wire: Http::default(),
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Open a seam for a specific account label (`owner/name`) without mutating
+    /// the active default account. Fails closed when a requested non-active
+    /// account is missing or expired rather than silently acting as the active
+    /// identity. When a run-scoped credential file or `HANZO_API_KEY` is active,
+    /// always stays confined to `Self::open` and never reads personal vault slots.
+    pub(crate) async fn open_account(
+        cfg: &mut Config,
+        brand: &str,
+        account: &str,
+    ) -> Result<Self> {
+        // Strict confinement: run-scoped credential files and machine API keys
+        // must never escape into personal user vault credentials.
+        if crate::iam::run_credential::current_with_path()?.is_some()
+            || machine_key(std::env::var_os("HANZO_API_KEY")).is_some()
+        {
+            return Self::open(cfg, brand).await;
+        }
+        let wanted = account.trim();
+        let active_label = store::acting(cfg, brand)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        if wanted.is_empty() || wanted == active_label {
+            return Self::open(cfg, brand).await;
+        }
+        let origin = host::origin(cfg).await?;
+        let held: Vec<(String, Option<String>, bool)> = store::live(cfg, brand)
+            .into_iter()
+            .map(|id| {
+                let label = id.to_string();
+                let tok = store::token_for(cfg, brand, &id).ok().flatten();
+                let (access, live) = match tok {
+                    Some(t) if !t.access_token.is_empty() && !store::spent(&t.access_token) => {
+                        (Some(t.access_token), true)
+                    }
+                    _ => (None, false),
+                };
+                (label, access, live)
+            })
+            .collect();
+        let token = resolve_secondary_account_token(wanted, &held)?;
+        Ok(Self {
+            origin,
+            token,
+            credential_file: None,
+            org: None,
+            wire: Http::default(),
+        })
+    }
+
     /// Resolve the live bearer token for the next request. When backed by
     /// `HANZO_API_KEY_FILE`, re-reads the file on every call and fails closed
     /// if it is missing, unreadable, or empty.
@@ -697,6 +790,18 @@ impl Seam {
             return crate::iam::run_credential::read(path);
         }
         Ok(self.token.clone())
+    }
+
+    /// Creates a lightweight sibling seam sharing the same origin, token,
+    /// credential file, and org selection for concurrent fan-out reads.
+    pub(crate) fn clone_for_read(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            token: self.token.clone(),
+            credential_file: self.credential_file.clone(),
+            org: self.org.clone(),
+            wire: Http::default(),
+        }
     }
 
     #[cfg(test)]
@@ -1019,6 +1124,21 @@ pub(super) fn machine_key(var: Option<std::ffi::OsString>) -> Option<String> {
     let key = var?.into_string().ok()?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_string())
+}
+
+/// Fail-closed lookup of a secondary account's token from held live identities.
+/// Never falls back to another identity when `wanted` is absent or expired.
+pub(super) fn resolve_secondary_account_token(
+    wanted: &str,
+    held: &[(String, Option<String>, bool)],
+) -> Result<String> {
+    match held.iter().find(|(label, _, _)| label == wanted) {
+        Some((_, Some(tok), true)) if !tok.is_empty() => Ok(tok.clone()),
+        Some(_) => {
+            bail!("account `{wanted}` session has expired — run `hanzo login --account {wanted}`")
+        }
+        None => bail!("account `{wanted}` is not signed in — run `hanzo login`"),
+    }
 }
 
 /// Map an op's method string to a `reqwest::Method`.

@@ -54,6 +54,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const LOG_TAIL_LINES: usize = 8;
 
 /// Where a cloud call goes, and over which wire.
+#[derive(Clone)]
 pub enum Origin {
     /// THE LOCAL HOST — which is the fact every rule below actually asks about,
     /// so it is one variant and the wire is its payload, not a second variant.

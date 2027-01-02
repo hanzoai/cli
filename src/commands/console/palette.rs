@@ -6,6 +6,7 @@
 use super::app::{Act, Subject, ViewTab};
 use super::fuzzy::Query;
 use super::keys::{self, Cmd, Resolved};
+use super::providers::cloud::{AgentRow, FactoryRun};
 use super::providers::kubernetes::{ResourceKind, ResourceRow};
 use super::providers::workloads::UnifiedWorkload;
 use crate::commands::up::compute::{Board, Unit};
@@ -90,6 +91,8 @@ pub(super) struct Known<'a> {
     pub rows: &'a [ResourceRow],
     pub pods: &'a [ResourceRow],
     pub services: &'a [UnifiedWorkload],
+    pub agents: &'a [AgentRow],
+    pub factory: &'a [FactoryRun],
     pub namespaces: &'a [String],
     pub contexts: &'a [String],
 }
@@ -98,6 +101,7 @@ pub(super) struct Known<'a> {
 fn aliases(act: Act) -> &'static str {
     match act {
         Act::Delete => "kill stop remove",
+        Act::Cancel => "kill stop abort",
         Act::Restart => "reboot bounce",
         Act::Logs | Act::PreviousLogs => "tail",
         Act::Gpu => "toggle",
@@ -129,6 +133,8 @@ fn subjects(k: &Known) -> Vec<Subject> {
             .map(Subject::Row),
     );
     out.extend(k.services.iter().take(EACH).cloned().map(Subject::Service));
+    out.extend(k.agents.iter().take(EACH).cloned().map(Subject::Agent));
+    out.extend(k.factory.iter().take(EACH).cloned().map(Subject::Factory));
     out
 }
 
@@ -143,10 +149,15 @@ pub(super) fn entries(k: &Known) -> Vec<Entry> {
         });
     }
     for tab in ViewTab::ALL {
+        let hint = if tab == ViewTab::Factory {
+            "0".to_string()
+        } else {
+            format!("{}", tab as usize + 1)
+        };
         out.push(Entry {
             text: format!("view {}", tab.name()),
             also: "go show".to_string(),
-            hint: format!("{}", tab as usize + 1),
+            hint,
             what: Pal::Tab(tab),
         });
     }
@@ -179,7 +190,7 @@ pub(super) fn entries(k: &Known) -> Vec<Entry> {
     out.push(Entry {
         text: "all namespaces".to_string(),
         also: "namespace".to_string(),
-        hint: "0".to_string(),
+        hint: "ga".to_string(),
         what: Pal::Namespace(None),
     });
     for ns in k.namespaces {
@@ -347,6 +358,8 @@ mod tests {
                 rows: &rows,
                 pods: &pods,
                 services: &[],
+                agents: &[],
+                factory: &[],
                 namespaces: &namespaces,
                 contexts: &contexts,
             }),
@@ -390,6 +403,20 @@ mod tests {
         type_in(&mut p, "go machines");
         assert!(
             matches!(p.chosen().unwrap().what, Pal::Tab(ViewTab::Machines)),
+            "{}",
+            top(&p)
+        );
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "go agents");
+        assert!(
+            matches!(p.chosen().unwrap().what, Pal::Tab(ViewTab::Agents)),
+            "{}",
+            top(&p)
+        );
+        let mut p = palette(Vec::new());
+        type_in(&mut p, "go factory");
+        assert!(
+            matches!(p.chosen().unwrap().what, Pal::Tab(ViewTab::Factory)),
             "{}",
             top(&p)
         );

@@ -9,6 +9,7 @@
 //! status line), and the finished frame is scrubbed once more before it is
 //! flushed, so what was drawn from anything else is clean too.
 
+use super::providers::cloud::CloudSnapshot;
 use super::providers::kubernetes::{ClusterHealth, ResourceRow};
 use super::providers::workloads::{CensusSnapshot, UnifiedWorkload};
 use ratatui::buffer::Buffer;
@@ -107,6 +108,76 @@ pub(super) fn health(h: ClusterHealth) -> ClusterHealth {
         ClusterHealth::Degraded(s) => ClusterHealth::Degraded(line(&s)),
         ClusterHealth::Unauthorized(s) => ClusterHealth::Unauthorized(line(&s)),
         ClusterHealth::Offline(s) => ClusterHealth::Offline(line(&s)),
+    }
+}
+
+pub(super) fn cloud(snap: &mut CloudSnapshot) {
+    for a in &mut snap.agents {
+        for s in [
+            &mut a.id,
+            &mut a.account,
+            &mut a.agent,
+            &mut a.host,
+            &mut a.status,
+            &mut a.title,
+            &mut a.started_at,
+            &mut a.updated_at,
+            &mut a.kind,
+            &mut a.mode,
+            &mut a.sandbox,
+        ] {
+            tidy(s);
+        }
+    }
+    for r in &mut snap.gpu_runs {
+        for s in [
+            &mut r.id,
+            &mut r.status,
+            &mut r.gpu,
+            &mut r.gpu_id,
+            &mut r.host,
+            &mut r.zoo_family,
+            &mut r.study_id,
+            &mut r.run_type,
+            &mut r.created_at,
+            &mut r.account,
+        ] {
+            tidy(s);
+        }
+    }
+    for r in &mut snap.factory.runs {
+        for s in [
+            &mut r.org,
+            &mut r.repo,
+            &mut r.workflow,
+            &mut r.branch,
+            &mut r.sha,
+            &mut r.status,
+            &mut r.conclusion,
+            &mut r.verdict,
+            &mut r.title,
+            &mut r.actor,
+            &mut r.url,
+            &mut r.started_at,
+            &mut r.ended_at,
+        ] {
+            tidy(s);
+        }
+    }
+    for p in &mut snap.factory.pools {
+        tidy(&mut p.pool);
+    }
+    if let Some(ref mut f) = snap.factory.runners_fault {
+        tidy(f);
+    }
+    if let Some(ref mut t) = snap.factory.fetched_at {
+        tidy(t);
+    }
+    if let Some(ref mut e) = snap.factory.error {
+        tidy(e);
+    }
+    for e in &mut snap.errors {
+        tidy(e);
     }
 }
 
