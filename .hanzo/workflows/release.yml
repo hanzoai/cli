@@ -49,7 +49,11 @@ jobs:
           TOKEN: ${{ secrets.GH_PAT }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: bash scripts/release.sh check "$TAG"
+        run: |
+          set -euo pipefail
+          bash scripts/release.sh check "$TAG"
+          # Publish runs this text, not the file the build could rewrite.
+          { echo 'script<<END_OF_SCRIPT'; cat scripts/release.sh; echo END_OF_SCRIPT; } >> "$GITHUB_OUTPUT"
 
       - name: Tools
         run: |
@@ -92,7 +96,11 @@ jobs:
       # GH_PAT, because `github.token` here is the Factory's own.
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v')
+        # Named in full: the build could have put a bash on PATH.
+        shell: /bin/bash -e {0}
         env:
+          SCRIPT: ${{ steps.check.outputs.script }}
+          BASH_ENV: ''
           TAG: ${{ github.ref_name }}
           SHA: ${{ steps.check.outputs.sha }}
           REPO: ${{ github.repository }}
@@ -108,4 +116,4 @@ jobs:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://kms.hanzo.ai' }}
-        run: bash scripts/release.sh publish "$TAG"
+        run: /bin/bash -c "$SCRIPT" scripts/release.sh publish "$TAG"

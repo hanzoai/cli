@@ -5,6 +5,9 @@
 #   release.sh build        test, then build and package every target into dist/
 #   release.sh publish TAG  GitHub release, hanzo.sh/releases, npm, Homebrew tap
 #
+# The workflow runs publish from the text it read before the build, so nothing
+# the build writes to this file runs with the secrets.
+#
 # build holds no secret. It runs under hanzoai/ci's bin/rust-toolchain, with zig
 # and cargo-zigbuild on PATH and MACOS_SDK (a folder). check and publish need
 # TOKEN and REPO (github.com); publish also SHA, the commit check ruled on.
@@ -15,6 +18,9 @@ out=$PWD/dist
 
 # The token goes to curl on stdin, not in its arguments.
 github() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -q -sS --retry 3 -K - -H 'Accept: application/vnd.github+json' "$@"; }
+
+# Is version $1 newer than $2? An older release run again moves nothing back.
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
 
 check() {
   local tag=$1 version sha code
@@ -160,7 +166,7 @@ mirror() {
     404) current= ;;
     *) die "S3 answered $code for latest.txt: it and install.sh were not moved" ;;
   esac
-  if [ "$(printf '%s\n' "$current" "$tag" | sort -V | tail -n1)" != "$tag" ]; then
+  if newer "$current" "$tag"; then
     echo "the mirror holds $current, newer than $tag: install.sh and latest.txt stay"
     return 0
   fi
@@ -172,7 +178,7 @@ mirror() {
 
 # @hanzo/cli downloads the release of its own version, so it is published after it.
 npm_publish() {
-  local version=${1#v} registry=https://registry.npmjs.org name
+  local version=${1#v} registry=https://registry.npmjs.org name dist=latest
   [ -n "${KMS_CLIENT_ID:-}" ] && [ -n "${KMS_CLIENT_SECRET:-}" ] || die 'npm needs the secrets KMS_CLIENT_ID and KMS_CLIENT_SECRET'
   git init -q "$HOME/ci"
   git -C "$HOME/ci" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_KMS_PIN"
@@ -194,17 +200,20 @@ npm_publish() {
   if [ "$(npm view "$name@$version" version --registry $registry 2>/dev/null)" = "$version" ]; then
     echo "npm already has $name@$version"
   else
+    if newer "$(npm view "$name" version --registry $registry 2>/dev/null)" "$version"; then dist=previous; fi
     # postinstall fetches a binary: it runs where the package is installed, not here.
-    npm publish --access public --ignore-scripts --no-provenance --registry $registry
+    npm publish --access public --tag $dist --ignore-scripts --no-provenance --registry $registry
   fi
 }
 
 # brew reads hanzoai/homebrew-tap: the version line and one checksum per target.
 tap() {
-  local tag=$1 auth url t sum f=$HOME/tap/Formula/hanzo.rb
+  local tag=$1 auth url t sum current f=$HOME/tap/Formula/hanzo.rb
   url="${FACTORY_SERVER_URL%/}/hanzoai/homebrew-tap"
   auth="Authorization: Basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
   git -c http.extraheader="$auth" clone -q --depth 1 "$url" "$HOME/tap"
+  current=$(sed -n 's/^  version "\(.*\)"$/\1/p' "$f")
+  if newer "$current" "${tag#v}"; then echo "the formula holds $current, newer than $tag"; return 0; fi
   sed -i "s/^  version \".*\"$/  version \"${tag#v}\"/" "$f"
   grep -q "^  version \"${tag#v}\"$" "$f" || die 'the formula kept its old version'
   for t in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
@@ -219,7 +228,7 @@ tap() {
 }
 
 publish() {
-  local tag=$1 rc
+  local tag=$1 mirrored npmed tapped
   # The programs of the image only, and no rc file a build could have left.
   export PATH=/bin:/usr/bin
   HOME=$(mktemp -d)
@@ -227,15 +236,18 @@ publish() {
   unset XDG_CONFIG_HOME
   export NPM_CONFIG_USERCONFIG=$HOME/.npmrc
   release "$tag"
-  # The release is public by now, so a failed mirror is reported and does not
-  # hold back npm and the tap. (The subshell keeps errexit; `||` would not.)
+  # The release is public by now, so each copy of it is tried whatever became of
+  # the others. (A subshell keeps errexit; `||` would not.)
   set +e
   (set -e; mirror "$tag")
-  rc=$?
+  mirrored=$?
+  (set -e; npm_publish "$tag")
+  npmed=$?
+  (set -e; tap "$tag")
+  tapped=$?
   set -e
-  [ "$rc" = 0 ] || echo "::warning::hanzo.sh/releases mirror FAILED for $tag; run the release again to finish it"
-  (npm_publish "$tag")
-  tap "$tag"
+  [ "$mirrored" = 0 ] || echo "::warning::hanzo.sh/releases mirror FAILED for $tag; run the release again to finish it"
+  [ "$npmed$tapped" = 00 ] || die "$tag is public, but npm exited $npmed and the Homebrew tap $tapped"
 }
 
 case "${1:-}" in
