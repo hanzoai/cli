@@ -256,6 +256,111 @@ fn pure_rust_no_python_bridges_and_no_legacy_workflow_routes_in_commands() {
     }
 }
 
+/// Top-level orthogonal Cloud routes (`/v1/machines`, `/v1/fleet`,
+/// `/v1/clusters`, `/v1/k8s`, `/v1/gpus`, `/v1/devices`) are canonical:
+/// NO CLI route table, constant, or generated product op may reference the
+/// retired nested `/v1/science/{machines,fleet}` or
+/// `/v1/devices/{machines,fleet,clusters,k8s}` paths.
+#[test]
+fn no_nested_science_or_devices_orthogonal_routes_remain() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let forbidden: Vec<String> = [
+        ("/v1/science", "/machines"),
+        ("/v1/science", "/fleet"),
+        ("/v1/devices", "/machines"),
+        ("/v1/devices", "/fleet"),
+        ("/v1/devices", "/clusters"),
+        ("/v1/devices", "/k8s"),
+    ]
+    .into_iter()
+    .map(|(a, b)| format!("{a}{b}"))
+    .collect();
+
+    // 1. Canonical status route constant and generated orthogonal route resolutions.
+    assert_eq!(commands::status::CLUSTERS_ROUTE, "/v1/k8s/clusters");
+
+    // 2. Generated product operation table (`src/commands/product/generated.rs`):
+    //    no retired nested routes, and canonical top-level orthogonal paths are present.
+    assert!(
+        !commands::product::OPS
+            .iter()
+            .any(|op| op.product == "science" && op.nodes.is_empty() && op.verb == "machines"),
+        "`hanzo science machines` must be removed from generated OPS (machines live at /v1/machines)"
+    );
+    for (method, path) in [
+        ("GET", "/v1/clusters"),
+        ("GET", "/v1/k8s/clusters"),
+        ("GET", "/v1/fleet/workers"),
+        ("GET", "/v1/machines"),
+        ("GET", "/v1/gpus"),
+        ("GET", "/v1/devices"),
+    ] {
+        assert!(
+            commands::product::OPS
+                .iter()
+                .any(|op| op.method == method && op.path == path),
+            "canonical top-level orthogonal route `{method} {path}` missing from generated OPS"
+        );
+    }
+    for op in commands::product::OPS {
+        for bad in &forbidden {
+            assert!(
+                !op.path.contains(bad.as_str()),
+                "forbidden nested route `{bad}` found in generated op {} {} ({} {:?} {})",
+                op.method,
+                op.path,
+                op.product,
+                op.nodes,
+                op.verb
+            );
+        }
+    }
+
+    // 3. All Rust sources under `src/` (route constants, handlers, bin tools, tests).
+    //    `src/curation.rs` may only name retired upstream paths inside `OMITTED` so
+    //    `genproduct` excludes them from `generated.rs`.
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src_root, &mut files);
+    assert!(!files.is_empty());
+
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let is_curation = file.ends_with("src/curation.rs");
+        let text_to_scan: String = if is_curation {
+            // Strip only the `pub const OMITTED: ... = &[ ... ];` exclusion table.
+            if let Some(start) = text.find("pub const OMITTED:") {
+                if let Some(rel_end) = text[start..].find("];") {
+                    format!("{}{}", &text[..start], &text[start + rel_end + 2..])
+                } else {
+                    text
+                }
+            } else {
+                text
+            }
+        } else {
+            text
+        };
+        for bad in &forbidden {
+            assert!(
+                !text_to_scan.contains(bad.as_str()),
+                "forbidden nested route `{bad}` found in {}",
+                file.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn bare_hanzo_has_no_subcommand() {
     let cli = Cli::try_parse_from(["hanzo"]).expect("bare hanzo parses");

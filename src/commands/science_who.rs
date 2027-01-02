@@ -1282,33 +1282,18 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 }
 
 async fn fetch_fleet_raw(seam: &Seam) -> Result<Value> {
-    match seam
-        .send_json(
-            Method::GET,
-            "/v1/fleet/workers",
-            &[],
-            None,
-            "list fleet workers",
-        )
-        .await
-    {
-        Ok(v) => Ok(v),
-        Err(e) if is_not_found(&e) => {
-            send_with_fallback(
-                seam,
-                Method::GET,
-                "/v1/devices/fleet/workers",
-                &[],
-                None,
-                "/v1/machines",
-                &[],
-                None,
-                "list fleet workers",
-            )
-            .await
-        }
-        Err(e) => Err(e),
-    }
+    send_with_fallback(
+        seam,
+        Method::GET,
+        "/v1/fleet/workers",
+        &[],
+        None,
+        "/v1/machines",
+        &[],
+        None,
+        "list fleet workers",
+    )
+    .await
 }
 
 pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<()> {

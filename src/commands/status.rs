@@ -7,7 +7,7 @@
 //!
 //! | surface        | route                              | rows       | the command it is |
 //! |----------------|------------------------------------|------------|-------------------|
-//! | clusters       | `GET /v1/devices/k8s/clusters`     | `clusters` | `hanzo cloud compute k8s clusters list` |
+//! | clusters       | `GET /v1/k8s/clusters`             | `clusters` | `hanzo cloud compute k8s clusters list` |
 //! | applications   | `GET /v1/cd/applications`          | `items` (argocd) | `hanzo cd applications list`     |
 //! | compute nodes  | `GET /v1/machines`                 | `devices`  | `hanzo machines` |
 //!
@@ -60,7 +60,7 @@ type SurfaceReading = std::result::Result<Surface, String>;
 /// One thing that needs attention: `(what it is, its name, the verdict)`.
 type Problem = (&'static str, String, String);
 
-pub(crate) const CLUSTERS_ROUTE: &str = "/v1/devices/k8s/clusters";
+pub(crate) const CLUSTERS_ROUTE: &str = "/v1/k8s/clusters";
 pub(crate) const APPS_ROUTE: &str = "/v1/cd/applications";
 pub(crate) const WORKERS_ROUTE: &str = "/v1/machines";
 pub(crate) const SANDBOXES_ROUTE: &str = "/v1/sandbox";
@@ -840,12 +840,12 @@ mod tests {
         assert_eq!(engine(&json!({"hostname": "bare"})), "");
     }
 
-    /// `hanzo status` and `hanzo sandbox list` address the canonical HIP-0139
-    /// routes under `/v1/devices/*` and `/v1/sandbox`, and render the calling
-    /// org's sandboxes (never hardcoded TUI demo fixtures).
+    /// `hanzo status` and `hanzo sandbox list` address the canonical top-level
+    /// routes (`/v1/k8s/clusters`, `/v1/machines`, `/v1/sandbox`), and render
+    /// the calling org's sandboxes (never hardcoded TUI demo fixtures).
     #[test]
     fn canonical_status_and_sandbox_list_routes_and_org_table() {
-        assert_eq!(CLUSTERS_ROUTE, "/v1/devices/k8s/clusters");
+        assert_eq!(CLUSTERS_ROUTE, "/v1/k8s/clusters");
         assert_eq!(WORKERS_ROUTE, "/v1/machines");
         assert_eq!(SANDBOXES_ROUTE, "/v1/sandbox");
 

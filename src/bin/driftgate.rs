@@ -1787,7 +1787,7 @@ mod tests {
     fn the_sweep_reads_the_routes_the_local_commands_send() {
         let local = sent(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"));
         for p in [
-            "/v1/devices/k8s/clusters",
+            "/v1/k8s/clusters",
             "/v1/cd/applications",
             "/v1/machines",
         ] {

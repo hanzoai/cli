@@ -111,6 +111,8 @@ pub const OMITTED: &[(&str, &str)] = &[
     ("POST", "/v1/agent/sessions"),
     ("POST", "/v1/agent/sessions/{id}/resume"),
     ("DELETE", "/v1/agent/sessions/{id}"),
+    // Machines belong at canonical top-level /v1/machines, not nested under /v1/science.
+    ("GET", "/v1/science/machines"),
 ];
 
 /// Operations whose command is not their own product: runs and workflows join
@@ -145,12 +147,25 @@ pub fn curated(product: &str) -> Option<&'static Curated> {
 /// name; the request goes to the canonical address.
 const SERVED_AT: &[(&str, &str)] = &[("/v1/completions", "/v1/chat/completions")];
 
+/// Canonical top-level orthogonal resource namespaces promoted out of legacy
+/// nested `/v1/compute/*` paths (`clusters`, `fleet`, `k8s`, `machines`, `gpus`).
+const ORTHOGONAL_COMPUTE_NAMESPACES: &[&str] = &["clusters", "fleet", "k8s", "machines", "gpus"];
+
 /// The address a request for `path` is sent to.
-pub fn served_at(path: &str) -> &str {
-    SERVED_AT
-        .iter()
-        .find(|(alias, _)| *alias == path)
-        .map_or(path, |(_, canonical)| canonical)
+pub fn served_at(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some((_, canonical)) = SERVED_AT.iter().find(|(alias, _)| *alias == path) {
+        return std::borrow::Cow::Borrowed(canonical);
+    }
+    if let Some(rest) = path
+        .strip_prefix("/v1/")
+        .and_then(|s| s.strip_prefix("compute/"))
+    {
+        let head = rest.split('/').next().unwrap_or("");
+        if ORTHOGONAL_COMPUTE_NAMESPACES.contains(&head) {
+            return std::borrow::Cow::Owned(format!("{}{rest}", "/v1/"));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 /// The command a curated product's operations are absorbed under, if any.
@@ -178,6 +193,12 @@ mod tests {
     fn completions_are_sent_to_chat_completions() {
         assert_eq!(served_at("/v1/completions"), "/v1/chat/completions");
         assert_eq!(served_at("/v1/models"), "/v1/models");
+        assert_eq!(served_at("/v1/compute/clusters"), "/v1/clusters");
+        assert_eq!(served_at("/v1/compute/fleet/workers"), "/v1/fleet/workers");
+        assert_eq!(served_at("/v1/compute/k8s/clusters"), "/v1/k8s/clusters");
+        assert_eq!(served_at("/v1/compute/machines"), "/v1/machines");
+        assert_eq!(served_at("/v1/compute/gpus"), "/v1/gpus");
+        assert_eq!(served_at("/v1/compute/regions"), "/v1/compute/regions");
     }
 
     /// Two entries for one product is two policies for one decision, and

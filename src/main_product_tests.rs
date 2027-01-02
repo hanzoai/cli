@@ -428,15 +428,15 @@ fn machines_gpus_vm_runner_and_link_are_top_level() {
         );
     }
 
-    // Absorbed generated `/v1/devices/clusters` resolves under `hanzo cloud compute`.
+    // Absorbed generated `/v1/clusters` resolves under `hanzo cloud compute`.
     let m = merged
         .try_get_matches_from(["hanzo", "cloud", "compute", "clusters", "list"])
         .expect("absorbed `hanzo cloud compute clusters list` parses");
     let Some(commands::product::Resolved::Leaf { op, .. }) = commands::product::resolve(&hand, &m)
     else {
-        panic!("`hanzo cloud compute clusters list` must resolve to /v1/devices/clusters")
+        panic!("`hanzo cloud compute clusters list` must resolve to /v1/clusters")
     };
-    assert_eq!(op.path, "/v1/devices/clusters");
+    assert_eq!(op.path, "/v1/clusters");
 }
 
 #[test]
