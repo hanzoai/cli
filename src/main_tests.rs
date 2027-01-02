@@ -561,11 +561,13 @@ fn every_entry_spelling_resolves_to_one_session() {
             "{flag} + passthrough"
         );
     }
-    for argv in [
-        ["hanzo", "agy"].as_slice(),
-        ["hanzo", "antigravity"].as_slice(),
+    for (argv, want) in [
+        (["hanzo", "agy"].as_slice(), "agy"),
+        (["hanzo", "antigravity"].as_slice(), "agy"),
+        (["hanzo", "claude"].as_slice(), "claude"),
+        (["hanzo", "codex"].as_slice(), "codex"),
     ] {
-        assert_eq!(resolved(argv).as_str(), "agy", "{argv:?}");
+        assert_eq!(resolved(argv).as_str(), want, "{argv:?}");
     }
 
     let merged = commands::product::augment(Cli::command());
