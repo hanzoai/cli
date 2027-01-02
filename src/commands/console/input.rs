@@ -361,7 +361,6 @@ pub(super) fn scope_of(ui: &Ui) -> Scope {
 pub(super) fn lens_ref<'a>(ui: &'a Ui, board: &'a Board) -> &'a Lens {
     match ui.tab {
         ViewTab::Machines => &board.lens[board.pane as usize],
-        ViewTab::Models => &board.lens[Pane::Models as usize],
         t => &ui.lens[t as usize],
     }
 }
@@ -369,7 +368,6 @@ pub(super) fn lens_ref<'a>(ui: &'a Ui, board: &'a Board) -> &'a Lens {
 pub(super) fn lens_mut<'a>(ui: &'a mut Ui, board: &'a mut Board) -> &'a mut Lens {
     match ui.tab {
         ViewTab::Machines => &mut board.lens[board.pane as usize],
-        ViewTab::Models => &mut board.lens[Pane::Models as usize],
         t => &mut ui.lens[t as usize],
     }
 }
@@ -830,7 +828,7 @@ mod tests {
         let mut b = Board::default();
         b.focus(1);
         type_keys(&mut ui, &mut b, 0, &[ch('/'), ch('z'), ch('e'), ch('n')]);
-        assert_eq!(b.lens[Pane::Models as usize].query, "zen");
+        assert_eq!(b.lens[Pane::Agents as usize].query, "zen");
         assert!(b.lens[Pane::Machines as usize].query.is_empty());
         assert!(b.lens[Pane::Workloads as usize].query.is_empty());
     }
@@ -1142,7 +1140,7 @@ mod tests {
         type_keys(&mut ui, &mut b, 0, &[ch('h')]);
         assert_eq!(b.pane, Pane::Machines, "nothing to the left of the first");
         type_keys(&mut ui, &mut b, 0, &[ch('l')]);
-        assert_eq!(b.pane, Pane::Models);
+        assert_eq!(b.pane, Pane::Agents);
         type_keys(&mut ui, &mut b, 0, &[code(KeyCode::Tab)]);
         assert_eq!(b.pane, Pane::Workloads);
         assert!(ui.drawer.is_none());
@@ -1169,7 +1167,7 @@ mod tests {
         assert!(ui.drawer.is_none());
         assert_eq!(
             b.pane,
-            Pane::Models,
+            Pane::Agents,
             "and with the detail shut it moves to the pane before"
         );
     }

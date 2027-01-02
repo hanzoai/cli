@@ -30,7 +30,7 @@ use ratatui::{
 use serde::Deserialize;
 
 mod panels;
-use panels::{render_machines, render_models, render_top, row_rects};
+use panels::{render_agents, render_machines, render_top, row_rects};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -202,6 +202,71 @@ pub struct ModelRow {
     pub size_gib: Option<f64>,
 }
 
+/// One fleet-wide model entry on the `3 Models` tab, attributed to its host machine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FleetModelRow {
+    pub machine: String,
+    pub machine_key: String,
+    pub model: ModelRow,
+    pub rate_tps: Option<f64>,
+}
+
+/// Normalizes a CPU utilization reading into `0.0..=100.0` percentage:
+/// accepts either `0.0..=1.0` ratios (as sent by `Sampler` and `dgx` heartbeats
+/// like `cpuUtil: 0.874`) or `0.0..=100.0` percentages. Returns `None` for
+/// non-finite or negative inputs so unmeasured CPU always renders as `—`.
+pub(crate) fn normalize_cpu_pct(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    let pct = if raw <= 1.0 { raw * 100.0 } else { raw };
+    Some(pct.clamp(0.0, 100.0))
+}
+
+/// Computes root disk usage percentage (`0.0..=100.0`) from `disk_used`/`disk_total`,
+/// returning `None` (`—`) whenever disk telemetry is missing or zero.
+pub(crate) fn disk_pct(m: &Metrics) -> Option<f64> {
+    let (Some(used), Some(total)) = (m.disk_used, m.disk_total) else {
+        return None;
+    };
+    if total <= 0 || used < 0 {
+        return None;
+    }
+    Some(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Reads root filesystem (`"/"`) used and total bytes via a single OS `statvfs`
+/// syscall (zero subprocesses, zero raw configs/logs). Returns `None` on failure.
+#[cfg(unix)]
+fn probe_root_disk_bytes() -> Option<(i64, i64)> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let root = b"/\0".as_ptr().cast::<libc::c_char>();
+    let rc = unsafe { libc::statvfs(root, &mut st) };
+    if rc != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u128
+    } else {
+        st.f_bsize as u128
+    };
+    if unit == 0 {
+        return None;
+    }
+    let total = (st.f_blocks as u128).saturating_mul(unit);
+    let avail = (st.f_bavail as u128).saturating_mul(unit);
+    let used = total.saturating_sub(avail);
+    Some((
+        used.min(i64::MAX as u128) as i64,
+        total.min(i64::MAX as u128) as i64,
+    ))
+}
+
+#[cfg(not(unix))]
+fn probe_root_disk_bytes() -> Option<(i64, i64)> {
+    None
+}
+
 /// Counts a machine has or may schedule, as its hanzod's mesh card states them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -364,17 +429,17 @@ pub enum Reading {
 pub enum Pane {
     #[default]
     Machines,
-    Models,
+    Agents,
     Workloads,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 3] = [Pane::Machines, Pane::Models, Pane::Workloads];
+    pub const ALL: [Pane; 3] = [Pane::Machines, Pane::Agents, Pane::Workloads];
 
     pub fn label(self) -> &'static str {
         match self {
             Pane::Machines => "machines",
-            Pane::Models => "models",
+            Pane::Agents => "agents",
             Pane::Workloads => "workloads",
         }
     }
@@ -465,9 +530,12 @@ pub struct Board {
     pub selected: usize,
     /// The list that takes the keys.
     pub pane: Pane,
-    /// The model and the workload under the cursor, in their filtered lists.
-    pub model: usize,
+    /// The agent and the workload under the cursor, in their filtered lists.
+    pub agent: usize,
     pub work: usize,
+    /// Unified deduplicated local + cloud + bot agents rendered in Screen 1's
+    /// Agents pane (synced from `9 Agents` so attribution is 100% consistent).
+    pub agents: Ledger<cloud::AgentRow>,
     /// This machine's GPUs one by one.
     pub local_gpus: Gpus,
     /// What each sibling's own hanzod last said, for machines the cloud has no
@@ -498,6 +566,7 @@ pub struct TopRow {
     pub host: String,
     pub gpu: String,
     pub status: String,
+    pub account: String,
     pub stale: bool,
     pub cpu: f32,
     pub mem: f32,
@@ -597,7 +666,7 @@ pub fn grid(area: Rect, board: &Board, units: &[Unit]) -> Grid {
 pub struct Page {
     pub unit: Rect,
     pub machines: Rect,
-    pub models: Rect,
+    pub agents: Rect,
     pub workloads: Rect,
     /// The strip that picks the list in the one-list layout.
     pub strip: Option<Rect>,
@@ -624,7 +693,7 @@ pub fn page(area: Rect, board: &Board, units: &[Unit]) -> Page {
         return Page {
             unit,
             machines: of(Pane::Machines),
-            models: of(Pane::Models),
+            agents: of(Pane::Agents),
             workloads: of(Pane::Workloads),
             strip: Some(strip),
         };
@@ -637,7 +706,7 @@ pub fn page(area: Rect, board: &Board, units: &[Unit]) -> Page {
     Page {
         unit,
         machines: Rect::new(rest.x, rest.y, left_w, machines_h),
-        models: Rect::new(
+        agents: Rect::new(
             rest.x,
             rest.y + machines_h,
             left_w,
@@ -685,10 +754,17 @@ impl Board {
             let local = tx.clone();
             handle.spawn(async move {
                 let mut sampler = Sampler::new();
-                while local
-                    .send(Update::Local(Box::new(sampler.machine().await)))
-                    .is_ok()
-                {
+                loop {
+                    let mut m = sampler.machine().await;
+                    if m.metrics.disk_total.is_none_or(|t| t <= 0) {
+                        if let Some((used, total)) = probe_root_disk_bytes() {
+                            m.metrics.disk_used = Some(used);
+                            m.metrics.disk_total = Some(total);
+                        }
+                    }
+                    if local.send(Update::Local(Box::new(m))).is_err() {
+                        break;
+                    }
                     tokio::time::sleep(TICK).await;
                 }
             });
@@ -1553,7 +1629,7 @@ impl Board {
         let resolve_row_gpu = |host: &str, kind: &str| -> String {
             // Only attribute GPU hardware to GPU jobs and inference workloads;
             // non-GPU services/chains/databases stay `—`.
-            if !matches!(kind, "GPU Job" | "Inference") {
+            if !matches!(kind, "job" | "GPU Job" | "Inference") {
                 return "—".to_string();
             }
             let hk = cloud::normalize_host_key(host);
@@ -1635,6 +1711,7 @@ impl Board {
                         host: host.to_string(),
                         gpu: resolve_row_gpu(host, "Inference"),
                         status,
+                        account: t.account.clone().unwrap_or_default(),
                         stale: false,
                         cpu: 0.0,
                         mem: mem_pct(&t.spec, &t.metrics).unwrap_or(0.0) as f32,
@@ -1657,6 +1734,7 @@ impl Board {
                             host: peer_host.clone(),
                             gpu: resolve_row_gpu(peer_host, "Inference"),
                             status: "loaded".to_string(),
+                            account: String::new(),
                             stale: false,
                             cpu: 0.0,
                             mem: 0.0,
@@ -1741,6 +1819,30 @@ impl Board {
         self.units().into_iter().nth(self.selected)
     }
 
+    /// Updates the unified deduplicated agents list displayed in Screen 1's
+    /// Agents pane (synced from `9 Agents` so attribution matches 1:1).
+    pub fn set_agents(&mut self, rows: Vec<cloud::AgentRow>) {
+        let now = self.now();
+        self.agents.observe(now, rows);
+        let len = self.shown_agents().len();
+        self.agent = self.agent.min(len.saturating_sub(1));
+    }
+
+    /// Screen 1 `Agents` pane rows narrowed by `Pane::Agents`'s lens.
+    pub fn slice_agents(&self) -> (Vec<&cloud::AgentRow>, Slice) {
+        let entries: Vec<&Entry<cloud::AgentRow>> = self.agents.entries.iter().collect();
+        let s = narrow(
+            entries.iter().map(|e| (&e.row, e.done_since)),
+            &self.lens[Pane::Agents as usize],
+            self.now(),
+        );
+        (s.ids.iter().map(|&i| &entries[i].row).collect(), s)
+    }
+
+    pub fn shown_agents(&self) -> Vec<&cloud::AgentRow> {
+        self.slice_agents().0
+    }
+
     /// Keeps the cursors where the lists have rows: a filter that hides the
     /// machine in focus moves focus to the first one it shows.
     pub fn settle(&mut self) {
@@ -1750,8 +1852,8 @@ impl Board {
             self.select(i);
         }
         let u = units.get(self.selected);
-        let models = u.map_or(0, |u| self.shown_models(u).len());
-        self.model = self.model.min(models.saturating_sub(1));
+        let agents = self.shown_agents().len();
+        self.agent = self.agent.min(agents.saturating_sub(1));
         self.work = self.work.min(self.workloads(u).len().saturating_sub(1));
     }
 
@@ -1759,49 +1861,95 @@ impl Board {
     pub fn select(&mut self, i: usize) {
         if self.selected != i {
             self.selected = i;
-            self.model = 0;
+            self.agent = 0;
             self.work = 0;
         }
     }
 
-    /// What `u` serves and holds: this machine's catalog, with the model its
-    /// engine reports if the catalog lacks it; a sibling has only the model it
-    /// reports. Each row says whether it is loaded.
+    /// What `u` serves and holds: this machine's catalog (`hanzod` loaded + on-disk),
+    /// mesh peer reported loaded models (with port), and cloud target reported active
+    /// model(s). Never invents models; returns empty when no telemetry was reported.
     pub fn models_of(&self, u: &Unit) -> Vec<ModelRow> {
         let mut rows = if u.local {
             self.models.clone()
         } else {
             Vec::new()
         };
-        if let Some(id) = u.metrics.model.as_deref().map(canonical_model_id) {
-            if !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
-                rows.insert(
-                    0,
-                    ModelRow {
-                        id,
-                        loaded: true,
-                        port: None,
-                        size_gib: None,
-                    },
-                );
+        if !u.local {
+            let peer_state = if !u.host.is_empty() {
+                self.peers
+                    .get(&u.host.to_lowercase())
+                    .or_else(|| self.peers.get(&cloud::normalize_host_key(&u.host)))
+            } else {
+                self.peers
+                    .get(&u.label.to_lowercase())
+                    .or_else(|| self.peers.get(&cloud::normalize_host_key(&u.label)))
+            };
+            if let Some(peer) = peer_state.and_then(|s| s.last.as_ref()) {
+                for pm in &peer.loaded {
+                    if !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&pm.id)) {
+                        rows.push(pm.clone());
+                    }
+                }
+            }
+        }
+        if let Some(raw) = u.metrics.model.as_deref() {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let id = canonical_model_id(part);
+                if !id.is_empty() && !rows.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
+                    rows.insert(
+                        0,
+                        ModelRow {
+                            id,
+                            loaded: true,
+                            port: None,
+                            size_gib: None,
+                        },
+                    );
+                }
             }
         }
         rows
     }
 
-    /// `models_of`, narrowed by the models list's lens, with what it left.
-    pub fn slice_models(&self, u: &Unit) -> (Vec<ModelRow>, Slice) {
-        let rows = self.models_of(u);
-        let s = narrow(
-            rows.iter().map(|r| (r, None)),
-            &self.lens[Pane::Models as usize],
-            self.now(),
-        );
-        (s.ids.iter().map(|&i| rows[i].clone()).collect(), s)
+    /// All loaded and available models across EVERY fleet machine (for `3 Models`),
+    /// sorted loaded (`●`) first then on-disk (`○`), returning
+    /// `(rows, machines_with_models, total_machines)`.
+    pub fn fleet_models(&self) -> (Vec<FleetModelRow>, usize, usize) {
+        let units = self.units();
+        let total_machines = units.len();
+        let mut machines_with_models = 0usize;
+        let mut rows = Vec::new();
+        for u in &units {
+            let ms = self.models_of(u);
+            if !ms.is_empty() {
+                machines_with_models += 1;
+            }
+            for m in ms {
+                let rate_tps = u.rate(&m.id);
+                rows.push(FleetModelRow {
+                    machine: u.label.clone(),
+                    machine_key: u.key.clone(),
+                    model: m,
+                    rate_tps,
+                });
+            }
+        }
+        rows.sort_by(|a, b| {
+            (!a.model.loaded)
+                .cmp(&(!b.model.loaded))
+                .then_with(|| a.machine.cmp(&b.machine))
+                .then_with(|| a.model.id.cmp(&b.model.id))
+        });
+        (rows, machines_with_models, total_machines)
     }
 
-    pub fn shown_models(&self, u: &Unit) -> Vec<ModelRow> {
-        self.slice_models(u).0
+    /// Fleet models narrowed by `lens`, plus `(machines_with_models, total_machines)`.
+    pub fn slice_fleet_models(&self, lens: &Lens) -> (Vec<FleetModelRow>, Slice, usize, usize) {
+        let (rows, with_models, total_machines) = self.fleet_models();
+        let s = narrow(rows.iter().map(|r| (r, None)), lens, self.now());
+        let shown = s.ids.iter().map(|&i| rows[i].clone()).collect();
+        (shown, s, with_models, total_machines)
     }
 
     /// Global fleet workloads across EVERY machine (local services/chains/agents +
@@ -1836,10 +1984,7 @@ impl Board {
                 let vis = self.visible(units);
                 (vis.len(), vis.iter().position(|&i| i == self.selected))
             }
-            Pane::Models => (
-                u.map_or(0, |u| self.shown_models(u).len()),
-                Some(self.model),
-            ),
+            Pane::Agents => (self.shown_agents().len(), Some(self.agent)),
             Pane::Workloads => (self.workloads(u).len(), Some(self.work)),
         }
     }
@@ -1872,7 +2017,7 @@ impl Board {
                     self.select(i);
                 }
             }
-            Pane::Models => self.model = to,
+            Pane::Agents => self.agent = to,
             Pane::Workloads => self.work = to,
         }
     }
@@ -1909,7 +2054,7 @@ impl Board {
         let l = &mut self.panes.layout;
         let (cols, rows) = match self.pane {
             Pane::Machines => (dx, dy),
-            Pane::Models => (dx, -dy),
+            Pane::Agents => (dx, -dy),
             Pane::Workloads => (-dx, 0),
         };
         l.cols = (l.cols as i16 + cols * 5).max(0) as u16;
@@ -1936,7 +2081,7 @@ impl Board {
         let unit = units.get(self.selected);
         let vis = self.visible(&units);
         let pos = vis.iter().position(|&i| i == self.selected).unwrap_or(0);
-        let models: Vec<usize> = (0..unit.map_or(0, |u| self.shown_models(u).len())).collect();
+        let agents: Vec<usize> = (0..self.shown_agents().len()).collect();
         let work: Vec<usize> = (0..self.workloads(unit).len()).collect();
         let mut out: Vec<(Rect, Pane, Option<usize>)> = g
             .strip
@@ -1949,7 +2094,7 @@ impl Board {
             .unwrap_or_default();
         for (pane, panel, head, ids, at) in [
             (Pane::Machines, g.machines, 1, vis, pos),
-            (Pane::Models, g.models, 0, models, self.model),
+            (Pane::Agents, g.agents, 1, agents, self.agent),
             (Pane::Workloads, g.workloads, 1, work, self.work),
         ] {
             out.extend(
@@ -1961,7 +2106,7 @@ impl Board {
         out.extend(
             [
                 (g.machines, Pane::Machines, None),
-                (g.models, Pane::Models, None),
+                (g.agents, Pane::Agents, None),
                 (g.workloads, Pane::Workloads, None),
             ]
             .into_iter()
@@ -1999,7 +2144,7 @@ impl Board {
         self.pane = pane;
         match (pane, row) {
             (Pane::Machines, Some(i)) => self.select(i),
-            (Pane::Models, Some(i)) => self.model = i,
+            (Pane::Agents, Some(i)) => self.agent = i,
             (Pane::Workloads, Some(i)) => self.work = i,
             _ => {}
         }
@@ -2022,7 +2167,7 @@ impl Board {
             MouseEventKind::Down(MouseButton::Left) if g.strip.is_none() => {
                 let side = (g.workloads.x.saturating_sub(1)..=g.workloads.x).contains(&x)
                     && (rest.y..rest.bottom()).contains(&y);
-                let between = (g.models.y.saturating_sub(1)..=g.models.y).contains(&y)
+                let between = (g.agents.y.saturating_sub(1)..=g.agents.y).contains(&y)
                     && (g.machines.x..g.machines.right()).contains(&x);
                 self.panes.drag = if side {
                     Some(Handle::Cols)
@@ -4152,7 +4297,7 @@ pub fn render(f: &mut Frame, area: Rect, board: &Board) {
     if g.top.height > 0 {
         render_top(f, g.top, board, &units, unit);
     }
-    render_models(f, g.side, board, unit);
+    render_agents(f, g.side, board);
 }
 
 /// The machine's readings, or a line saying they are being read.
@@ -4204,8 +4349,8 @@ pub fn render_page(f: &mut Frame, area: Rect, board: &Board) {
     if g.machines.area() > 0 {
         render_machines(f, g.machines, board, &units);
     }
-    if g.models.area() > 0 {
-        render_models(f, g.models, board, unit);
+    if g.agents.area() > 0 {
+        render_agents(f, g.agents, board);
     }
     if g.workloads.area() > 0 {
         render_top(f, g.workloads, board, &units, unit);

@@ -255,7 +255,7 @@ pub async fn run(args: ConsoleArgs) -> Result<()> {
                 println!("{}", summary.fleet_gpu.format_line());
                 println!(
                     "{:<20} {:<10} {:<14} {:<12} {:<18} {:<8} ACCOUNT",
-                    "NAME", "STATE", "PLATFORM", "KIND", "GPU", "UTIL"
+                    "NAME", "STATE", "PLATFORM", "KIND", "GPU", "GPU%"
                 );
                 for m in &summary.linked {
                     let plat = if m.os.is_empty() && m.arch.is_empty() {

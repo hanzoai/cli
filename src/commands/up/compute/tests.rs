@@ -402,8 +402,6 @@ fn renders_the_home_page() {
         "dgx · NVIDIA GB10",
         "unified",
         "gpu 71.4 · cpu",
-        "qwen3.8-flash-next",
-        "41.2 tok/s",
         "evo",
         "RTX 4090",
         "SWAP",
@@ -411,17 +409,34 @@ fn renders_the_home_page() {
         "linux/amd64",
         "isis",
         "darwin/arm64",
-        "LOAD",
+        "CPU",
+        "MEM",
+        "DISK",
+        "GPU%",
         "machines · hanzo/z",
-        "models · dgx · 4 loaded",
-        "zen-7",
-        "kai-2",
-        "enso-1",
+        "agents · all machines",
         "hanzo/z",
         "cores · 20",
         "19[",
     ] {
         assert!(text.contains(want), "missing {want:?}");
+    }
+    assert!(
+        !text.contains("models · "),
+        "Screen 1 must not render a models list pane:\n{text}"
+    );
+    let (fleet_models, _, _) = b.fleet_models();
+    assert!(
+        fleet_models
+            .iter()
+            .any(|fm| fm.model.id == "qwen3.8-flash-next" && fm.rate_tps == Some(41.2)),
+        "3 Models fleet_models must preserve active model + decode rate: {fleet_models:?}"
+    );
+    for id in ["zen-7", "kai-2", "enso-1"] {
+        assert!(
+            fleet_models.iter().any(|fm| fm.model.id == id),
+            "3 Models fleet_models missing {id}: {fleet_models:?}"
+        );
     }
 }
 
@@ -2352,6 +2367,7 @@ fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
             host: "ra".into(),
             gpu: String::new(),
             status: "Running".into(),
+            account: String::new(),
             stale: false,
             cpu: 3.0,
             mem: 1.0,
@@ -2363,6 +2379,7 @@ fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
             host: "ra".into(),
             gpu: String::new(),
             status: "Listening".into(),
+            account: String::new(),
             stale: false,
             cpu: 0.0,
             mem: 0.0,
@@ -2372,10 +2389,11 @@ fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
     b.set_cloud_workloads(vec![
         TopRow {
             name: "zen7/qual (run_1)".into(),
-            kind: "GPU Job".into(),
+            kind: "job".into(),
             host: "dgx".into(),
             gpu: "GB10 122G 4%".into(),
             status: "running".into(),
+            account: "hanzo/z".into(),
             stale: false,
             cpu: 0.0,
             mem: 0.0,
@@ -2383,10 +2401,11 @@ fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
         },
         TopRow {
             name: "zen7/bench (run_2)".into(),
-            kind: "GPU Job".into(),
+            kind: "job".into(),
             host: "evo".into(),
             gpu: "8060S 122G 0%".into(),
             status: "queued".into(),
+            account: "hanzo/z".into(),
             stale: false,
             cpu: 0.0,
             mem: 0.0,
@@ -2403,7 +2422,7 @@ fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
     assert!(names.contains(&"zen7/qual (run_1)"), "{names:?}");
     assert!(names.contains(&"zen7/bench (run_2)"), "{names:?}");
 
-    let mut term = Terminal::new(TestBackend::new(84, 14)).unwrap();
+    let mut term = Terminal::new(TestBackend::new(92, 14)).unwrap();
     term.draw(|f| panels::render_top(f, f.area(), &b, &units, Some(ra)))
         .unwrap();
     let rendered: String = term
@@ -2414,10 +2433,13 @@ fn board_merges_cloud_agents_and_gpu_jobs_onto_machines_workloads_pane() {
         .map(|c| c.symbol())
         .collect();
     for want in [
-        "workloads · all machines · 4",
+        "workloads & jobs · all machines · 4",
         "WORKLOAD",
         "MACHINE",
         "GPU",
+        "ACCOUNT",
+        "hanzo/z",
+        "job · zen7/qual",
         "ra",
         "dgx",
         "evo",
@@ -2511,7 +2533,7 @@ fn board_merges_cloud_gpus_keeps_gpu_column_in_narrow_panes_and_suppresses_false
         .map(|c| c.symbol())
         .collect();
     assert!(!narrow.contains("darwin/arm64"), "OS should drop before GPU in narrow pane:\n{narrow}");
-    for want in ["GPU", "UTIL", "GB10", "8060S", "M1 Max", "4%"] {
+    for want in ["GPU", "GPU%", "GB10", "8060S", "M1 Max", "4%"] {
         assert!(narrow.contains(want), "missing {want:?} in narrow 42-col pane:\n{narrow}");
     }
 }
@@ -2964,4 +2986,56 @@ fn unjoined_linked_records_van_and_isi_join_local_hanzod_peers_without_losing_is
     assert_eq!(isi.metrics.mem_used, 32 * GIGA);
     assert_eq!(isi.spec.memory, 128 * GIGA);
     assert_eq!(isi.metrics.model.as_deref(), Some("kai-2"));
+}
+
+#[test]
+fn cpu_and_disk_metrics_normalize_ratios_and_render_dash_when_unmeasured() {
+    assert_eq!(normalize_cpu_pct(0.874), Some(87.4));
+    assert_eq!(normalize_cpu_pct(42.5), Some(42.5));
+    assert_eq!(normalize_cpu_pct(0.0), Some(0.0));
+    assert_eq!(normalize_cpu_pct(-1.0), None);
+    assert_eq!(normalize_cpu_pct(f64::NAN), None);
+
+    let m_ok = Metrics {
+        disk_used: Some(400 * GIGA),
+        disk_total: Some(1000 * GIGA),
+        ..Default::default()
+    };
+    assert_eq!(disk_pct(&m_ok), Some(40.0));
+    assert_eq!(disk_pct(&Metrics::default()), None);
+    assert_eq!(
+        disk_pct(&Metrics {
+            disk_used: Some(0),
+            disk_total: Some(0),
+            ..Default::default()
+        }),
+        None
+    );
+
+    // Unmeasured metrics on an offline/bare machine MUST render `—`, never fabricated `0%`!
+    let mut b = Board {
+        host: "ra".into(),
+        ..Default::default()
+    };
+    b.apply(Update::Linked(Ok(vec![linked(
+        "dev_bare",
+        "bare-node",
+        "online",
+        "linux",
+        "amd64",
+        "2027-01-02T00:00:00Z",
+    )])));
+    let units = b.units();
+    let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+    term.draw(|f| panels::render_machines(f, f.area(), &b, &units))
+        .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(rendered.contains("CPU") && rendered.contains("MEM") && rendered.contains("DISK") && rendered.contains("GPU%"), "{rendered}");
+    assert!(!rendered.contains("0%"), "unmeasured machine must never fabricate 0%:\n{rendered}");
 }

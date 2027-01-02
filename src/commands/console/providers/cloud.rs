@@ -411,7 +411,7 @@ impl GpuRun {
         }
         Some(TopRow {
             name: self.short_name(),
-            kind: "GPU Job".to_string(),
+            kind: "job".to_string(),
             host: self.host.clone(),
             gpu: if self.gpu.is_empty() {
                 "—".to_string()
@@ -419,6 +419,7 @@ impl GpuRun {
                 self.gpu.clone()
             },
             status: self.status.clone(),
+            account: self.account.clone(),
             stale: self.stale,
             cpu: 0.0,
             mem: 0.0,

@@ -20,7 +20,7 @@ use super::providers::workloads::{
 use super::screen;
 use super::theme::{self, Depth};
 use crate::commands::raw::{self, Raw};
-use crate::commands::up::compute::{Board, ModelRow, Pane, TopRow, Unit};
+use crate::commands::up::compute::{Board, FleetModelRow, ModelRow, Pane, TopRow, Unit};
 use crate::config::{Config, ConsoleLayout};
 use crate::iam::{context_switch, paths};
 use anyhow::Result;
@@ -467,7 +467,7 @@ pub(super) fn on_machine(m: &Unit, row: &ResourceRow, pods: &[ResourceRow]) -> b
 pub(super) struct Shown<'a> {
     pub rows: Vec<&'a ResourceRow>,
     pub svc: Vec<&'a UnifiedWorkload>,
-    pub models: Vec<ModelRow>,
+    pub models: Vec<FleetModelRow>,
     pub agents: Vec<&'a AgentRow>,
     pub factory: Vec<&'a FactoryRun>,
     /// What the lens of the table in front left, parallel to its rows.
@@ -497,7 +497,7 @@ pub(super) fn project<'a>(
 ) -> Shown<'a> {
     let now = board.now();
     let how = lens_ref(ui, board);
-    let (models, mut slice) = machine.map(|m| board.slice_models(m)).unwrap_or_default();
+    let mut slice = Slice::default();
     let mut shown = Shown {
         rows: Vec::new(),
         svc: Vec::new(),
@@ -507,7 +507,11 @@ pub(super) fn project<'a>(
         slice: Slice::default(),
     };
     match ui.tab {
-        ViewTab::Models => shown.models = models,
+        ViewTab::Models => {
+            let (fleet_models, model_slice, _, _) = board.slice_fleet_models(how);
+            shown.models = fleet_models;
+            slice = model_slice;
+        }
         ViewTab::Services => {
             let base: Vec<&lens::Entry<UnifiedWorkload>> = app
                 .services
@@ -522,16 +526,13 @@ pub(super) fn project<'a>(
             let base: Vec<&lens::Entry<AgentRow>> = app.agent_rows.entries.iter().collect();
             slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
             shown.agents = slice.ids.iter().map(|&i| &base[i].row).collect();
-            shown.models = models;
         }
         ViewTab::Factory => {
             let base: Vec<&lens::Entry<FactoryRun>> = app.factory_rows.entries.iter().collect();
             slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
             shown.factory = slice.ids.iter().map(|&i| &base[i].row).collect();
-            shown.models = models;
         }
         ViewTab::Machines | ViewTab::Usage => {
-            shown.models = models;
             slice = Slice::default();
         }
         ViewTab::Workloads => {
@@ -539,7 +540,6 @@ pub(super) fn project<'a>(
             let base: Vec<&lens::Entry<ResourceRow>> = app.rows.entries.iter().collect();
             slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
             shown.rows = slice.ids.iter().map(|&i| &base[i].row).collect();
-            shown.models = models;
         }
         _ => {
             let base: Vec<&lens::Entry<ResourceRow>> = app
@@ -550,7 +550,6 @@ pub(super) fn project<'a>(
                 .collect();
             slice = narrow(base.iter().map(|e| (&e.row, e.done_since)), how, now);
             shown.rows = slice.ids.iter().map(|&i| &base[i].row).collect();
-            shown.models = models;
         }
     }
     shown.slice = slice;
@@ -603,11 +602,10 @@ pub(super) fn subject_of(
             let u = board.machine()?;
             match board.pane {
                 Pane::Machines => Some(Subject::Machine(u)),
-                Pane::Models => board
-                    .shown_models(&u)
-                    .into_iter()
-                    .nth(board.model)
-                    .map(|m| Subject::Model(u, m)),
+                Pane::Agents => board
+                    .shown_agents()
+                    .get(board.agent)
+                    .map(|a| Subject::Agent((*a).clone())),
                 Pane::Workloads => {
                     let w = *board.workloads(Some(&u)).get(board.work)?;
                     let pod = w
@@ -619,10 +617,15 @@ pub(super) fn subject_of(
                 }
             }
         }
-        ViewTab::Models => Some(Subject::Model(
-            board.machine()?,
-            shown.models.get(at?)?.clone(),
-        )),
+        ViewTab::Models => {
+            let row = shown.models.get(at?)?;
+            let unit = board
+                .units()
+                .into_iter()
+                .find(|u| u.key == row.machine_key || u.label == row.machine)
+                .or_else(|| board.machine())?;
+            Some(Subject::Model(unit, row.model.clone()))
+        }
         ViewTab::Services => Some(Subject::Service((*shown.svc.get(at?)?).clone())),
         ViewTab::Agents => {
             let idx = at?;
@@ -817,6 +820,7 @@ fn top_row(w: &UnifiedWorkload) -> TopRow {
         host: w.host.clone(),
         gpu: String::new(),
         status: w.status.clone(),
+        account: String::new(),
         stale: false,
         cpu: w.cpu_pct,
         mem: w.mem_pct,
@@ -964,6 +968,7 @@ impl App {
             .filter_map(GpuRun::to_top_row)
             .collect();
         board.set_cloud_workloads(cloud_top);
+        board.set_agents(combined.clone());
         self.agent_rows.observe(now, combined);
     }
 
@@ -1374,15 +1379,12 @@ impl App {
     /// The values a facet takes over the list that has the keys.
     fn facet_values(&self, f: Facet, ui: &Ui, board: &Board) -> Vec<String> {
         let machine = board.machine();
-        let models = || {
-            machine
-                .as_ref()
-                .map(|u| lens::values(board.models_of(u).iter(), f))
-                .unwrap_or_default()
-        };
         match (ui.tab, board.pane) {
             (ViewTab::Machines, Pane::Machines) => lens::values(board.units().iter(), f),
-            (ViewTab::Machines, Pane::Models) | (ViewTab::Models, _) => models(),
+            (ViewTab::Machines, Pane::Agents) | (ViewTab::Agents, _) => {
+                lens::values(self.agent_rows.entries.iter().map(|e| &e.row), f)
+            }
+            (ViewTab::Models, _) => lens::values(board.fleet_models().0.iter(), f),
             (ViewTab::Machines, Pane::Workloads) => lens::values(
                 board
                     .top
@@ -1393,9 +1395,6 @@ impl App {
                 f,
             ),
             (ViewTab::Services, _) => lens::values(self.services.entries.iter().map(|e| &e.row), f),
-            (ViewTab::Agents, _) => {
-                lens::values(self.agent_rows.entries.iter().map(|e| &e.row), f)
-            }
             (ViewTab::Factory, _) => {
                 lens::values(self.factory_rows.entries.iter().map(|e| &e.row), f)
             }
@@ -1496,13 +1495,12 @@ impl App {
                 if let Some(i) = index_of(board, |x| x.label == u.label) {
                     board.select(i);
                 }
-                board.lens[Pane::Models as usize] = Lens {
+                ui.tab = ViewTab::Models;
+                ui.lens[ViewTab::Models as usize] = Lens {
                     query: m.id,
                     ..Lens::default()
                 };
-                board.model = 0;
-                board.pane = Pane::Models;
-                ui.tab = ViewTab::Machines;
+                ui.table.select(Some(0));
             }
             Subject::Work(w) => {
                 board.lens[Pane::Machines as usize] = Lens::default();
@@ -1622,7 +1620,7 @@ impl App {
                 self.events(Some(query), ui);
             }
             (Act::Events, Subject::Machine(_)) => self.events(None, ui),
-            (Act::Models, Subject::Machine(_)) => cx.board.pane = Pane::Models,
+            (Act::Models, Subject::Machine(_)) => ui.tab = ViewTab::Models,
             (Act::Workloads, Subject::Machine(_)) => cx.board.pane = Pane::Workloads,
             (Act::Gpu, Subject::Machine(u)) => ui.status = cx.board.toggle_gpu_of(u),
             (Act::Cancel, Subject::Agent(a)) => {
