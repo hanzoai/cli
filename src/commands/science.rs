@@ -1404,12 +1404,16 @@ pub(crate) async fn send_with_fallback(
             .await;
     }
     let sq = encode_query(science_query);
+    // A fallback that is the same request is no fallback.
+    let same = science_path == fallback_path
+        && sq == encode_query(fallback_query)
+        && science_body == fallback_body;
     match seam
         .send_json(method.clone(), science_path, &sq, science_body, label)
         .await
     {
         Ok(val) => Ok(val),
-        Err(err) if should_fallback_science_error(&live_token, &err) => {
+        Err(err) if !same && should_fallback_science_error(&live_token, &err) => {
             let fq = encode_query(fallback_query);
             seam.send_json(
                 method,
@@ -3890,7 +3894,7 @@ async fn lookup_item_with_research_fallback(
             // `/v1/science/*` may return HTTP 200 for a separate store (e.g.
             // science studies vs research studies) or omit query filtering;
             // query `/v1/science/*` directly when not already confined to it.
-            if !confined {
+            if !confined && research_path != science_path {
                 let fq = encode_query(&q);
                 match seam
                     .send_json(
@@ -5588,13 +5592,13 @@ mod tests {
         std::fs::write(&cred_file, &confined_jwt).unwrap();
 
         let (base_url, reqs) = spawn_mock_dispatch_server(|req| match req.path.as_str() {
-            "/v1/science/runs" => (200, json!({"data": [{"id": "r1"}]})),
+            "/v1/science/legacy" => (200, json!({"data": [{"id": "r1"}]})),
             "/v1/science/runs" => (403, json!({"error": "forbidden: not a 404"})),
             _ => (404, json!({"error": "not found"})),
         })
         .await;
 
-        // Confined token skips /v1/science/runs and goes straight to /v1/science/runs
+        // Confined token skips /v1/science/runs and goes straight to the fallback
         let confined_seam =
             Seam::for_http_test(&base_url, "unused", None).with_credential_file(&cred_file);
         let val = send_with_fallback(
@@ -5603,7 +5607,7 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/science/runs",
+            "/v1/science/legacy",
             &[],
             None,
             "list runs",
@@ -5612,9 +5616,9 @@ mod tests {
         .unwrap();
         assert_eq!(val["data"][0]["id"], json!("r1"));
         assert_eq!(reqs.lock().unwrap().len(), 1);
-        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/runs");
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/legacy");
 
-        // Non-confined token hitting 403 on /v1/science/runs MUST NOT fall back to /v1/science/runs
+        // Non-confined token hitting 403 on /v1/science/runs MUST NOT fall back
         reqs.lock().unwrap().clear();
         let normal_seam = Seam::for_http_test(&base_url, "normal-personal-token", None);
         let err = send_with_fallback(
@@ -5623,7 +5627,7 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/science/runs",
+            "/v1/science/legacy",
             &[],
             None,
             "list runs",
@@ -5650,7 +5654,7 @@ mod tests {
                     "type": "about:blank"
                 }),
             ),
-            "/v1/science/runs" => (200, json!({"data": [{"id": "run-live-1"}]})),
+            "/v1/science/legacy" => (200, json!({"data": [{"id": "run-live-1"}]})),
             _ => (404, json!({"error": "not found"})),
         })
         .await;
@@ -5662,23 +5666,50 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
+            "/v1/science/legacy",
+            &[],
+            None,
+            "list science runs",
+        )
+        .await
+        .expect("should fall back on upstream proxy 401");
+        assert_eq!(val["data"][0]["id"], json!("run-live-1"));
+
+        let log = reqs.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].path, "/v1/science/runs");
+        assert_eq!(log[1].path, "/v1/science/legacy");
+        assert_eq!(
+            log[0].authorization.as_deref(),
+            Some("Bearer valid-hanzo-jwt")
+        );
+        assert_eq!(
+            log[1].authorization.as_deref(),
+            Some("Bearer valid-hanzo-jwt")
+        );
+        assert_eq!(log[0].org.as_deref(), Some("hanzo"));
+        assert_eq!(log[1].org.as_deref(), Some("hanzo"));
+    }
+
+    #[tokio::test]
+    async fn send_with_fallback_does_not_repeat_the_same_request() {
+        let (base_url, reqs) =
+            spawn_mock_dispatch_server(|_| (404, json!({"error": "gone"}))).await;
+        let seam = Seam::for_http_test(&base_url, "token", None);
+        send_with_fallback(
+            &seam,
+            Method::GET,
+            "/v1/science/runs",
+            &[],
+            None,
             "/v1/science/runs",
             &[],
             None,
             "list science runs",
         )
         .await
-        .expect("should fall back to /v1/science/runs on upstream proxy 401");
-        assert_eq!(val["data"][0]["id"], json!("run-live-1"));
-
-        let log = reqs.lock().unwrap();
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].path, "/v1/science/runs");
-        assert_eq!(log[1].path, "/v1/science/runs");
-        assert_eq!(log[0].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
-        assert_eq!(log[1].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
-        assert_eq!(log[0].org.as_deref(), Some("hanzo"));
-        assert_eq!(log[1].org.as_deref(), Some("hanzo"));
+        .unwrap_err();
+        assert_eq!(reqs.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -5700,7 +5731,7 @@ mod tests {
                     "title": "Unauthorized"
                 }),
             ),
-            "/v1/science/runs" | "/v1/science/correlate" => {
+            "/v1/science/legacy" => {
                 (200, json!({"data": [{"id": "should-not-hit"}]}))
             }
             _ => (404, json!({"error": "not found"})),
@@ -5715,7 +5746,7 @@ mod tests {
             "/v1/science/runs",
             &[],
             None,
-            "/v1/science/runs",
+            "/v1/science/legacy",
             &[],
             None,
             "list science runs",
@@ -5724,7 +5755,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            format!("list science runs: {}", crate::commands::product::SIGNED_OUT_HINT)
+            format!(
+                "list science runs: {}",
+                crate::commands::product::SIGNED_OUT_HINT
+            )
         );
         let http = crate::commands::product::http_status_error(&err)
             .expect("must retain typed HttpStatusError on 401");
@@ -5741,7 +5775,7 @@ mod tests {
             "/v1/science/correlate",
             &[],
             None,
-            "/v1/science/correlate",
+            "/v1/science/legacy",
             &[],
             None,
             "correlate scientist attribution",
@@ -5968,19 +6002,13 @@ mod tests {
                     json!({"source": "/v1/science/runs", "upstream": {"data": [{"id": "run-hit", "status": "complete"}]}}),
                 ),
                 ("GET", "/v1/science/runs?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/science/runs?id=study-hit") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=study-hit") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=study-hit") => (
                     200,
                     json!({"data": [{"id": "study-hit", "title": "Study Hit"}]}),
                 ),
                 ("GET", "/v1/science/runs?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/science/runs?id=job-1") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=job-1") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=job-1") => (200, json!({"data": []})),
                 ("GET", "/v1/science/runs?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/science/runs?id=missing-id") => (200, json!({"data": []})),
-                ("GET", "/v1/science/studies?id=missing-id") => (200, json!({"data": []})),
                 ("GET", "/v1/science/studies?id=missing-id") => (200, json!({"data": []})),
                 _ => (404, json!({"error": "not found"})),
             }
@@ -6044,7 +6072,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(st_study["kind"], json!("study"));
-        assert_eq!(reqs.lock().unwrap().len(), 4);
+        assert_eq!(reqs.lock().unwrap().len(), 2);
 
         reqs.lock().unwrap().clear();
         let st_job = lookup_status(&seam, "job-1", None, "runs").await.unwrap();
