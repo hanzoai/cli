@@ -59,6 +59,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
         Commands::Autopilot(args) => dispatch_autopilot(args, &mut config).await?,
         Commands::Mcp { command, args } => commands::mcp::run(command, args)?,
+        Commands::Msg { args } => commands::mcp::tool("msg", args, config.org.as_deref())?,
+        Commands::Jobs { args } => commands::mcp::tool("jobs", args, config.org.as_deref())?,
         Commands::Bot { command } => dispatch_bot(command, &config).await?,
         Commands::Inbox(args) => commands::inbox::run(&mut config, args).await?,
         Commands::Prompt(args) => commands::prompt::run(args).await?,

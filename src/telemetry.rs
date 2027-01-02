@@ -122,6 +122,8 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Memory { .. } => "memory",
         Commands::Autopilot(_) => "autopilot",
         Commands::Mcp { .. } => "mcp",
+        Commands::Msg { .. } => "msg",
+        Commands::Jobs { .. } => "jobs",
         Commands::Bot { .. } => "bot",
         Commands::Inbox(..) => "inbox",
         Commands::Prompt(..) => "prompt",

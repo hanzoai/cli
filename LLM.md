@@ -1997,3 +1997,9 @@ an earlier version wrote are never rewritten (`commands/manifest.rs`,
 - **Coordination**: multi-agent state and runs go through `hanzo-mcp` (`memory`, `tracker`, `agent`/`inbox`, `think`, `research` ledger).
 - **Git & CI**: pushes, PRs, issues, reviews, and CI live strictly on Hanzo Factory (`git@git.zt` / `https://factory.hanzo.ai`) — zero GitHub pushes, zero host builds.
 - **Project memory**: `LLM.md` is the only tracked agent doc; keep `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and `QWEN.md` as local gitignored symlinks to `LLM.md`.
+
+## msg and jobs (2027-01-01)
+
+`hanzo msg` and `hanzo jobs` only pass their arguments to the same subcommands of `hanzo-mcp` (1.1.57 or later),
+with `--as` as `HANZO_ORG`. Nothing about either is implemented here. `hanzo doctor` names the agent programs that
+are on the computer and have no Hanzo MCP server (`runtimes.agents`); `hanzo mcp install all` connects them.

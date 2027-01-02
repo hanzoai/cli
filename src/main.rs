@@ -62,11 +62,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 30 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (50 total).
+/// 32 canonical nouns + 13 universal lifecycle verbs + 7 onboarding/connection/upgrade verbs (52 total).
 /// One alias (`harness` for `gen`), zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 30 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 32 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -147,6 +147,18 @@ enum Commands {
 
     /// Hanzo inbox, execution requests, and approval workflows
     Inbox(commands::inbox::InboxArgs),
+
+    /// Who is here and your newest messages; `hanzo msg <id|all> <text>` sends
+    Msg {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// The jobs your organization's agents share (`add`, `take`, `result`, `failed`, `back`)
+    Jobs {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 
     /// Canonical unified Hanzo system prompt and progressive `hanzoskills.com` discovery
     Prompt(commands::prompt::PromptArgs),

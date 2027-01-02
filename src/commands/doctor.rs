@@ -1273,6 +1273,7 @@ pub async fn run(
     checks.push(check_models(offline).await);
     // 5. runtimes
     checks.extend(check_runtimes(verify_releases).await);
+    checks.push(check_agents().await);
     // 6. endpoints
     checks.extend(check_endpoints(cfg, offline).await);
     // 7. project
@@ -1414,97 +1415,67 @@ pub async fn share_report(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Format a concise summary of `hanzo-mcp doctor --json` covering native computer
-/// control, MCP client wiring, and ZAP/browser extension connectivity.
-#[allow(dead_code)]
-pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(comp) = report.get("computer") {
-        let native = comp
-            .get("native_available")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let ax = comp
-            .get("accessibility_granted")
-            .and_then(serde_json::Value::as_bool);
-        let screen = comp
-            .get("screen_recording_granted")
-            .and_then(serde_json::Value::as_bool);
-        let detail = comp
-            .get("detail")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        let tag = if native && ax != Some(false) && screen != Some(false) {
-            "OK  "
-        } else {
-            "WARN"
-        };
-        lines.push(format!("{tag} Computer Control: {detail}"));
-    }
-    if let Some(clients) = report.get("clients").and_then(serde_json::Value::as_array) {
-        let total = clients.len();
-        let registered = clients
-            .iter()
-            .filter(|c| c.get("registered").and_then(serde_json::Value::as_bool) == Some(true))
-            .count();
-        let computer_ready = clients
-            .iter()
-            .filter(|c| {
-                c.get("computer_enabled")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            })
-            .count();
-        let missing_computer: Vec<&str> = clients
-            .iter()
-            .filter(|c| {
-                c.get("registered").and_then(serde_json::Value::as_bool) == Some(true)
-                    && c.get("computer_enabled")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(false)
-            })
-            .filter_map(|c| c.get("client").and_then(serde_json::Value::as_str))
-            .collect();
-        if !missing_computer.is_empty() {
-            lines.push(format!(
-                "WARN MCP Clients: {registered}/{total} registered, but {} lack native computer control — run `hanzo mcp install all`",
-                missing_computer.join(", ")
-            ));
-        } else if registered == 0 {
-            lines.push(
-                "WARN MCP Clients: none registered — run `hanzo mcp install all`".into(),
+/// The agent programs on this computer that have no Hanzo MCP server, read from
+/// `hanzo-mcp doctor --json`. A program is here when its settings file is, or the
+/// folder of its own that holds it.
+fn agents_check(report: Result<serde_json::Value>, home: &Path) -> DiagnosticCheck {
+    let check = |status, summary: String, detail: String| DiagnosticCheck {
+        id: "runtimes.agents".into(),
+        category: "runtimes".into(),
+        status,
+        summary,
+        fixable: false,
+        fixed: false,
+        detail,
+    };
+    let clients = report.and_then(|r| {
+        r["clients"]
+            .as_array()
+            .cloned()
+            .context("the report lists no programs")
+    });
+    let clients = match clients {
+        Ok(clients) => clients,
+        Err(e) => {
+            return check(
+                DiagnosticStatus::Warn,
+                "Agent programs not checked".into(),
+                format!("{e:#}"),
             );
-        } else {
-            lines.push(format!(
-                "OK   MCP Clients: {registered}/{total} registered ({computer_ready} with native computer control)"
-            ));
         }
+    };
+    let here = |path: &Path| {
+        path.exists() || path.parent().is_some_and(|d| d != home && d.is_dir())
+    };
+    let missing: Vec<&str> = clients
+        .iter()
+        .filter(|c| c["registered"] == false)
+        .filter(|c| c["config_path"].as_str().is_some_and(|p| here(Path::new(p))))
+        .filter_map(|c| c["client"].as_str())
+        .collect();
+    if missing.is_empty() {
+        return check(
+            DiagnosticStatus::Pass,
+            "Agent programs connected".into(),
+            "Each one found has the Hanzo MCP server".into(),
+        );
     }
-    if let Some(ext) = report.get("extension") {
-        let connected = ext
-            .get("connected")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if connected {
-            let tabs = ext
-                .get("tab_count")
-                .and_then(serde_json::Value::as_u64)
-                .map(|n| format!("{n} tabs"))
-                .unwrap_or_else(|| "connected".into());
-            lines.push(format!("OK   Browser Extension (ZAP): {tabs}"));
-        } else {
-            let hint = ext
-                .pointer("/diagnostic/hint")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(
-                    "open Chrome with the Hanzo Browser Extension or run `hanzo mcp doctor --fix`",
-                );
-            lines.push(format!(
-                "INFO Browser Extension (ZAP): not connected — {hint}"
-            ));
-        }
+    check(
+        DiagnosticStatus::Warn,
+        format!("Not connected: {}", missing.join(", ")),
+        "run `hanzo mcp install all`".into(),
+    )
+}
+
+async fn check_agents() -> DiagnosticCheck {
+    // It exits non-zero for a browser that is not connected; the report is still there.
+    let report: Result<serde_json::Value> = async {
+        let bin = crate::commands::mcp::resolve_binary()?;
+        let done = output(Command::new(bin).args(["doctor", "--json"]), 20).await?;
+        serde_json::from_slice(&done.stdout).context("`hanzo-mcp doctor` printed no report")
     }
-    lines
+    .await;
+    agents_check(report, &home_dir_resolved())
 }
 
 /// Detect token expiry or org/auth drift between active CLI identity and local
@@ -1625,28 +1596,26 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_mcp_doctor_report_and_flags_missing_computer() {
-        let report = json!({
-            "computer": {
-                "native_available": true,
-                "accessibility_granted": true,
-                "screen_recording_granted": true,
-                "detail": "native Quartz ready"
-            },
-            "clients": [
-                {"client": "hanzo", "registered": true, "computer_enabled": true},
-                {"client": "cursor", "registered": true, "computer_enabled": false}
-            ],
-            "extension": { "connected": true, "tab_count": 4 }
-        });
-        let lines = summarize_mcp_doctor(&report);
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("OK   Computer Control:")));
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("cursor lack native computer control")));
-        assert!(lines.iter().any(|l| l.contains("4 tabs")));
+    fn names_the_agent_programs_that_are_here_and_not_connected() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let client = |name: &str, path: &str, registered: bool| {
+            json!({"client": name, "config_path": home.path().join(path), "registered": registered})
+        };
+        let report = json!({"clients": [
+            client("codex", ".codex/config.toml", false),
+            client("cursor", ".cursor/mcp.json", false),
+            client("claude", ".claude.json", false),
+            client("gemini", ".gemini/settings.json", true),
+        ]});
+        let check = agents_check(Ok(report), home.path());
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(check.summary, "Not connected: codex");
+
+        let none = agents_check(Ok(json!({"clients": []})), home.path());
+        assert_eq!(none.status, DiagnosticStatus::Pass);
+        let unread = agents_check(Ok(json!({})), home.path());
+        assert_eq!(unread.summary, "Agent programs not checked");
     }
 
     #[test]

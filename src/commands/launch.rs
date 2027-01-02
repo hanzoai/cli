@@ -106,7 +106,7 @@ pub fn exec(bin: &Path, args: &[String]) -> Result<()> {
     exec_with_env(bin, args, &[])
 }
 
-fn exec_with_env(bin: &Path, args: &[String], envs: &[(String, String)]) -> Result<()> {
+pub(crate) fn exec_with_env(bin: &Path, args: &[String], envs: &[(String, String)]) -> Result<()> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     for (k, v) in envs {

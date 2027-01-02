@@ -119,9 +119,43 @@ pub(crate) fn run(command: Option<McpCommands>, passthrough: Vec<String>) -> Res
     launch::exec(&bin, &argv)
 }
 
+/// `hanzo msg` and `hanzo jobs`: the arguments go on to the same subcommand of
+/// `hanzo-mcp`, which has the code of the two tools. `org` is the one `--as` names.
+pub(crate) fn tool(name: &str, args: Vec<String>, org: Option<&str>) -> Result<()> {
+    let bin = resolve_binary()?;
+    let envs: Vec<(String, String)> = org
+        .map(|org| ("HANZO_ORG".to_string(), org.to_string()))
+        .into_iter()
+        .collect();
+    launch::exec_with_env(&bin, &tool_argv(name, args), &envs)
+}
+
+fn tool_argv(name: &str, args: Vec<String>) -> Vec<String> {
+    std::iter::once(name.to_string()).chain(args).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msg_and_jobs_pass_their_arguments_on() {
+        use clap::Parser;
+        let parsed = |argv: &[&str]| match crate::Cli::parse_from(argv).command {
+            Some(crate::Commands::Msg { args }) => tool_argv("msg", args),
+            Some(crate::Commands::Jobs { args }) => tool_argv("jobs", args),
+            _ => panic!("{argv:?} is neither msg nor jobs"),
+        };
+        assert_eq!(parsed(&["hanzo", "msg"]), ["msg"]);
+        assert_eq!(
+            parsed(&["hanzo", "msg", "all", "build", "--is", "-green"]),
+            ["msg", "all", "build", "--is", "-green"]
+        );
+        assert_eq!(
+            parsed(&["hanzo", "jobs", "add", "fix it", "--touches", "sql-2"]),
+            ["jobs", "add", "fix it", "--touches", "sql-2"]
+        );
+    }
 
     #[test]
     fn builds_expected_subcommand_argvs() {
